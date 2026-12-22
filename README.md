@@ -2,7 +2,7 @@
 
 A portable, Markdown-native document format with deterministic revision history, comments, suggestions, and optional hosted collaboration.
 
-> **Status: early/experimental.** verso is pre-release and under active development. The on-disk and wire formats are **subject to change** before stabilizing. There is no release yet, so build from source. **Live/real-time editing is not implemented.** Local authoring, commits, merges, comments, and suggestions work today; expect rough edges and breaking changes.
+> **Status: early/experimental.** verso is pre-release and under active development. The on-disk and wire formats are **subject to change** before stabilizing. There is no release yet, so build from source. Local authoring, commits, merges, comments, and suggestions work today; expect rough edges and breaking changes.
 >
 > The format, CLI and local viewer are open source (MIT). The hosted server, `vso.pub`, is optional and closed source.
 >
