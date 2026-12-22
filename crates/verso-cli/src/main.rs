@@ -1,5 +1,7 @@
 mod catalog;
 mod cli;
+mod consent;
+mod coordinator;
 mod daemon;
 mod graphql;
 mod guard;
@@ -15,6 +17,7 @@ mod serve;
 mod state;
 mod sync;
 mod time;
+mod watch;
 
 use anyhow::Result;
 

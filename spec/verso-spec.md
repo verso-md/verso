@@ -614,7 +614,7 @@ Remote replicas are configured in the `[remotes]` section of `.verso.<stem>/conf
 origin = { url = "https://example.com", doc_id = "DOC_ID" }
 ```
 
-Remote names MUST match `[a-zA-Z0-9_-]+`. Each remote MUST have a `url` (server base URL) field and MAY include a `doc_id` field containing the server-assigned document identifier. A client that creates the server-side document (for example with `verso share`) MUST persist the returned `doc_id` in `config.toml` (protocol §3.2). Operations that require a server-side document MUST NOT proceed unless `doc_id` is present. The `url` SHOULD use `https://`; implementations MAY accept an `http://` URL the user gives explicitly (for example, for a local development server; see protocol §3.3).
+Remote names MUST match `[a-zA-Z0-9_-]+`. Each remote MUST have a `url` (server base URL) field and MAY include a `doc_id` field containing the server-assigned document identifier, and an `auto_push` field (Appendix E). A client that creates the server-side document (for example with `verso share`) MUST persist the returned `doc_id` in `config.toml` (protocol §3.2). Operations that require a server-side document MUST NOT proceed unless `doc_id` is present. The `url` SHOULD use `https://`; implementations MAY accept an `http://` URL the user gives explicitly (for example, for a local development server; see protocol §3.3).
 
 ## 6.4 Initialization
 
@@ -2029,6 +2029,9 @@ message_required = true
 [merge]
 auto_resolve = true
 
+[sync]
+auto_push = true
+
 [remotes]
 origin = { url = "https://example.com", doc_id = "DOC_ID" }
 ```
@@ -2039,7 +2042,8 @@ origin = { url = "https://example.com", doc_id = "DOC_ID" }
 | `[document]` | `assets_dirs` | list of strings | `["assets"]` | Paths to asset directories, relative to the working copy location (Section 23.1). The singular `assets_dir` string key is accepted as a deprecated alias for a one-element list. |
 | `[defaults]` | `message_required` | boolean | `true` | Require commit messages |
 | `[merge]` | `auto_resolve` | boolean | `true` | Enable auto-resolution of merge conflicts (Section 8.3) |
-| `[remotes]` | `<name>` | inline table | — | Remote configuration. Each key is a remote name matching `[a-zA-Z0-9_-]+`. Value is an inline table with `url` (string, server base URL; SHOULD be HTTPS, see Section 6.3) and optional `doc_id` (string, server-assigned document ID required for sync operations such as push/pull). The `doc_id` field MAY be omitted until after `verso share` or equivalent initial sync. |
+| `[sync]` | `auto_push` | boolean | `true` | Whether background sync may push (protocol §2.2). `false` keeps revisions, comments and suggestions local until an explicit push. |
+| `[remotes]` | `<name>` | inline table | — | Remote configuration. Each key is a remote name matching `[a-zA-Z0-9_-]+`. Value is an inline table with `url` (string, server base URL; SHOULD be HTTPS, see Section 6.3) and optional `doc_id` (string, server-assigned document ID required for sync operations such as push/pull) and `auto_push` (boolean, overrides `[sync] auto_push` for this remote). The `doc_id` field MAY be omitted until after `verso share` or equivalent initial sync. |
 
 The `[author]` section is NOT part of the document format. Author identity is resolved from environment variables, global config (`~/.verso/config.toml`), or git config, and implementations MAY cache the result here (see CLI §8).
 

@@ -204,6 +204,13 @@ verso open draft.md
 
 `verso open` shows the document in a local viewer and editor. Documents from any directory share one background server at `http://127.0.0.1:3773`, started when you first need it; `verso daemon status` and `verso daemon stop` control it. By default a browser needs a session from `verso open`, and scripts send `Authorization: Bearer $(verso daemon token)`. Browsers share cookies between ports, so another server you visit on `127.0.0.1` can receive that session.
 
+While it runs, that server also keeps your shared documents in sync: what you commit is pushed, and comments and revisions from the remote arrive by themselves. Uncommitted edits are never sent or overwritten. For documents that got their remote any other way than by `verso share`, or before you had this server, it uploads nothing until you agree: `verso daemon start` asks, and `verso daemon allow` or `keep-local` answers for a document. `verso daemon exclude draft.md` turns this off for a document. To only receive, and publish with `verso push` when you're ready, put this in `.verso.<stem>/config.toml`:
+
+```toml
+[sync]
+auto_push = false
+```
+
 To serve only some documents, or on another port, run a server of your own:
 
 ```sh

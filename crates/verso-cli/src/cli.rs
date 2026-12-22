@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
+use crate::consent;
 use crate::daemon;
 use crate::heading_links;
 use crate::index;
@@ -16,6 +17,7 @@ use crate::ops::{
     LogEntry, Notice, NoticeKind,
 };
 use crate::serve;
+use crate::sync::SyncTarget;
 use verso_core::annotations::to_storage_json;
 use verso_core::canon;
 use verso_core::graph;
@@ -43,6 +45,18 @@ pub(crate) struct UserConfig {
     pub(crate) author: Option<UserAuthor>,
     #[serde(default)]
     defaults: UserDefaults,
+    #[serde(default)]
+    daemon: UserDaemonConfig,
+}
+
+/// `[daemon]`: what the local daemon keeps in sync.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct UserDaemonConfig {
+    /// How many of the most recently used documents are Active.
+    pub(crate) max_active_sync: Option<usize>,
+    /// Absolute paths (or `~/...`) of documents that always are.
+    #[serde(default)]
+    pub(crate) pinned: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -78,6 +92,10 @@ pub(crate) fn load_user_config() -> Result<UserConfig> {
         return Ok(UserConfig::default());
     };
     load_user_config_from(&path)
+}
+
+pub(crate) fn load_daemon_config() -> Result<UserDaemonConfig> {
+    Ok(load_user_config()?.daemon)
 }
 
 fn load_user_config_from(path: &Path) -> Result<UserConfig> {
@@ -263,6 +281,7 @@ fn ensure_remote_for_doc(store: &Store, server_url: &str, doc_id: &str) -> Resul
                     &verso_core::store::RemoteConfig {
                         url: server_url.to_string(),
                         doc_id: doc_id.to_string(),
+                        ..Default::default()
                     },
                 )?;
             }
@@ -287,6 +306,7 @@ fn ensure_remote_for_doc(store: &Store, server_url: &str, doc_id: &str) -> Resul
         &verso_core::store::RemoteConfig {
             url: server_url.to_string(),
             doc_id: doc_id.to_string(),
+            ..Default::default()
         },
     )?;
     Ok(name)
@@ -724,6 +744,44 @@ enum DaemonAction {
         /// Path to the .md file (optional if the directory has one document)
         file: Option<PathBuf>,
     },
+    /// Stop the daemon from syncing a document
+    ///
+    /// Lasts until `verso daemon include`. `verso push` and `verso pull` still
+    /// work. Works whether or not the daemon is running.
+    Exclude {
+        /// Path to the .md file (optional if the directory has one document)
+        file: Option<PathBuf>,
+    },
+    /// Let the daemon sync a document again after `verso daemon exclude`
+    Include {
+        /// Path to the .md file (optional if the directory has one document)
+        file: Option<PathBuf>,
+    },
+    /// Let the daemon upload documents to their remotes
+    ///
+    /// Needed once for each document that got its remote any other way than by
+    /// `verso share`, or before the daemon first ran, even if it is up to date.
+    /// Works whether or not the daemon is running.
+    Allow {
+        /// Paths to .md files (optional if the directory has one document)
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// All documents that wait for this
+        #[arg(long, conflicts_with = "files")]
+        all: bool,
+    },
+    /// Don't let the daemon upload documents, and don't ask about them
+    ///
+    /// Changes on the remote are still brought in, if it was used from this
+    /// machine. `verso push` still works. `verso daemon allow` undoes this.
+    KeepLocal {
+        /// Paths to .md files (optional if the directory has one document)
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// All documents that wait for a decision
+        #[arg(long, conflicts_with = "files")]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -848,6 +906,45 @@ fn record_write(file: &Path) {
     if let Ok(store) = Store::open_for_file(file) {
         index::upsert(&store.working_copy_path(), &store.stem, None, None);
     }
+}
+
+/// `files`, or without any and without `all`, the current directory's only
+/// document.
+fn documents_or_inferred(
+    files: Vec<PathBuf>,
+    all: bool,
+    command: &'static str,
+) -> Result<Vec<PathBuf>> {
+    if all || !files.is_empty() {
+        return Ok(files);
+    }
+    Ok(vec![resolve_document(None, DocUsage::new(command))?])
+}
+
+/// Unpack `bundle`, and record the document in the index. Its remote comes from
+/// whoever made the bundle, so unless this machine has used that one, the
+/// daemon leaves it alone until the user says otherwise ([`crate::consent`]).
+fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
+    let file = bundle.with_extension("md");
+    cmd_unpack(bundle, force, quiet)?;
+    record_write(&file);
+    let Some(target) = SyncTarget::at(&file).filter(|_| !quiet) else {
+        return Ok(());
+    };
+    let consent = consent::of(&target.url, &target.doc_id).unwrap_or_default();
+    if consent == consent::Consent::default() && !index::is_path_excluded(&file).unwrap_or(false) {
+        eprintln!(
+            "note: the bundle came with its own remote ({}), so the daemon won't sync this \
+             document by itself\n  hint: to allow it, run `{}`",
+            crate::serve::redact_url_userinfo(&target.url).escape_debug(),
+            verso_command(
+                &["daemon", "allow"],
+                &[&file.to_string_lossy()],
+                cfg!(windows)
+            )
+        );
+    }
+    Ok(())
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
@@ -998,11 +1095,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             assets,
             cli.quiet,
         ),
-        Command::Unpack { bundle, force } => {
-            cmd_unpack(bundle.clone(), force, cli.quiet)?;
-            record_write(&bundle.with_extension("md"));
-            Ok(())
-        }
+        Command::Unpack { bundle, force } => unpack(bundle, force, cli.quiet),
         Command::BundlePush { file, output } => cmd_bundle_push(file, output, cli.quiet),
         Command::BundlePull {
             file,
@@ -1142,6 +1235,22 @@ pub async fn run(cli: Cli) -> Result<()> {
             DaemonAction::Sync { file } => {
                 let file = resolve_document(file, DocUsage::new("daemon sync"))?;
                 daemon::sync(file, cli.quiet).await
+            }
+            DaemonAction::Exclude { file } => {
+                let file = resolve_document(file, DocUsage::new("daemon exclude"))?;
+                daemon::set_excluded(file, true, cli.quiet)
+            }
+            DaemonAction::Include { file } => {
+                let file = resolve_document(file, DocUsage::new("daemon include"))?;
+                daemon::set_excluded(file, false, cli.quiet)
+            }
+            DaemonAction::Allow { files, all } => {
+                let files = documents_or_inferred(files, all, "daemon allow")?;
+                daemon::set_upload(files, all, true, cli.quiet)
+            }
+            DaemonAction::KeepLocal { files, all } => {
+                let files = documents_or_inferred(files, all, "daemon keep-local")?;
+                daemon::set_upload(files, all, false, cli.quiet)
             }
         },
         Command::Recent => cmd_recent(),
@@ -1620,6 +1729,10 @@ fn cmd_commit(file: PathBuf, message: Option<&str>, quiet: bool) -> Result<()> {
     let commit = finish(ops::commit(&store, message, current_agent()), quiet)?;
     if !quiet {
         print_commit(&file, &commit);
+        // The daemon learns of the commit from the index, updated by now.
+        if let Some(notice) = daemon::commit_notice(&store).filter(|_| commit.committed) {
+            eprintln!("{notice}");
+        }
     }
     Ok(())
 }
@@ -3433,6 +3546,65 @@ fn bundle_parent_dir(bundle: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// A store that `unpack --force` is replacing. Dropping this puts it back,
+/// instead of whatever has taken its place.
+struct ReplacedStore {
+    path: PathBuf,
+    /// Where it is meanwhile.
+    old: PathBuf,
+    is_deleted: bool,
+}
+
+impl ReplacedStore {
+    /// Moved in one step rather than deleted: a daemon reading the store at
+    /// this moment would put its `lock` file back, and deleting the directory
+    /// would fail.
+    fn move_away(path: &Path) -> Result<Self> {
+        let old = path.with_file_name(format!(".verso-tmp-unpack-{}", std::process::id()));
+        // Not in the middle of a sync. Windows can't move a directory with an
+        // open file in it.
+        #[cfg(not(windows))]
+        let _guard = verso_core::store::lock_file(&path.join("lock"))?;
+        fs::rename(path, &old)
+            .with_context(|| format!("failed to remove existing store: {}", path.display()))?;
+        Ok(ReplacedStore {
+            path: path.to_path_buf(),
+            old,
+            is_deleted: false,
+        })
+    }
+
+    /// Delete it, now that the new store is complete.
+    fn delete(mut self) {
+        self.is_deleted = true;
+        if let Err(e) = fs::remove_dir_all(&self.old) {
+            eprintln!(
+                "warning: could not delete the old store, now at {}: {e}",
+                self.old.display()
+            );
+        }
+    }
+}
+
+impl Drop for ReplacedStore {
+    fn drop(&mut self) {
+        if self.is_deleted {
+            return;
+        }
+        // The new one is moved first, for the same reason.
+        let new = self.old.with_extension("new");
+        if fs::rename(&self.path, &new).is_ok() {
+            let _ = fs::remove_dir_all(&new);
+        }
+        if let Err(e) = fs::rename(&self.old, &self.path) {
+            eprintln!(
+                "warning: could not put the old store back, it is now at {}: {e}",
+                self.old.display()
+            );
+        }
+    }
+}
+
 fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     if !bundle.exists() {
         bail!("bundle not found: {}", bundle.display());
@@ -3573,29 +3745,36 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
                 _ => {}
             }
         }
-        // Compared as a path, so that "./comments.jsonl" counts too, and
-        // without case, as some file systems do.
-        let is_comments = normalized
-            .components()
-            .filter(|c| *c != std::path::Component::CurDir)
-            .collect::<PathBuf>()
-            .as_os_str()
-            .eq_ignore_ascii_case("comments.jsonl");
-        if is_comments {
+        if is_store_file(path, "comments.jsonl") {
             check_comment_keys(data)?;
         }
     }
 
-    // With --force, remove the existing store so that extraction starts from a
-    // clean state and no stale files remain from it.
-    if verso_dir_path.exists() {
-        fs::remove_dir_all(&verso_dir_path).with_context(|| {
-            format!(
-                "failed to remove existing store: {}",
-                verso_dir_path.display()
-            )
-        })?;
+    // The user's own `auto_push = false` outlives the store it was set in.
+    let old_config = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md")))
+        .and_then(|store| store.read_config())
+        .ok();
+    if let Some(old) = old_config {
+        for (path, data) in &mut entries_data {
+            if is_store_file(path, "config.toml") {
+                if let Some(kept) = keep_auto_push_off(&old, data) {
+                    *data = kept;
+                    if !quiet {
+                        eprintln!("note: kept auto_push = false, which the bundle doesn't have");
+                    }
+                }
+            }
+        }
     }
+
+    // With --force, move the existing store away so that extraction starts
+    // from a clean state and no stale files remain from it. It is put back
+    // if anything below fails.
+    let replaced = if verso_dir_path.exists() {
+        Some(ReplacedStore::move_away(&verso_dir_path)?)
+    } else {
+        None
+    };
 
     // manifest.json is written unconditionally below, before the store is
     // even opened; remember whether it already existed so a failure further
@@ -3603,6 +3782,13 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // unpack attempt.
     let manifest_path = bundle_dir.join("manifest.json");
     let manifest_existed_before = manifest_path.exists();
+
+    // Held until the store is complete and checked: the daemon may already
+    // be waiting to sync with it. A bundle's own `lock` is of no use.
+    std::fs::create_dir_all(&verso_dir_path)
+        .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
+    let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
+    entries_data.retain(|(path, _)| !is_store_file(path, "lock"));
 
     // Extract all files into .verso.<stem>/ (flat archive layout per spec §22.2).
     // "manifest.json" goes to the bundle directory root; all other entries are
@@ -3620,11 +3806,6 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
         std::fs::write(&dest, data)
             .with_context(|| format!("failed to write {}", dest.display()))?;
-    }
-
-    // Check that the expected store directory exists
-    if !verso_dir_path.is_dir() {
-        bail!("unpacked bundle does not contain {} store", verso_dir_name);
     }
 
     // A bundle with no tracked assets carries no asset-blobs/ entry (Section
@@ -3692,6 +3873,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         Ok(())
     })();
 
+    // Windows doesn't delete a file that is open.
+    drop(lock);
     if let Err(e) = unpack_result {
         let _ = fs::remove_dir_all(&verso_dir_path);
         for path in &written_paths {
@@ -3711,6 +3894,9 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
         return Err(e);
     }
+    if let Some(replaced) = replaced {
+        replaced.delete();
+    }
 
     if !quiet {
         let revision_count = manifest
@@ -3724,6 +3910,37 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether `path`, of an entry in a bundle, is the file `name` of the store.
+/// Compared as a path, so that "./comments.jsonl" counts too, and without
+/// case, as some file systems do.
+fn is_store_file(path: &str, name: &str) -> bool {
+    Path::new(path)
+        .components()
+        .filter(|c| *c != std::path::Component::CurDir)
+        .collect::<PathBuf>()
+        .as_os_str()
+        .eq_ignore_ascii_case(name)
+}
+
+/// `new`, a config that replaces `old`, with `auto_push = false` for the remote
+/// it syncs with, if `old` had that and `new` doesn't. `None` if it can stay as
+/// it is.
+fn keep_auto_push_off(old: &verso_core::store::Config, new: &[u8]) -> Option<Vec<u8>> {
+    let new = std::str::from_utf8(new).ok()?;
+    let target = SyncTarget::of(&toml::from_str(new).ok()?)?;
+    let was_off =
+        !old.auto_push(&target.name) || SyncTarget::of(old).is_some_and(|target| !target.auto_push);
+    if !was_off || !target.auto_push {
+        return None;
+    }
+    let mut config: toml::Value = toml::from_str(new).ok()?;
+    let remote = config.get_mut("remotes")?.get_mut(&target.name)?;
+    remote
+        .as_table_mut()?
+        .insert("auto_push".into(), false.into());
+    toml::to_string_pretty(&config).ok().map(String::into_bytes)
 }
 
 /// Check that no record in a bundle's `comments.jsonl` has a key that could make
@@ -4626,10 +4843,15 @@ pub(crate) fn read_remote(store: &Store, name: &str) -> Result<verso_core::store
         .with_context(|| format!("remote '{}' not found — run `verso share` to register this document with a server, or `verso remote add` to configure a remote explicitly\n{}", name, crate::guide::hint("remotes")))
 }
 
+/// Save `remote` as `name`. An `auto_push` already set for that name is kept
+/// unless `remote` has its own, so sharing doesn't undo it.
 fn write_remote(store: &Store, name: &str, remote: &verso_core::store::RemoteConfig) -> Result<()> {
     let _guard = store.lock()?;
     let mut config = store.read_config()?;
-    config.remotes.insert(name.to_string(), remote.clone());
+    let mut remote = remote.clone();
+    let old = config.remotes.get(name);
+    remote.auto_push = remote.auto_push.or(old.and_then(|r| r.auto_push));
+    config.remotes.insert(name.to_string(), remote);
     store.write_config(&config)
 }
 
@@ -4681,7 +4903,7 @@ impl std::fmt::Display for PullTooLarge {
 
 impl std::error::Error for PullTooLarge {}
 
-async fn graphql_post(
+pub(crate) async fn graphql_post(
     url: &str,
     query: &str,
     variables: serde_json::Value,
@@ -4756,6 +4978,16 @@ fn http_client() -> Result<reqwest::Client> {
         // Inactivity, not total time, so large transfers still finish.
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .context("failed to initialize HTTP client")
+}
+
+/// A client for WebSocket handshakes, which are HTTP/1.1 only. The timeouts
+/// are the caller's: a socket can be silent for long.
+pub(crate) fn socket_client() -> Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .http1_only()
         .build()
         .context("failed to initialize HTTP client")
 }
@@ -5200,7 +5432,19 @@ async fn cmd_share(
         is_tty,
         quiet,
     };
-    cmd_share_inner(file, opts, &mut stdin.lock()).await
+    cmd_share_inner(file.clone(), opts, &mut stdin.lock()).await?;
+    if !quiet && index::is_path_excluded(&file).unwrap_or(false) {
+        eprintln!(
+            "note: this document is excluded from background sync, so later commits aren't pushed \
+             by themselves\n  hint: to allow it, run `{}`",
+            verso_command(
+                &["daemon", "include"],
+                &[&file.to_string_lossy()],
+                cfg!(windows)
+            )
+        );
+    }
+    Ok(())
 }
 
 /// Inputs to `cmd_share_inner`. Environment and terminal state are passed in
@@ -5266,6 +5510,7 @@ async fn cmd_share_inner(
                 );
             }
             cmd_server_push(file, Some(remote_name.to_string()), quiet).await?;
+            note_shared(&remote.url, &remote.doc_id);
             return Ok(());
         }
     }
@@ -5333,6 +5578,7 @@ async fn cmd_share_inner(
         &verso_core::store::RemoteConfig {
             url: server_url.clone(),
             doc_id: doc_id.to_string(),
+            ..Default::default()
         },
     )?;
 
@@ -5342,6 +5588,7 @@ async fn cmd_share_inner(
         Some(doc_id),
         Some(&server_url),
     );
+    note_shared(&server_url, doc_id);
 
     if !quiet {
         let stem = file.file_stem().and_then(|s| s.to_str());
@@ -5351,6 +5598,13 @@ async fn cmd_share_inner(
         );
     }
     Ok(())
+}
+
+/// Whoever shares a document wants it kept up to date there.
+fn note_shared(url: &str, doc_id: &str) {
+    if let Err(e) = consent::note_shared(url, doc_id) {
+        eprintln!("warning: the daemon may not upload this document's changes by itself: {e:#}");
+    }
 }
 
 fn format_first_share_result(url: &str, file: &Path, remote: &str) -> String {
@@ -5454,7 +5708,7 @@ pub(crate) async fn push_to_remote(store: &Store, remote_name: &str) -> Result<P
 
     let graphql_url = format!("{}/graphql", remote.url.trim_end_matches('/'));
     let server_head = query_server_head(&graphql_url, doc_id).await?;
-    push_from_server_head(store, &remote, server_head, false).await
+    push_from_server_head(store, &remote, server_head, false, || Ok(())).await
 }
 
 /// [`push_to_remote`], given the server's HEAD as last seen. Sends every
@@ -5463,12 +5717,14 @@ pub(crate) async fn push_to_remote(store: &Store, remote_name: &str) -> Result<P
 /// Without `always`, skips sending when there are no revisions, blobs,
 /// comments or suggestions to send ([`push_is_up_to_date`], which doesn't
 /// look at contributors); a caller that has compared the remote's records
-/// passes `always`.
+/// passes `always`. Sends nothing if `may_push` fails, which is called under
+/// the store's lock, just before reading what to send.
 pub(crate) async fn push_from_server_head(
     store: &Store,
     remote: &verso_core::store::RemoteConfig,
     server_head: Option<String>,
     always: bool,
+    may_push: impl FnOnce() -> Result<()>,
 ) -> Result<PushToRemoteResult> {
     let doc_id = &remote.doc_id;
     let graphql_url = format!("{}/graphql", remote.url.trim_end_matches('/'));
@@ -5478,6 +5734,7 @@ pub(crate) async fn push_from_server_head(
     let (head, objects, comments, suggestions, assets, contributors) =
         run_blocking_sync(|| -> Result<_> {
             let _guard = store.read_lock()?;
+            may_push()?;
             let head = store.read_head()?.context("no HEAD revision")?;
             let objects = collect_revision_objects(store, &head, server_head.as_deref())?;
 
@@ -6457,6 +6714,7 @@ async fn cmd_pull_from_url(url: &str, scope: &AssetsMode, quiet: bool) -> Result
         &verso_core::store::RemoteConfig {
             url: server_url.clone(),
             doc_id: doc_id.clone(),
+            ..Default::default()
         },
     )?;
 
@@ -6574,7 +6832,7 @@ fn cmd_remote_add(
     })?;
     let (url, doc_id) = split_remote_url(url, doc_id)?;
     let store = Store::open_for_file(&file)?;
-    let _guard = store.lock()?;
+    let guard = store.lock()?;
 
     // Check if remote already exists
     let config = store.read_config()?;
@@ -6588,14 +6846,23 @@ fn cmd_remote_add(
         &verso_core::store::RemoteConfig {
             url: url.clone(),
             doc_id: doc_id.clone(),
+            ..Default::default()
         },
     )?;
+
+    // The index comes before the store in the order of locks.
+    drop(guard);
 
     if !quiet {
         if doc_id.is_empty() {
             println!("Added remote '{}' -> {}", name, url);
         } else {
             println!("Added remote '{}' -> {} (doc: {})", name, url, doc_id);
+        }
+    }
+    if !doc_id.is_empty() {
+        if let Err(e) = consent::set_up(&url, &doc_id) {
+            eprintln!("warning: could not update the document index: {e:#}");
         }
     }
     Ok(())
@@ -14472,6 +14739,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url: "https://host?tenant=x".to_string(),
                 doc_id: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -14787,6 +15055,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url: "https://vso.pub".to_string(),
                 doc_id: "existingdoc1".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -14811,6 +15080,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url: "https://old.example.com".to_string(),
                 doc_id: "samedocidXX12".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -14998,6 +15268,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url: "http://remote".to_string(),
                 doc_id: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -15327,6 +15598,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url,
                 doc_id: "doc123456789".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -15349,6 +15621,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url,
                 doc_id: "doc123456789".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -15380,6 +15653,7 @@ mod tests {
                     &verso_core::store::RemoteConfig {
                         url: url.clone(),
                         doc_id: String::new(),
+                        ..Default::default()
                     },
                 )
                 .unwrap(),
@@ -15445,6 +15719,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url: format!("http://{}", addr),
                 doc_id: "doc123456789".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -16922,6 +17197,7 @@ mod tests {
                 &verso_core::store::RemoteConfig {
                     url: "https://vso.pub".into(),
                     doc_id: "abc".into(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -17137,6 +17413,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url: format!("http://{}", addr),
                 doc_id: "doc123456789".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -17300,6 +17577,7 @@ mod tests {
             &verso_core::store::RemoteConfig {
                 url: format!("http://{}", addr),
                 doc_id: "doc123456789".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();

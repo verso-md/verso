@@ -32,7 +32,10 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/serve.rs` — `verso serve`: the document HTTP and WebSocket API, and the embedded SPA
 - `src/daemon.rs` — The local daemon behind `verso open` and `verso daemon`
 - `src/guard.rs` — Host, origin, token and session checks for both local servers
-- `src/sync.rs` — Background sync with a remote
+- `src/consent.rs` — Which remotes the daemon may contact and upload to, as the user decided
+- `src/coordinator.rs` — The daemon's background sync: which documents to sync and when (Active sockets, Cold sweeps, retries)
+- `src/sync.rs` — Syncs one document with its remote, safely enough to run unattended
+- `src/watch.rs` — One file watcher shared by all documents and browser tabs
 - `src/ops.rs` — What the read, comment, suggest, commit, status and log commands do, as functions that return data and typed errors; `cli.rs` prints the result
 - `src/catalog.rs` — What the daemon knows about each indexed document (state, counts, recent activity) and the events when it changes
 - `src/search/` — Full-text search index over local working copies (Markdown chunker, manifest, Tantivy index), a disposable cache in `~/.verso/search/`. No command uses it yet

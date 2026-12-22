@@ -3,6 +3,7 @@
 //! fast-forwards.
 
 use super::*;
+use axum::extract::ws::Message;
 use base64::Engine as _;
 use serde_json::json;
 use std::path::Path;
@@ -167,16 +168,24 @@ pub(crate) const BASE: &str = "# Doc\n\nFirst\n\nSecond line.\n\nThird.\n";
 
 type PushHook = Box<dyn FnOnce(&Store) + Send>;
 
-struct RemoteState {
+struct RemoteDoc {
     store: Store,
     /// Runs once, before the next push is handled: another replica's push.
     before_push: Option<PushHook>,
     pushes: usize,
     pulls: usize,
+    /// `documentSyncStates` queries.
+    checks: usize,
+    /// Why pushes are refused, if they are.
+    refusal: Option<String>,
+    /// Sends a message to every WebSocket.
+    events: tokio::sync::broadcast::Sender<()>,
+    /// Whether it accepts WebSockets.
+    has_sockets: bool,
 }
 
 #[derive(Clone)]
-pub(crate) struct Remote(Arc<Mutex<RemoteState>>);
+pub(crate) struct Remote(Arc<Mutex<RemoteDoc>>);
 
 impl Remote {
     pub(crate) fn store(&self) -> Store {
@@ -196,6 +205,29 @@ impl Remote {
         self.0.lock().unwrap().pulls
     }
 
+    pub(crate) fn checks(&self) -> usize {
+        self.0.lock().unwrap().checks
+    }
+
+    pub(crate) fn sockets(&self) -> usize {
+        self.0.lock().unwrap().events.receiver_count()
+    }
+
+    pub(crate) fn refuse_pushes(&self, why: Option<&str>) {
+        self.0.lock().unwrap().refusal = why.map(str::to_string);
+    }
+
+    /// Refuse WebSockets from now on.
+    pub(crate) fn without_sockets(self) -> Self {
+        self.0.lock().unwrap().has_sockets = false;
+        self
+    }
+
+    /// Tell WebSocket clients that the document changed.
+    pub(crate) fn announce(&self) {
+        let _ = self.0.lock().unwrap().events.send(());
+    }
+
     pub(crate) fn before_next_push(&self, hook: impl FnOnce(&Store) + Send + 'static) {
         self.0.lock().unwrap().before_push = Some(Box::new(hook));
     }
@@ -203,12 +235,16 @@ impl Remote {
 
 /// Serve `store` as the document `doc123456789`, and make it the `origin`
 /// of each of `replicas`.
-async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
-    let remote = Remote(Arc::new(Mutex::new(RemoteState {
+pub(crate) async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
+    let remote = Remote(Arc::new(Mutex::new(RemoteDoc {
         store,
         before_push: None,
         pushes: 0,
         pulls: 0,
+        checks: 0,
+        refusal: None,
+        events: tokio::sync::broadcast::channel(16).0,
+        has_sockets: true,
     })));
     let state = remote.clone();
     let app = axum::Router::new().route(
@@ -216,6 +252,39 @@ async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
         axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
             let state = state.clone();
             async move { axum::Json(answer(&state, &req)) }
+        }),
+    );
+    let state = remote.clone();
+    let app = app.route(
+        "/d/doc123456789/api/ws",
+        axum::routing::get(move |ws: axum::extract::WebSocketUpgrade| async move {
+            use axum::response::IntoResponse;
+            let mut events = {
+                let state = state.0.lock().unwrap();
+                if !state.has_sockets {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
+                state.events.subscribe()
+            };
+            ws.on_upgrade(|mut socket| async move {
+                // Goes quiet, as the server does, unless it is answered.
+                socket.send(Message::Ping("hi".into())).await.unwrap();
+                match socket.recv().await {
+                    Some(Ok(Message::Pong(_))) => {}
+                    _ => return,
+                }
+                loop {
+                    tokio::select! {
+                        event = events.recv() => {
+                            let text = json!({"type": "review"}).to_string();
+                            if event.is_err() || socket.send(text.into()).await.is_err() {
+                                return;
+                            }
+                        }
+                        message = socket.recv() => if !matches!(message, Some(Ok(_))) { return },
+                    }
+                }
+            })
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -228,10 +297,14 @@ async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
             RemoteConfig {
                 url: url.clone(),
                 doc_id: "doc123456789".to_string(),
+                ..Default::default()
             },
         );
         store.write_config(&config).unwrap();
     }
+    // For the daemon, as after `verso share`.
+    consent::set_up(&url, "doc123456789").unwrap();
+    consent::decide(&[(&url, "doc123456789")], true).unwrap();
     remote
 }
 
@@ -244,10 +317,22 @@ fn answer(remote: &Remote, req: &Value) -> Value {
             hook(&state.store);
         }
         state.pushes += 1;
+        if let Some(why) = &state.refusal {
+            return json!({ "data": null, "errors": [{ "message": why }] });
+        }
+        let _ = state.events.send(());
         match push(&state.store, input) {
             Ok(head) => json!({ "data": { "push": { "head": head, "revisionCount": 1 } } }),
             Err(e) => json!({ "data": null, "errors": [{ "message": format!("{e:#}") }] }),
         }
+    } else if query.contains("documentSyncStates") {
+        state.checks += 1;
+        let digest = compute_comments_digest(&state.store.read_comments().unwrap());
+        json!({ "data": { "documentSyncStates": [{
+            "docId": "doc123456789",
+            "head": state.store.read_head().unwrap(),
+            "commentsDigest": digest,
+        }] } })
     } else if query.contains("pull(") {
         state.pulls += 1;
         json!({ "data": { "pull": pull(&state.store, input) } })
@@ -839,7 +924,7 @@ async fn the_last_sync_is_kept() {
     let (_tmp, a, _remote) = setup().await;
     let syncer = Syncer::default();
     assert!(syncer.last("x").is_none());
-    syncer.sync("x", &a).await.unwrap();
+    syncer.sync("x", &a, SyncRequest::default()).await.unwrap();
     assert_eq!(syncer.last("x").unwrap().report.state, SyncState::Synced);
 }
 
@@ -949,7 +1034,10 @@ async fn syncer_needs_a_remote() {
     let tmp = tempfile::tempdir().unwrap();
     let a = replica(tmp.path(), "a");
     commit(&a, &contributor("Ann"), BASE);
-    let err = Syncer::default().sync("x", &a).await.unwrap_err();
+    let err = Syncer::default()
+        .sync("x", &a, SyncRequest::default())
+        .await
+        .unwrap_err();
     assert!(format!("{err:#}").contains("no remote"), "{err:#}");
 }
 
@@ -1234,13 +1322,13 @@ async fn a_failed_image_write_is_reported_and_retried() {
     std::fs::write(a.root.join("assets"), b"in the way").unwrap();
 
     let syncer = Syncer::default();
-    let last = syncer.sync("a", &a).await.unwrap();
+    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
     assert_eq!(last.report.change, HeadChange::FastForward);
     assert!(last.report.asset_restore_error.is_some());
     assert!(!a.root.join(PIC).exists());
 
     std::fs::remove_file(a.root.join("assets")).unwrap();
-    let last = syncer.sync("a", &a).await.unwrap();
+    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
     assert_eq!(last.report.change, HeadChange::Unchanged);
     assert!(last.report.asset_restore_error.is_none());
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
@@ -1280,17 +1368,17 @@ async fn a_failed_image_replacement_is_retried() {
     std::fs::create_dir(&in_the_way).unwrap();
 
     let syncer = Syncer::default();
-    let last = syncer.sync("a", &a).await.unwrap();
+    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
     assert_eq!(last.report.change, HeadChange::FastForward);
     assert!(last.report.asset_restore_error.is_some());
     let r3 = push(&text.replace("Third.", "3rd."));
-    let last = syncer.sync("a", &a).await.unwrap();
+    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
     assert!(last.report.asset_restore_error.is_some());
     assert_eq!(a.read_head().unwrap().unwrap(), r2);
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"base");
 
     std::fs::remove_dir(&in_the_way).unwrap();
-    let last = syncer.sync("a", &a).await.unwrap();
+    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
     assert!(last.report.asset_restore_error.is_none());
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
     assert_eq!(a.read_head().unwrap().unwrap(), r3);
@@ -1349,8 +1437,80 @@ async fn a_replica_with_no_revisions_keeps_whitespace_and_a_missing_file() {
     }
 }
 
+/// A store that `unpack --force` put in the place of the one that is syncing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_retry_uses_the_remote_the_sync_started_with() {
+async fn a_fetch_is_not_applied_once_the_remote_was_changed() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let before = snapshot(&a);
+    let lock = tokio::sync::Mutex::new(());
+    let options = SyncOptions {
+        write_lock: Some(&lock),
+        ..Default::default()
+    };
+    // The sync has fetched, and waits to apply that.
+    let held = lock.lock().await;
+    let change = async {
+        while remote.pulls() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut config = a.read_config().unwrap();
+        config.remotes.get_mut("origin").unwrap().doc_id = "another".into();
+        a.write_config(&config).unwrap();
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(sync_document_with(&a, "origin", options, |_| {}), change);
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(err.contains("the remote was changed"), "{err}");
+    assert_eq!(snapshot(&a), before);
+}
+
+/// The remote doesn't have a name that was withheld from it, so the next sync
+/// must not take it for pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_name_is_pushed_once_pushing_is_allowed_again() {
+    let (_tmp, a, remote) = setup().await;
+    let set = |name: &str, auto_push| {
+        let mut config = a.read_config().unwrap();
+        let ann = contributor("Ann");
+        config.author = Some(verso_core::store::AuthorConfig {
+            name: name.into(),
+            email: ann.email,
+            contributor_id: None,
+        });
+        config.sync.auto_push = Some(auto_push);
+        a.write_config(&config).unwrap();
+    };
+    let syncer = Syncer::default();
+    let sync = || {
+        let request = SyncRequest {
+            is_background: true,
+            ..Default::default()
+        };
+        syncer.sync("a", &a, request)
+    };
+    let name = || remote.store().read_contributors().unwrap()[0].name.clone();
+    let state = || LocalState::read(&a).unwrap().unwrap();
+    set("Ann", true);
+    sync().await.unwrap();
+    set("Anna", false);
+    // A rename alone calls for a sync, although the two sides look the same.
+    let same = RemoteState {
+        head: state().head,
+        comments_digest: state().comments_digest,
+    };
+    assert!(needs_sync(&state(), &same, syncer.last("a").as_ref()));
+    let report = sync().await.unwrap().report;
+    assert_eq!((report.author, report.unpushed), (None, false));
+    assert_eq!(name(), "Ann");
+    assert!(!needs_sync(&state(), &same, syncer.last("a").as_ref()));
+    set("Anna", true);
+    sync().await.unwrap();
+    assert_eq!(name(), "Anna");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_stops_when_the_remote_was_changed() {
     let (_tmp, a, remote) = setup().await;
     commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
     // During the first push, Bob pushes and the origin is pointed elsewhere.
@@ -1365,8 +1525,37 @@ async fn a_retry_uses_the_remote_the_sync_started_with() {
         std::fs::write(&config_path, moved).unwrap();
     });
 
-    let report = sync_document(&a, "origin", None).await.unwrap();
-    assert!(report.pushed);
-    assert_eq!(remote.pushes(), 2);
-    assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
+    let err = sync_document(&a, "origin", None).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("the remote was changed"),
+        "{err:#}"
+    );
+    assert_eq!(remote.pushes(), 1, "only the refused one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_made_after_opting_out_during_a_sync_is_not_pushed() {
+    for turn_off in [
+        |config: &mut verso_core::store::Config| config.sync.auto_push = Some(false),
+        |config: &mut verso_core::store::Config| {
+            config.remotes.get_mut("origin").unwrap().doc_id = "another".into();
+        },
+    ] {
+        let (_tmp, a, remote) = setup().await;
+        let before = remote.head();
+        let ours = BASE.replace("First", "1st");
+        commit(&a, &contributor("Ann"), &ours);
+        // Called between the fetch and the push.
+        let opt_out = |_: &SyncReport| {
+            let mut config = a.read_config().unwrap();
+            turn_off(&mut config);
+            a.write_config(&config).unwrap();
+            commit(&a, &contributor("Ann"), &ours.replace("1st", "Private"));
+        };
+        let options = SyncOptions::default();
+        let result = sync_document_with(&a, "origin", options, opt_out).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("during the sync"), "{err}");
+        assert_eq!((remote.pushes(), remote.head()), (0, before));
+    }
 }

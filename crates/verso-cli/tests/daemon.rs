@@ -1413,7 +1413,8 @@ fn a_locked_document_does_not_hold_up_the_daemon() {
 }
 
 /// A remote that holds what the document at `file` has committed (its
-/// revisions and contributors), and counts the pushes it is sent.
+/// revisions and contributors), and counts the pushes it is sent. It takes only
+/// those that don't move its head.
 fn store_remote(file: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use base64::Engine as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1454,7 +1455,17 @@ fn store_remote(file: &str) -> (String, std::sync::Arc<std::sync::atomic::Atomic
                     if query.contains("push(") {
                         counter.fetch_add(1, Ordering::SeqCst);
                     }
-                    axum::Json(serde_json::json!({ "data": { "pull": pull() } }))
+                    let mut data = serde_json::json!({ "pull": pull() });
+                    let head = &req["variables"]["input"]["newHead"];
+                    if query.contains("push(") && *head == data["pull"]["head"] {
+                        data["push"] = serde_json::json!({ "head": head, "revisionCount": 1 });
+                    }
+                    if query.contains("createDocument(") {
+                        let head = data["pull"]["head"].clone();
+                        data["createDocument"] =
+                            serde_json::json!({ "id": "sharedabcdef", "head": head });
+                    }
+                    axum::Json(serde_json::json!({ "data": data }))
                 }
             };
             let app = axum::Router::new().route("/graphql", axum::routing::post(answer));
@@ -1466,8 +1477,13 @@ fn store_remote(file: &str) -> (String, std::sync::Arc<std::sync::atomic::Atomic
     (url, pushes)
 }
 
-/// Point `file`'s `origin` at `url`.
+/// Point `file`'s `origin` at `url`, and let the daemon upload to it.
 fn set_origin(env: &Env, file: &str, url: &str) {
+    set_undecided_origin(env, file, url);
+    env.ok(&["daemon", "allow", file]);
+}
+
+fn set_undecided_origin(env: &Env, file: &str, url: &str) {
     let _ = env.run(&["remote", file, "remove", "origin"]);
     env.ok(&[
         "remote",
@@ -1512,9 +1528,19 @@ fn daemon_sync_syncs_a_document_and_reports_its_state() {
         serde_json::json!({ "state": "SYNCED", "headChange": "UNCHANGED", "pushed": false })
     );
 
+    // The page's sync indicator shows the same.
+    let status = || get_json(port, &format!("/d/{id}/api/sync-status"), &auth);
+    assert_eq!(status()["state"], "synced", "{}", status());
+
     // A remote that can't be reached fails the sync.
     set_origin(&env, &file, "http://127.0.0.1:1");
     env.fails(&["daemon", "sync", &file]);
+    assert_eq!(status()["state"], "error", "{}", status());
+    env.ok(&["daemon", "exclude", &file]);
+    wait_for("the exclusion", || status()["enabled"] == false);
+    // Enabled before the first try, or pages would stop asking.
+    env.ok(&["daemon", "include", &file]);
+    wait_for("the inclusion", || status()["enabled"] == true);
 }
 
 #[test]
@@ -1548,7 +1574,6 @@ fn daemon_sync_leaves_uncommitted_edits_and_conflicts_alone() {
 
     // A remote whose history is unrelated. Another author, or its first
     // revision would be the same as this one's.
-    env.ok(&["commit", "-m", "typed", &file]);
     std::fs::create_dir_all(dir.join("u")).unwrap();
     let other = dir.join("u/plan.md").to_str().unwrap().to_string();
     for args in [&["new", &other][..], &["commit", "-m", "other", &other]] {
@@ -1561,7 +1586,10 @@ fn daemon_sync_leaves_uncommitted_edits_and_conflicts_alone() {
         std::fs::write(&other, "# Another plan\n").unwrap();
     }
     let (url, _) = store_remote(&other);
+    // Before the commit: the running daemon syncs that by itself, and would
+    // merge what the first remote has.
     set_origin(&env, &file, &url);
+    env.ok(&["commit", "-m", "typed", &file]);
     let head = std::fs::read_to_string(dir.join("a/.verso.plan/HEAD")).unwrap();
     let err = env.fails(&["daemon", "sync", &file]);
     assert!(err.contains("unrelated"), "{err}");
@@ -1586,4 +1614,490 @@ fn copy_dir(from: &Path, to: &Path) {
             std::fs::copy(entry.path(), dest).unwrap();
         }
     }
+}
+
+#[test]
+fn commits_are_pushed_by_a_running_daemon_unless_that_is_turned_off() {
+    use std::sync::atomic::Ordering;
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    // The mock never moves on, so every sync has something to push.
+    let dir = env.tmp.path();
+    copy_dir(&dir.join("a"), &dir.join("r"));
+    let (url, pushes) = store_remote(dir.join("r/plan.md").to_str().unwrap());
+    set_origin(&env, &file, &url);
+    let pushes = || pushes.load(Ordering::SeqCst);
+    let commit = |text: &str| {
+        std::fs::write(&file, format!("# Title of plan\n\n{text}\n")).unwrap();
+        let out = env.run(&["commit", "-m", text, &file]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.starts_with('[') && stdout.lines().count() == 1);
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    assert_eq!(commit("No daemon"), "", "as before without a daemon");
+    env.ok(&["daemon", "exclude", &file]);
+    assert!(!env.home().join("daemon.json").exists(), "starts no daemon");
+    env.ok(&["daemon", "start"]);
+    assert_eq!(commit("Excluded"), "");
+    let err = env.fails(&["daemon", "sync", &file]);
+    assert!(err.contains("verso daemon include"), "{err}");
+    let (port, auth) = (env.port(), env.bearer());
+    let list = "{ documents { id } all: documents(includeExcluded: true) { id state } }";
+    let docs = graphql(port, &auth, list);
+    let listed = docs["all"].as_array().unwrap();
+    let id = listed.iter().find(|d| d["state"] == "EXCLUDED").unwrap()["id"].clone();
+    let shown = docs["documents"].as_array().unwrap();
+    assert!(shown.iter().all(|d| d["id"] != id), "{docs}");
+    assert_eq!(pushes(), 0);
+
+    let include =
+        format!("mutation {{ setDocumentSyncExcluded(docId: {id}, excluded: false) {{ state }} }}");
+    let included = graphql(port, &auth, &include);
+    assert_eq!(included["setDocumentSyncExcluded"]["state"], "ACTIVE");
+    wait_for("the push", || pushes() > 0);
+    let before = pushes();
+    assert_eq!(commit("Shared"), "syncing to origin\n");
+    wait_for("the push of a commit", || pushes() > before);
+    let status = env.ok(&["daemon", "status"]);
+    assert!(status.contains("active syncs: 1"), "{status}");
+
+    let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[sync]\nauto_push = false\n")).unwrap();
+    // The last sync that may still push has to be over.
+    let out = env.ok(&["daemon", "sync", &file]);
+    assert!(out.contains("run `verso push`"), "{out}");
+    let before = pushes();
+    assert_eq!(commit("Kept"), "");
+    assert_eq!(
+        graphql(port, &auth, "mutation { syncAll }")["syncAll"],
+        true
+    );
+    let out = env.ok(&["daemon", "sync", &file]);
+    assert!(out.contains("run `verso push`"), "{out}");
+    assert_eq!(pushes(), before);
+}
+
+#[test]
+fn an_unpacked_documents_remote_is_not_synced_with_until_allowed() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    let dir = env.tmp.path();
+    let (url, pushes) = store_remote(&file);
+    set_origin(&env, &file, &url);
+    env.ok(&["pack", &file]);
+    // On another machine, as this one has used the remote.
+    let other = Env::new();
+    let there = other.tmp.path();
+    std::fs::create_dir(there.join("b")).unwrap();
+    std::fs::copy(dir.join("a/plan.verso"), there.join("b/plan.verso")).unwrap();
+    let theirs = there.join("b/plan.verso").to_str().unwrap().to_string();
+    let unpacked = there.join("b/plan.md").to_str().unwrap().to_string();
+    let unpack = |args: &[&str]| {
+        let out = other.run(&[&["unpack"], args, &[&theirs]].concat());
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    let err = unpack(&[]);
+    assert!(err.contains(&url) && err.contains("daemon allow"), "{err}");
+    let err = other.fails(&["daemon", "sync", &unpacked]);
+    assert!(err.contains("daemon allow"), "{err}");
+
+    // Once allowed, unpacking it again with the same remote keeps it so.
+    other.ok(&["daemon", "allow", &unpacked]);
+    assert_eq!(unpack(&["--force"]), "");
+    let sync = || other.ok(&["daemon", "sync", &unpacked]);
+    assert_eq!(sync(), "Already up to date.\n");
+
+    // The bundle doesn't have the user's own `auto_push = false`.
+    let config = there.join("b/.verso.plan/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[sync]\nauto_push = false\n")).unwrap();
+    let err = unpack(&["--force"]);
+    assert!(err.contains("kept auto_push = false"), "{err}");
+    std::fs::write(&unpacked, "# Changed\n").unwrap();
+    other.ok(&["commit", "-m", "mine", &unpacked]);
+    assert!(sync().contains("auto_push is off"));
+    assert_eq!(unpack(&["--force", "--quiet"]), "");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("auto_push = false"), "{text}");
+    assert_eq!(pushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Nor does it know that the document is excluded.
+    other.ok(&["daemon", "exclude", &unpacked]);
+    unpack(&["--force"]);
+    let err = other.fails(&["daemon", "sync", &unpacked]);
+    assert!(err.contains("excluded"), "{err}");
+    let left: Vec<_> = std::fs::read_dir(there.join("b"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A document in `dir`, the URL of a remote that lacks its last commit, and a
+/// count of the pushes that got.
+fn ahead_of_remote(env: &Env, dir: &str) -> (String, String, impl Fn() -> usize) {
+    let file = env.doc(dir, "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    let remote = env.tmp.path().join(format!("{dir}-remote"));
+    copy_dir(&env.tmp.path().join(dir), &remote);
+    let (url, pushes) = store_remote(remote.join("plan.md").to_str().unwrap());
+    std::fs::write(&file, "# Never pushed\n").unwrap();
+    env.ok(&["commit", "-m", "more", &file]);
+    let pushes = move || pushes.load(std::sync::atomic::Ordering::SeqCst);
+    (file, url, pushes)
+}
+
+/// A document in `dir` that is the same as its remote, the remote's URL, and a
+/// count of the pushes that got.
+fn level_with_remote(env: &Env, dir: &str) -> (String, String, impl Fn() -> usize) {
+    let file = env.doc(dir, "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    let remote = env.tmp.path().join(format!("{dir}-remote"));
+    copy_dir(&env.tmp.path().join(dir), &remote);
+    let (url, pushes) = store_remote(remote.join("plan.md").to_str().unwrap());
+    let pushes = move || pushes.load(std::sync::atomic::Ordering::SeqCst);
+    (file, url, pushes)
+}
+
+/// Longer than a push that must not happen would take.
+fn wait_a_while() {
+    std::thread::sleep(Duration::from_millis(1500));
+}
+
+#[test]
+fn the_daemon_uploads_nothing_before_the_user_agrees() {
+    let env = Env::new();
+    let (a, a_url, a_pushes) = ahead_of_remote(&env, "a");
+    let (b, b_url, b_pushes) = ahead_of_remote(&env, "b");
+    set_undecided_origin(&env, &a, &a_url);
+    set_undecided_origin(&env, &b, &b_url);
+
+    // There is no terminal to ask in, with `--quiet` or without.
+    let start = |args: &[&str]| {
+        let out = env.run(args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let says_held = |text: &str| {
+        for part in [
+            "a/plan.md",
+            "b/plan.md",
+            &a_url,
+            &b_url,
+            "verso daemon allow",
+        ] {
+            assert!(text.contains(part), "no {part} in {text}");
+        }
+    };
+    says_held(&start(&["daemon", "start"]));
+    says_held(&env.ok(&["daemon", "status"]));
+    std::fs::write(&a, "# Still not\n").unwrap();
+    let err = start(&["commit", "-m", "held", &a]);
+    assert!(err.contains("not syncing") && err.contains("daemon allow"));
+    let out = env.run(&["daemon", "sync", &a]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("not uploaded"), "{err}");
+
+    let docs = graphql(env.port(), &env.bearer(), "{ documents { id path } }");
+    let docs = docs["documents"].as_array().unwrap();
+    let ours = |d: &&Value| d["path"].as_str().unwrap().ends_with("a/plan.md");
+    let id = docs.iter().find(ours).unwrap()["id"].as_str().unwrap();
+    let page = format!("/d/{id}/api/sync-status");
+    assert_eq!(get_json(env.port(), &page, &env.bearer())["state"], "ahead");
+
+    // Stopped before an answer.
+    env.ok(&["daemon", "stop"]);
+    says_held(&start(&["--quiet", "daemon", "start"]));
+    wait_a_while();
+    assert_eq!((a_pushes(), b_pushes()), (0, 0));
+    let documents = "{ documents { path upload } }";
+    let docs = graphql(env.port(), &env.bearer(), documents);
+    let docs = docs["documents"].as_array().unwrap();
+    assert!(docs.iter().all(|d| d["upload"] == "HELD"), "{docs:?}");
+
+    // Some are allowed and others not, which is remembered.
+    env.ok(&["daemon", "allow", &a]);
+    wait_for("the push", || a_pushes() > 0);
+    env.ok(&["daemon", "keep-local", &b]);
+    let status = env.ok(&["daemon", "status"]);
+    assert!(!status.contains("verso daemon allow"), "{status}");
+    let err = start(&["daemon", "restart"]);
+    assert!(!err.contains("verso daemon allow"), "{err}");
+    std::fs::write(&b, "# Mine\n").unwrap();
+    assert_eq!(start(&["commit", "-m", "mine", &b]), "");
+    wait_a_while();
+    assert_eq!(b_pushes(), 0);
+}
+
+#[test]
+fn an_up_to_date_document_from_before_the_upgrade_is_held() {
+    let env = Env::new();
+    let (file, url, pushes) = level_with_remote(&env, "a");
+    set_undecided_origin(&env, &file, &url);
+    env.ok(&["pull", &file]);
+    // As a verso without background sync left it.
+    let db = rusqlite::Connection::open(env.home().join("state.db")).unwrap();
+    db.execute_batch("DROP TABLE remotes; PRAGMA user_version = 1;")
+        .unwrap();
+    drop(db);
+
+    let start = || {
+        let out = env.run(&["--quiet", "daemon", "start"]);
+        assert!(out.status.success(), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("a/plan.md") && err.contains("daemon allow"));
+        assert!(!err.contains("never used from this machine"), "{err}");
+    };
+    start();
+    assert_eq!(env.ok(&["daemon", "sync", &file]), "Already up to date.\n");
+    assert!(env.ok(&["daemon", "status"]).contains("daemon allow"));
+
+    std::fs::write(&file, "# Mine\n").unwrap();
+    let out = env.run(&["commit", "-m", "mine", &file]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("not syncing"), "{err}");
+    wait_a_while();
+    env.ok(&["daemon", "stop"]);
+    start();
+    wait_a_while();
+    assert_eq!(pushes(), 0);
+
+    env.ok(&["daemon", "allow", &file]);
+    wait_for("the push", || pushes() > 0);
+}
+
+/// Linked by `remote add`, and then used by hand.
+#[test]
+fn pulling_and_pushing_by_hand_allow_no_uploads() {
+    let env = Env::new();
+    let (file, url, pushes) = level_with_remote(&env, "a");
+    set_undecided_origin(&env, &file, &url);
+    env.ok(&["pull", &file]);
+    env.ok(&["comment", &file, "add", "from here"]);
+    env.ok(&["push", &file]);
+    let by_hand = pushes();
+    assert!(by_hand > 0);
+    env.ok(&["daemon", "start"]);
+    env.ok(&["daemon", "sync", &file]);
+    std::fs::write(&file, "# Mine\n").unwrap();
+    env.ok(&["commit", "-m", "mine", &file]);
+    wait_a_while();
+    assert_eq!(pushes(), by_hand);
+    let status = env.ok(&["daemon", "status"]);
+    assert!(status.contains("daemon allow"), "{status}");
+}
+
+#[test]
+fn all_waiting_documents_can_be_allowed_without_a_daemon() {
+    let env = Env::new();
+    let (a, url, pushes) = ahead_of_remote(&env, "a");
+    set_undecided_origin(&env, &a, &url);
+    let out = env.ok(&["daemon", "allow", "--all"]);
+    assert!(out.contains("a/plan.md") && out.contains(&url), "{out}");
+    assert!(!env.home().join("daemon.json").exists(), "starts no daemon");
+    let out = env.ok(&["daemon", "keep-local", "--all"]);
+    assert!(out.contains("no documents"), "{out}");
+    let out = env.run(&["daemon", "start"]);
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    wait_for("the push", || pushes() > 0);
+
+    // One whose file is gone isn't decided about.
+    let (gone, url, _) = level_with_remote(&env, "b");
+    set_undecided_origin(&env, &gone, &url);
+    std::fs::remove_file(&gone).unwrap();
+    let out = env.ok(&["daemon", "allow", "--all"]);
+    assert!(out.contains("no documents"), "{out}");
+
+    let err = env.fails(&["daemon", "allow", &env.doc("c", "local")]);
+    assert!(err.contains("no remote"), "{err}");
+}
+
+#[test]
+fn opening_a_checkout_neither_uploads_nor_contacts_its_remote() {
+    let author = Env::new();
+    let (file, url, pushes) = ahead_of_remote(&author, "a");
+    set_undecided_origin(&author, &file, &url);
+    let env = Env::new();
+    let checkout = env.tmp.path().join("checkout");
+    copy_dir(&author.tmp.path().join("a"), &checkout);
+    let before = std::fs::read(checkout.join(".verso.plan/HEAD")).unwrap();
+    let out = env.run(&["open", "--no-open", checkout.to_str().unwrap()]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("never used from this machine") && err.contains(&url),
+        "{err}"
+    );
+    wait_a_while();
+    assert_eq!(pushes(), 0);
+    let log = std::fs::read_to_string(env.home().join("daemon.log")).unwrap();
+    assert!(log.contains("not syncing with"), "{log}");
+    assert_eq!(
+        std::fs::read(checkout.join(".verso.plan/HEAD")).unwrap(),
+        before
+    );
+    let doc = checkout.join("plan.md");
+    env.ok(&["daemon", "allow", doc.to_str().unwrap()]);
+    wait_for("the push", || pushes() > 0);
+}
+
+#[test]
+fn a_shared_document_syncs_without_a_question() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    let dir = env.tmp.path();
+    copy_dir(&dir.join("a"), &dir.join("r"));
+    let (url, pushes) = store_remote(dir.join("r/plan.md").to_str().unwrap());
+    env.ok(&["share", &file, "--server", &url]);
+    std::fs::write(&file, "# More\n").unwrap();
+    env.ok(&["commit", "-m", "before the first daemon", &file]);
+    let out = env.run(&["daemon", "start"]);
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    wait_for("the push", || {
+        pushes.load(std::sync::atomic::Ordering::SeqCst) > 0
+    });
+}
+
+#[test]
+fn a_moved_document_stays_excluded_whatever_its_remote_was_then() {
+    for remote_comes_later in [false, true] {
+        let env = Env::new();
+        let (file, url, pushes) = ahead_of_remote(&env, "a");
+        if !remote_comes_later {
+            set_origin(&env, &file, "http://127.0.0.1:1");
+        }
+        env.ok(&["daemon", "exclude", &file]);
+        if remote_comes_later {
+            set_origin(&env, &file, &url);
+        } else {
+            // By hand, so only the commit can notice.
+            let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, text.replace("http://127.0.0.1:1", &url)).unwrap();
+            std::fs::write(&file, "# Excluded\n").unwrap();
+            env.ok(&["commit", "-m", "excluded", &file]);
+        }
+        env.ok(&["daemon", "start"]);
+        let dir = env.tmp.path();
+        std::fs::rename(dir.join("a"), dir.join("moved")).unwrap();
+        let moved = dir.join("moved/plan.md");
+        std::fs::write(&moved, "# Moved\n").unwrap();
+        let moved = moved.to_str().unwrap();
+        let out = env.run(&["commit", "-m", "moved", moved]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("excluded from background sync"), "{err}");
+        // Were it not for that, this would upload it.
+        env.ok(&["daemon", "allow", moved]);
+        wait_a_while();
+        assert_eq!(pushes(), 0);
+    }
+}
+
+#[test]
+fn a_failed_forced_unpack_changes_nothing() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    let (url, _) = store_remote(&file);
+    set_origin(&env, &file, &url);
+    env.ok(&["pack", &file]);
+    let dir = env.tmp.path().join("a");
+    let bundle = dir.join("plan.verso");
+    let bundle_arg = bundle.to_str().unwrap();
+    let good = std::fs::read(&bundle).unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+
+    // One that can't be read, and one whose store turns out to be bad.
+    let mut tar = tar::Builder::new(Vec::new());
+    let manifest = br#"{"format":"verso-bundle","format_version":"1.1"}"#;
+    for (path, data) in [("manifest.json", &manifest[..]), ("HEAD", b"null\n")] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, data).unwrap();
+    }
+    let hollow = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+    for bad in [b"not a bundle".to_vec(), hollow] {
+        std::fs::write(&bundle, bad).unwrap();
+        env.fails(&["unpack", "--force", bundle_arg]);
+        assert_eq!(names(), before);
+        env.ok(&["validate", &file]);
+        // Neither lost nor excluded.
+        assert_eq!(env.ok(&["daemon", "sync", &file]), "Already up to date.\n");
+    }
+    std::fs::write(&bundle, good).unwrap();
+    env.ok(&["unpack", "--force", bundle_arg]);
+    assert_eq!(env.ok(&["daemon", "sync", &file]), "Already up to date.\n");
+}
+
+#[test]
+fn a_moved_document_stays_excluded() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    // The remote has a copy of its own, as the document doesn't stay in place.
+    let remote = env.tmp.path().join("remote");
+    let update_remote = |from: &str| {
+        let _ = std::fs::remove_dir_all(&remote);
+        copy_dir(&env.tmp.path().join(from), &remote);
+    };
+    update_remote("a");
+    let (url, pushes) = store_remote(remote.join("plan.md").to_str().unwrap());
+    set_origin(&env, &file, &url);
+    env.ok(&["daemon", "exclude", &file]);
+    env.ok(&["daemon", "start"]);
+    let dir = env.tmp.path();
+    let mv = |from: &str, to: &str| {
+        std::fs::create_dir_all(dir.join(to)).unwrap();
+        for name in ["plan.md", ".verso.plan"] {
+            std::fs::rename(dir.join(from).join(name), dir.join(to).join(name)).unwrap();
+        }
+        dir.join(to).join("plan.md").to_str().unwrap().to_string()
+    };
+    let commit = |file: &str, text: &str| {
+        std::fs::write(file, format!("# Title of plan\n\n{text}\n")).unwrap();
+        let out = env.run(&["commit", "-m", text, file]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    let moved = mv("a", "b");
+    let err = commit(&moved, "Private");
+    assert!(
+        err.contains("excluded") && !err.contains("syncing"),
+        "{err}"
+    );
+    let err = env.fails(&["daemon", "sync", &moved]);
+    assert!(err.contains("excluded"), "{err}");
+    // With nothing new to push, as this remote doesn't take that.
+    update_remote("b");
+    let err = String::from_utf8(env.run(&["share", &moved]).stderr).unwrap();
+    assert!(err.contains("daemon include"), "{err}");
+    let before = pushes.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Including it there is what counts at the next move.
+    let again = mv("b", "c");
+    assert!(!commit(&again, "Still private").contains("syncing"));
+    env.ok(&["daemon", "include", &again]);
+    let last = mv("c", "d");
+    assert_eq!(commit(&last, "Shared"), "syncing to origin\n");
+    wait_for("the push", || {
+        pushes.load(std::sync::atomic::Ordering::SeqCst) > before
+    });
 }

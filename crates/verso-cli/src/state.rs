@@ -20,7 +20,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// Each brings the schema from the version of its position to the next.
 /// `PRAGMA user_version` counts the ones applied.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE documents (
     local_id             TEXT PRIMARY KEY,
     path                 TEXT NOT NULL UNIQUE,
@@ -37,7 +38,29 @@ CREATE TABLE documents (
 );
 CREATE INDEX idx_documents_doc_id    ON documents(doc_id) WHERE doc_id IS NOT NULL;
 CREATE INDEX idx_documents_last_seen ON documents(last_seen DESC);
-"];
+",
+    // See `crate::consent`.
+    "
+CREATE TABLE remotes (
+    url        TEXT NOT NULL,              -- without a slash at the end
+    doc_id     TEXT NOT NULL,
+    is_set_up  INTEGER NOT NULL DEFAULT 0 CHECK (is_set_up IN (0, 1)),
+    may_upload INTEGER CHECK (may_upload IN (0, 1)),  -- NULL until decided
+    PRIMARY KEY (url, doc_id)
+) WITHOUT ROWID;
+",
+];
+
+/// Commands on this machine have used the remotes of the documents that are in
+/// the index by the time it gets a `remotes` table. The user hasn't agreed to
+/// background uploads yet.
+const ADD_KNOWN_REMOTES: &str = "
+INSERT OR IGNORE INTO remotes (url, doc_id, is_set_up)
+SELECT rtrim(remote_url, '/'), doc_id, 1 FROM documents
+WHERE remote_url <> '' AND doc_id <> '';
+";
+/// The schema version that has `remotes`.
+const REMOTES_VERSION: usize = 2;
 
 /// Whether there is anything to read: a database, or an index to import.
 pub(crate) fn exists(home_dir: &Path) -> bool {
@@ -85,6 +108,7 @@ pub(crate) fn open_to_read(home_dir: &Path) -> Result<Connection> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(&MIGRATIONS.concat())?;
         import_legacy_index(&conn, home_dir)?;
+        conn.execute_batch(ADD_KNOWN_REMOTES)?;
         return Ok(conn);
     }
     // `immutable`, below, ignores both: commits that are only in the log, and
@@ -332,6 +356,9 @@ fn migrate(conn: &mut Connection, home_dir: &Path) -> Result<()> {
         tx.execute_batch(sql)?;
     }
     let imported = version == 0 && import_legacy_index(&tx, home_dir)?;
+    if version < REMOTES_VERSION {
+        tx.execute_batch(ADD_KNOWN_REMOTES)?;
+    }
     tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
     tx.commit()?;
     if imported {
@@ -618,13 +645,52 @@ mod tests {
         assert_eq!(setting::<i64>(&conn, "synchronous"), 1, "NORMAL");
         assert_eq!(setting::<i64>(&conn, "busy_timeout"), 5000);
         assert_eq!(setting::<i64>(&conn, "foreign_keys"), 1);
-        assert_eq!(setting::<i64>(&conn, "user_version"), 1);
+        assert_eq!(
+            setting::<i64>(&conn, "user_version"),
+            MIGRATIONS.len() as i64
+        );
         #[cfg(unix)]
         for name in [DB_FILE, WAL_FILE] {
             use std::os::unix::fs::PermissionsExt;
             let meta = std::fs::metadata(env.home().join(name)).unwrap();
             assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
         }
+    }
+
+    /// The remotes with whether each was set up here and may be uploaded to.
+    fn remotes(conn: &Connection) -> Vec<(String, String, bool, Option<bool>)> {
+        let sql = "SELECT url, doc_id, is_set_up, may_upload FROM remotes ORDER BY doc_id";
+        let mut query = conn.prepare(sql).unwrap();
+        let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+        let rows = query.query_map([], row).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn test_remotes_in_use_are_known_but_wait_for_the_user() {
+        let known = |url: &str, id: &str| (url.to_string(), id.to_string(), true, None);
+        // From the first version of the schema.
+        let env = Env::new();
+        create_file(&env.home()).unwrap();
+        let conn = connect(&env.home()).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO documents (local_id, path, slug, doc_id, remote_url, last_seen) VALUES
+                 ('a', 'a.md', 'a', 'd1', 'https://one/', '1'),
+                 ('b', 'b.md', 'b', 'd1', 'https://one', '1'),
+                 ('c', 'c.md', 'c', NULL, 'https://one', '1');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&env.home()).unwrap();
+        assert_eq!(remotes(&conn), [known("https://one", "d1")]);
+
+        // From the index before that.
+        let env = Env::new();
+        env.write_legacy(&[env.line("a.md", "1", ["AAAAAAAAAAAA", "d2", "https://two"])]);
+        let conn = open(&env.home()).unwrap();
+        assert_eq!(remotes(&conn), [known("https://two", "d2")]);
     }
 
     #[test]
@@ -800,7 +866,10 @@ mod tests {
         assert_eq!(warnings, [rollback_journal_warning("not supported")]);
         let conn = conn.unwrap();
         assert_eq!(setting::<String>(&conn, "journal_mode"), "delete");
-        assert_eq!(setting::<i64>(&conn, "user_version"), 1);
+        assert_eq!(
+            setting::<i64>(&conn, "user_version"),
+            MIGRATIONS.len() as i64
+        );
     }
 
     #[cfg(unix)]

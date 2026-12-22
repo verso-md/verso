@@ -11,7 +11,6 @@ use axum::{
     Router,
 };
 use include_dir::{include_dir, Dir};
-use notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,8 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::broadcast;
 
+use crate::catalog::Stamp;
 use crate::guard::{self, Guard, ServerKind, Sessions};
 use crate::index;
+use crate::watch::{is_store_noise, DirWatch, DirWatcher};
 use verso_core::canon;
 use verso_core::http_neg::{accept_has, base_url, build_api_hint_comment};
 use verso_core::identity::{BodyIdentity, RejectBody, RequestIdentity};
@@ -52,6 +53,8 @@ struct IndexSeen {
     at: Option<(crate::state::Stamp, std::time::Instant)>,
     /// The entries at the last read, one per document.
     entries: Arc<Vec<index::IndexEntry>>,
+    /// What was known about remotes then.
+    consents: Arc<crate::consent::Consents>,
 }
 
 /// Documents that changed through the daemon's own routes or while watched,
@@ -63,7 +66,7 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    fn add(&self, id: &str) {
+    pub(crate) fn add(&self, id: &str) {
         self.ids.lock().unwrap().insert(id.to_string());
         self.notify.notify_one();
     }
@@ -108,6 +111,9 @@ pub(crate) struct DocRuntime {
     write_lock: tokio::sync::Mutex<()>,
     /// Current state of the background sync task, if `--sync` was enabled.
     sync: tokio::sync::RwLock<SyncStatus>,
+    /// Whether the daemon syncs it in the background. `sync` says how that
+    /// went, and is still `Disabled` before the first try.
+    is_background_synced: AtomicBool,
     /// Last known remote head revision ID, updated by pull polls and push responses.
     /// `None` until sync has seen the remote at least once.
     remote_head: tokio::sync::Mutex<Option<String>>,
@@ -115,6 +121,8 @@ pub(crate) struct DocRuntime {
     /// WebSocket is open. `None` under `verso serve`, where one server-wide
     /// watcher covers every document.
     watch: Option<Mutex<Weak<DocWatch>>>,
+    /// What [`Self::watch`] uses: the registry's.
+    watcher: Arc<DirWatcher>,
     /// The [`linked_paths`] of the working copy when last asked for, with a
     /// hash of the text they came from.
     linked: Mutex<Option<(u64, HashSet<String>)>>,
@@ -133,8 +141,10 @@ impl DocRuntime {
             accept_lock: tokio::sync::Mutex::new(()),
             write_lock: tokio::sync::Mutex::new(()),
             sync: tokio::sync::RwLock::new(SyncStatus::Disabled { reason: None }),
+            is_background_synced: AtomicBool::new(false),
             remote_head: tokio::sync::Mutex::new(None),
             watch: None,
+            watcher: Arc::default(),
             linked: Mutex::new(None),
             changes: None,
         }
@@ -172,7 +182,12 @@ impl DocRuntime {
         if let Some(running) = slot.upgrade() {
             return Some(running);
         }
-        match watch_docs(vec![WatchedDoc::new(self.clone())], None, None) {
+        match watch_docs(
+            vec![WatchedDoc::new(self.clone())],
+            None,
+            None,
+            &self.watcher,
+        ) {
             Ok((task, is_complete)) => {
                 let watch = Arc::new(DocWatch { task, is_complete });
                 *slot = Arc::downgrade(&watch);
@@ -194,6 +209,65 @@ impl DocRuntime {
         if let Some(changes) = &self.changes {
             changes.add(&self.local_id);
         }
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Held while a sync is applied and announced (see [`sync_once`]).
+    pub(crate) fn write_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.write_lock
+    }
+
+    /// Tell this document's clients that a sync moved `HEAD`, if it did.
+    /// Returns what it did, in a line.
+    pub(crate) fn announce_sync(&self, report: &crate::sync::SyncReport) -> Option<String> {
+        let summary = head_change_summary(report)?;
+        self.broadcast(serde_json::json!({
+            "type": "sync:merged",
+            "head": report.head,
+            "summary": summary,
+            "lwwCount": report.lww_count,
+            "assetConflictCount": report.asset_conflict_count,
+            "at": crate::time::now_iso8601(),
+        }));
+        Some(summary)
+    }
+
+    pub(crate) fn set_background_synced(&self, on: bool) {
+        self.is_background_synced.store(on, Ordering::Relaxed);
+    }
+
+    /// Record a background sync of the daemon's for `/api/sync-status`.
+    pub(crate) async fn note_sync(&self, last: &crate::sync::LastSync) {
+        *self.remote_head.lock().await = last.report.remote_head.clone();
+        let status = SyncStatus::after(&last.report, 0, Some(last.at.clone()), None);
+        *self.sync.write().await = status;
+    }
+
+    /// Record that the daemon found the remote in the same state, at `head`.
+    pub(crate) async fn note_in_sync(&self, head: Option<String>) {
+        *self.remote_head.lock().await = head;
+        *self.sync.write().await = SyncStatus::Idle {
+            interval_millis: 0,
+            last_sync_at: Some(crate::time::now_iso8601()),
+            last_event: None,
+        };
+    }
+
+    /// Record that a background sync of the daemon's failed, or that the
+    /// remote couldn't be checked.
+    pub(crate) async fn note_sync_failure(&self, is_push: bool) {
+        let kind = match is_push {
+            true => SyncErrorKind::Push,
+            false => SyncErrorKind::Poll,
+        };
+        *self.sync.write().await = SyncStatus::Error {
+            interval_millis: 0,
+            last_sync_at: Some(crate::time::now_iso8601()),
+            message: sanitize_sync_error(kind),
+        };
     }
 
     /// URL path of this document's page.
@@ -294,6 +368,8 @@ pub(crate) struct DocRegistry {
     /// when that was. Held while it runs.
     index_seen: Mutex<IndexSeen>,
     changes: Arc<Changes>,
+    /// Watches documents' files in the daemon.
+    watcher: Arc<DirWatcher>,
 }
 
 impl DocRegistry {
@@ -332,6 +408,7 @@ impl DocRegistry {
             workspace_root,
             index_seen: Mutex::default(),
             changes: Arc::default(),
+            watcher: Arc::default(),
         })
     }
 
@@ -345,6 +422,7 @@ impl DocRegistry {
             workspace_root: None,
             index_seen: Mutex::default(),
             changes: Arc::default(),
+            watcher: Arc::default(),
         })
     }
 
@@ -362,6 +440,7 @@ impl DocRegistry {
         let mut doc = DocRuntime::new(id.to_string(), path, Arc::new(store));
         doc.watch = Some(Mutex::new(Weak::new()));
         doc.changes = Some(self.changes.clone());
+        doc.watcher = self.watcher.clone();
         let doc = Arc::new(doc);
         // The ID now names a file somewhere else: close the old runtime's
         // sockets, so their clients reconnect to this one and refetch.
@@ -385,7 +464,7 @@ impl DocRegistry {
             .at
             .filter(|(_, at)| at.elapsed() < INDEX_RESCAN_INTERVAL)
             .map(|(stamp, _)| stamp);
-        let Some((entries, stamp)) = seen
+        let Some((entries, consents, stamp)) = seen
             .reader
             .read_if_changed(last)
             .context("failed to read the document index")?
@@ -406,6 +485,7 @@ impl DocRegistry {
             }
         }
         seen.entries = Arc::new(entries);
+        seen.consents = Arc::new(consents);
         seen.at = Some((stamp, std::time::Instant::now()));
         Ok(())
     }
@@ -416,8 +496,17 @@ impl DocRegistry {
         self.index_seen.lock().unwrap().entries.clone()
     }
 
+    /// What was known about remotes at the last [`Self::refresh`].
+    pub(crate) fn consents(&self) -> Arc<crate::consent::Consents> {
+        self.index_seen.lock().unwrap().consents.clone()
+    }
+
     pub(crate) fn changes(&self) -> &Arc<Changes> {
         &self.changes
+    }
+
+    pub(crate) fn watcher(&self) -> &Arc<DirWatcher> {
+        &self.watcher
     }
 
     /// Subscribe to a daemon document's messages. Fails if there is no such
@@ -514,7 +603,7 @@ impl DocRegistry {
         Self::new(docs, ServeScope::Single)
     }
 
-    fn get(&self, local_id: &str) -> Option<Arc<DocRuntime>> {
+    pub(crate) fn get(&self, local_id: &str) -> Option<Arc<DocRuntime>> {
         self.docs.read().unwrap().get(local_id).cloned()
     }
 
@@ -542,12 +631,6 @@ impl DocRegistry {
         if let Err(e) = self.refresh() {
             eprintln!("warning: {e:#}");
         }
-    }
-
-    /// The store of the document `local_id`, finding it as [`Self::lookup`]
-    /// does.
-    pub(crate) async fn store_of(self: &Arc<Self>, local_id: &str) -> Option<Arc<Store>> {
-        self.lookup(local_id).await.map(|doc| doc.store.clone())
     }
 
     /// Every document, sorted by path.
@@ -679,6 +762,42 @@ pub(crate) enum SyncStatus {
         last_sync_at: Option<String>,
         message: String,
     },
+}
+
+impl SyncStatus {
+    /// The state a finished sync left the document in.
+    fn after(
+        report: &crate::sync::SyncReport,
+        interval_millis: u64,
+        last_sync_at: Option<String>,
+        last_event: Option<String>,
+    ) -> Self {
+        use crate::sync::SyncState;
+
+        let message = report.message.clone().unwrap_or_default();
+        match report.state {
+            SyncState::RemoteAhead => SyncStatus::RemoteAhead {
+                interval_millis,
+                last_sync_at,
+                message,
+            },
+            SyncState::Conflict => SyncStatus::Conflict {
+                interval_millis,
+                last_sync_at,
+                message,
+            },
+            SyncState::Synced if report.pushed => SyncStatus::Synced {
+                interval_millis,
+                last_sync_at,
+                head: report.remote_head.clone().unwrap_or_default(),
+            },
+            SyncState::Synced => SyncStatus::Idle {
+                interval_millis,
+                last_sync_at,
+                last_event,
+            },
+        }
+    }
 }
 
 /// Saturating conversion of a Duration to millis as `u64`. Durations up to
@@ -3325,6 +3444,16 @@ async fn handle_ws(mut socket: WebSocket, doc: Arc<DocRuntime>) {
     // client that refetches on it misses no change on disk.
     let _watch = run_blocking_store(|| doc.watch_while_open());
 
+    if doc.changes.is_some() {
+        // Makes it one of the most recently used, which the daemon syncs.
+        let id = doc.local_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = index::mark_opened(&id) {
+                eprintln!("warning: could not update the document index: {e:#}");
+            }
+        });
+    }
+
     // Subscribe first: a client that refetches on `connected` then misses nothing.
     let mut rx = doc.tx.subscribe();
 
@@ -3374,7 +3503,20 @@ struct SyncStatusResponse {
 }
 
 async fn get_sync_status(Doc(doc): Doc) -> impl IntoResponse {
-    let snapshot = doc.sync.read().await.clone();
+    let mut snapshot = doc.sync.read().await.clone();
+    if doc.changes.is_some() {
+        // In the daemon, whether it syncs can change at any time.
+        let is_synced = doc.is_background_synced.load(Ordering::Relaxed);
+        if !is_synced {
+            snapshot = SyncStatus::Disabled { reason: None };
+        } else if matches!(snapshot, SyncStatus::Disabled { .. }) {
+            snapshot = SyncStatus::Idle {
+                interval_millis: 0,
+                last_sync_at: None,
+                last_event: None,
+            };
+        }
+    }
     // Preserve read_head errors so the handler can surface them as state=error
     // instead of silently reporting local_head=null with a misleading state.
     let local_head_result = run_blocking_store(|| doc.store.read_head());
@@ -3467,7 +3609,7 @@ async fn get_sync_status(Doc(doc): Doc) -> impl IntoResponse {
 }
 
 /// Spawn the background sync task. It syncs the document with the configured
-/// remote ([`crate::sync::sync_document`], the daemon's sync) on an interval
+/// remote ([`crate::sync::sync_document_with`], the daemon's sync) on an interval
 /// and after each commit, and broadcasts `sync:merged` events to WebSocket
 /// clients when that moves HEAD.
 ///
@@ -3530,6 +3672,12 @@ async fn start_sync_task(
         last_sync_at: None,
         last_event: None,
     };
+    if store
+        .read_config()
+        .is_ok_and(|c| !c.auto_push(&remote_name))
+    {
+        eprintln!("sync: auto_push is off, so commits stay local until you run `verso push`");
+    }
 
     // Sync once on startup, so local revisions ahead of the remote get pushed
     // without waiting for the next commit.
@@ -3602,6 +3750,7 @@ async fn sync_once(
         asset_retry: progress.asset_retry.clone(),
         pushed_author: progress.author.clone(),
         write_lock: Some(&doc.write_lock),
+        local_id: None,
     };
     let mut remote_head = None;
     let mut last_event = "no change".to_string();
@@ -3611,16 +3760,8 @@ async fn sync_once(
     let on_applied = |report: &sync::SyncReport| {
         remote_head = Some(report.remote_head.clone());
         progress.asset_retry = report.asset_retry.clone();
-        if let Some(summary) = head_change_summary(report) {
+        if let Some(summary) = doc.announce_sync(report) {
             eprintln!("sync: {summary}");
-            doc.broadcast(serde_json::json!({
-                "type": "sync:merged",
-                "head": report.head,
-                "summary": summary,
-                "lwwCount": report.lww_count,
-                "assetConflictCount": report.asset_conflict_count,
-                "at": crate::time::now_iso8601(),
-            }));
             last_event = summary;
         }
     };
@@ -3649,29 +3790,7 @@ async fn sync_once(
                 }
                 progress.held = report.message.clone();
             }
-            let message = report.message.unwrap_or_default();
-            match report.state {
-                SyncState::RemoteAhead => SyncStatus::RemoteAhead {
-                    interval_millis,
-                    last_sync_at,
-                    message,
-                },
-                SyncState::Conflict => SyncStatus::Conflict {
-                    interval_millis,
-                    last_sync_at,
-                    message,
-                },
-                SyncState::Synced if report.pushed => SyncStatus::Synced {
-                    interval_millis,
-                    last_sync_at,
-                    head: report.remote_head.unwrap_or_default(),
-                },
-                SyncState::Synced => SyncStatus::Idle {
-                    interval_millis,
-                    last_sync_at,
-                    last_event: Some(last_event),
-                },
-            }
+            SyncStatus::after(&report, interval_millis, last_sync_at, Some(last_event))
         }
         Err(e) => {
             // Log the full chained error for operators, but only expose a
@@ -3931,7 +4050,7 @@ impl WatchedDoc {
             return true;
         }
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name == "lock" || name.contains(".verso-tmp-") {
+            if is_store_noise(name) {
                 return false;
             }
         }
@@ -3947,29 +4066,6 @@ impl WatchedDoc {
     /// suggestions.
     fn is_review_log(&self, path: &Path) -> bool {
         self.review_logs.iter().any(|p| p == path)
-    }
-}
-
-/// Tells a directory from another one put in its place.
-#[derive(PartialEq)]
-struct DirId {
-    #[cfg(unix)]
-    inode: (u64, u64),
-    /// Also on Unix, where a new directory can get the old one's inode.
-    created: Option<std::time::SystemTime>,
-}
-
-impl DirId {
-    fn of(dir: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(dir).ok()?;
-        Some(DirId {
-            #[cfg(unix)]
-            inode: {
-                use std::os::unix::fs::MetadataExt;
-                (meta.dev(), meta.ino())
-            },
-            created: meta.created().ok(),
-        })
     }
 }
 
@@ -3998,7 +4094,8 @@ fn start_watcher(
     head_changed_tx: Option<tokio::sync::mpsc::Sender<()>>,
 ) -> Result<()> {
     let docs = registry.list().into_iter().map(WatchedDoc::new).collect();
-    watch_docs(docs, registry.default_doc().cloned(), head_changed_tx)?;
+    let default = registry.default_doc().cloned();
+    watch_docs(docs, default, head_changed_tx, registry.watcher())?;
     Ok(())
 }
 
@@ -4017,49 +4114,39 @@ fn watch_docs(
     docs: Vec<WatchedDoc>,
     default: Option<Arc<DocRuntime>>,
     head_changed_tx: Option<tokio::sync::mpsc::Sender<()>>,
+    watcher: &Arc<DirWatcher>,
 ) -> Result<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)> {
     let is_default =
         move |doc: &Arc<DocRuntime>| default.as_ref().is_some_and(|d| Arc::ptr_eq(d, doc));
-    // Unbounded, so the watcher's thread never waits for the task below, which
-    // waits for that thread when it adds a watch.
-    let (notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut events = watcher.subscribe();
 
-    let mut watcher = RecommendedWatcher::new(
-        move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res {
-                let _ = notify_tx.send(event);
-            }
-        },
-        NotifyConfig::default(),
-    )?;
-
-    // Each store recursively, plus each working copy's directory
-    // (non-recursively, once per directory: folder-mode documents share one).
+    // Each store, plus each working copy's directory. Only what is directly
+    // in them: a store's `HEAD` and logs are, and its objects don't matter
+    // until those change.
     // Only the default document's store watch is required: a large workspace
     // can exhaust the OS watch limit (inotify), and losing live refresh for
     // the others shouldn't stop the server. The default document goes first,
     // and each document's directory is watched right after its store, so the
     // default document is fully covered before any optional watch is added.
-    let mut order: Vec<&WatchedDoc> = docs.iter().collect();
-    order.sort_by_key(|w| !is_default(&w.doc));
-    let mut parents = std::collections::HashSet::new();
-    let mut is_complete = true;
-    // Taken before watching: one replaced meanwhile is noticed later.
-    let mut dirs: Vec<Option<DirId>> = docs
-        .iter()
-        .map(|w| DirId::of(&w.doc.store.verso_dir()))
-        .collect();
-    for watched in order {
+    let mut order: Vec<usize> = (0..docs.len()).collect();
+    order.sort_by_key(|i| !is_default(&docs[*i].doc));
+    let mut has_all_dirs = true;
+    // Taken before watching: a change meanwhile is noticed later.
+    let mut stamps: Vec<Stamp> = docs.iter().map(|w| Stamp::of(&w.doc.store)).collect();
+    let mut stores: Vec<Option<DirWatch>> = docs.iter().map(|_| None).collect();
+    let mut dirs: HashMap<PathBuf, DirWatch> = HashMap::new();
+    for i in order {
+        let watched = &docs[i];
         let verso_dir = watched.doc.store.verso_dir();
-        if let Err(e) = watcher.watch(&verso_dir, RecursiveMode::Recursive) {
-            if is_default(&watched.doc) {
-                return Err(e.into());
+        match watcher.watch(&verso_dir) {
+            Ok(watch) => stores[i] = Some(watch),
+            Err(e) if is_default(&watched.doc) => return Err(e.into()),
+            Err(e) => {
+                eprintln!(
+                    "warning: not watching {} for live refresh: {e}",
+                    verso_dir.display()
+                );
             }
-            is_complete = false;
-            eprintln!(
-                "warning: not watching {} for live refresh: {e}",
-                verso_dir.display()
-            );
         }
         let wc_parent = watched
             .doc
@@ -4068,30 +4155,32 @@ fn watch_docs(
             .parent()
             .map(Path::to_path_buf);
         for dir in wc_parent.into_iter().chain(watched.wc_target_dir.clone()) {
-            if parents.insert(dir.clone()) {
-                is_complete &= watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok();
+            if dirs.contains_key(&dir) {
+                continue;
+            }
+            match watcher.watch(&dir) {
+                Ok(watch) => {
+                    dirs.insert(dir, watch);
+                }
+                Err(_) => has_all_dirs = false,
             }
         }
     }
 
+    let is_complete = has_all_dirs && stores.iter().all(Option::is_some);
     let is_complete = Arc::new(AtomicBool::new(is_complete));
     let still_complete = is_complete.clone();
+    let watcher = watcher.clone();
     let task = tokio::spawn(async move {
-        let mut notify_rx = notify_rx;
-        while let Some(first) = notify_rx.recv().await {
+        // Watched for as long as this runs.
+        let _dirs = dirs;
+        while let Some(first) = events.recv().await {
             let mut touched = vec![false; docs.len()];
             let mut review_touched = vec![false; docs.len()];
             let mut head_changed = false;
+            let mut rescan = false;
             let mut note = |ev: &notify::Event| {
-                // inotify reports opens and reads (FSEvents doesn't). The
-                // watcher's own reads below would otherwise look like changes:
-                // re-broadcasting forever, and a read of the default document's
-                // HEAD would signal a push.
-                use notify::event::{AccessKind, AccessMode, EventKind};
-                if matches!(ev.kind, EventKind::Access(k) if k != AccessKind::Close(AccessMode::Write))
-                {
-                    return;
-                }
+                rescan |= ev.need_rescan();
                 for path in &ev.paths {
                     for (i, watched) in docs.iter().enumerate() {
                         if watched.owns(path) {
@@ -4110,8 +4199,17 @@ fn watch_docs(
 
             // Debounce: drain events for 100ms
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            while let Ok(ev) = notify_rx.try_recv() {
+            while let Ok(ev) = events.try_recv() {
                 note(&ev);
+            }
+            if rescan {
+                // Events may have been lost, so look for what they'd be about.
+                for (i, watched) in docs.iter().enumerate() {
+                    let now = Stamp::of(&watched.doc.store);
+                    touched[i] |= now != stamps[i];
+                    review_touched[i] |= now.review_log() != stamps[i].review_log();
+                    head_changed |= now.head() != stamps[i].head() && is_default(&watched.doc);
+                }
             }
 
             // Signal the sync task on HEAD changes (new revision committed or
@@ -4129,21 +4227,35 @@ fn watch_docs(
                 // `unpack --force` replaces the store's directory, and a watch
                 // can stay with the old one (inotify's does).
                 let dir = doc.store.verso_dir();
-                let id = DirId::of(&dir);
-                if id.is_some() && id != dirs[i] {
-                    dirs[i] = id;
+                let now = Stamp::of(&doc.store);
+                if rescan {
+                    // A write since the comparison above may have no event.
+                    review_touched[i] |= now.review_log() != stamps[i].review_log();
+                }
+                stamps[i] = now;
+                // Also tries again when that failed before.
+                let is_watched = stores[i].as_ref().is_some_and(DirWatch::is_current);
+                if dir.exists() && !is_watched {
                     // Anything may have changed before it is watched again.
                     review_touched[i] = true;
-                    let _ = watcher.unwatch(&dir);
-                    if let Err(e) = watcher.watch(&dir, RecursiveMode::Recursive) {
-                        eprintln!(
-                            "warning: not watching {} for live refresh: {e}",
-                            dir.display()
-                        );
-                        still_complete.store(false, Ordering::Relaxed);
-                        if doc.changes.is_some() {
-                            // Has `documentEvents` subscribe again, and fail.
-                            let _ = doc.tx.send(WS_CLOSE.to_string());
+                    match watcher.watch(&dir) {
+                        Ok(watch) => {
+                            stores[i] = Some(watch);
+                            let is_complete = has_all_dirs && stores.iter().all(Option::is_some);
+                            still_complete.store(is_complete, Ordering::Relaxed);
+                        }
+                        Err(_) if stores[i].is_none() => {}
+                        Err(e) => {
+                            stores[i] = None;
+                            eprintln!(
+                                "warning: not watching {} for live refresh: {e}",
+                                dir.display()
+                            );
+                            still_complete.store(false, Ordering::Relaxed);
+                            if doc.changes.is_some() {
+                                // Has `documentEvents` subscribe again, and fail.
+                                let _ = doc.tx.send(WS_CLOSE.to_string());
+                            }
                         }
                     }
                 }
@@ -5311,7 +5423,9 @@ mod tests {
         }
 
         // As `unpack --force` does.
-        fs::remove_dir_all(&dir).unwrap();
+        let old = root.path().join(".verso-tmp-unpack");
+        fs::rename(&dir, &old).unwrap();
+        fs::remove_dir_all(&old).unwrap();
         Store::init(root.path(), "document").unwrap();
         assert!(next_review(&mut messages).await, "the new store is noticed");
         while next_review(&mut messages).await {}
@@ -9014,6 +9128,7 @@ mod tests {
             RemoteConfig {
                 url: "https://example.com".to_string(),
                 doc_id: "abc".to_string(),
+                ..Default::default()
             },
         );
         spec.write_config(&config).unwrap();
@@ -9134,6 +9249,7 @@ mod tests {
             RemoteConfig {
                 url: "https://example.com".to_string(),
                 doc_id: String::new(),
+                ..Default::default()
             },
         );
         store.write_config(&config).unwrap();
@@ -9616,6 +9732,7 @@ mod tests {
             verso_core::store::RemoteConfig {
                 url: "http://127.0.0.1:1".to_string(),
                 doc_id: String::new(),
+                ..Default::default()
             },
         );
         store.write_config(&config).unwrap();
@@ -9915,8 +10032,14 @@ mod tests {
             serving.sync().await;
             serving
         });
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-        assert!(remote.pulls() > 0, "fetching doesn't need the lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while remote.pulls() == 0 {
+            let is_late = std::time::Instant::now() > deadline;
+            assert!(!is_late, "fetching doesn't need the lock");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Long enough to apply the fetch, if nothing kept it from that.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(a.read_head().unwrap().unwrap(), ours);
         drop(save);
         let mut serving = sync.await.unwrap();
@@ -9966,6 +10089,7 @@ mod tests {
             verso_core::store::RemoteConfig {
                 url: "http://127.0.0.1:1".to_string(),
                 doc_id: "test-doc-id".to_string(),
+                ..Default::default()
             },
         );
         store.write_config(&config).unwrap();

@@ -31,11 +31,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verso_core::store::Store;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, HeldDocument};
+use crate::cli;
+use crate::consent;
+use crate::coordinator::{Coordinator, Timing};
 use crate::graphql;
 use crate::guard::{self, Guard, ServerKind, Sessions};
 use crate::home;
+use crate::index;
 use crate::serve::{self, DocRegistry, RegisteredDoc};
+use crate::sync::SyncTarget;
 
 const DEFAULT_PORT: u16 = 3773;
 const PORT_ENV: &str = "VERSO_DAEMON_PORT";
@@ -72,6 +77,9 @@ struct DaemonInfo {
     /// The executable the daemon runs, resolved.
     #[serde(default)]
     exe: Option<String>,
+    /// Syncs documents by itself. False in builds from before that.
+    #[serde(default)]
+    background_sync: bool,
 }
 
 impl DaemonInfo {
@@ -104,9 +112,12 @@ impl DaemonInfo {
 #[derive(Debug, Serialize, Deserialize)]
 struct DaemonStatus {
     uptime_seconds: u64,
-    /// Documents being synced in the background.
+    /// Documents kept in sync as they change: the Active ones.
     active_syncs: usize,
     documents: Vec<RegisteredDoc>,
+    /// Documents that aren't uploaded until the user allows it.
+    #[serde(default)]
+    held: Vec<HeldDocument>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -617,22 +628,22 @@ impl DaemonHome {
 
     /// The daemon, started if there is none and restarted if it is from
     /// another build of verso. An automatic restart keeps the token, so open
-    /// browser tabs reconnect.
-    async fn ensure_running(&self, quiet: bool) -> Result<Running> {
+    /// browser tabs reconnect. Also returns whether it was started just now.
+    async fn ensure_running(&self, quiet: bool) -> Result<(Running, bool)> {
         match self.find().await? {
             Found::Stopped => {
                 let running = self.start(resolve_port(None, DEFAULT_PORT)?, false).await?;
                 if !quiet {
                     eprintln!("started the verso daemon (pid {})", running.info.pid);
                 }
-                Ok(running)
+                Ok((running, true))
             }
-            Found::Running(running) if running.info.is_this_build() => Ok(running),
+            Found::Running(running) if running.info.is_this_build() => Ok((running, false)),
             Found::Running(running) if running.info.foreground || !running.info.is_outdated() => {
                 if !quiet {
                     eprintln!("warning: {}", other_build_message(&running.info));
                 }
-                Ok(running)
+                Ok((running, false))
             }
             Found::Running(running) => {
                 // Checked before stopping anything.
@@ -645,7 +656,7 @@ impl DaemonHome {
                     );
                 }
                 self.stop(&running.info, Some(&running)).await?;
-                self.start(port, false).await
+                Ok((self.start(port, false).await?, true))
             }
             Found::Unresponsive(info) => bail!(self.unresponsive_message(info.as_ref())),
         }
@@ -798,6 +809,13 @@ impl Running {
             .context("failed to reach the verso daemon")
     }
 
+    async fn status(&self) -> Result<DaemonStatus> {
+        let response = self.send(reqwest::Method::GET, "/daemon/status", None);
+        response.await?.json().await.context(
+            "unexpected response from the verso daemon (a different build?); run `verso daemon restart`",
+        )
+    }
+
     /// Run a GraphQL operation on the daemon, and return its `data`. Fails
     /// with the first error it reports.
     async fn graphql(
@@ -858,7 +876,8 @@ pub async fn open(path: Option<PathBuf>, no_open: bool, quiet: bool) -> Result<(
     // Before starting anything: a bad path needs no daemon.
     let paths = path.as_deref().map(docs_at).transpose()?;
 
-    let running = DaemonHome::locate()?.ensure_running(quiet).await?;
+    let (running, is_new) = DaemonHome::locate()?.ensure_running(quiet).await?;
+    let mut opened = Vec::new();
     let page = match paths {
         None => "/".to_string(),
         Some(paths) => {
@@ -872,6 +891,7 @@ pub async fn open(path: Option<PathBuf>, no_open: bool, quiet: bool) -> Result<(
                 .json()
                 .await
                 .context("unexpected response from the verso daemon")?;
+            opened.extend(response.documents.iter().map(|d| d.path.clone()));
             match response.documents.as_slice() {
                 [doc] => format!("/d/{}", doc.local_id),
                 _ => "/home".to_string(),
@@ -879,20 +899,222 @@ pub async fn open(path: Option<PathBuf>, no_open: bool, quiet: bool) -> Result<(
         }
     };
 
-    if no_open && quiet {
-        return Ok(());
+    if !(no_open && quiet) {
+        // The browser may not have a session yet, or have one from an old
+        // token.
+        let sign_in_url = running.sign_in_url(&page).await?;
+        if no_open {
+            println!("{sign_in_url}");
+        } else {
+            if !quiet {
+                println!("{}", running.info.url(&page));
+            }
+            if open::that(&sign_in_url).is_err() {
+                eprintln!("warning: couldn't open a browser; visit {sign_in_url}");
+            }
+        }
     }
-    // The browser may not have a session yet, or have one from an old token.
-    let sign_in_url = running.sign_in_url(&page).await?;
-    if no_open {
-        println!("{sign_in_url}");
-        return Ok(());
+    // Last, as the page doesn't have to wait for it.
+    if is_new {
+        settle_held(&running, false).await;
+    } else if let Ok(status) = running.status().await {
+        let mut held = status.held;
+        held.retain(|d| opened.contains(&d.path));
+        note_held(&held, false);
     }
-    if !quiet {
-        println!("{}", running.info.url(&page));
+    Ok(())
+}
+
+/// Show the documents that wait for the user to allow uploads, and if
+/// `can_ask`, ask. A daemon that runs is worth more than an answer, so a
+/// problem is only a warning.
+async fn settle_held(running: &Running, can_ask: bool) {
+    let settle = async {
+        let held = running.status().await?.held;
+        if held.is_empty() || !can_ask {
+            note_held(&held, false);
+            return Ok(());
+        }
+        let mut input = std::io::stdin().lock();
+        let decided = ask_about_held(&held, &mut input, &mut std::io::stderr())?;
+        for may_upload in [true, false] {
+            let remotes: Vec<_> = held
+                .iter()
+                .zip(&decided)
+                .filter(|(_, d)| **d == Some(may_upload))
+                .map(|(doc, _)| (doc.remote_url.as_str(), doc.doc_id.as_str()))
+                .collect();
+            consent::decide(&remotes, may_upload)?;
+        }
+        let waiting = held.into_iter().zip(decided).filter(|(_, d)| d.is_none());
+        note_held(&waiting.map(|(doc, _)| doc).collect::<Vec<_>>(), true);
+        anyhow::Ok(())
+    };
+    if let Err(e) = settle.await {
+        eprintln!("warning: could not settle which documents may be uploaded: {e:#}");
     }
-    if open::that(&sign_in_url).is_err() {
-        eprintln!("warning: couldn't open a browser; visit {sign_in_url}");
+}
+
+/// How many documents to list where nobody asked for the list.
+const LIST_LIMIT: usize = 10;
+
+/// Say on stderr, also with `--quiet`, which documents aren't uploaded, or only
+/// how many if there are many or the user `has_seen` them just now.
+fn note_held(held: &[HeldDocument], has_seen: bool) {
+    if !held.is_empty() {
+        eprint!("{}", held_note(held, has_seen));
+    }
+}
+
+fn held_note(held: &[HeldDocument], has_seen: bool) -> String {
+    let is_listed = !has_seen && held.len() <= LIST_LIMIT;
+    let mut note = format!(
+        "note: nothing is uploaded from {} document(s) until you allow it{}\n",
+        held.len(),
+        if is_listed { ":" } else { "" }
+    );
+    if is_listed {
+        for doc in held {
+            note += &format!("  {}\n", describe_held(doc));
+        }
+    } else {
+        note += "  `verso daemon status` lists them\n";
+    }
+    note + &format!("  hint: {ALLOW_HINT}\n")
+}
+
+const ALLOW_HINT: &str =
+    "run `verso daemon allow --all` to upload them, or `verso daemon keep-local --all` not to; \
+     for single documents, give their files instead of `--all`";
+
+fn describe_held(doc: &HeldDocument) -> String {
+    let url = serve::redact_url_userinfo(&doc.remote_url);
+    let url: String = url.chars().filter(|c| !c.is_control()).collect();
+    let note = match doc.is_known_remote {
+        false => " (never used from this machine, so not contacted either)",
+        true => "",
+    };
+    format!("{} -> {url}{note}", doc.path.escape_debug())
+}
+
+/// Ask what to do with each of `held`: `Some` is whether it may be uploaded,
+/// `None` not to decide now. Only a clear answer counts as one. The list can
+/// be long, so all that is needed to answer comes after it. An answer is about
+/// the document on the server, so copies of it are asked about together.
+fn ask_about_held(
+    held: &[HeldDocument],
+    input: &mut dyn std::io::BufRead,
+    output: &mut dyn Write,
+) -> Result<Vec<Option<bool>>> {
+    let ask = |output: &mut dyn Write, input: &mut dyn std::io::BufRead, question: &str| {
+        write!(output, "{question} ")?;
+        output.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        anyhow::Ok(answer.trim().to_ascii_lowercase())
+    };
+    writeln!(output, "\nDocuments with a server:")?;
+    for doc in held {
+        writeln!(output, "  {}", describe_held(doc))?;
+    }
+    let question = format!(
+        "\nMay the daemon upload the {} document(s) above to their servers?\n\
+         It would send their commits, comments and suggestions, now and from now on.\n\
+         Until you allow it, they stay on this machine unless you run `verso push`.\n  \
+         a      upload all\n  \
+         k      keep all local\n  \
+         s      some: ask about each\n  \
+         Enter  decide later\n\
+         Your answer:",
+        held.len()
+    );
+    let answer = ask(output, input, &question)?;
+    Ok(match answer.as_str() {
+        "a" | "all" => vec![Some(true); held.len()],
+        "k" | "keep" | "keep local" | "keep all local" => vec![Some(false); held.len()],
+        "s" | "some" => {
+            let remote = |d: &HeldDocument| {
+                let url = d.remote_url.trim_end_matches('/').to_string();
+                (url, d.doc_id.clone())
+            };
+            let mut groups: Vec<(_, Vec<usize>)> = Vec::new();
+            for (i, doc) in held.iter().enumerate() {
+                match groups.iter_mut().find(|(r, _)| *r == remote(doc)) {
+                    Some((_, copies)) => copies.push(i),
+                    None => groups.push((remote(doc), vec![i])),
+                }
+            }
+            let mut decided = vec![None; held.len()];
+            for (n, (_, copies)) in groups.iter().enumerate() {
+                let names: Vec<_> = copies.iter().map(|&i| describe_held(&held[i])).collect();
+                let question = format!(
+                    "\n{} of {}: {}\n  Upload? [y]es, [k]eep local, Enter to decide later, \
+                     [q]uit to leave the rest for later:",
+                    n + 1,
+                    groups.len(),
+                    names.join("\n  and its copy ")
+                );
+                let answer = match ask(output, input, &question)?.as_str() {
+                    "y" | "yes" => Some(true),
+                    "k" | "keep" | "keep local" | "n" | "no" => Some(false),
+                    "q" | "quit" => break,
+                    _ => None,
+                };
+                for &i in copies {
+                    decided[i] = answer;
+                }
+            }
+            decided
+        }
+        _ => vec![None; held.len()],
+    })
+}
+
+/// `verso daemon allow` and `keep-local`: whether the daemon may upload these
+/// documents, or with `all`, those that wait for an answer. Works without a
+/// daemon; a running one sees the change in `state.db`.
+pub fn set_upload(files: Vec<PathBuf>, all: bool, may_upload: bool, quiet: bool) -> Result<()> {
+    let docs = if all {
+        let docs = consent::undecided()?;
+        if docs.is_empty() && !quiet {
+            println!("no documents are waiting for a decision");
+        }
+        docs
+    } else {
+        let find = |file: &PathBuf| {
+            let store = Store::open_for_file(file)?;
+            let target = SyncTarget::of(&store.read_config()?).with_context(|| {
+                format!(
+                    "{} has no remote with a document\n  hint: run `verso share` on it first",
+                    file.display()
+                )
+            })?;
+            // The daemon only knows the documents in the index.
+            index::upsert(&store.working_copy_path(), &store.stem, None, None);
+            Ok((file.to_string_lossy().into_owned(), target))
+        };
+        files.iter().map(find).collect::<Result<Vec<_>>>()?
+    };
+    let remotes: Vec<_> = docs
+        .iter()
+        .map(|(_, t)| (t.url.as_str(), t.doc_id.as_str()))
+        .collect();
+    consent::decide(&remotes, may_upload).context("failed to update the document index")?;
+    for (path, target) in &docs {
+        let url = serve::redact_url_userinfo(&target.url);
+        let url = url.escape_debug();
+        if !quiet {
+            match may_upload {
+                true => println!("{path} may be uploaded to {url} by background sync"),
+                false => println!("{path} is not uploaded to {url} by background sync"),
+            }
+        }
+        if may_upload && index::is_path_excluded(Path::new(path)).unwrap_or(false) {
+            eprintln!(
+                "note: {path} is still excluded from background sync\n  \
+                 hint: to allow it, run `verso daemon include` on it"
+            );
+        }
     }
     Ok(())
 }
@@ -936,7 +1158,7 @@ fn docs_at(path: &Path) -> Result<Vec<String>> {
 
 const SYNC_DOCUMENT: &str = "mutation Sync($id: ID!) {
     syncDocument(docId: $id) {
-        state headChange head remoteHead pushed lwwCount assetConflictCount message
+        state headChange head remoteHead pushed unpushed held lwwCount assetConflictCount message
         heldBackReviewCount assetRestoreError
     }
 }";
@@ -950,7 +1172,7 @@ pub async fn sync(file: PathBuf, quiet: bool) -> Result<()> {
             file.display()
         );
     };
-    let running = DaemonHome::locate()?.ensure_running(quiet).await?;
+    let (running, is_new) = DaemonHome::locate()?.ensure_running(quiet).await?;
     let register = "mutation Register($path: String!) { registerDocument(path: $path) { id } }";
     let vars = serde_json::json!({ "path": path });
     let data = running.graphql(register, vars, RESPOND_TIMEOUT).await?;
@@ -970,6 +1192,16 @@ pub async fn sync(file: PathBuf, quiet: bool) -> Result<()> {
     if let Some(error) = result["assetRestoreError"].as_str() {
         eprintln!("warning: {error}; the next sync tries again");
     }
+    if result["held"].as_bool() == Some(true) {
+        let command = cli::verso_command(&["daemon", "allow"], &[path], cfg!(windows));
+        eprintln!(
+            "note: not uploaded, as you haven't allowed that for background sync\n  \
+             hint: run `{command}`, or `verso push` to upload once"
+        );
+    }
+    if is_new {
+        settle_held(&running, false).await;
+    }
     match state {
         Some("SYNCED") => Ok(()),
         Some("REMOTE_AHEAD") => {
@@ -983,6 +1215,45 @@ pub async fn sync(file: PathBuf, quiet: bool) -> Result<()> {
             crate::guide::hint("merge")
         ),
         _ => bail!("unexpected response from the verso daemon"),
+    }
+}
+
+/// `verso daemon exclude <file>` and `include <file>`. A running daemon sees
+/// the change in the index; without one it applies when it starts.
+pub fn set_excluded(file: PathBuf, excluded: bool, quiet: bool) -> Result<()> {
+    let store = Store::open_for_file(&file)?;
+    index::exclude(&store.working_copy_path(), &store.stem, excluded)
+        .context("failed to update the document index")?;
+    if !quiet {
+        let file = file.display();
+        match excluded {
+            true => println!("{file} is excluded from background sync"),
+            false => println!("{file} is included in background sync"),
+        }
+    }
+    Ok(())
+}
+
+/// What to say after a commit about the daemon, if one is running: that it
+/// pushes the commit, or that it would if the user allowed it. Doesn't talk to
+/// the daemon, so it never waits, and any trouble finding out counts as no.
+pub(crate) fn commit_notice(store: &Store) -> Option<String> {
+    let target = SyncTarget::of(&store.read_config().ok()?)?;
+    let home = DaemonHome::locate().ok()?;
+    let syncs = target.auto_push
+        && home.is_locked().ok()?
+        && home.read_info()?.background_sync
+        && !index::is_path_excluded(&store.working_copy_path()).ok()?;
+    let consent = consent::of(&target.url, &target.doc_id).ok()?;
+    match consent.upload {
+        _ if !syncs => None,
+        Some(true) => Some(format!("syncing to {}", target.name)),
+        Some(false) => None,
+        None => Some(format!(
+            "not syncing to {} until you allow it: run `{}`",
+            target.name,
+            crate::sync::allow_command(store)
+        )),
     }
 }
 
@@ -1016,10 +1287,19 @@ fn format_sync_result(result: &serde_json::Value) -> String {
     if result["pushed"].as_bool() == Some(true) {
         out += &format!("Pushed (remote head: {})\n", short("remoteHead"));
     }
+    if result["unpushed"].as_bool() == Some(true) {
+        out += "Not pushed, as auto_push is off; run `verso push` to publish.\n";
+    }
     if out.is_empty() && result["state"] == "SYNCED" {
         out += "Already up to date.\n";
     }
     out
+}
+
+/// Whether to ask the user something after starting the daemon.
+fn can_ask(quiet: bool) -> bool {
+    use std::io::IsTerminal;
+    !quiet && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
 /// `verso daemon start`.
@@ -1032,6 +1312,7 @@ pub async fn start(quiet: bool) -> Result<()> {
     }
     let running = home.start(resolve_port(None, DEFAULT_PORT)?, false).await?;
     report_started(&running, quiet);
+    settle_held(&running, can_ask(quiet)).await;
     Ok(())
 }
 
@@ -1080,18 +1361,14 @@ pub async fn restart(quiet: bool) -> Result<()> {
         bail!("another command started the daemon first, so its token was not replaced; run `verso daemon restart` again");
     }
     report_started(&running, quiet);
+    settle_held(&running, can_ask(quiet)).await;
     Ok(())
 }
 
 /// `verso daemon status`. Fails when the daemon isn't running.
 pub async fn status() -> Result<()> {
     let running = DaemonHome::locate()?.expect_running().await?;
-    let status: DaemonStatus = running
-        .send(reqwest::Method::GET, "/daemon/status", None)
-        .await?
-        .json()
-        .await
-        .context("unexpected response from the verso daemon (a different build?); run `verso daemon restart`")?;
+    let status = running.status().await?;
 
     let info = &running.info;
     println!("verso daemon is running");
@@ -1103,6 +1380,13 @@ pub async fn status() -> Result<()> {
     println!("  documents:    {}", status.documents.len());
     for doc in &status.documents {
         println!("    {}  {}", doc.local_id, doc.path);
+    }
+    if !status.held.is_empty() {
+        println!("  not uploaded until you allow it: {}", status.held.len());
+        for doc in &status.held {
+            println!("    {}", describe_held(doc));
+        }
+        println!("    hint: {ALLOW_HINT}");
     }
     if info.is_outdated() && !info.foreground {
         eprintln!(
@@ -1137,6 +1421,8 @@ fn format_uptime(seconds: u64) -> String {
 // ---------------------------------------------------------------------------
 
 struct Control {
+    catalog: Arc<Catalog>,
+    coordinator: Arc<Coordinator>,
     registry: Arc<DocRegistry>,
     sessions: Arc<Sessions>,
     started: Instant,
@@ -1186,7 +1472,12 @@ pub async fn run(options: RunOptions) -> Result<()> {
     let port = listener.local_addr()?.port();
     let sessions = Arc::new(Sessions::new(&home.prepare_token(rotate_token)?, port));
     let registry = DocRegistry::daemon();
+    let catalog = Catalog::new(registry.clone());
+    let coordinator = Coordinator::new(catalog.clone(), registry.clone(), Timing::default());
+    let coordinator = Arc::new(coordinator);
     let control = Arc::new(Control {
+        catalog: catalog.clone(),
+        coordinator: coordinator.clone(),
         registry: registry.clone(),
         sessions: sessions.clone(),
         started: Instant::now(),
@@ -1201,6 +1492,7 @@ pub async fn run(options: RunOptions) -> Result<()> {
         started_at: crate::time::now_iso8601(),
         foreground: !detached,
         exe: current_exe(),
+        background_sync: true,
     };
     home.write_private(&home.info_path(), &serde_json::to_vec_pretty(&info)?)?;
     eprintln!(
@@ -1217,8 +1509,8 @@ pub async fn run(options: RunOptions) -> Result<()> {
 
     // A large index takes a while to load. Requests that need it wait for this
     // (`refresh` runs one at a time); starting up doesn't.
-    let catalog = Catalog::new(registry.clone());
     catalog.start();
+    coordinator.start();
 
     let process = graphql::Process {
         pid: info.pid,
@@ -1235,7 +1527,7 @@ pub async fn run(options: RunOptions) -> Result<()> {
                 sessions.clone(),
                 registry,
                 catalog,
-                Arc::default(),
+                coordinator,
             ))
             .merge(control_router(control.clone())),
         Guard {
@@ -1345,17 +1637,19 @@ async fn get_ping() -> Json<serde_json::Value> {
 }
 
 async fn get_status(State(control): State<Arc<Control>>) -> Json<DaemonStatus> {
-    let registry = control.registry.clone();
-    let documents = serve::spawn_blocking(move || {
-        registry.refresh_or_warn();
-        registry.registered()
+    let (registry, catalog) = (control.registry.clone(), control.catalog.clone());
+    let (documents, held) = serve::spawn_blocking(move || {
+        if let Err(e) = catalog.refresh() {
+            eprintln!("warning: {e:#}");
+        }
+        (registry.registered(), catalog.held())
     })
     .await;
     Json(DaemonStatus {
         uptime_seconds: control.started.elapsed().as_secs(),
-        // The daemon doesn't sync in the background yet.
-        active_syncs: 0,
+        active_syncs: control.coordinator.followed_count(),
         documents,
+        held,
     })
 }
 
@@ -1490,6 +1784,7 @@ mod tests {
             started_at: String::new(),
             foreground: false,
             exe,
+            background_sync: true,
         };
         assert!(!info(VERSION, &build_id(), current_exe()).is_outdated());
         assert!(info(VERSION, "rebuilt", current_exe()).is_outdated());
@@ -1498,6 +1793,85 @@ mod tests {
         assert!(info("0.0.1", "other", None).is_outdated());
         assert!(!info("999.0.0", "other", None).is_outdated());
         assert_eq!(parse_version("1.2.3-rc.1"), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn test_only_a_clear_answer_allows_uploads() {
+        let doc = |name: &str| HeldDocument {
+            path: format!("/docs/{name}.md"),
+            remote_url: "https://me:secret@vso.example".into(),
+            doc_id: name.into(),
+            is_known_remote: true,
+        };
+        let held = [doc("a"), doc("b"), doc("c")];
+        let ask = |answers: &str| {
+            let mut output = Vec::new();
+            let decided = ask_about_held(&held, &mut answers.as_bytes(), &mut output).unwrap();
+            (decided, String::from_utf8(output).unwrap())
+        };
+        let (yes, no, later) = (Some(true), Some(false), None);
+        for (answers, expected) in [
+            ("a\n", [yes, yes, yes]),
+            ("ALL\n", [yes, yes, yes]),
+            ("k\n", [no, no, no]),
+            ("s\ny\nk\n\n", [yes, no, later]),
+            ("s\ny\n", [yes, later, later]),
+            ("s\nwhat\nn\nyes\n", [later, no, yes]),
+            ("s\ny\nq\ny\n", [yes, later, later]),
+            ("", [later, later, later]),
+            ("\n", [later, later, later]),
+            ("y\n", [later, later, later]),
+        ] {
+            assert_eq!(ask(answers).0, expected, "{answers:?}");
+        }
+        let output = ask("").1;
+        assert!(output.contains("/docs/b.md -> https://"), "{output}");
+        assert!(!output.contains("secret"), "{output}");
+        // However long the list is, the question comes after it.
+        let (list, question) = output.split_once("May the daemon upload the 3").unwrap();
+        assert!(list.contains("/docs/c.md") && !question.contains("/docs/"));
+        for option in ["upload all", "keep all local", "ask about each", "later"] {
+            assert!(question.contains(option), "{output}");
+        }
+    }
+
+    #[test]
+    fn test_copies_of_a_document_get_one_answer() {
+        let doc = |path: &str, url: &str, id: &str| HeldDocument {
+            path: path.into(),
+            remote_url: url.into(),
+            doc_id: id.into(),
+            is_known_remote: true,
+        };
+        let held = [
+            doc("/a.md", "https://vso.example", "1"),
+            doc("/b.md", "https://vso.example", "2"),
+            doc("/copy.md", "https://vso.example/", "1"),
+        ];
+        let mut output = Vec::new();
+        let decided = ask_about_held(&held, &mut "s\ny\nq\n".as_bytes(), &mut output).unwrap();
+        assert_eq!(decided, [Some(true), None, Some(true)]);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("1 of 2: /a.md") && output.contains("and its copy /copy.md"));
+    }
+
+    #[test]
+    fn test_many_held_documents_are_only_counted() {
+        let doc = |i: usize| HeldDocument {
+            path: format!("/docs/{i}.md"),
+            remote_url: "https://vso.example".into(),
+            doc_id: i.to_string(),
+            is_known_remote: true,
+        };
+        let docs: Vec<_> = (0..120).map(doc).collect();
+        let few = held_note(&docs[..LIST_LIMIT], false);
+        assert!(few.contains("/docs/9.md") && few.contains("daemon allow"));
+        for note in [held_note(&docs, false), held_note(&docs[..2], true)] {
+            assert_eq!(note.lines().count(), 3, "{note}");
+            assert!(!note.contains("/docs/"), "{note}");
+            assert!(note.contains("daemon status") && note.contains("daemon allow --all"));
+        }
+        assert!(held_note(&docs, false).contains("120 document(s)"));
     }
 
     #[test]
