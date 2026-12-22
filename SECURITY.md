@@ -64,6 +64,8 @@ When you test against `vso.pub`:
 - Don't try to fill the storage or slow the service down. If you think a limit can be bypassed, show it at the smallest scale, or just describe it.
 - If you come across someone else's data, stop and report it.
 
+If you follow these rules in good faith, I consider your testing of `vso.pub` authorized, and I won't take legal action against you or ask anyone else to. If you break a rule by accident, stop and tell me, and I'll treat it the same way. I can't make this promise for third parties, such as the hosting and network providers `vso.pub` runs on. Their own rules still apply. If you're not sure whether something is allowed, ask first through a private report.
+
 Out of scope: plain volumetric denial of service, such as flooding the server with traffic from many addresses.
 
 If you're unsure whether something is in scope, report it anyway and we'll sort it out.
