@@ -8,7 +8,7 @@
 
 This draft is enough to build a server for the `verso` CLI only together with these notes:
 
-- **What a server needs.** `createDocument`, `document`, `push` and `pull`. The local daemon also calls `documentSyncStates`. Without it, the daemon syncs only recently used documents in the background, and asks for each of them in full.
+- **What a server needs.** `createDocument`, `document`, `push` and `pull`. The local daemon also calls `documentSyncStates`. Without it, the daemon syncs only recently used documents in the background, and asks for each of them in full. It recognizes such a server by an error that names `documentSyncStates`, or a response without that field. It asks about up to 100 documents at a time, and does not yet handle a lower limit.
 - **Change notifications.** The daemon opens a WebSocket at `{url}/d/{doc_id}/api/ws` for each recently used document. It takes any text message to mean that the document may have changed, and ignores the content. It reconnects after 100 seconds without any message, so a server should send pings more often than that. The endpoint is optional and not otherwise specified: without it, the daemon asks for changes about once a minute.
 - **Contributors.** The rules for merging contributor records on a server are not specified. The CLI expects the incoming record to replace a stored one with the same ID, except that a stored `agent` is kept when the incoming record has none.
 - **Rejected pushes.** The CLI recognizes a push that is not a fast-forward by an error message that starts with `not a fast-forward: `. An error code will replace this.
