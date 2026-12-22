@@ -64,7 +64,7 @@ pub(crate) enum DocumentLifecycleState {
     /// `[daemon] max_active_sync`), or pinned in `[daemon] pinned`. Synced as
     /// soon as either side changes.
     Active,
-    /// Any other document. If it has a remote, that is checked every 10 to 15
+    /// Any other document. If it has a remote, that is checked every 12 to 15
     /// minutes.
     Cold,
     /// Never synced in the background (`setDocumentSyncExcluded`).
