@@ -155,7 +155,7 @@ After the document is created, implementations MUST record the server URL and re
 
 ## `verso push <stem>.md [<remote>]`
 
-Push local revisions to remote (default: `origin`). `<remote>` is a remote name or a document share URL (`…/d/<doc_id>[/<slug>]`). Query server head, send missing objects. Push has no `--assets` option: the push wire format carries no transfer scope, and a pushing client MUST include every asset blob its new revisions introduce (protocol §3.2, §5.2).
+Push local revisions to remote (default: `origin`). `<remote>` is a remote name or a document share URL (`…/d/<doc_id>[/<slug>]`). Query server head, send missing objects. Push has no `--assets` option: the push wire format carries no transfer scope, and a pushing client MUST include every asset blob its new revisions introduce, except blobs it knows the server holds (protocol §3.2, §5.2, §5.5).
 
 **Remote mode** (`<remote>` is a name, or omitted): the output is the document's share URL on its own line. The reference CLI does not print a revision count.
 
@@ -187,23 +187,23 @@ The CLI MUST support `--no-auto-resolve`, which disables auto-resolution for tha
 
 Create merge revision using sentinel contributor `verso-merge` and message `auto-merge` (spec §12.1), update HEAD and working copy. If conflicts were auto-resolved, report the count (e.g., `Merged cleanly (2 conflicts auto-resolved, 1 overlapping edit(s) resolved last-writer-wins)`).
 
-## `verso comments [--all] [--resolved]`
+## `verso comment [<stem>.md] list [--all]`
 
-List comments. Default: active only. Re-anchor to current HEAD for display.
+List comments. Default: active only. `--all` includes resolved ones. Re-anchor to current HEAD for display.
 
-## `verso suggestions [--all]`
+## `verso suggest [<stem>.md] list [--all]`
 
 List suggestions. Default: pending only.
 
-## `verso apply-suggestion <suggestion_id>`
+## `verso suggest [<stem>.md] apply <suggestion_id> [--commit]`
 
-Apply a suggestion to the working copy. Does NOT auto-commit: the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8).
+Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8).
 
 ## `verso suggest [<stem>.md] reject <suggestion_id> [--reason <text>]`
 
 Reject a pending suggestion. The document is not changed. Records the current author as `rejected_by` and, with `--reason`, the text as `rejection_reason` (spec §16.1). A blank reason counts as none. Fails when no author can be resolved (Section 8).
 
-## `verso resolve-comment <thread_id>`
+## `verso comment [<stem>.md] resolve <comment_id>`
 
 Mark a comment thread as resolved.
 
@@ -340,7 +340,7 @@ No credentials are needed by default. With `--auth`, requests need them as on th
 
 - Input: minimum 8 hex characters. Ambiguous → error listing matches.
 - Output: 12 hex characters by default.
-- Same rules apply to comment and suggestion IDs.
+- The same rules apply to suggestion IDs. Comment IDs accept any unique prefix.
 
 # 7. Environment Variables
 
@@ -575,7 +575,7 @@ Sections in this document and where they were in the v1.0 specification before t
 | §25.8 Output Conventions | Section 11 |
 | §22.7 Packed-Mode Operation | Section 12 |
 | §26 Workflow Summary | Section 13 |
-| §16.2, the rule that applying a suggestion needs a separate `verso commit` | Section 4, `verso apply-suggestion` |
+| §16.2, the rule that applying a suggestion needs a separate `verso commit` | Section 4, `verso suggest apply` |
 | §22.5, `verso pack`: uncommitted-changes check, `--force`, `--assets` mode | Section 14.1 |
 | §22.6, `verso unpack`: `--force` | Section 14.2 |
 | §23.1, `verso migrate` refusing to run on both keys | Section 4, `verso migrate` |

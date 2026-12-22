@@ -1262,7 +1262,7 @@ A change of state records who made it (Section 4.3):
 - A suggestion's `anchor.exact` MUST be the source text at `[start, end)` of the revision `anchor.rev` names, not rendered text: its replacement is spliced over that source span. A server accepting a new suggestion against a revision it holds SHOULD reject one whose `exact` differs.
 - A suggestion's replacement is written for its anchored text, so re-anchoring (Section 14) MUST NOT move a pending suggestion onto changed text. When re-anchoring a pending suggestion, if the source span the algorithm selects differs from `A.exact` after both are passed through `normalize_ws` (Section 14.2b; whitespace runs, including leading and trailing ones, collapse to a single space but are not removed), the suggestion keeps its original anchor unchanged and its anchor state is **STALE**. It remains `pending`, so restoring the text re-attaches it on a later re-anchor; implementations MUST refuse to apply it while it is STALE. Moving the anchor instead would splice the replacement over an approximate range, leaving part of the edited text behind or silently reverting the edit.
 - When applying a suggestion, implementations MUST check all other pending suggestions for anchor overlap. Overlapping suggestions MUST be marked `not_applicable`.
-- Applying a suggestion modifies the working copy but does NOT auto-commit; creating a revision from the result is a separate step (CLI §4, `verso apply-suggestion`).
+- Applying a suggestion modifies the working copy but does NOT auto-commit; creating a revision from the result is a separate step (CLI §4, `verso suggest apply`).
 
 ---
 

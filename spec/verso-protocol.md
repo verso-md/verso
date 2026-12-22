@@ -6,14 +6,15 @@
 
 ## Known gaps
 
-The `verso` CLI needs a few things from a server that this draft does not specify yet:
+This draft is enough to build a server for the `verso` CLI only together with these notes:
 
-- **Contributors and filename.** The CLI sends `contributors: [JSON]` in `CreateDocumentInput` and `PushInput`, and `filename: String` in `PushInput`. It selects `contributors` from `PullResult`. The schema in Section 3.2 omits all four, and a server without them rejects the CLI's requests.
+- **What a server needs.** `createDocument`, `document`, `push` and `pull`. The CLI does not call `documentSyncStates` yet.
+- **Contributors.** The rules for merging contributor records on a server are not specified. The CLI expects the incoming record to replace a stored one with the same ID, except that a stored `agent` is kept when the incoming record has none.
 - **Rejected pushes.** The CLI recognizes a push that is not a fast-forward by an error message that starts with `not a fast-forward: `. An error code will replace this.
-- **Limits.** The CLI shows the server's message unchanged when `extensions.code` is `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`.
-- **Share links.** The CLI prints and accepts links of the form `{url}/d/{doc_id}`, optionally followed by `/` and the document's name.
-- **Assets over HTTP.** Section 5.6 requires serving assets over HTTP but gives no URL pattern. The CLI does not use it.
-- **Sign-in.** The CLI does not send the `Authorization` header described in Section 6.3.
+- **Limits.** The CLI shows the server's message unchanged when `extensions.code` is `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`. When a server should send each is not specified.
+- **Share links.** The CLI prints and accepts links of the form `{url}/d/{doc_id}`, optionally followed by `/` and the document's name. Serving a page there is optional.
+- **Sign-in.** Section 6 is not implemented. The CLI sends no `Authorization` header, so a server for it has to accept requests without one.
+- **Comment IDs.** Whether a server should recompute the IDs of comments and suggestions is not specified. Re-anchoring changes an anchor but not the ID made from the original, so an ID can't always be recomputed.
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
@@ -44,7 +45,7 @@ verso push <stem>.md [<remote>]
 | Condition | Result |
 |-----------|--------|
 | Remote HEAD is ancestor of local HEAD | Fast-forward push |
-| Heads are equal | No-op |
+| Heads are equal | No revisions to send. Comments and suggestions still sync, with the contributors they need |
 | Local HEAD is ancestor of remote HEAD | Push rejected (pull first) |
 | Diverged | Push rejected (pull and merge first) |
 
@@ -86,7 +87,7 @@ Remote endpoints are configured in the `[remotes]` section of `.verso.<stem>/con
 origin = { url = "https://example.com", doc_id = "DOC_ID" }
 ```
 
-The `url` field is the base server URL. The `doc_id` field is the server-assigned document identifier; it MAY be absent until after `verso share` or equivalent initial sync. The GraphQL endpoint is `{url}/graphql`.
+The `url` field is the base server URL. The `doc_id` field is the server-assigned document identifier; it MAY be absent until after `verso share` or equivalent initial sync. A `doc_id` MUST match `[A-Za-z0-9_-]+`, because clients put it in URLs and file names. It SHOULD be long and random: clients look up local copies by `doc_id` alone, so IDs from different servers must not collide, and where the link is the only access control it must not be guessable. The GraphQL endpoint is `{url}/graphql`.
 
 ## 3.2 GraphQL Schema
 
@@ -130,20 +131,27 @@ type DocumentSyncState {
 input CreateDocumentInput {
   initialHead: String!
   objects: [RevisionObjectInput!]!
-  comments: [JSON]
-  suggestions: [JSON]
+  comments: [JSON!]
+  suggestions: [JSON!]
   assetBlobs: [AssetBlobInput!]
+  "Contributor records (spec §5.1.2) that the comments and suggestions refer to."
+  contributors: [JSON!]
 }
 
 input PushInput {
   newHead: String!
   objects: [RevisionObjectInput!]!
-  comments: [JSON]
-  suggestions: [JSON]
+  comments: [JSON!]
+  suggestions: [JSON!]
   assetBlobs: [AssetBlobInput!]
+  "Contributor records (spec §5.1.2) that the comments and suggestions refer to."
+  contributors: [JSON!]
+  "The document's file name. A server MAY ignore it."
+  filename: String
 }
 
 input PullInput {
+  "The client's HEAD, or an empty string if it has none."
   clientHead: String!
   have: [String!]
   haveAssetHashes: [String!]
@@ -181,8 +189,9 @@ type PushResult {
 type PullResult {
   head: String!
   objects: [RevisionObjectOutput!]!
-  comments: [JSON]!
-  suggestions: [JSON]!
+  comments: [JSON!]!
+  suggestions: [JSON!]!
+  contributors: [JSON!]!
   assetBlobs: [AssetBlobOutput!]!
 }
 
@@ -198,7 +207,7 @@ type AssetBlobOutput {
 }
 ```
 
-`haveAssetHashes` on `PullInput` lists asset blob hashes the client already holds, so the server's `PullResult.assetBlobs` omits them. `wantAssetHashes` limits `assetBlobs` to the listed hashes (Section 5.2). There is no equivalent field on `PushInput`: `push` has no result-side `assetBlobs` for a server to trim, and v1.0 defines no query the client could use beforehand to learn which hashes the server already has, so a client-declared "what I have" on push would have no consumer. A pushing client MUST send `assetBlobs` for every new or changed asset referenced by the pushed revisions; the server MUST deduplicate by hash on receipt (an already-known hash is a no-op, not an error) rather than relying on the client to have skipped it. `assetBlobs` carries the binary content itself; the server MUST NOT merge asset blobs by path or by timestamp — blobs are immutable and content-addressed, so a hash either is or is not already present.
+`haveAssetHashes` on `PullInput` lists asset blob hashes the client already holds, so the server's `PullResult.assetBlobs` omits them. `wantAssetHashes` limits `assetBlobs` to the listed hashes (Section 5.2). There is no equivalent field on `PushInput`: `push` has no result-side `assetBlobs` for a server to trim, and v1.0 defines no query the client could use beforehand to learn which hashes the server already has, so a client-declared "what I have" on push would have no consumer. A pushing client MUST send `assetBlobs` for every new or changed asset referenced by the pushed revisions, except blobs it knows the server holds (see "push" below); the server MUST deduplicate by hash on receipt (an already-known hash is a no-op, not an error) rather than relying on the client to have skipped it. `assetBlobs` carries the binary content itself; the server MUST NOT merge asset blobs by path or by timestamp — blobs are immutable and content-addressed, so a hash either is or is not already present.
 
 Subscriptions are reserved for future live editing sessions (Section 7).
 
@@ -215,7 +224,7 @@ mutation CreateDocument($input: CreateDocumentInput!) {
 }
 ```
 
-The `initialHead` MUST reference a revision present in the provided `objects` array. The server validates each revision by recomputing its `rev_id` from the text storage format and rejects objects with mismatched IDs. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if any required blob is missing or fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID and returns it.
+The `initialHead` MUST reference a revision present in the provided `objects` array. Objects carry no separate ID: the server computes each `rev_id` from the text storage format, and `initialHead` MUST match one of them. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference, except any the client knows the server holds; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if it neither receives nor holds a required blob, or if one fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID and returns it.
 
 Comments, suggestions, and contributors in the input are validated as for `push`: the server MUST apply the same comment and suggestion validation, including the contributor-registration rules (spec §4.2 and §4.3).
 
@@ -260,7 +269,7 @@ query GetSyncStates($ids: [ID!]!) {
 
 ### push
 
-Push new revisions to the server. Only valid if the server's current head is an ancestor of `newHead` (fast-forward).
+Push new revisions to the server. Only valid if `newHead` is the server's current head or descends from it (fast-forward).
 
 ```graphql
 mutation Push($id: ID!, $input: PushInput!) {
@@ -271,15 +280,19 @@ mutation Push($id: ID!, $input: PushInput!) {
 }
 ```
 
-The server validates each revision object by recomputing its `rev_id` and verifying the fast-forward constraint. If `newHead` is not a descendant of the server's current head, the server MUST return a GraphQL error with a message indicating the push was rejected (not a fast-forward).
+The server computes the `rev_id` of each revision object. `newHead` MUST match one of them or a revision the server already has. If `newHead` is neither the server's current head nor a descendant of it, the server MUST return a GraphQL error with a message indicating the push was rejected (not a fast-forward).
+
+If `newHead` equals the current head, `objects` MAY be empty, and the server MUST still merge the comments, suggestions and contributors. This is how a client sends new comments without a new revision. A revision the server already has MUST be accepted and changes nothing.
+
+If the document does not exist, `push` and `pull` MUST return a GraphQL error. A development server that keeps documents only in memory MAY create the document on `push` instead.
 
 For each object, the server MUST verify that the SHA256 of the decoded `contentBlob` matches the revision's `content_hash`, and that the decoded content is in canonical form: applying the canonicalization of spec §3 to it MUST return the same bytes. If either check fails for any object, the server MUST reject the whole push and store nothing from it. A matching hash does not imply canonical content, and merges are only guaranteed to be byte-identical across implementations on canonical input (spec §8.4). The error for non-canonical content SHOULD name the revision. This requirement applies to content received on `push` and `createDocument`; content a server stored before enforcing it MAY still be returned by `pull`.
 
 > **Unicode versions:** spec §3.7 requires NFC but does not fix a Unicode version. A server whose normalization data is newer than the client's may normalize newly encoded characters differently, and so reject content the client considers canonical. This affects only content containing characters that the client's Unicode version does not define.
 
-For every asset entry newly introduced by the pushed revisions, `assetBlobs` MUST include the corresponding blob; the server MUST verify each blob's SHA256 against its declared `hash` and reject the push if any required blob is missing or fails verification (Section 5.3). A blob whose hash the server already holds MAY be omitted by the client and MUST be treated as a no-op by the server if sent again.
+For every asset entry newly introduced by the pushed revisions, `assetBlobs` MUST include the corresponding blob; the server MUST verify each blob's SHA256 against its declared `hash` and reject the push if any required blob is missing or fails verification (Section 5.3). A blob whose hash the server already holds MAY be omitted by the client and MUST be treated as a no-op by the server if sent again. The server MUST check an omitted blob against the ones it holds. It MAY reject a blob that no revision in the request references.
 
-Comments and suggestions are JSON values matching the schemas defined in spec §4.2 and §4.3. The server MUST merge them into its stored set as defined in Section 4.2.
+Comments and suggestions are JSON values matching the schemas defined in spec §4.2 and §4.3. The server MUST merge them into its stored set as defined in Section 4.2. It MUST store the request's `contributors` before checking that comments and suggestions name known ones.
 
 ### pull
 
@@ -295,6 +308,7 @@ mutation Pull($id: ID!, $input: PullInput!) {
     }
     comments
     suggestions
+    contributors
     assetBlobs {
       hash
       size
@@ -304,19 +318,20 @@ mutation Pull($id: ID!, $input: PullInput!) {
 }
 ```
 
-The `have` array SHOULD contain all known revision IDs. The server returns all revisions reachable from its head that are not in the `have` set. Clients MUST validate each received revision by recomputing its `rev_id`.
+The `have` array SHOULD contain all known revision IDs. The server returns all revisions reachable from its head that are not in the `have` set. `clientHead` is informational: it is empty when the client has no HEAD, and a server MUST NOT reject that. `contributors` MUST include every contributor that the returned comments and suggestions name, except reserved ones (spec §5.5); the CLI fails the pull if one is missing. Clients MUST validate each received revision by recomputing its `rev_id`.
 
-`assetsScope` selects which asset blobs `assetBlobs` includes, using the transfer scopes of spec §23.5: `"all"` (default, or if omitted) returns every blob the returned revisions reference that is not already listed in `haveAssetHashes`; `"recent:<N>"` and `"head"` narrow that set as spec §23.5 defines for those modes. `haveAssetHashes` applies within whatever scope `assetsScope` selects — it never causes the server to return blobs outside that scope. Clients MUST verify each received blob's SHA256 against its declared `hash` before writing it to the local cache (Section 5.3).
+`assetsScope` selects which asset blobs `assetBlobs` includes, using the transfer scopes of spec §23.5: `"all"` (default, or if omitted) returns every blob referenced by any revision reachable from the server's head, whether or not that revision is in `have`, that is not already listed in `haveAssetHashes`; `"recent:<N>"` and `"head"` narrow that set as spec §23.5 defines for those modes. `haveAssetHashes` applies within whatever scope `assetsScope` selects — it never causes the server to return blobs outside that scope. Clients MUST verify each received blob's SHA256 against its declared `hash` before writing it to the local cache (Section 5.3).
 
 ## 3.3 Transport Requirements
 
 1. HTTPS MUST be used for the built-in default server and for any URL the implementation did not get from the user. Implementations MAY accept an `http://` URL the user gives explicitly (for example, a local development server). Implementations MUST NOT fall back to plaintext HTTP on their own.
 2. Implementations SHOULD support HTTP/2.
 3. All GraphQL operations MUST be sent as HTTP POST requests with `Content-Type: application/json`. The request body MUST be a JSON object with `query` (string) and optionally `variables` (object) fields.
-4. Payloads larger than 1 MB SHOULD use gzip compression (`Content-Encoding: gzip`).
-5. Implementations SHOULD set timeouts: 60s for queries, 300s for mutations.
-6. Implementations SHOULD retry transient failures (5xx, timeouts) with exponential backoff, up to 3 retries.
-7. GraphQL errors (non-2xx status or `errors` array in response) MUST be surfaced to the user, except a `PULL_TOO_LARGE` error that the client recovers from by pulling in batches (Section 5.2). For push rejections, the error message indicates whether the failure is due to a non-fast-forward or other validation error.
+4. A server MUST NOT compress a response unless the request's `Accept-Encoding` allows it. A client MUST NOT compress a request unless it knows the server accepts that. The CLI uses no compression.
+5. Implementations SHOULD set timeouts. The CLI gives up after 15 seconds without a connection, or 120 seconds without receiving any data.
+6. Clients MAY retry transient failures (5xx, timeouts), but not `createDocument`, which could create the document twice. The CLI does not retry them.
+7. GraphQL errors (non-2xx status or `errors` array in response) MUST be surfaced to the user, except a `PULL_TOO_LARGE` error that the client recovers from by pulling in batches (Section 5.2). For push rejections, the error message indicates whether the failure is due to a non-fast-forward or other validation error. A server SHOULD return errors that carry a code, and push rejections, with HTTP 200: for any other status the CLI shows the status and raw body, and acts on neither the code nor the message.
+8. A server SHOULD NOT redirect requests to `/graphql`.
 
 ---
 
@@ -405,7 +420,7 @@ Assets travel with revisions. Sync order is defined in Section 4.3: revision obj
 
 By default, sync transfers **all** blobs the receiver lacks, not merely those referenced by the new head, so a recipient can check out any revision in the document's history and see its assets as they were. A client MAY narrow this with one of the transfer scopes in spec §23.5 (`all`, `recent:<N>`, `head`), sent as `assetsScope` on pull.
 
-On pull, the protocol MUST support a `have_asset_hashes` field (`haveAssetHashes` in the GraphQL schema) listing hashes the client already holds, so the server skips blobs already present in its response; this is independent of transfer scope and applies at every scope level. Push has no equivalent negotiation in v1.0 (Section 5.5) — a pushing client sends every blob its own new/changed asset entries require, and the server deduplicates by hash on receipt.
+On pull, the protocol MUST support a `have_asset_hashes` field (`haveAssetHashes` in the GraphQL schema) listing hashes the client already holds, so the server skips blobs already present in its response; this is independent of transfer scope and applies at every scope level. Push has no equivalent negotiation in v1.0 (Section 5.5) — a pushing client sends every blob its own new/changed asset entries require, except ones it knows the server holds, and the server deduplicates by hash on receipt.
 
 A server MAY cap the asset bytes it returns in one GraphQL request, counted as the base64-encoded length of the selected blobs. Each blob counts at least once, and once for each time the query selects its `content`. If a request contains several `pull` fields, they share the cap. When the blobs a pull selects do not fit in what is left of the cap, the server MUST fail the whole pull with a GraphQL error rather than omit blobs. The error MUST carry `extensions.code` = `"PULL_TOO_LARGE"` and the cap in bytes as `extensions.limit`, and its message SHOULD tell the client to narrow `assetsScope`. A pull that does not select `assetBlobs` is never subject to the cap.
 
@@ -429,15 +444,17 @@ Whichever side receives an asset blob — a server receiving `assetBlobs` on `cr
 
 ## 5.5 Push Negotiation
 
-**Push negotiation is a deferred scope decision, not an oversight.** A pushing client therefore re-uploads any blob the server already holds — the server deduplicates by hash on receipt, so this costs bandwidth, not correctness, but it is a real inefficiency, not a free simplification. It works against any future tightening of the server's request-size limit, since a redundant `assetBlobs` payload inflates exactly the request bodies such a limit would constrain. v1.0 accepts this cost because closing it needs either a client-side "what does the server have" query before push, or a hashes-held field on `PushResult` the client can cache for next time — both are additive, backward-compatible extensions, not changes to what is specified here, so they are left to a follow-up.
+A push has no way to ask which blobs the server holds. A client can leave out the blobs referenced by the server's head and its ancestors, when it has those revisions locally, as the CLI does. It re-uploads any other blob the server already holds. The server deduplicates by hash on receipt, so this costs bandwidth, not correctness. It works against any future tightening of the server's request-size limit, since a redundant `assetBlobs` payload inflates exactly the request bodies such a limit would constrain. v1.0 accepts this cost because closing it needs either a client-side "what does the server have" query before push, or a hashes-held field on `PushResult` the client can cache for next time — both are additive, backward-compatible extensions, not changes to what is specified here, so they are left to a follow-up.
 
 ## 5.6 HTTP Serving
 
-A hosted document's assets MUST be reachable over HTTP. A request path is looked up in the **head revision's own asset list** to obtain a blob hash; a path absent from that list is a 404. The server does not consult `assets_dirs` — the asset list is an exact allowlist for the revision, so a lookup miss is the whole access-control check.
+A server MAY serve a hosted document's assets over HTTP, for web pages that show the document. The CLI does not use this, and the URL pattern is up to the server. A server that does MUST keep a document's HTML and SVG files from running script in its own origin, for example with a `Content-Security-Policy: sandbox` header. A request path is looked up in the **head revision's own asset list** to obtain a blob hash; a path absent from that list is a 404. The server does not consult `assets_dirs` — the asset list is an exact allowlist for the revision, so a lookup miss is the whole access-control check.
 
 ---
 
 # 6. Authorization
+
+> **Not yet implemented.** The CLI sends no credentials, so a server for it has to accept requests without them. This section records the intended model and may change. It does not yet cover `createDocument`, or comments sent through `push`.
 
 The protocol uses a minimal authorization model. The hosted service is responsible for access control.
 
@@ -467,7 +484,7 @@ The protocol uses a minimal authorization model. The hosted service is responsib
 
 - Bearer tokens via `Authorization: Bearer <token>` header.
 - Token format/issuance is outside scope.
-- Invalid or missing tokens MUST result in a GraphQL error (or HTTP 401 if rejected at the transport layer before reaching the GraphQL endpoint). Insufficient access MUST result in a GraphQL error describing the required access level.
+- Where a server requires authorization, invalid or missing tokens MUST result in a GraphQL error (or HTTP 401 if rejected at the transport layer before reaching the GraphQL endpoint). Insufficient access MUST result in a GraphQL error describing the required access level.
 - Local-only usage requires no authorization.
 
 ---

@@ -9,7 +9,7 @@ Prerequisites:
 - Rust 1.89 or newer (stable) — `rustfmt` and `clippy` components
 - [`just`](https://github.com/casey/just) — task runner
 - [`cargo-nextest`](https://nexte.st/) — `cargo install cargo-nextest`
-- Node.js 24 (for the UI)
+- Node.js 24.15 or newer 24.x, 22.22.2+ or 26+ (for the UI)
 
 Clone the repo and run the one-time setup, which configures the `.githooks` path so pre-commit and pre-push checks run locally:
 
@@ -85,7 +85,7 @@ In the current state of the project:
 
 - **Bug fixes and small features are welcome.** Open a PR directly.
 - **Format or spec changes need discussion first.** The on-disk layout, canonicalization rules, and revision ID computation are what make deterministic merges across independent replicas possible. Open an issue to discuss before changing anything under `spec/` or the canonicalization, object ID, or merge logic in `verso-core`.
-  A PR that changes `spec/verso-spec.md` also needs an entry at the end of `spec/CHANGES.md`, or the `spec-editorial` label if it has no normative effect.
+  A PR that changes `spec/verso-spec.md` also needs an entry at the end of `spec/CHANGES.md`, or the `spec-editorial` label if it has no normative effect. If you can't add labels, ask for it in the PR.
 - **Large refactors or new subsystems** — open an issue first so we can agree on the shape of the change before you invest time.
 
 If you're unsure whether a change falls in the first or second bucket, open an issue and ask.

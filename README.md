@@ -4,9 +4,13 @@ A portable, Markdown-native document format with deterministic revision history,
 
 > **Status: early/experimental.** verso is pre-release and under active development. The on-disk and wire formats are **subject to change** before stabilizing. There is no release yet, so build from source. **Live/real-time editing is not implemented.** Local authoring, commits, merges, comments, and suggestions work today; expect rough edges and breaking changes.
 >
-> `vso.pub` has no accounts: anyone with a document's link can read and edit it. Size caps and rate limits apply. Don't upload sensitive content.
+> The format, CLI and local viewer are open source (MIT). The hosted server, `vso.pub`, is optional and closed source.
+>
+> **Sharing to `vso.pub` is public to anyone with the link.** It has no accounts: anyone with a document's link can read and edit it. Sharing uploads the document's full history, including earlier drafts, and every contributor's name and email address. There is no way to delete a shared document yet. Don't upload sensitive content.
 
 ## Quick example
+
+After [installing verso](#install), set your name and email in `git config`, or in `VERSO_AUTHOR_NAME` and `VERSO_AUTHOR_EMAIL`. verso records them on every revision and comment, and sharing makes them visible to anyone with the link.
 
 ```sh
 echo "# My Document" > draft.md
@@ -16,8 +20,6 @@ verso share draft.md --server https://vso.pub        # upload and print a review
 verso pull draft.md                                  # later: fetch comments and edits
 ```
 
-verso records an author on every revision and comment, taken from `git config user.name`/`user.email` or the `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL` environment variables, so set one of those first.
-
 Reviewers open the link in a browser, comment, and suggest edits. `verso pull` brings their comments and revisions back into your local copy. [Getting Started](#getting-started) covers installing verso and each step in more detail.
 
 ## Why verso?
@@ -26,15 +28,15 @@ Today, writing a document and getting feedback on it means choosing between two 
 
 **Markdown + Git** gives you local-first authoring, plaintext portability, and version history — but review happens in a completely separate system (GitHub PRs, email threads, shared docs). Comments live in a web UI, disconnected from the document. They don't travel with the file, they don't survive a platform migration, and they're lost if the service shuts down.
 
-**Google Docs / Word** gives you inline comments, suggestions, and real-time collaboration — but the document is trapped in a proprietary format on someone else's server. You can't work offline-first, you can't meaningfully diff versions, and you don't own your revision history.
+**Google Docs** gives you inline comments, suggestions, and real-time collaboration — but the document lives on someone else's server, along with its comments and revision history. Word files can stay on your machine, but they don't work well with Git or plain-text tools.
 
-verso is built on the idea that **review metadata — comments, suggestions, revision history — belongs to the document, not to a platform.** A verso document is a Markdown file with a portable revision DAG, where comments and suggestions are anchored to the text and travel with it through merges, syncs, and format changes.
+verso is built on the idea that **review metadata — comments, suggestions, revision history — belongs to the document, not to a platform.** A verso document is a Markdown file with a portable revision history (a graph, like Git's), where comments and suggestions are anchored to the text and stay with it through edits, syncs, and bundles.
 
 What makes this possible:
 
 - **Deterministic revision IDs.** Revisions are content-addressed (SHA256 of canonicalized content + parents + metadata). Two people who independently merge the same branches get the same result, byte for byte. No central server needed to establish truth.
-- **Anchored review state.** Comments and suggestions use dual anchoring — character position plus surrounding text context — so they survive edits across revisions via fuzzy re-matching. They're part of the document, not a sidecar in some SaaS database.
-- **Graceful degradation.** If every tool in the verso ecosystem disappeared tomorrow, you'd still have readable Markdown files. The format is designed to be durable in a way that `.gdoc` and `.docx` are not.
+- **Anchored review state.** Comments and suggestions use dual anchoring — character position plus surrounding text context — so they survive edits across revisions via fuzzy re-matching. They live in a folder beside your file, not in a SaaS database, and `verso pack` puts everything into one file to send.
+- **Graceful degradation.** If every tool in the verso ecosystem disappeared tomorrow, you'd still have readable Markdown files. The history and comments beside them are plain text and JSON too.
 - **LLM-native.** Because verso documents are plain Markdown files on disk with a CLI for revision control, AI coding agents can participate directly in the authoring workflow. An LLM agent like Claude Code can edit the `.md` file locally, run `verso commit` to snapshot a revision, and `verso push` to sync — no browser automation, no API wrappers, no proprietary format parsing. The document format is the interface, and it's one that LLMs already understand.
 
 The target workflow: write locally in your editor (or let an AI agent write for you), commit revisions, share a link for web-based review, pull comments back, revise, push — with the full review conversation preserved in the document's history, not locked in a platform.
@@ -43,12 +45,12 @@ The target workflow: write locally in your editor (or let an AI agent write for 
 
 ### Install
 
-> **Note:** verso is not yet published to crates.io, so `cargo install verso` won't work. Build from source.
+> **Note:** verso is not on crates.io yet, so build it from source. Don't run `cargo install verso`: that crate is an unrelated project.
 
 Prerequisites:
 
 - Rust 1.89 or newer (`rustup update stable`)
-- Node.js 24 and npm, to build the web UI that's embedded in the `verso` binary
+- Node.js 24.15 or newer 24.x (22.22.2+ and 26+ also work) and npm, to build the web UI that's embedded in the `verso` binary
 - Optionally, [`just`](https://github.com/casey/just)
 
 The web UI must be built before the Rust crates, because `cargo build` embeds `ui/dist` into the binary. With `just`:
@@ -60,7 +62,7 @@ just ui-build
 cargo build --release
 ```
 
-`just build-all` does both steps, but builds in debug mode.
+`just build-all` does both steps, but builds in debug mode, so the binary is `target/debug/verso`.
 
 Without `just`:
 
@@ -93,7 +95,7 @@ verso new draft.md
 
 This creates a `.verso.draft/` directory alongside your file (the suffix matches the document's filename stem), stores the initial revision, and sets `draft.md` as your working copy.
 
-> On first run, verso pulls your name and email from `git config`. You can also set them directly in `.verso.<stem>/config.toml` under `[author]`.
+> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`.
 
 ### Edit and commit
 
@@ -135,13 +137,13 @@ cd my-copy
 verso merge ../their-copy
 ```
 
-This copies missing objects from the other repo and merges its HEAD into yours. You can also merge by revision ID if both revisions are already in the local store:
+This copies missing revisions from the other copy and merges its latest one (HEAD) into yours. It does not bring over the other copy's comments and suggestions: use `verso bundle-pull` or a server for those. You can also merge by revision ID if both revisions are already in the local store:
 
 ```sh
 verso merge <rev_id>
 ```
 
-All merges produce clean output automatically. Most overlapping edits are auto-resolved (keep-both, whitespace, sub-line, superset). The rare case where both sides edit the exact same words differently is resolved by last-writer-wins: the revision with the later timestamp wins. If both sides changed, to different text, and either has more than 2,000 changed lines (added plus removed), the later revision wins for the whole document instead. The losing text is always recoverable from the revision history via `verso show`.
+Merges never stop for you to resolve conflict markers, so review the result. Most overlapping edits are auto-resolved (keep-both, whitespace, sub-line, superset). The rare case where both sides edit the exact same words differently is resolved by last-writer-wins: the revision with the later timestamp wins. If both sides changed, to different text, and either has more than 2,000 changed lines (added plus removed), the later revision wins for the whole document instead. The losing text is always recoverable from the revision history via `verso show`.
 
 `verso merge` and `verso bundle-pull` refuse to merge two histories that share no common ancestor, since the result would interleave or drop text. Pass `--allow-unrelated` if you really mean to combine two separate documents. If either is longer than 2,000 lines, the merge keeps only the later one.
 
@@ -153,7 +155,7 @@ Share a document to a server:
 verso share draft.md --server https://vso.pub
 ```
 
-This uploads all revisions and comments to the server, saves the remote as `origin`, and prints a shareable URL. The server is taken from `--server` (or a server argument), the document's configured remote, `VERSO_SERVER`, or `default_server` in your user config, in that order. If none is set, `verso share` asks before publishing to the public default `https://vso.pub`. It also asks before using `default_server`. In non-interactive use it fails unless you pass `--yes`.
+This uploads all revisions, comments, suggestions and referenced attachments to the server, along with contributors' names and email addresses, saves the remote as `origin`, and prints a shareable URL. The server is taken from `--server` (or a server argument), the document's configured remote, `VERSO_SERVER`, or `default_server` in your user config, in that order. If none is set, `verso share` asks before publishing to the public default `https://vso.pub`. It also asks before using `default_server`. In non-interactive use it fails unless you pass `--yes`.
 
 Servers you use often can be named once in `~/.verso/config.toml`:
 
@@ -164,7 +166,7 @@ default_server = "local"   # a URL or a name below
 local = "http://localhost:3894"
 staging = "https://staging.example"
 
-[author]                   # optional; used when VERSO_AUTHOR_* aren't set
+[author]                   # optional; for new documents, when VERSO_AUTHOR_* aren't set
 name = "Alice Author"
 email = "alice@example.com"
 ```
@@ -174,11 +176,13 @@ Then `verso share draft.md --server local` publishes to `http://localhost:3894`.
 Push and pull revisions after sharing:
 
 ```sh
-verso push draft.md     # push new revisions to origin
-verso pull draft.md     # pull new revisions and comments from origin
+verso push draft.md     # push new revisions, comments and suggestions to origin
+verso pull draft.md     # pull new revisions, comments and suggestions from origin
 ```
 
-`verso pull` also accepts a share URL (`verso pull https://vso.pub/d/<doc-id>/draft`), which downloads a document someone shared with you.
+If both sides have new revisions, `verso pull` doesn't merge them. It prints the `verso merge` command to run; then push again.
+
+`verso pull` also accepts a share URL (`verso pull https://vso.pub/d/<doc-id>/draft`), which downloads a document someone shared with you into `~/verso/`, or updates the copy you already have.
 
 Manage remotes (the `.md` path goes before the action, and can be left out when the directory holds one document):
 
@@ -190,7 +194,7 @@ verso remote remove origin
 
 ### Servers
 
-The `verso` CLI works with any server that implements the [sync protocol](spec/verso-protocol.md). `vso.pub` is one such server, and its code isn't open source. You can write your own, and give the CLI its address with `--server`. The protocol is still a draft; it lists its [known gaps](spec/verso-protocol.md#known-gaps).
+The `verso` CLI works with any server that implements the [sync protocol](spec/verso-protocol.md). `vso.pub` is one such server, and its code isn't open source. There is no open-source server yet. You can write your own, and give the CLI its address with `--server`. The protocol is still a draft, so read its [known gaps](spec/verso-protocol.md#known-gaps) first.
 
 ### View in the browser
 
@@ -198,7 +202,7 @@ The `verso` CLI works with any server that implements the [sync protocol](spec/v
 verso open draft.md
 ```
 
-`verso open` shows the document in a local viewer and editor. Documents from any directory share one background server at `http://127.0.0.1:3773`, started when you first need it; `verso daemon status` and `verso daemon stop` control it. Only browsers opened with `verso open` can use it; scripts send `Authorization: Bearer $(verso daemon token)`.
+`verso open` shows the document in a local viewer and editor. Documents from any directory share one background server at `http://127.0.0.1:3773`, started when you first need it; `verso daemon status` and `verso daemon stop` control it. By default a browser needs a session from `verso open`, and scripts send `Authorization: Bearer $(verso daemon token)`. Browsers share cookies between ports, so another server you visit on `127.0.0.1` can receive that session.
 
 To serve only some documents, or on another port, run a server of your own:
 
@@ -206,11 +210,11 @@ To serve only some documents, or on another port, run a server of your own:
 verso serve --no-open
 ```
 
-`verso serve` runs in your terminal until you stop it. It is a local viewer and editor for the document in the current directory, at `http://localhost:3773` by default (`--port` changes it). Without `--no-open` it also opens your browser. Pass a path to serve another document or a folder of documents, or `--workspace <dir>` to serve every document under a directory. Comments and suggestions you make in the browser are written to the local store, and edits to the `.md` file show up live. Pages from other sites can't use the server; pass `--auth` to also require a token.
+`verso serve` runs in your terminal until you stop it. It is a local viewer and editor for the document in the current directory, at `http://localhost:3773` by default (`--port` changes it). Without `--no-open` it also opens your browser. Pass a path to serve another document or a folder of documents, or `--workspace <dir>` to serve every document under a directory. Comments and suggestions you make in the browser are written to the local store, and edits to the `.md` file show up live. Pages from other sites can't read or change your documents through it, but any program on your computer can, unless you pass `--auth` to require a token.
 
 ### Comments
 
-Comment on a line, or on an exact piece of text:
+Commit first, then comment on a line, or on an exact piece of text:
 
 ```sh
 verso comment add "Needs an intro" --line 1
@@ -235,7 +239,7 @@ Suggest a replacement for a specific line:
 verso suggest create -l 1 "# A Better Title"
 ```
 
-List all suggestions:
+List pending suggestions (`--all` includes accepted and rejected ones):
 
 ```sh
 verso suggest list
@@ -276,7 +280,7 @@ Shows the current revision, whether the working copy has uncommitted changes, an
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |
 | `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge` |
 | `verso gc --assets` | Permanently delete attachment blobs that HEAD doesn't reference, including ones older revisions still use. Asks for confirmation first; `--keep-recent <N>` also keeps blobs used by the N revisions nearest HEAD |
-| `verso migrate <FILE>` | Convert a legacy `.verso/` store to the per-file format |
+| `verso migrate <FILE>` | Convert a `.verso/` store from an early pre-release build to the per-file format |
 
 Run `verso <command> --help` for the full options of any command.
 
@@ -287,7 +291,7 @@ my-project/
   draft.md             # your working copy — edit this
   .verso.draft/        # per-document store (suffix = filename stem)
     HEAD               # current revision ID
-    config.toml        # author, filename, spec version, [remotes]
+    config.toml        # spec version, author, merge settings, asset directories, [remotes]
     objects/           # content-addressed revisions
     asset-blobs/       # content-addressed attachment blobs
     comments.jsonl     # comments and suggestions (append-only)
@@ -304,9 +308,11 @@ The `.verso.<stem>/` directory is the internal store for a given document — on
 
 ## Key Concepts
 
-- **Revisions** form an immutable DAG with deterministic IDs (SHA256 of canonicalized content + parents + metadata)
+The full definitions are in the [format specification](spec/verso-spec.md), the [sync protocol](spec/verso-protocol.md) and the [CLI reference](spec/verso-cli.md).
+
+- **Revisions** form an immutable graph with deterministic IDs (SHA256 of canonicalized content + parents + metadata)
 - **Comments & Suggestions** use dual anchoring (position + quote/context) with fuzzy re-anchoring across revisions
-- **Sync** follows a push/pull replica model with full DAG replication
+- **Sync** follows a push/pull replica model that copies the full history
 
 ## Contributing
 
