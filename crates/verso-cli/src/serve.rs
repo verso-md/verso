@@ -4193,18 +4193,43 @@ fn guess_mime(path: &str) -> &'static str {
     }
 }
 
+/// Policy for a document's files that a browser would run: no script, and an
+/// origin of their own.
+const SANDBOX_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
+
+/// Respond with a file that belongs to a document. It may come from someone
+/// else, so HTML, SVG and anything unknown is sandboxed: opened directly, its
+/// script would otherwise run in this server's origin and could use the API.
+/// Raster images and PDFs run nothing, and a sandbox would stop Chrome's PDF
+/// viewer.
+fn document_file_response(mime: &'static str, bytes: Vec<u8>) -> Response {
+    let passive =
+        mime == "application/pdf" || (mime.starts_with("image/") && mime != "image/svg+xml");
+    let mut builder = Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if !passive {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, SANDBOX_CSP);
+    }
+    builder.body(axum::body::Body::from(bytes)).unwrap()
+}
+
 async fn serve_asset(
     AxumPath(path): AxumPath<String>,
     uri: axum::http::Uri,
     State(registry): State<Arc<DocRegistry>>,
 ) -> Response {
-    // Try to serve from the document's assets directory first.
-    if let Some(doc) = registry.default_doc() {
-        if let Some(response) = try_serve_doc_asset(&path, &doc.store).await {
-            return response;
+    // The embedded UI's JS and CSS share the /assets/ prefix, and win: a
+    // document from someone else could otherwise ship a file named like the
+    // app's script and have it run as the app.
+    let embedded = UI_DIST.get_file(format!("assets/{path}")).is_some();
+    if !embedded {
+        if let Some(doc) = registry.default_doc() {
+            if let Some(response) = try_serve_doc_asset(&path, &doc.store).await {
+                return response;
+            }
         }
     }
-    // Fall through to the embedded SPA (serves UI JS/CSS that share the /assets/ prefix).
     serve_spa_files(uri).await
 }
 
@@ -4244,12 +4269,7 @@ async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
     }
 
     let bytes = tokio::fs::read(&canonical_file).await.ok()?;
-    Some(
-        Response::builder()
-            .header(header::CONTENT_TYPE, guess_mime(path))
-            .body(axum::body::Body::from(bytes))
-            .unwrap(),
-    )
+    Some(document_file_response(guess_mime(path), bytes))
 }
 
 /// `/d/<local_id>`: a document's page. Browsers get the SPA; other clients
@@ -4758,16 +4778,10 @@ async fn serve_file_within(root: &Path, base: &Path, file: &Path) -> Option<Resp
         return None;
     }
     let bytes = tokio::fs::read(&canonical_file).await.ok()?;
-    Some(
-        Response::builder()
-            .header(
-                header::CONTENT_TYPE,
-                guess_mime(&canonical_file.to_string_lossy()),
-            )
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .body(axum::body::Body::from(bytes))
-            .unwrap(),
-    )
+    Some(document_file_response(
+        guess_mime(&canonical_file.to_string_lossy()),
+        bytes,
+    ))
 }
 
 async fn serve_spa(
@@ -6204,6 +6218,97 @@ mod tests {
         let ct = resp.headers()["content-type"].to_str().unwrap().to_string();
         assert!(ct.starts_with("text/html"), "got {ct}");
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A document's HTML and SVG files can't run script in this server's
+    /// origin, from either route that serves them, behind the guard that adds
+    /// its own policy to every response.
+    #[tokio::test]
+    async fn test_active_document_files_are_sandboxed() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        init_named_doc(&root, "readme", "# Readme\n");
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        for name in ["a.html", "a.svg", "a.xhtml", "a.png", "a.pdf"] {
+            fs::write(assets.join(name), b"x").unwrap();
+        }
+        let store = Arc::new(Store::open_for_file(&root.join("readme.md")).unwrap());
+        let single = build_router(DocRegistry::single(store));
+        let workspace = build_router(DocRegistry::workspace(
+            discover_workspace(&root).unwrap(),
+            &root,
+        ));
+
+        for (router, base) in [(single, "/assets"), (workspace, "/d/assets")] {
+            let router = crate::guard::protect_for_test(router);
+            for (name, sandboxed) in [
+                ("a.html", true),
+                ("a.svg", true),
+                ("a.xhtml", true),
+                ("a.png", false),
+                ("a.pdf", false),
+            ] {
+                let uri = format!("{base}/{name}");
+                let resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get(&uri)
+                            .header("Host", "localhost:4900")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+                assert_eq!(resp.headers()["x-content-type-options"], "nosniff", "{uri}");
+                let csp: Vec<_> = resp
+                    .headers()
+                    .get_all("content-security-policy")
+                    .iter()
+                    .collect();
+                assert_eq!(csp.len(), 1, "{uri}");
+                let csp = csp[0].to_str().unwrap();
+                assert!(csp.ends_with("frame-ancestors 'none'"), "{uri}: {csp}");
+                assert_eq!(csp.starts_with(SANDBOX_CSP), sandboxed, "{uri}: {csp}");
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A document's asset can't replace the app's own script by having its name.
+    #[tokio::test]
+    async fn test_document_asset_cannot_replace_app_script() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let script = UI_DIST
+            .get_dir("assets")
+            .unwrap()
+            .files()
+            .find(|f| f.path().extension().is_some_and(|e| e == "js"))
+            .unwrap();
+        let root = tmp_dir();
+        init_named_doc(&root, "readme", "# Readme\n");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join(script.path()), b"document script").unwrap();
+
+        let store = Arc::new(Store::open_for_file(&root.join("readme.md")).unwrap());
+        let resp = build_router(DocRegistry::single(store))
+            .oneshot(
+                Request::get(format!("/{}", script.path().display()))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(body == script.contents(), "served the document's file");
         fs::remove_dir_all(&root).unwrap();
     }
 

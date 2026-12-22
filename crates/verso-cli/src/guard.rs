@@ -416,10 +416,15 @@ async fn check_source(State(guard): State<Arc<Guard>>, request: Request, next: N
     // click its buttons, whose requests come from this origin.
     let headers = response.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
-    );
+    // Add to a policy the response already has, such as the sandbox on a
+    // document's own files, rather than replace it.
+    const FRAME_POLICY: &str = "frame-ancestors 'none'";
+    let policy = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|own| own.to_str().ok())
+        .and_then(|own| HeaderValue::from_str(&format!("{own}; {FRAME_POLICY}")).ok())
+        .unwrap_or(HeaderValue::from_static(FRAME_POLICY));
+    headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     response
 }
 
@@ -522,6 +527,12 @@ async fn get_auth(
     response
 }
 
+/// `router` behind the guard, as a server on `localhost:4900` without a token.
+#[cfg(test)]
+pub(crate) fn protect_for_test(router: Router) -> Router {
+    protect(router, tests::guard(None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,7 +543,7 @@ mod tests {
     const PORT: u16 = 4900;
     const TOKEN: &str = "secret";
 
-    fn guard(sessions: Option<Arc<Sessions>>) -> Guard {
+    pub(super) fn guard(sessions: Option<Arc<Sessions>>) -> Guard {
         Guard {
             kind: ServerKind::Daemon,
             port: PORT,
