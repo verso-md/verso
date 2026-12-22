@@ -1,0 +1,3620 @@
+use crate::objects::Anchor;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::cell::OnceCell;
+
+/// Anchor state after re-anchoring per spec Sections 14 and 15.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorState {
+    /// Anchor reliably placed in current revision.
+    Attached,
+    /// Anchor placed but text has changed; flagged for review.
+    Stale,
+    /// Anchor text removed or unrecoverable.
+    Orphaned,
+}
+
+/// Result of re-anchoring an anchor to new content.
+#[derive(Debug, Clone)]
+pub struct ReanchorResult {
+    pub state: AnchorState,
+    pub anchor: Anchor,
+}
+
+/// Compute normalized Levenshtein similarity per spec Section 14.5.
+///
+/// similarity(a, b) = 1.0 - (levenshtein_distance(a, b) / max(len(a), len(b)))
+/// Where len(x) counts Unicode scalar values.
+/// If both are empty, returns 1.0.
+fn similarity(a: &str, b: &str) -> f64 {
+    let len_a = a.chars().count();
+    let len_b = b.chars().count();
+    if len_a == 0 && len_b == 0 {
+        return 1.0;
+    }
+    let max_len = std::cmp::max(len_a, len_b);
+    let dist = strsim::generic_levenshtein(
+        &a.chars().collect::<Vec<_>>(),
+        &b.chars().collect::<Vec<_>>(),
+    );
+    1.0 - (dist as f64 / max_len as f64)
+}
+
+/// Reusable scratch space for `bounded_levenshtein`, so a hot loop that calls it
+/// once per candidate doesn't allocate a fresh pair of buffers every time.
+#[derive(Default)]
+struct LevenshteinScratch {
+    prev: Vec<usize>,
+    curr: Vec<usize>,
+}
+
+/// Levenshtein distance between `a` and `b`, bounded by `max_dist`.
+///
+/// Uses a diagonal band of width `2*max_dist+1` so cost is `O((|a|+|b|) * max_dist)`
+/// instead of `O(|a| * |b|)`. Returns `None` as soon as it is certain the true
+/// distance exceeds `max_dist`; the exact distance is otherwise identical to an
+/// unbounded Levenshtein computation.
+///
+/// Reuses `scratch`'s buffers instead of allocating, so callers driving a hot
+/// loop should pass the same `LevenshteinScratch` across calls.
+fn bounded_levenshtein(
+    a: &[char],
+    b: &[char],
+    max_dist: usize,
+    scratch: &mut LevenshteinScratch,
+) -> Option<usize> {
+    let n = a.len();
+    let m = b.len();
+    if n.abs_diff(m) > max_dist {
+        return None;
+    }
+
+    const INF: usize = usize::MAX / 4;
+    let get = |buf: &[usize], base_lo: usize, idx: usize| -> usize {
+        if idx < base_lo {
+            return INF;
+        }
+        let off = idx - base_lo;
+        if off >= buf.len() {
+            INF
+        } else {
+            buf[off]
+        }
+    };
+
+    let width = 2 * max_dist + 1;
+    scratch.prev.clear();
+    scratch.prev.resize(width, INF);
+    scratch.curr.clear();
+    scratch.curr.resize(width, INF);
+    let mut prev = &mut scratch.prev;
+    let mut curr = &mut scratch.curr;
+
+    let mut prev_lo = 0usize;
+    for (j, slot) in prev
+        .iter_mut()
+        .enumerate()
+        .take(std::cmp::min(m, max_dist) + 1)
+    {
+        *slot = j;
+    }
+
+    for i in 1..=n {
+        let lo = i.saturating_sub(max_dist);
+        let hi = std::cmp::min(m, i + max_dist);
+
+        curr.iter_mut().for_each(|v| *v = INF);
+        let mut row_min = INF;
+        if lo == 0 {
+            curr[0] = i;
+            row_min = i;
+        }
+        for j in std::cmp::max(lo, 1)..=hi {
+            let sub_cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            let del = get(prev, prev_lo, j).saturating_add(1);
+            let sub = get(prev, prev_lo, j - 1).saturating_add(sub_cost);
+            let ins = if j > lo {
+                curr[j - lo - 1].saturating_add(1)
+            } else {
+                INF
+            };
+            let val = del.min(sub).min(ins);
+            curr[j - lo] = val;
+            row_min = row_min.min(val);
+        }
+
+        if row_min > max_dist {
+            return None;
+        }
+
+        std::mem::swap(&mut prev, &mut curr);
+        prev_lo = lo;
+    }
+
+    let dist = get(prev, prev_lo, m);
+    if dist <= max_dist {
+        Some(dist)
+    } else {
+        None
+    }
+}
+
+/// Normalized Levenshtein similarity between char slices, pruned against `floor_sim`.
+///
+/// Equivalent to `similarity()` for any pair whose true similarity is `>= floor_sim`;
+/// returns `f64::NEG_INFINITY` for pairs that fall below it (the exact value doesn't
+/// matter in that case, since such a candidate can never become the new best or tie it).
+///
+/// Reuses `scratch`'s buffers instead of allocating, so callers driving a hot
+/// loop should pass the same `LevenshteinScratch` across calls.
+fn similarity_chars_bounded(
+    a: &[char],
+    b: &[char],
+    floor_sim: f64,
+    scratch: &mut LevenshteinScratch,
+) -> f64 {
+    let len_a = a.len();
+    let len_b = b.len();
+    if len_a == 0 && len_b == 0 {
+        return 1.0;
+    }
+    let max_len = std::cmp::max(len_a, len_b);
+    let floor_sim = floor_sim.max(0.0);
+    let max_dist = ((max_len as f64) * (1.0 - floor_sim) + 1e-9).floor();
+    let max_dist = if max_dist < 0.0 { 0 } else { max_dist as usize };
+
+    match bounded_levenshtein(a, b, max_dist, scratch) {
+        Some(dist) => 1.0 - (dist as f64 / max_len as f64),
+        None => f64::NEG_INFINITY,
+    }
+}
+
+/// Levenshtein distance from a fixed pattern to every prefix of a text, in one
+/// pass, using Myers' bit-parallel algorithm (Myers 1999, with the global-distance
+/// boundary of Hyyrö 2003).
+///
+/// The DP matrix has the pattern down the rows and the text across the columns.
+/// After column `j`, the bottom-row score is exactly `lev(pattern, text[..j])`,
+/// so one pass over `text[i..i + max_len]` yields the distance for every candidate
+/// length starting at `i`. Each column costs `ceil(m / 64)` word operations,
+/// where `m` is the pattern length.
+struct PrefixLevenshtein {
+    /// Pattern length in USVs; at least 1.
+    m: usize,
+    /// Number of 64-bit blocks covering the pattern.
+    words: usize,
+    /// `peq[class * words + b]`: bit `k` set when pattern char `64 * b + k` is
+    /// the char behind `class`. Class 0 matches nothing (chars absent from the
+    /// pattern).
+    peq: Vec<u64>,
+    classes: std::collections::HashMap<char, usize>,
+    /// Vertical +1 / -1 delta bit vectors, one word per block.
+    pv: Vec<u64>,
+    mv: Vec<u64>,
+}
+
+impl PrefixLevenshtein {
+    fn new(pattern: &[char]) -> Self {
+        let m = pattern.len();
+        assert!(m > 0, "PrefixLevenshtein needs a non-empty pattern");
+        let words = m.div_ceil(64);
+        let mut classes = std::collections::HashMap::new();
+        let mut peq = vec![0u64; words];
+        for (k, &c) in pattern.iter().enumerate() {
+            let class = *classes.entry(c).or_insert_with(|| {
+                peq.extend(std::iter::repeat_n(0u64, words));
+                peq.len() / words - 1
+            });
+            peq[class * words + k / 64] |= 1u64 << (k % 64);
+        }
+        PrefixLevenshtein {
+            m,
+            words,
+            peq,
+            classes,
+            pv: vec![0; words],
+            mv: vec![0; words],
+        }
+    }
+
+    /// The class of `c` for [`Self::for_each_prefix`]; 0 if `c` isn't in the pattern.
+    fn class_of(&self, c: char) -> usize {
+        self.classes.get(&c).copied().unwrap_or(0)
+    }
+
+    /// Calls `f(j, lev(pattern, text[..j]))` for `j` in `1..=text.len()`, where
+    /// `text` is given as classes from [`Self::class_of`].
+    fn for_each_prefix(&mut self, text: &[usize], mut f: impl FnMut(usize, usize)) {
+        let words = self.words;
+        let last_high = 1u64 << ((self.m - 1) % 64);
+        self.pv.fill(!0);
+        self.mv.fill(0);
+        let mut score = self.m;
+        for (idx, &class) in text.iter().enumerate() {
+            let eqs = &self.peq[class * words..(class + 1) * words];
+            // Horizontal delta entering the top of the block. Row 0 is
+            // D[0][j] = j, so it is +1 into the first block.
+            let mut hin: i8 = 1;
+            let blocks = self.pv.iter_mut().zip(self.mv.iter_mut()).zip(eqs);
+            for (b, ((pv_b, mv_b), &eq_b)) in blocks.enumerate() {
+                let pv = *pv_b;
+                let mv = *mv_b;
+                let xv = eq_b | mv;
+                let eq = if hin < 0 { eq_b | 1 } else { eq_b };
+                let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
+                let mut ph = mv | !(xh | pv);
+                let mut mh = pv & xh;
+                let high = if b + 1 == words {
+                    last_high
+                } else {
+                    1u64 << 63
+                };
+                let hout: i8 = if ph & high != 0 {
+                    1
+                } else if mh & high != 0 {
+                    -1
+                } else {
+                    0
+                };
+                ph <<= 1;
+                mh <<= 1;
+                if hin < 0 {
+                    mh |= 1;
+                } else if hin > 0 {
+                    ph |= 1;
+                }
+                *pv_b = mh | !(xv | ph);
+                *mv_b = ph & xv;
+                hin = hout;
+            }
+            // `hin` is now the delta along the pattern's last row.
+            score = score.wrapping_add_signed(hin as isize);
+            f(idx + 1, score);
+        }
+    }
+}
+
+/// Extract prefix context (up to `max_len` USVs before `start`) from the document `chars`.
+fn extract_prefix_n(chars: &[char], start: usize, max_len: usize) -> String {
+    let prefix_start = start.saturating_sub(max_len);
+    chars[prefix_start..start].iter().collect()
+}
+
+/// Extract prefix context (up to 64 USVs before `start`) from the document `chars`.
+fn extract_prefix(chars: &[char], start: usize) -> String {
+    extract_prefix_n(chars, start, 64)
+}
+
+/// Extract suffix context (up to `max_len` USVs after `end`) from the document `chars`.
+fn extract_suffix_n(chars: &[char], end: usize, max_len: usize) -> String {
+    let suffix_end = std::cmp::min(chars.len(), end + max_len);
+    chars[end..suffix_end].iter().collect()
+}
+
+/// Extract suffix context (up to 64 USVs after `end`) from the document `chars`.
+fn extract_suffix(chars: &[char], end: usize) -> String {
+    extract_suffix_n(chars, end, 64)
+}
+
+/// Re-anchor a zero-length anchor by its saved `prefix`/`suffix` alone.
+///
+/// Among the positions whose surrounding text equals the context, the stored
+/// offset wins if it is one of them; otherwise the match must be unique. No
+/// match, several matches, or no context at all (outside an empty document,
+/// spec §14 precondition) leaves the anchor ORPHANED and unchanged, so
+/// `suggest apply` refuses it rather than inserting at a guessed position.
+///
+/// The context is kept as-is rather than re-extracted: a match proves it still
+/// equals the surrounding text, and the original (block-clamped at creation)
+/// is less sensitive to edits in neighbouring blocks than a fresh 64-USV window.
+fn reanchor_zero_length(anchor: &Anchor, new_chars: &[char], new_rev: &str) -> ReanchorResult {
+    let orphaned = || ReanchorResult {
+        state: AnchorState::Orphaned,
+        anchor: anchor.clone(),
+    };
+    let prefix: Vec<char> = anchor.prefix.chars().collect();
+    let suffix: Vec<char> = anchor.suffix.chars().collect();
+
+    let pos = if prefix.is_empty() && suffix.is_empty() {
+        if !new_chars.is_empty() {
+            return orphaned();
+        }
+        0
+    } else {
+        let matches: Vec<usize> = (prefix.len()..=new_chars.len().saturating_sub(suffix.len()))
+            .filter(|&p| new_chars[..p].ends_with(&prefix) && new_chars[p..].starts_with(&suffix))
+            .collect();
+        if matches.contains(&anchor.start) {
+            anchor.start
+        } else if let [only] = matches[..] {
+            only
+        } else {
+            return orphaned();
+        }
+    };
+
+    ReanchorResult {
+        state: AnchorState::Attached,
+        anchor: Anchor {
+            rev: new_rev.to_string(),
+            start: pos,
+            end: pos,
+            exact: String::new(),
+            prefix: anchor.prefix.clone(),
+            suffix: anchor.suffix.clone(),
+        },
+    }
+}
+
+/// Re-anchor an anchor from its original revision to new content.
+///
+/// Implements the 4-step algorithm from spec Section 14.
+pub fn reanchor(anchor: &Anchor, new_content: &str, new_rev: &str) -> ReanchorResult {
+    reanchor_with_cache(anchor, new_content, new_rev, &OnceCell::new())
+}
+
+/// Like [`reanchor`], but reuses a caller-supplied cache of
+/// `markdown_plaintext_ws_map(new_content)` across calls that share the same
+/// `new_content`, so a batch of anchors against one commit pays for the
+/// step-2c Markdown render at most once instead of once per anchor.
+///
+/// `cache` is populated lazily on first use (i.e. only if some anchor in the
+/// batch actually reaches step 2c), then reused by every subsequent call.
+fn reanchor_with_cache(
+    anchor: &Anchor,
+    new_content: &str,
+    new_rev: &str,
+    cache: &OnceCell<(String, Vec<PlainTextMapEntry>)>,
+) -> ReanchorResult {
+    let new_chars: Vec<char> = new_content.chars().collect();
+    let doc_len = new_chars.len();
+    let exact_chars: Vec<char> = anchor.exact.chars().collect();
+    let exact_len = exact_chars.len();
+
+    // Precondition: empty document with non-empty exact text → ORPHANED
+    if doc_len == 0 && exact_len > 0 {
+        return ReanchorResult {
+            state: AnchorState::Orphaned,
+            anchor: anchor.clone(),
+        };
+    }
+
+    // Zero-length anchors (e.g. a suggestion on a blank line) match at any
+    // offset, so Steps 1-4 can't locate them. Resolve them by their saved
+    // context alone (see `reanchor_zero_length`).
+    if exact_len == 0 {
+        return reanchor_zero_length(anchor, &new_chars, new_rev);
+    }
+
+    // Step 1: Exact Position Match (Section 14.1)
+    if anchor.start.saturating_add(exact_len) <= doc_len {
+        let candidate: String = new_chars[anchor.start..anchor.start + exact_len]
+            .iter()
+            .collect();
+        if candidate == anchor.exact {
+            return ReanchorResult {
+                state: AnchorState::Attached,
+                anchor: Anchor {
+                    rev: new_rev.to_string(),
+                    start: anchor.start,
+                    end: anchor.start + exact_len,
+                    exact: anchor.exact.clone(),
+                    prefix: extract_prefix(&new_chars, anchor.start),
+                    suffix: extract_suffix(&new_chars, anchor.start + exact_len),
+                },
+            };
+        }
+    }
+
+    // Step 2: Exact Text Search (Section 14.2)
+    let occurrences = find_all_exact(new_content, &anchor.exact);
+
+    match occurrences.len() {
+        1 => {
+            let start = occurrences[0];
+            let end = start + exact_len;
+            return ReanchorResult {
+                state: AnchorState::Attached,
+                anchor: Anchor {
+                    rev: new_rev.to_string(),
+                    start,
+                    end,
+                    exact: anchor.exact.clone(),
+                    prefix: extract_prefix(&new_chars, start),
+                    suffix: extract_suffix(&new_chars, end),
+                },
+            };
+        }
+        n if n > 1 => {
+            // Step 3: Context-Scored Exact Matches (Section 14.3)
+            return step3_context_scored(anchor, &new_chars, new_rev, &occurrences);
+        }
+        _ => {
+            // Step 2b: Whitespace-Normalized Text Search (Section 14.2b).
+            // Anchors captured from rendered DOM text join hard-wrapped source
+            // lines with spaces, so a byte-exact search (Step 2) against raw
+            // Markdown routinely finds nothing even though the text is present
+            // verbatim modulo whitespace.
+            let ws_matches = find_ws_insensitive_matches(new_content, &anchor.exact);
+            if ws_matches.len() == 1 {
+                let byte_range = ws_matches[0].clone();
+                let start = new_content[..byte_range.start].chars().count();
+                let end = new_content[..byte_range.end].chars().count();
+                return ReanchorResult {
+                    state: AnchorState::Attached,
+                    anchor: Anchor {
+                        rev: new_rev.to_string(),
+                        start,
+                        end,
+                        exact: anchor.exact.clone(),
+                        prefix: extract_prefix(&new_chars, start),
+                        suffix: extract_suffix(&new_chars, end),
+                    },
+                };
+            }
+            // Step 2c: Markdown-Normalized Text Search (Section 14.2c).
+            // Anchors captured from rendered DOM text also lose inline Markdown
+            // syntax (`**bold**`, `*em*`, `` `code` ``, `[text](url)`), which
+            // Step 2b's whitespace-only normalization doesn't recover. Render
+            // the source to the same plain text a Markdown renderer would show
+            // and retry the whitespace-normalized search against that.
+            let normalized_exact = normalize_ws(&anchor.exact);
+            if !normalized_exact.trim().is_empty() {
+                let (plain, map) = cache.get_or_init(|| markdown_plaintext_ws_map(new_content));
+                // Overlapping occurrences count: with block separators,
+                // `"a a"` occurs twice in the render `"a a a"`.
+                let md_matches = find_all_overlapping(plain, &normalized_exact, 2);
+                if let [pos] = md_matches[..] {
+                    // Map only the non-whitespace core of the match: a
+                    // leading or trailing space may be a block separator,
+                    // which maps to the previous block's end, and the
+                    // span would otherwise take in the blank line or the
+                    // next block's markers. The end comes from the last
+                    // matched character's own source end, not the next
+                    // output character's start, so source that renders
+                    // to nothing (an image, closing `**`) between them
+                    // stays out of the span.
+                    let lead = normalized_exact.len() - normalized_exact.trim_start().len();
+                    let trail = normalized_exact.len() - normalized_exact.trim_end().len();
+                    let start_byte = plaintext_src_start(map, pos + lead);
+                    let end_byte = plaintext_src_end(map, pos + normalized_exact.len() - trail);
+                    let start = new_content[..start_byte].chars().count();
+                    let end = new_content[..end_byte].chars().count();
+                    return ReanchorResult {
+                        state: AnchorState::Attached,
+                        anchor: Anchor {
+                            rev: new_rev.to_string(),
+                            start,
+                            end,
+                            exact: anchor.exact.clone(),
+                            prefix: extract_prefix(&new_chars, start),
+                            suffix: extract_suffix(&new_chars, end),
+                        },
+                    };
+                }
+            }
+            // Zero (or ambiguous) normalized matches → proceed to Step 4
+        }
+    }
+
+    // Step 4: Fuzzy Search (Section 14.4)
+    step4_fuzzy_search(anchor, &new_chars, new_rev, &exact_chars)
+}
+
+/// Collapse runs of whitespace (including newlines) to a single space.
+pub fn normalize_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_was_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_was_space {
+                out.push(' ');
+                prev_was_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_was_space = false;
+        }
+    }
+    out
+}
+
+/// The text of the USV span `start..end` of `content`, or `None` if the span is
+/// inverted or runs past the end of `content`.
+fn usv_span(content: &str, start: usize, end: usize) -> Option<String> {
+    if start > end {
+        return None;
+    }
+    let mut chars = content.chars();
+    // `nth(n)` consumes n + 1 chars; skip `start` of them, then take the span.
+    if start > 0 && chars.nth(start - 1).is_none() {
+        return None;
+    }
+    let len = end - start;
+    let span: String = chars.by_ref().take(len).collect();
+    (span.chars().count() == len).then_some(span)
+}
+
+/// Whether the USV span `anchor.start..anchor.end` of `content` holds `text`,
+/// modulo whitespace runs (see [`normalize_ws`]). Out-of-range spans don't match.
+fn span_matches_ignoring_ws(content: &str, anchor: &Anchor, text: &str) -> bool {
+    usv_span(content, anchor.start, anchor.end)
+        .is_some_and(|span| normalize_ws(&span) == normalize_ws(text))
+}
+
+/// Whether `anchor.exact` is exactly the source text at USV offsets
+/// `anchor.start..anchor.end` of `content` (the revision `anchor.rev` names),
+/// as spec §16.2 requires of a newly created suggestion's anchor.
+pub fn anchor_holds_exact(content: &str, anchor: &Anchor) -> bool {
+    usv_span(content, anchor.start, anchor.end).is_some_and(|span| span == anchor.exact)
+}
+
+/// Like `normalize_ws`, but also records, for each byte offset in the
+/// normalized output, the corresponding byte offset in the original string.
+fn normalize_ws_with_map(s: &str) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::with_capacity(s.len());
+    let mut map = Vec::new();
+    let mut prev_was_space = false;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if !prev_was_space {
+                map.push((out.len(), idx));
+                out.push(' ');
+                prev_was_space = true;
+            }
+        } else {
+            map.push((out.len(), idx));
+            out.push(ch);
+            prev_was_space = false;
+        }
+    }
+    map.push((out.len(), s.len()));
+    (out, map)
+}
+
+/// Map a byte offset in a `normalize_ws_with_map` output back to the original string.
+fn map_ws_offset(map: &[(usize, usize)], out_pos: usize) -> usize {
+    let idx = map
+        .binary_search_by_key(&out_pos, |&(o, _)| o)
+        .unwrap_or_else(|i| i.min(map.len() - 1));
+    map[idx].1
+}
+
+/// One step-2c output character: `(output byte offset, source start, source
+/// end)`, where `source start..source end` is the byte range of the Markdown
+/// source that produced it.
+type PlainTextMapEntry = (usize, usize, usize);
+
+/// Push `ch` onto `out`, collapsing it into the preceding whitespace run (if
+/// any) exactly like `normalize_ws`, and record the mapping from the pushed
+/// output byte offset back to `src` in the original Markdown source.
+fn push_ws_normalized_char(
+    out: &mut String,
+    map: &mut Vec<PlainTextMapEntry>,
+    prev_was_space: &mut bool,
+    ch: char,
+    src: std::ops::Range<usize>,
+) {
+    if ch.is_whitespace() {
+        if !*prev_was_space {
+            map.push((out.len(), src.start, src.end));
+            out.push(' ');
+            *prev_was_space = true;
+        }
+    } else {
+        map.push((out.len(), src.start, src.end));
+        out.push(ch);
+        *prev_was_space = false;
+    }
+}
+
+/// Source start of the step-2c output character at `out_pos` (or the next one
+/// after it), or the end of rendered content for `out_pos == out.len()`.
+fn plaintext_src_start(map: &[PlainTextMapEntry], out_pos: usize) -> usize {
+    let idx = map
+        .binary_search_by_key(&out_pos, |&(o, _, _)| o)
+        .unwrap_or_else(|i| i.min(map.len() - 1));
+    map[idx].1
+}
+
+/// Source end of the last step-2c output character before `out_end`.
+fn plaintext_src_end(map: &[PlainTextMapEntry], out_end: usize) -> usize {
+    let idx = map.partition_point(|&(o, _, _)| o < out_end);
+    if idx == 0 {
+        map[0].1
+    } else {
+        map[idx - 1].2
+    }
+}
+
+/// Byte offsets of every occurrence of `needle` in `haystack`, including
+/// overlapping ones, stopping after `limit` of them.
+fn find_all_overlapping(haystack: &str, needle: &str, limit: usize) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while found.len() < limit {
+        let Some(k) = haystack[from..].find(needle) else {
+            break;
+        };
+        let pos = from + k;
+        found.push(pos);
+        // Resume one character later, so an overlapping occurrence is found.
+        from = pos + haystack[pos..].chars().next().map_or(1, char::len_utf8);
+        if from > haystack.len() {
+            break;
+        }
+    }
+    found
+}
+
+/// Whether `tag` opens a block-level element (as opposed to inline markup).
+/// Step 2c emits a block separator at the start and end of each of these.
+/// The match is exhaustive (pulldown-cmark's `Tag` isn't `#[non_exhaustive]`),
+/// so a variant added by a dependency upgrade fails to compile here until it's
+/// classified, rather than silently becoming a block.
+pub(crate) fn is_block_tag(tag: &Tag) -> bool {
+    match tag {
+        Tag::Emphasis
+        | Tag::Strong
+        | Tag::Strikethrough
+        | Tag::Superscript
+        | Tag::Subscript
+        | Tag::Link { .. }
+        | Tag::Image { .. } => false,
+        Tag::Paragraph
+        | Tag::Heading { .. }
+        | Tag::BlockQuote(_)
+        | Tag::CodeBlock(_)
+        | Tag::HtmlBlock
+        | Tag::List(_)
+        | Tag::Item
+        | Tag::FootnoteDefinition(_)
+        | Tag::DefinitionList
+        | Tag::DefinitionListTitle
+        | Tag::DefinitionListDefinition
+        | Tag::Table(_)
+        | Tag::TableHead
+        | Tag::TableRow
+        | Tag::TableCell
+        | Tag::MetadataBlock(_) => true,
+    }
+}
+
+/// Like [`is_block_tag`], for the matching end event.
+pub(crate) fn is_block_tag_end(tag: &TagEnd) -> bool {
+    match tag {
+        TagEnd::Emphasis
+        | TagEnd::Strong
+        | TagEnd::Strikethrough
+        | TagEnd::Superscript
+        | TagEnd::Subscript
+        | TagEnd::Link
+        | TagEnd::Image => false,
+        TagEnd::Paragraph
+        | TagEnd::Heading(_)
+        | TagEnd::BlockQuote(_)
+        | TagEnd::CodeBlock
+        | TagEnd::HtmlBlock
+        | TagEnd::List(_)
+        | TagEnd::Item
+        | TagEnd::FootnoteDefinition
+        | TagEnd::DefinitionList
+        | TagEnd::DefinitionListTitle
+        | TagEnd::DefinitionListDefinition
+        | TagEnd::Table
+        | TagEnd::TableHead
+        | TagEnd::TableRow
+        | TagEnd::TableCell
+        | TagEnd::MetadataBlock(_) => true,
+    }
+}
+
+/// Render `source` Markdown down to the same whitespace-normalized plain text
+/// a Markdown renderer would display (stripping inline emphasis/strong/code/
+/// link/image syntax and heading/list markers), tracking a byte-offset map
+/// from the normalized output back to `source`.
+///
+/// Adjacent leaf blocks (paragraphs, headings, list items, code blocks, table
+/// cells, ...) are separated by a single space, per spec §14.2c. Without it,
+/// `"Para one:\n\n- Item A\n- Item B"` would render as `"Para one:Item AItem B"`
+/// and an anchor spanning those blocks would never match. The separator is
+/// emitted at the start and end of every block-level element; whitespace
+/// normalization collapses the duplicates that nesting produces. It maps to
+/// the end of the last source text that contributed output, so a match that
+/// ends at a block's last character doesn't swallow the block's trailing
+/// newline (or the next block's markers).
+///
+/// Image alt text is omitted: anchors are captured from the rendered DOM via
+/// `window.getSelection().toString()` (see `DocumentView.svelte`'s
+/// `buildSelectionState`), which never includes `<img>` alt text.
+///
+/// Matches the UI's `markdownToPlainText` (`ui/src/lib/anchor.ts`), which
+/// emits a space after each leaf block and joins table cells with a space,
+/// composed with whitespace normalization, so DOM-captured anchors can be
+/// matched against raw Markdown source that differs by inline syntax, hard
+/// line-wraps, and block boundaries in a single pass. Known divergences:
+/// - Footnote markers/definitions aren't specially handled here
+///   (`ENABLE_FOOTNOTES` isn't enabled), whereas the UI's `remark-gfm` does
+///   parse footnotes.
+/// - Raw HTML (`Event::Html`/`Event::InlineHtml`) contributes no text here;
+///   the UI strips the tags and keeps the visible text.
+///
+/// The footnote and HTML gaps degrade to a safe step-2c miss that falls through to
+/// step 4 fuzzy search, not a wrong match.
+fn markdown_plaintext_ws_map(source: &str) -> (String, Vec<PlainTextMapEntry>) {
+    #[cfg(test)]
+    tests::MARKDOWN_PLAINTEXT_RENDER_COUNT.with(|c| c.set(c.get() + 1));
+
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_GFM);
+
+    let mut out = String::with_capacity(source.len());
+    let mut map: Vec<PlainTextMapEntry> = Vec::new();
+    let mut prev_was_space = false;
+    // Tracks the end of the last event that contributed output, so the final
+    // sentinel maps to the true end of rendered content rather than
+    // `source.len()` — trailing raw Markdown after the last Text/Code/Break
+    // event (e.g. a closing paragraph's final newline) contributes no output
+    // and must not be folded into a match that ends at the last output char.
+    let mut last_end = 0usize;
+    // Nesting depth of `Tag::Image`; text inside an image is its alt text.
+    let mut image_depth = 0usize;
+
+    for (event, range) in Parser::new_ext(source, opts).into_offset_iter() {
+        let is_code = matches!(event, Event::Code(_));
+        match event {
+            Event::Start(Tag::Image { .. }) => image_depth += 1,
+            Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
+            Event::Text(_) | Event::Code(_) if image_depth > 0 => {}
+            Event::Text(text) | Event::Code(text) => {
+                // Source byte range of each character of `text`; see
+                // `align_event_text`. Falls back to the whole event range for
+                // every character (e.g. an entity like `&amp;`), so a span
+                // never starts or ends inside source that produced a
+                // character it doesn't map exactly to.
+                let spans = align_event_text(&text, source, range.clone(), is_code);
+                for (i, ch) in text.chars().enumerate() {
+                    let src = spans
+                        .as_ref()
+                        .map_or_else(|| range.clone(), |spans| spans[i].clone());
+                    push_ws_normalized_char(&mut out, &mut map, &mut prev_was_space, ch, src);
+                }
+                last_end = spans
+                    .as_ref()
+                    .and_then(|spans| spans.last())
+                    .map_or(range.end, |last| last.end);
+            }
+            Event::SoftBreak | Event::HardBreak if image_depth > 0 => {}
+            Event::SoftBreak | Event::HardBreak => {
+                let at = range.start;
+                push_ws_normalized_char(&mut out, &mut map, &mut prev_was_space, ' ', at..at);
+                last_end = range.end;
+            }
+            Event::Start(ref tag) if is_block_tag(tag) => {
+                push_block_separator(&mut out, &mut map, &mut prev_was_space, last_end);
+            }
+            Event::End(ref tag) if is_block_tag_end(tag) => {
+                push_block_separator(&mut out, &mut map, &mut prev_was_space, last_end);
+            }
+            Event::Rule => {
+                push_block_separator(&mut out, &mut map, &mut prev_was_space, last_end);
+            }
+            _ => {}
+        }
+    }
+    map.push((out.len(), last_end, last_end));
+    (out, map)
+}
+
+/// Source byte range of each character of a Text or Code event's `text`
+/// within `source[range]`, or `None` if they can't be aligned one-to-one.
+///
+/// Text is aligned only when it is exactly its source slice; anything else
+/// (an entity such as `&acE;`, whose decoding may even have the same byte
+/// length) returns `None`. A code span's range includes its backtick
+/// delimiters and possibly one stripped padding space on each side, each
+/// `\r`/`\n` of a line ending becomes a space, and a container's line prefix
+/// (`> `, list indentation) after a line ending is dropped, so it's aligned
+/// character by character inside the delimiters.
+fn align_event_text(
+    text: &str,
+    source: &str,
+    range: std::ops::Range<usize>,
+    is_code: bool,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    let slice = &source[range.clone()];
+    if !is_code {
+        return (slice == text).then(|| {
+            text.char_indices()
+                .map(|(i, ch)| range.start + i..range.start + i + ch.len_utf8())
+                .collect()
+        });
+    }
+    let ticks = slice.bytes().take_while(|&b| b == b'`').count();
+    // The closing delimiter is the same length as the opening one.
+    let inner = range.start + ticks..range.end.saturating_sub(ticks).max(range.start + ticks);
+    let align_from = |start: usize| -> Option<Vec<std::ops::Range<usize>>> {
+        let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(text.len());
+        let mut j = start;
+        // Just past a line ending, where a container's line prefix (`> `, a
+        // list item's indentation) may have been dropped from the event text.
+        let mut after_line_end = false;
+        for ch in text.chars() {
+            if after_line_end && !source[j..inner.end].starts_with(ch) {
+                let skip = source[j..inner.end]
+                    .bytes()
+                    .take_while(|&b| matches!(b, b' ' | b'\t' | b'>'))
+                    .count();
+                // Attach the dropped prefix to the line ending before it.
+                if let Some(prev) = spans.last_mut() {
+                    prev.end += skip;
+                }
+                j += skip;
+            }
+            let rest = &source[j..inner.end];
+            // Each `\r` and `\n` of a line ending becomes one space.
+            let line_end = ch == ' ' && (rest.starts_with('\n') || rest.starts_with('\r'));
+            if !line_end && !rest.starts_with(ch) {
+                return None;
+            }
+            after_line_end = line_end;
+            spans.push(j..j + ch.len_utf8());
+            j += ch.len_utf8();
+        }
+        Some(spans)
+    };
+    // pulldown-cmark strips one padding space (or line ending) from each side
+    // of `` ` a ` ``, so retry past a leading one.
+    align_from(inner.start).or_else(|| {
+        let content = &source[inner.clone()];
+        let pad = if content.starts_with("\r\n") {
+            2
+        } else if content.starts_with(' ') || content.starts_with('\n') {
+            1
+        } else {
+            return None;
+        };
+        align_from(inner.start + pad)
+    })
+}
+
+/// Push the step-2c block separator (a single space), unless nothing has been
+/// rendered yet, so the render doesn't start with a separator. (A leading
+/// space can still come from a whitespace-only Text event; it's harmless.)
+fn push_block_separator(
+    out: &mut String,
+    map: &mut Vec<PlainTextMapEntry>,
+    prev_was_space: &mut bool,
+    last_end: usize,
+) {
+    if !out.is_empty() {
+        push_ws_normalized_char(out, map, prev_was_space, ' ', last_end..last_end);
+    }
+}
+
+/// Find occurrences of `needle` in `haystack` treating runs of whitespace
+/// (including hard line-wraps) as equivalent, returning byte ranges in `haystack`.
+///
+/// Used as a fallback when an exact match fails: anchors captured against
+/// rendered (unwrapped) text should still resolve against hard-wrapped Markdown
+/// sources, both when re-anchoring comments/suggestions and when applying a
+/// suggestion's replacement text.
+pub fn find_ws_insensitive_matches(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    let normalized_needle = normalize_ws(needle);
+    if normalized_needle.trim().is_empty() {
+        return Vec::new();
+    }
+    let (normalized_haystack, map) = normalize_ws_with_map(haystack);
+    // Overlapping occurrences count: `"a a"` occurs twice in `"a\na\na"`, and
+    // callers use the count to decide whether a match is unique.
+    find_all_overlapping(&normalized_haystack, &normalized_needle, usize::MAX)
+        .into_iter()
+        .map(|pos| {
+            let start = map_ws_offset(&map, pos);
+            let end = map_ws_offset(&map, pos + normalized_needle.len());
+            start..end
+        })
+        .collect()
+}
+
+/// Find all byte-exact occurrences of `needle` in `haystack`, returning USV offsets.
+fn find_all_exact(haystack: &str, needle: &str) -> Vec<usize> {
+    if needle.is_empty() {
+        return vec![];
+    }
+    let mut results = Vec::new();
+    let haystack_chars: Vec<char> = haystack.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let needle_len = needle_chars.len();
+
+    if haystack_chars.len() < needle_len {
+        return results;
+    }
+
+    for i in 0..=(haystack_chars.len() - needle_len) {
+        if haystack_chars[i..i + needle_len] == needle_chars[..] {
+            results.push(i);
+        }
+    }
+    results
+}
+
+/// Shortest candidate window, in USVs, that is compared on the common overlap
+/// when a document boundary cuts it short (Section 14.3). Below this, a couple
+/// of matching characters would count as a full match.
+const MIN_CONTEXT_OVERLAP: usize = 8;
+
+/// How many USVs of the stored context to compare with a candidate window of
+/// `window_len` USVs: as many as the window has, or all of them when the window
+/// is cut below [`MIN_CONTEXT_OVERLAP`], so the missing text lowers the score.
+fn stored_context_len(stored_len: usize, window_len: usize) -> usize {
+    if window_len < MIN_CONTEXT_OVERLAP {
+        stored_len
+    } else {
+        window_len
+    }
+}
+
+/// Step 3 context score of the exact match at `[start, end)` (Section 14.3).
+///
+/// A side whose stored context is empty drops out and the other side takes its
+/// weight; with neither side, only position is left.
+fn step3_score(
+    prefix: &[char],
+    suffix: &[char],
+    anchor_start: usize,
+    new_chars: &[char],
+    start: usize,
+    end: usize,
+) -> f64 {
+    let prefix_sim = (!prefix.is_empty()).then(|| {
+        let window_len = prefix.len().min(start);
+        let stored_len = stored_context_len(prefix.len(), window_len);
+        // Keep the USVs next to the anchor: the end of the prefix.
+        let stored: String = prefix[prefix.len() - stored_len..].iter().collect();
+        similarity(&stored, &extract_prefix_n(new_chars, start, window_len))
+    });
+    let suffix_sim = (!suffix.is_empty()).then(|| {
+        let window_len = suffix.len().min(new_chars.len() - end);
+        let stored_len = stored_context_len(suffix.len(), window_len);
+        let stored: String = suffix[..stored_len].iter().collect();
+        similarity(&stored, &extract_suffix_n(new_chars, end, window_len))
+    });
+
+    let context = match (prefix_sim, suffix_sim) {
+        (Some(p), Some(s)) => p * 0.4 + s * 0.4,
+        (Some(only), None) | (None, Some(only)) => only * 0.8,
+        (None, None) => 0.0,
+    };
+    // The document contains the match, so its length is non-zero.
+    let dist = anchor_start.abs_diff(start) as f64;
+    let position_proximity = (1.0 - dist / new_chars.len() as f64).max(0.0);
+    context + position_proximity * 0.2
+}
+
+/// Step 3: Score multiple exact matches by context similarity (Section 14.3).
+fn step3_context_scored(
+    anchor: &Anchor,
+    new_chars: &[char],
+    new_rev: &str,
+    occurrences: &[usize],
+) -> ReanchorResult {
+    let exact_len = anchor.exact.chars().count();
+    let prefix: Vec<char> = anchor.prefix.chars().collect();
+    let suffix: Vec<char> = anchor.suffix.chars().collect();
+
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_start: usize = 0;
+
+    for &candidate_start in occurrences {
+        let score = step3_score(
+            &prefix,
+            &suffix,
+            anchor.start,
+            new_chars,
+            candidate_start,
+            candidate_start + exact_len,
+        );
+
+        // Tie-breaking per Section 14.6
+        if score > best_score
+            || (score == best_score
+                && is_better_tiebreak(anchor.start, candidate_start, best_start))
+        {
+            best_score = score;
+            best_start = candidate_start;
+        }
+    }
+
+    // An anchor stored without any context has nothing to fail on: the exact
+    // text matched, so the nearest occurrence is accepted without a threshold.
+    let has_context = !prefix.is_empty() || !suffix.is_empty();
+    if has_context && best_score < 0.7 {
+        // Per spec Section 14.3: ORPHANED preserves original anchor
+        return ReanchorResult {
+            state: AnchorState::Orphaned,
+            anchor: anchor.clone(),
+        };
+    }
+
+    let end = best_start + exact_len;
+    ReanchorResult {
+        state: AnchorState::Attached,
+        anchor: Anchor {
+            rev: new_rev.to_string(),
+            start: best_start,
+            end,
+            exact: anchor.exact.clone(),
+            prefix: extract_prefix(new_chars, best_start),
+            suffix: extract_suffix(new_chars, end),
+        },
+    }
+}
+
+/// Tie-breaking: prefer closest to A.start, then smallest start offset (Section 14.6).
+fn is_better_tiebreak(orig_start: usize, candidate: usize, current_best: usize) -> bool {
+    let cand_dist = orig_start.abs_diff(candidate);
+    let best_dist = orig_start.abs_diff(current_best);
+    if cand_dist < best_dist {
+        return true;
+    }
+    if cand_dist == best_dist && candidate < current_best {
+        return true;
+    }
+    false
+}
+
+/// Which candidate scan [`step4_fuzzy_search`] uses. Both return the same result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step4Scan {
+    /// [`PrefixLevenshtein`] once per start offset: `window × max_len × ceil(m / 64)`
+    /// word steps, whatever the similarity.
+    BitParallel,
+    /// One [`bounded_levenshtein`] per (offset, length), banded by the best
+    /// similarity so far (seeded with the on-position candidate). Cheap when that
+    /// band is narrow, e.g. a long anchor that barely changed.
+    Banded,
+}
+
+/// Cap on [`PrefixLevenshtein`]'s mask table (`distinct chars × ceil(m / 64)`
+/// words, 8 bytes each): 32 MiB. Larger anchors use the banded scan.
+const MAX_PEQ_WORDS: u128 = 1 << 22;
+
+/// Step 4: Fuzzy search within a ±500 USV window (Section 14.4).
+///
+/// Scores every candidate span `new_chars[i..i + l]` with
+/// `window_start <= i`, `i + l <= window_end` and `min_len <= l <= max_len`,
+/// and keeps the best by similarity, then the Section 14.6 tie-break. The
+/// tie-break orders any two distinct candidates strictly, so the winner doesn't
+/// depend on the order candidates are visited in, and either [`Step4Scan`]
+/// gives the same answer.
+fn step4_fuzzy_search(
+    anchor: &Anchor,
+    new_chars: &[char],
+    new_rev: &str,
+    exact_chars: &[char],
+) -> ReanchorResult {
+    step4_fuzzy_search_with(anchor, new_chars, new_rev, exact_chars, None)
+}
+
+/// [`step4_fuzzy_search`], with the scan chosen by estimated cost unless
+/// `force` names one (tests use that to check both scans).
+fn step4_fuzzy_search_with(
+    anchor: &Anchor,
+    new_chars: &[char],
+    new_rev: &str,
+    exact_chars: &[char],
+    force: Option<Step4Scan>,
+) -> ReanchorResult {
+    let exact_len = exact_chars.len();
+    let doc_len = new_chars.len();
+
+    let window_start = anchor.start.saturating_sub(500);
+    let window_end = std::cmp::min(doc_len, anchor.start.saturating_add(exact_len + 500));
+
+    let min_len = ((exact_len as f64 * 0.8).floor()) as usize;
+    let max_len = ((exact_len as f64 * 1.2).ceil()) as usize;
+
+    // Ensure we have valid length bounds
+    let min_len = std::cmp::max(min_len, 1);
+
+    // Empty anchors are resolved by `reanchor_zero_length` before step 4. A
+    // window shorter than `min_len` has no candidates at all.
+    if exact_len == 0 || window_start >= window_end || window_end - window_start < min_len {
+        return ReanchorResult {
+            state: AnchorState::Orphaned,
+            anchor: anchor.clone(),
+        };
+    }
+
+    let window = Step4Window {
+        start: window_start,
+        end: window_end,
+        min_len,
+        max_len,
+    };
+    let mut scratch = LevenshteinScratch::default();
+    let seed = step4_seed(anchor, new_chars, exact_chars, &window, &mut scratch);
+    let scan = force.unwrap_or_else(|| choose_step4_scan(exact_chars, &window, seed));
+    let best = match scan {
+        Step4Scan::BitParallel => step4_scan_bit_parallel(anchor, new_chars, exact_chars, &window),
+        Step4Scan::Banded => {
+            step4_scan_banded(anchor, new_chars, exact_chars, &window, seed, &mut scratch)
+        }
+    };
+
+    let Some((best_sim, best_start, best_len)) = best.filter(|&(sim, _, _)| sim >= 0.80) else {
+        return ReanchorResult {
+            state: AnchorState::Orphaned,
+            anchor: anchor.clone(),
+        };
+    };
+
+    let state = if best_sim >= 0.92 {
+        AnchorState::Attached
+    } else {
+        AnchorState::Stale
+    };
+
+    let end = best_start + best_len;
+    ReanchorResult {
+        state,
+        anchor: Anchor {
+            rev: new_rev.to_string(),
+            start: best_start,
+            end,
+            exact: new_chars[best_start..end].iter().collect(),
+            prefix: extract_prefix(new_chars, best_start),
+            suffix: extract_suffix(new_chars, end),
+        },
+    }
+}
+
+/// Step 4's candidate bounds: start offsets in `start..end`, with
+/// `min_len <= l <= max_len` and `i + l <= end`.
+struct Step4Window {
+    start: usize,
+    end: usize,
+    min_len: usize,
+    max_len: usize,
+}
+
+/// Similarity of the on-position candidate (the anchor's own offset and
+/// length), if that candidate is in the window and scores at least 0.80.
+///
+/// A candidate below 0.80 can't affect the result (step 4 orphans unless
+/// something reaches 0.80), so the distance is computed with a band that starts
+/// narrow and widens up to the 0.80 limit. A barely changed long anchor costs
+/// `O(m × distance)` instead of `O(m²)`.
+fn step4_seed(
+    anchor: &Anchor,
+    new_chars: &[char],
+    exact_chars: &[char],
+    window: &Step4Window,
+    scratch: &mut LevenshteinScratch,
+) -> Option<f64> {
+    let m = exact_chars.len();
+    if m < window.min_len
+        || m > window.max_len
+        || anchor.start < window.start
+        || anchor.start.saturating_add(m) > window.end
+    {
+        return None;
+    }
+    let candidate = &new_chars[anchor.start..anchor.start + m];
+    // Same bound `similarity_chars_bounded` uses for `floor_sim = 0.80`.
+    let cap = ((m as f64) * (1.0 - 0.80) + 1e-9).floor() as usize;
+    let mut k = cap.min(8);
+    loop {
+        if let Some(dist) = bounded_levenshtein(exact_chars, candidate, k, scratch) {
+            return Some(1.0 - (dist as f64 / m as f64));
+        }
+        if k >= cap {
+            return None;
+        }
+        k = (k * 4).max(1).min(cap);
+    }
+}
+
+/// Pick the cheaper exact scan, estimated from the band the seed allows.
+fn choose_step4_scan(exact_chars: &[char], window: &Step4Window, seed: Option<f64>) -> Step4Scan {
+    let m = exact_chars.len() as u128;
+    let words = m.div_ceil(64);
+    let distinct = exact_chars
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u128;
+    if (distinct + 1) * words > MAX_PEQ_WORDS {
+        // Only very long anchors with thousands of distinct chars get here.
+        // Without a good seed the banded scan is slow for them too, as it was
+        // before the bit-parallel scan, but it doesn't need the mask table's memory.
+        return Step4Scan::Banded;
+    }
+    let offsets = (window.end - window.start) as u128;
+    let floor_sim = seed.unwrap_or(0.80).max(0.80);
+    // Widest band any candidate gets, as in `similarity_chars_bounded`.
+    let k = ((window.max_len as f64) * (1.0 - floor_sim) + 1e-9).floor() as u128;
+    let band = 2 * k + 1;
+    let banded_cost = offsets * band * band * m;
+    let bit_parallel_cost = offsets * window.max_len as u128 * words;
+    if banded_cost < bit_parallel_cost {
+        Step4Scan::Banded
+    } else {
+        Step4Scan::BitParallel
+    }
+}
+
+/// Tracks step 4's best candidate as `(sim, start, len)`.
+struct Step4Best<'a> {
+    anchor_start: usize,
+    new_chars: &'a [char],
+    best: Option<(f64, usize, usize)>,
+}
+
+impl Step4Best<'_> {
+    fn offer(&mut self, sim: f64, i: usize, l: usize) {
+        let is_better = match self.best {
+            None => true,
+            // Tie-breaking per Section 14.6
+            Some((best_sim, best_start, best_len)) => {
+                sim > best_sim
+                    || (sim == best_sim
+                        && is_better_fuzzy_tiebreak_chars(
+                            self.anchor_start,
+                            i,
+                            best_start,
+                            &self.new_chars[i..i + l],
+                            &self.new_chars[best_start..best_start + best_len],
+                        ))
+            }
+        };
+        if is_better {
+            self.best = Some((sim, i, l));
+        }
+    }
+
+    fn best_sim(&self) -> f64 {
+        self.best.map_or(f64::NEG_INFINITY, |(sim, _, _)| sim)
+    }
+}
+
+/// Every candidate's exact similarity, one bit-parallel pass per start offset.
+fn step4_scan_bit_parallel(
+    anchor: &Anchor,
+    new_chars: &[char],
+    exact_chars: &[char],
+    window: &Step4Window,
+) -> Option<(f64, usize, usize)> {
+    let exact_len = exact_chars.len();
+    let mut best = Step4Best {
+        anchor_start: anchor.start,
+        new_chars,
+        best: None,
+    };
+    let mut lev = PrefixLevenshtein::new(exact_chars);
+    let window_classes: Vec<usize> = new_chars[window.start..window.end]
+        .iter()
+        .map(|&c| lev.class_of(c))
+        .collect();
+
+    for i in window.start..window.end {
+        let text_end = std::cmp::min(window.end, i.saturating_add(window.max_len));
+        if text_end - i < window.min_len {
+            // Later offsets only have less room left in the window.
+            break;
+        }
+        lev.for_each_prefix(
+            &window_classes[i - window.start..text_end - window.start],
+            |l, dist| {
+                if l >= window.min_len {
+                    let sim = 1.0 - (dist as f64 / std::cmp::max(exact_len, l) as f64);
+                    best.offer(sim, i, l);
+                }
+            },
+        );
+    }
+    best.best
+}
+
+/// The original scan: one banded distance per (offset, length), pruned against
+/// `max(best so far, 0.80)`. Pruned candidates score below that floor, so they
+/// can neither win nor change an orphaned result.
+fn step4_scan_banded(
+    anchor: &Anchor,
+    new_chars: &[char],
+    exact_chars: &[char],
+    window: &Step4Window,
+    seed: Option<f64>,
+    scratch: &mut LevenshteinScratch,
+) -> Option<(f64, usize, usize)> {
+    let exact_len = exact_chars.len();
+    let mut best = Step4Best {
+        anchor_start: anchor.start,
+        new_chars,
+        best: seed.map(|sim| (sim, anchor.start, exact_len)),
+    };
+    for l in window.min_len..=window.max_len {
+        if l > window.end - window.start {
+            continue;
+        }
+        for i in window.start..=(window.end - l) {
+            // Already scored as the seed.
+            if seed.is_some() && l == exact_len && i == anchor.start {
+                continue;
+            }
+            let floor_sim = best.best_sim().max(0.80);
+            let sim =
+                similarity_chars_bounded(exact_chars, &new_chars[i..i + l], floor_sim, scratch);
+            if sim.is_finite() {
+                best.offer(sim, i, l);
+            }
+        }
+    }
+    best.best
+}
+
+/// Fuzzy tie-breaking: closest to A.start, then smallest offset, then lexicographic (Section 14.6).
+///
+/// Lexicographic order is compared over Unicode scalar values, which matches
+/// byte-wise UTF-8 comparison of the same text since UTF-8 preserves codepoint order.
+fn is_better_fuzzy_tiebreak_chars(
+    orig_start: usize,
+    candidate: usize,
+    current_best: usize,
+    candidate_text: &[char],
+    best_text: &[char],
+) -> bool {
+    let cand_dist = orig_start.abs_diff(candidate);
+    let best_dist = orig_start.abs_diff(current_best);
+    if cand_dist < best_dist {
+        return true;
+    }
+    if cand_dist > best_dist {
+        return false;
+    }
+    if candidate < current_best {
+        return true;
+    }
+    if candidate > current_best {
+        return false;
+    }
+    candidate_text < best_text
+}
+
+/// Re-anchor all comments and suggestions in the store against new content.
+/// Returns a list of JSON lines to append to comments.jsonl for any anchors that changed.
+pub fn reanchor_all_comments(
+    comments: &[serde_json::Value],
+    new_content: &str,
+    new_rev: &str,
+) -> Vec<(serde_json::Value, AnchorState)> {
+    let mut updates = Vec::new();
+    // Shared across every anchor in this batch: the step-2c Markdown render is
+    // expensive and identical for every anchor since they all reanchor against
+    // the same `new_content`, so compute it at most once per call.
+    let plaintext_cache = OnceCell::new();
+
+    for obj in comments {
+        let obj_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if obj_type != "comment" && obj_type != "suggestion" {
+            continue;
+        }
+
+        // Skip resolved/deleted comments and non-pending suggestions
+        match obj_type {
+            "comment" => {
+                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if status != "active" {
+                    continue;
+                }
+            }
+            "suggestion" => {
+                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if status != "pending" {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+
+        // Get anchor - skip document-level comments (null anchor)
+        let anchor_val = match obj.get("anchor") {
+            Some(v) if !v.is_null() => v,
+            _ => continue,
+        };
+
+        let anchor: Anchor = match serde_json::from_value(anchor_val.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                eprintln!(
+                    "warning: skipping malformed anchor on {} ({}): {}",
+                    obj_type, id, e
+                );
+                continue;
+            }
+        };
+
+        // Skip if already anchored to this revision
+        if anchor.rev == new_rev {
+            continue;
+        }
+
+        let mut result = reanchor_with_cache(&anchor, new_content, new_rev, &plaintext_cache);
+
+        // A suggestion's replacement was written for the text it anchors, so it
+        // can only follow that text, not an edited version of it: a fuzzy match
+        // (step 4) or a Markdown-normalized one (step 2c) lands on a span whose
+        // text differs, and applying the replacement there would splice it over
+        // an approximate range, leaving part of the edited text behind or
+        // reverting the edit. Keep the original anchor, as for an
+        // orphaned one, and flag it STALE (spec §16.2: never applied). It stays
+        // pending, so restoring the text re-attaches it on a later pass.
+        // Whitespace-only differences (re-wrapping, found by step 2b) don't
+        // count as a text change.
+        if obj_type == "suggestion"
+            && result.state != AnchorState::Orphaned
+            && !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact)
+        {
+            result = ReanchorResult {
+                state: AnchorState::Stale,
+                anchor: anchor.clone(),
+            };
+        }
+
+        // Skip writing a comment if its anchor position/text is unchanged and its state
+        // is still ATTACHED. Trade-off: the anchor's `rev` field stays at the old
+        // revision, so it will be re-processed on every subsequent commit. This avoids
+        // unbounded comments.jsonl growth (O(commits × active_comments) records) at the
+        // cost of O(comments) re-anchoring work per commit when nothing moved.
+        //
+        // Pending suggestions are always written: `suggest apply` requires
+        // `anchor.rev` to equal HEAD (spec §16.2), so leaving it behind would make
+        // an untouched suggestion unappliable. The `anchor.rev == new_rev` check
+        // above keeps this idempotent: each suggestion is rewritten at most once
+        // per revision.
+        let prev_state = obj
+            .get("anchor_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("attached");
+        let position_unchanged = result.anchor.start == anchor.start
+            && result.anchor.end == anchor.end
+            && result.anchor.exact == anchor.exact;
+        if obj_type == "comment"
+            && result.state == AnchorState::Attached
+            && position_unchanged
+            && prev_state == "attached"
+        {
+            continue;
+        }
+
+        let mut updated_obj = obj.clone();
+        updated_obj["anchor"] = serde_json::to_value(&result.anchor).unwrap();
+        updated_obj["anchor_state"] = serde_json::Value::String(match result.state {
+            AnchorState::Attached => "attached".to_string(),
+            AnchorState::Stale => "stale".to_string(),
+            AnchorState::Orphaned => "orphaned".to_string(),
+        });
+
+        // An already-orphaned anchor keeps its old `rev`, so it is re-processed
+        // on every call; skip rewriting it when nothing changed.
+        if updated_obj == *obj {
+            continue;
+        }
+
+        updates.push((updated_obj, result.state));
+    }
+
+    updates
+}
+
+/// Find the text span of `anchor.exact` in `content`, using prefix/suffix for disambiguation.
+///
+/// Returns `(start, end)` **byte** offsets into `content`, or `None` if not found. Note that
+/// `Anchor.start`/`Anchor.end` are USV offsets; these byte offsets are suitable for slicing
+/// `content` directly. Because `anchor.exact` is always a sequence of complete Unicode scalar
+/// values (no split codepoints), the returned offsets always fall on valid UTF-8 codepoint
+/// boundaries, so `&content[start..end]` is safe.
+pub fn find_anchor_in_content(content: &str, anchor: &Anchor) -> Option<(usize, usize)> {
+    let exact = &anchor.exact;
+    if exact.is_empty() {
+        return None;
+    }
+    let prefix = &anchor.prefix;
+    let suffix = &anchor.suffix;
+
+    for (abs_start, matched) in content.match_indices(exact.as_str()) {
+        let abs_end = abs_start + matched.len();
+
+        let prefix_ok = prefix.is_empty() || content[..abs_start].ends_with(prefix.as_str());
+        let suffix_ok = suffix.is_empty() || content[abs_end..].starts_with(suffix.as_str());
+
+        if prefix_ok && suffix_ok {
+            return Some((abs_start, abs_end));
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        // Counts calls to `markdown_plaintext_ws_map`, so tests can assert
+        // the step-2c render is shared across a batch rather than redone
+        // per anchor. A thread-local (reset at the start of each test) is
+        // enough isolation here: libtest may reuse worker threads across
+        // tests, but each test body runs to completion on its thread before
+        // that thread picks up another test, so no two tests' counts can
+        // interleave on the same thread.
+        pub(super) static MARKDOWN_PLAINTEXT_RENDER_COUNT: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    fn make_anchor(
+        rev: &str,
+        start: usize,
+        end: usize,
+        exact: &str,
+        prefix: &str,
+        suffix: &str,
+    ) -> Anchor {
+        Anchor {
+            rev: rev.to_string(),
+            start,
+            end,
+            exact: exact.to_string(),
+            prefix: prefix.to_string(),
+            suffix: suffix.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_reanchor_huge_start_does_not_panic() {
+        // Anchors arrive from untrusted clients; offsets near usize::MAX must
+        // not overflow in the position checks or tie-break distances.
+        let content = "# Doc\n\nHello world\n\nab ab\n";
+        for start in [usize::MAX, usize::MAX - 1, 1usize << 63, (1usize << 63) + 7] {
+            let run = |exact: &str| {
+                reanchor(
+                    &make_anchor("old", start, start, exact, "", ""),
+                    content,
+                    "new",
+                )
+            };
+            // Step 2: unique exact match.
+            assert_eq!(run("Hello world").state, AnchorState::Attached);
+            // Step 3: two occurrences, resolved by distance to `start`.
+            assert_eq!(run("ab").state, AnchorState::Attached);
+            // Step 4: fuzzy window lies past the end of the document.
+            assert_eq!(run("Hello wrld").state, AnchorState::Orphaned);
+            assert_eq!(run("x").state, AnchorState::Orphaned);
+        }
+    }
+
+    // -- Similarity tests --
+
+    #[test]
+    fn test_similarity_identical() {
+        assert!((similarity("hello", "hello") - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_similarity_empty_both() {
+        assert!((similarity("", "") - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_similarity_one_empty() {
+        assert!((similarity("hello", "") - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_similarity_one_char_diff() {
+        // "hello" vs "hallo" = 1 edit, max len 5 → 1 - 1/5 = 0.8
+        let sim = similarity("hello", "hallo");
+        assert!((sim - 0.8).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_similarity_unicode() {
+        // Test with multi-byte unicode
+        let sim = similarity("héllo", "héllo");
+        assert!((sim - 1.0).abs() < f64::EPSILON);
+    }
+
+    // -- Step 1: Exact Position Match --
+
+    #[test]
+    fn test_step1_exact_position() {
+        let content = "Hello, world!\n";
+        let anchor = make_anchor("rev1", 7, 12, "world", "Hello, ", "!\n");
+        let result = reanchor(&anchor, content, "rev2");
+        assert_eq!(result.state, AnchorState::Attached);
+        assert_eq!(result.anchor.start, 7);
+        assert_eq!(result.anchor.end, 12);
+        assert_eq!(result.anchor.rev, "rev2");
+    }
+
+    // -- Step 2: Exact Text Search (single match) --
+
+    #[test]
+    fn test_step2_single_exact_match() {
+        // Text moved from position 7 to position 14
+        let anchor = make_anchor("rev1", 7, 12, "world", "Hello, ", "!\n");
+        let new_content = "Some new text world here\n";
+        let result = reanchor(&anchor, new_content, "rev2");
+        assert_eq!(result.state, AnchorState::Attached);
+        assert_eq!(result.anchor.exact, "world");
+        // Verify it found the correct position
+        let chars: Vec<char> = new_content.chars().collect();
+        let found: String = chars[result.anchor.start..result.anchor.end]
+            .iter()
+            .collect();
+        assert_eq!(found, "world");
+    }
+
+    // -- Step 3: Context-Scored Multiple Matches --
+
+    #[test]
+    fn test_step3_multiple_matches_context_scores() {
+        // "world" appears twice, context should disambiguate
+        let anchor = make_anchor("rev1", 7, 12, "world", "Hello, ", "!\n");
+        let new_content = "Goodbye world! Hello, world!\n";
+        let result = reanchor(&anchor, new_content, "rev2");
+        assert_eq!(result.state, AnchorState::Attached);
+        // Should pick the one with matching context "Hello, " prefix
+        assert_eq!(result.anchor.exact, "world");
+        let chars: Vec<char> = new_content.chars().collect();
+        let found: String = chars[result.anchor.start..result.anchor.end]
+            .iter()
+            .collect();
+        assert_eq!(found, "world");
+        // The second occurrence has "Hello, " prefix
+        assert_eq!(result.anchor.start, 22);
+    }
+
+    #[test]
+    fn test_step3_orphaned_low_context_score() {
+        // "world" appears twice but neither has matching context → ORPHANED
+        let anchor = make_anchor("rev1", 7, 12, "world", "Hello, ", "!\n");
+        let new_content = "zzz world zzz aaa world bbb\n";
+        let result = reanchor(&anchor, new_content, "rev2");
+        assert_eq!(result.state, AnchorState::Orphaned);
+        // ORPHANED should preserve original anchor
+        assert_eq!(result.anchor.rev, "rev1");
+        assert_eq!(result.anchor.start, 7);
+    }
+
+    #[test]
+    fn test_step3_shrunken_document_stays_attached() {
+        // Far more text was deleted than remains, so the distance exceeds
+        // 1.5 × document_length. Proximity bottoms out at 0 instead of going
+        // negative, and matching context alone (0.8) keeps the anchor ATTACHED.
+        let anchor = make_anchor("rev1", 1000, 1005, "world", "Hello, ", "!\n");
+        let new_content = "Hello, world!\n\nGoodbye world.\n";
+        let result = reanchor(&anchor, new_content, "rev2");
+        let distance = anchor.start - 7;
+        assert!(2 * distance > 3 * new_content.chars().count());
+        assert_eq!(result.state, AnchorState::Attached);
+        // The matching context wins, though the other occurrence is closer.
+        assert_eq!(result.anchor.start, 7);
+    }
+
+    // Score of the match at `start` for a 1-USV `exact`, to pin the arithmetic.
+    // Outcomes are covered by spec/fixtures/reanchor.json.
+    fn score(prefix: &str, suffix: &str, anchor_start: usize, doc: &str, start: usize) -> f64 {
+        let chars = |s: &str| s.chars().collect::<Vec<char>>();
+        step3_score(
+            &chars(prefix),
+            &chars(suffix),
+            anchor_start,
+            &chars(doc),
+            start,
+            start + 1,
+        )
+    }
+
+    #[test]
+    fn test_step3_score_empty_side_gives_its_weight_to_the_other() {
+        // Suffix similarity 0.5, proximity 1.0. An empty prefix used to add a
+        // constant 0.4, for 0.8.
+        let s = score("", "abcd", 2, "zzXabyyzz", 2);
+        assert!((s - (0.5 * 0.8 + 0.2)).abs() < 1e-12, "{s}");
+        let s = score("abcd", "", 4, "yycdXzz", 4);
+        assert!((s - (0.5 * 0.8 + 0.2)).abs() < 1e-12, "{s}");
+    }
+
+    #[test]
+    fn test_step3_score_truncated_window_is_not_penalized_for_length() {
+        // 15 USVs before the match, all matching the end of a 64-USV prefix.
+        // Comparing against all 64 capped the score at 0.694.
+        let near = "fifteen chars: ";
+        let prefix = format!("{}{near}", "p".repeat(49));
+        assert_eq!((near.len(), prefix.len()), (15, 64));
+        let s = score(&prefix, "abc", 15, &format!("{near}Xabc"), 15);
+        assert!((s - 1.0).abs() < 1e-12, "{s}");
+        // Same at the document end.
+        let suffix = format!(" fifteen chars:{}", "s".repeat(49));
+        let s = score("abc", &suffix, 3, "abcX fifteen chars:", 3);
+        assert!((s - 1.0).abs() < 1e-12, "{s}");
+    }
+
+    #[test]
+    fn test_step3_score_window_below_minimum_overlap() {
+        // 7 matching USVs of a 64-USV context score 7/64; 8 score 1.0.
+        let near = "abcdefgh";
+        let prefix = format!("{}{near}", "p".repeat(56));
+        let s = score(&prefix, "xyz", 7, "bcdefghXxyz", 7);
+        assert!((s - (7.0 / 64.0 * 0.4 + 0.4 + 0.2)).abs() < 1e-12, "{s}");
+        let s = score(&prefix, "xyz", 8, "abcdefghXxyz", 8);
+        assert!((s - 1.0).abs() < 1e-12, "{s}");
+        // Same at the document end.
+        let suffix = format!("{near}{}", "s".repeat(56));
+        let s = score("xyz", &suffix, 3, "xyzXabcdefg", 3);
+        assert!((s - (0.4 + 7.0 / 64.0 * 0.4 + 0.2)).abs() < 1e-12, "{s}");
+        let s = score("xyz", &suffix, 3, "xyzXabcdefgh", 3);
+        assert!((s - 1.0).abs() < 1e-12, "{s}");
+    }
+
+    #[test]
+    fn test_step3_score_no_room_for_a_side() {
+        // A stored side with no window scores 0 and keeps its weight.
+        let s = score("before", "abc", 0, "Xabc", 0);
+        assert!((s - (0.4 + 0.2)).abs() < 1e-12, "{s}");
+        let s = score("before", "", 0, "Xabc", 0);
+        assert!((s - 0.2).abs() < 1e-12, "{s}");
+    }
+
+    // -- Step 4: Fuzzy Search --
+
+    #[test]
+    fn test_step4_fuzzy_match_stale() {
+        // "world" changed to "worxd" (1 edit, sim = 1-1/5 = 0.8)
+        // 0.80 <= 0.8 < 0.92 → STALE
+        let anchor = make_anchor("rev1", 7, 12, "world", "Hello, ", "!\n");
+        let new_content = "Hello, worxd!\n";
+        let result = reanchor(&anchor, new_content, "rev2");
+        assert_eq!(result.state, AnchorState::Stale);
+        assert_eq!(result.anchor.exact, "worxd");
+    }
+
+    #[test]
+    fn test_step4_fuzzy_match_high_similarity() {
+        // Long text with small change → high similarity → ATTACHED
+        let anchor = make_anchor("rev1", 0, 20, "This is a long text.", "", " More.");
+        let new_content = "This is a long textt. More.\n";
+        let result = reanchor(&anchor, new_content, "rev2");
+        // sim("This is a long text.", "This is a long textt") = 1 - 1/20 = 0.95 → ATTACHED
+        assert_eq!(result.state, AnchorState::Attached);
+    }
+
+    #[test]
+    fn test_step4_orphaned() {
+        // Completely different text → ORPHANED
+        let anchor = make_anchor("rev1", 0, 5, "hello", "", "");
+        let new_content = "zzzzzzzzzzz\n";
+        let result = reanchor(&anchor, new_content, "rev2");
+        assert_eq!(result.state, AnchorState::Orphaned);
+    }
+
+    // -- Precondition: empty document --
+
+    #[test]
+    fn test_precondition_empty_document() {
+        let anchor = make_anchor("rev1", 0, 5, "hello", "", "");
+        let result = reanchor(&anchor, "", "rev2");
+        assert_eq!(result.state, AnchorState::Orphaned);
+    }
+
+    // -- find_all_exact --
+
+    #[test]
+    fn test_find_all_exact_basic() {
+        let results = find_all_exact("hello world hello", "hello");
+        assert_eq!(results, vec![0, 12]);
+    }
+
+    #[test]
+    fn test_find_all_exact_none() {
+        let results = find_all_exact("hello world", "xyz");
+        let empty: Vec<usize> = vec![];
+        assert_eq!(results, empty);
+    }
+
+    #[test]
+    fn test_find_all_exact_empty_needle() {
+        let results = find_all_exact("hello", "");
+        let empty: Vec<usize> = vec![];
+        assert_eq!(results, empty);
+    }
+
+    // -- No-op when already on same revision --
+
+    #[test]
+    fn test_skip_same_revision() {
+        let comments = vec![serde_json::json!({
+            "id": "c1",
+            "type": "comment",
+            "status": "active",
+            "anchor": {
+                "rev": "rev1",
+                "start": 0,
+                "end": 5,
+                "exact": "hello",
+                "prefix": "",
+                "suffix": " world"
+            },
+            "thread_id": "c1",
+            "parent_comment_id": null,
+            "contributor": "c7a3f9b2e1d04f6a",
+            "body": "test",
+            "created_at": "2026-01-01T00:00:00Z",
+            "last_modified": "2026-01-01T00:00:00Z",
+            "resolved_at": null,
+            "resolved_by": null,
+            "deleted_at": null
+        })];
+
+        let updates = reanchor_all_comments(&comments, "hello world\n", "rev1");
+        assert_eq!(updates.len(), 0);
+    }
+
+    // -- reanchor_all_comments integration --
+
+    #[test]
+    fn test_reanchor_all_comments_basic() {
+        let comments = vec![serde_json::json!({
+            "id": "c1",
+            "type": "comment",
+            "status": "active",
+            "anchor": {
+                "rev": "old_rev",
+                "start": 0,
+                "end": 5,
+                "exact": "hello",
+                "prefix": "",
+                "suffix": " world"
+            },
+            "thread_id": "c1",
+            "parent_comment_id": null,
+            "contributor": "c7a3f9b2e1d04f6a",
+            "body": "test comment",
+            "created_at": "2026-01-01T00:00:00Z",
+            "last_modified": "2026-01-01T00:00:00Z",
+            "resolved_at": null,
+            "resolved_by": null,
+            "deleted_at": null
+        })];
+
+        // Text moved to a different position → update should be written
+        let updates = reanchor_all_comments(&comments, "prefix hello world\n", "new_rev");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Attached);
+        assert_eq!(updates[0].0["anchor"]["rev"], "new_rev");
+        // Position should have shifted
+        assert_eq!(updates[0].0["anchor"]["start"], 7);
+    }
+
+    fn pending_suggestion(exact: &str, start: usize) -> serde_json::Value {
+        serde_json::json!({
+            "id": "s1",
+            "type": "suggestion",
+            "status": "pending",
+            "anchor": {
+                "rev": "old_rev",
+                "start": start,
+                "end": start + exact.chars().count(),
+                "exact": exact,
+                "prefix": "",
+                "suffix": ""
+            },
+            "contributor": "c7a3f9b2e1d04f6a",
+            "replacement": "try leaving a short comment of your own.",
+            "created_at": "2026-01-01T00:00:00Z",
+            "last_modified": "2026-01-01T00:00:00Z",
+            "applied_at": null,
+            "applied_in_rev": null
+        })
+    }
+
+    fn active_comment(exact: &str, start: usize) -> serde_json::Value {
+        serde_json::json!({
+            "id": "c1",
+            "type": "comment",
+            "status": "active",
+            "anchor": {
+                "rev": "old_rev",
+                "start": start,
+                "end": start + exact.chars().count(),
+                "exact": exact,
+                "prefix": "",
+                "suffix": ""
+            },
+            "thread_id": "c1",
+            "parent_comment_id": null,
+            "contributor": "c7a3f9b2e1d04f6a",
+            "body": "note",
+            "created_at": "2026-01-01T00:00:00Z",
+            "last_modified": "2026-01-01T00:00:00Z",
+            "resolved_at": null,
+            "resolved_by": null,
+            "deleted_at": null
+        })
+    }
+
+    /// Once the text a pending suggestion replaces has been edited,
+    /// fuzzy re-anchoring used to retarget the suggestion onto an approximate
+    /// window of the new text (here, the sentence minus its new trailing `!`)
+    /// and rewrite `exact` to match, so accepting it spliced the stale
+    /// replacement over that window and left the rest of the edited text behind
+    /// ("…of your own.!"). The suggestion's replacement only makes sense against
+    /// the text it was written for, so it must keep its original anchor and be
+    /// flagged STALE instead.
+    #[test]
+    fn test_reanchor_suggestion_whose_text_changed_is_stale_not_retargeted() {
+        let exact = "try leaving a comment or a suggestion of your own.";
+        let old = format!("Open this document, and\n{exact}\n");
+        let start = old.find(exact).unwrap();
+        let sug = pending_suggestion(exact, start);
+        let new_content = old.replace("of your own.", "of your own!");
+
+        let updates = reanchor_all_comments(std::slice::from_ref(&sug), &new_content, "new_rev");
+        assert_eq!(updates.len(), 1);
+        let (obj, state) = &updates[0];
+        assert_eq!(*state, AnchorState::Stale);
+        assert_eq!(obj["anchor_state"], "stale");
+        assert_eq!(
+            obj["anchor"], sug["anchor"],
+            "a suggestion's anchor must keep the text its replacement was written for"
+        );
+
+        // Idempotent: re-processing the flagged record writes nothing new.
+        let again = reanchor_all_comments(std::slice::from_ref(obj), &new_content, "new_rev");
+        assert!(again.is_empty());
+    }
+
+    /// Markup added inside the span (found via step 2c) is a text change too.
+    #[test]
+    fn test_reanchor_suggestion_with_markup_added_is_stale() {
+        let exact = "try leaving a comment or a suggestion of your own.";
+        let old = format!("Intro.\n\n{exact}\n");
+        let sug = pending_suggestion(exact, old.find(exact).unwrap());
+        let new_content = old.replace("a comment", "a `comment`");
+
+        let updates = reanchor_all_comments(std::slice::from_ref(&sug), &new_content, "new_rev");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Stale);
+        assert_eq!(updates[0].0["anchor"], sug["anchor"]);
+    }
+
+    /// A bigger rewrite lands in the 0.80–0.92 fuzzy band, which was already
+    /// STALE; the suggestion must still keep its original anchor.
+    #[test]
+    fn test_reanchor_suggestion_in_stale_band_keeps_original_anchor() {
+        let exact = "try leaving a comment or a suggestion of your own.";
+        let old = format!("Intro.\n\n{exact}\n");
+        let sug = pending_suggestion(exact, old.find(exact).unwrap());
+        let new_content = old.replace("a comment or a", "one note or a");
+
+        let updates = reanchor_all_comments(std::slice::from_ref(&sug), &new_content, "new_rev");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Stale);
+        assert_eq!(updates[0].0["anchor"], sug["anchor"]);
+    }
+
+    /// Restoring the edited text re-attaches a STALE suggestion.
+    #[test]
+    fn test_reanchor_stale_suggestion_reattaches_when_text_restored() {
+        let exact = "try leaving a comment or a suggestion of your own.";
+        let old = format!("Intro.\n\n{exact}\n");
+        let sug = pending_suggestion(exact, old.find(exact).unwrap());
+        let edited = old.replace("of your own.", "of your own!");
+        let (stale, _) = reanchor_all_comments(std::slice::from_ref(&sug), &edited, "rev2")
+            .pop()
+            .unwrap();
+
+        let updates = reanchor_all_comments(&[stale], &format!("# H\n\n{old}"), "rev3");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Attached);
+        assert_eq!(updates[0].0["anchor_state"], "attached");
+        assert_eq!(updates[0].0["anchor"]["rev"], "rev3");
+        assert_eq!(updates[0].0["anchor"]["exact"], exact);
+    }
+
+    /// The span check counts USVs, not bytes: multibyte text before and
+    /// inside the span must not shift it.
+    #[test]
+    fn test_reanchor_suggestion_after_multibyte_text() {
+        let exact = "naïve café 🎉 text";
+        let old = format!("Ünïcödé 🎉 intro.\n\n{exact}\n");
+        let start = old[..old.find(exact).unwrap()].chars().count();
+        let sug = pending_suggestion(exact, start);
+
+        // Re-wrapped (step 2b) after more multibyte text was added ahead of it.
+        let new_content = format!("前置き 🎉🎉\n\n{}", old.replace("café 🎉", "café\n🎉"));
+        let updates = reanchor_all_comments(std::slice::from_ref(&sug), &new_content, "new_rev");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Attached);
+        assert_eq!(updates[0].0["anchor"]["rev"], "new_rev");
+    }
+
+    #[test]
+    fn test_span_matches_ignoring_ws_bounds() {
+        let a = |start, end| Anchor {
+            rev: String::new(),
+            start,
+            end,
+            exact: String::new(),
+            prefix: String::new(),
+            suffix: String::new(),
+        };
+        let content = "é b\nc";
+        assert!(span_matches_ignoring_ws(content, &a(0, 3), "é b"));
+        assert!(span_matches_ignoring_ws(content, &a(2, 5), "b c"));
+        assert!(!span_matches_ignoring_ws(content, &a(2, 5), "b"));
+        // Zero-length span at the end of the content matches empty text.
+        assert!(span_matches_ignoring_ws(content, &a(5, 5), ""));
+        // Out of range or inverted spans never match.
+        assert!(!span_matches_ignoring_ws(content, &a(3, 6), "\nc"));
+        assert!(!span_matches_ignoring_ws(content, &a(6, 6), ""));
+        assert!(!span_matches_ignoring_ws(content, &a(3, 2), ""));
+    }
+
+    #[test]
+    fn test_anchor_holds_exact() {
+        let a = |start, end, exact: &str| Anchor {
+            rev: String::new(),
+            start,
+            end,
+            exact: exact.to_string(),
+            prefix: String::new(),
+            suffix: String::new(),
+        };
+        let content = "the `é` code\n";
+        assert!(anchor_holds_exact(content, &a(4, 7, "`é`")));
+        // Rendered text (markup stripped) or whitespace changes don't count.
+        assert!(!anchor_holds_exact(content, &a(4, 7, "é")));
+        assert!(!anchor_holds_exact(content, &a(8, 13, "code ")));
+        assert!(!anchor_holds_exact(content, &a(8, 20, "code\n")));
+        assert!(!anchor_holds_exact(content, &a(usize::MAX, usize::MAX, "")));
+    }
+
+    /// Orphaned suggestions are left as before: pending, ORPHANED, original anchor.
+    #[test]
+    fn test_reanchor_orphaned_suggestion_unchanged() {
+        let exact = "try leaving a comment or a suggestion of your own.";
+        let sug = pending_suggestion(exact, 9);
+        let updates = reanchor_all_comments(
+            std::slice::from_ref(&sug),
+            "Intro.\n\nSomething else entirely.\n",
+            "new_rev",
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Orphaned);
+        assert_eq!(updates[0].0["anchor"], sug["anchor"]);
+    }
+
+    /// Re-wrapping the anchored text changes only whitespace, so the
+    /// suggestion stays attached.
+    #[test]
+    fn test_reanchor_suggestion_rewrapped_stays_attached() {
+        let exact = "try leaving a comment or a suggestion of your own.";
+        let old = format!("Intro.\n\n{exact}\n");
+        let sug = pending_suggestion(exact, old.find(exact).unwrap());
+        let new_content = old.replace("a comment or", "a comment\nor");
+
+        let updates = reanchor_all_comments(std::slice::from_ref(&sug), &new_content, "new_rev");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Attached);
+        assert_eq!(updates[0].0["anchor"]["rev"], "new_rev");
+    }
+
+    /// Comments are unaffected: they still follow a fuzzy-matched span.
+    #[test]
+    fn test_reanchor_comment_still_follows_changed_text() {
+        let exact = "try leaving a comment or a suggestion of your own.";
+        let old = format!("Intro.\n\n{exact}\n");
+        let c = active_comment(exact, old.find(exact).unwrap());
+        let new_content = old.replace("of your own.", "of your own!");
+
+        let updates = reanchor_all_comments(std::slice::from_ref(&c), &new_content, "new_rev");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AnchorState::Attached);
+        assert_eq!(updates[0].0["anchor"]["rev"], "new_rev");
+        assert_ne!(updates[0].0["anchor"]["exact"], exact);
+    }
+
+    #[test]
+    fn test_reanchor_skips_document_level() {
+        let comments = vec![serde_json::json!({
+            "id": "c1",
+            "type": "comment",
+            "status": "active",
+            "anchor": null,
+            "thread_id": "c1",
+            "parent_comment_id": null,
+            "contributor": "c7a3f9b2e1d04f6a",
+            "body": "general comment",
+            "created_at": "2026-01-01T00:00:00Z",
+            "last_modified": "2026-01-01T00:00:00Z",
+            "resolved_at": null,
+            "resolved_by": null,
+            "deleted_at": null
+        })];
+
+        let updates = reanchor_all_comments(&comments, "hello world\n", "new_rev");
+        assert_eq!(updates.len(), 0);
+    }
+
+    #[test]
+    fn test_reanchor_skips_resolved() {
+        let comments = vec![serde_json::json!({
+            "id": "c1",
+            "type": "comment",
+            "status": "resolved",
+            "anchor": {
+                "rev": "old_rev",
+                "start": 0,
+                "end": 5,
+                "exact": "hello",
+                "prefix": "",
+                "suffix": ""
+            },
+            "thread_id": "c1",
+            "parent_comment_id": null,
+            "contributor": "c7a3f9b2e1d04f6a",
+            "body": "resolved comment",
+            "created_at": "2026-01-01T00:00:00Z",
+            "last_modified": "2026-01-01T00:00:00Z",
+            "resolved_at": "2026-01-02T00:00:00Z",
+            "resolved_by": "Test",
+            "deleted_at": null
+        })];
+
+        let updates = reanchor_all_comments(&comments, "hello world\n", "new_rev");
+        assert_eq!(updates.len(), 0);
+    }
+
+    // -- Tie-breaking tests --
+
+    #[test]
+    fn test_tiebreak_closest_to_original() {
+        // Two occurrences equidistant from original, pick smallest offset
+        assert!(is_better_tiebreak(10, 8, 12)); // 8 is closer (dist 2 vs 2, but 8 < 12)
+    }
+
+    #[test]
+    fn test_tiebreak_prefer_closer() {
+        assert!(is_better_tiebreak(10, 9, 5)); // 9 is closer (dist 1 vs 5)
+    }
+
+    // ----- Iterated reanchor tests -----
+
+    #[test]
+    fn test_reanchor_iterated_insertions() {
+        // Simulate multiple commits, each inserting text before the anchored text.
+        // The anchor should track its text through successive re-anchors.
+        let anchor = make_anchor("rev1", 7, 12, "world", "Hello, ", "!\n");
+
+        // V2: insert a line before
+        let content_v2 = "Prefix line\nHello, world!\n";
+        let result1 = reanchor(&anchor, content_v2, "rev2");
+        assert_eq!(result1.state, AnchorState::Attached);
+        assert_eq!(result1.anchor.exact, "world");
+        assert_eq!(result1.anchor.start, 19); // "Prefix line\nHello, " = 19 chars
+
+        // V3: insert another line before (use result1's anchor)
+        let content_v3 = "First line\nPrefix line\nHello, world!\n";
+        let result2 = reanchor(&result1.anchor, content_v3, "rev3");
+        assert_eq!(result2.state, AnchorState::Attached);
+        assert_eq!(result2.anchor.exact, "world");
+        assert_eq!(result2.anchor.start, 30);
+
+        // V4: edit a distant part, anchor stays put
+        let content_v4 = "First line\nPrefix line\nHello, world!\nNew trailing line\n";
+        let result3 = reanchor(&result2.anchor, content_v4, "rev4");
+        assert_eq!(result3.state, AnchorState::Attached);
+        assert_eq!(result3.anchor.exact, "world");
+        assert_eq!(result3.anchor.start, 30); // same position
+    }
+
+    #[test]
+    fn test_reanchor_iterated_text_modification() {
+        // Anchor text changes slightly over multiple revisions, going through
+        // exact → fuzzy/stale as text drifts.
+        let anchor = make_anchor("rev1", 0, 20, "The quick brown fox.", "", " Jumped.");
+
+        // V2: minor typo "quikc" → sim("The quick brown fox.", "The quikc brown fox.")
+        // = 1 - 2/20 = 0.90 → STALE (0.80 <= 0.90 < 0.92)
+        let content_v2 = "The quikc brown fox. Jumped.\n";
+        let r1 = reanchor(&anchor, content_v2, "rev2");
+        assert_eq!(r1.state, AnchorState::Stale);
+        assert_eq!(r1.anchor.exact, "The quikc brown fox.");
+
+        // V3: further edit from stale anchor. Now "cat" instead of "fox".
+        // r1.anchor.exact = "The quikc brown fox."
+        // content = "The quikc brown cat."
+        // sim = 1 - 3/20 = 0.85 → STALE
+        let content_v3 = "The quikc brown cat. Jumped.\n";
+        let r2 = reanchor(&r1.anchor, content_v3, "rev3");
+        assert_eq!(r2.state, AnchorState::Stale);
+    }
+
+    #[test]
+    fn test_reanchor_after_merge_text_moved() {
+        // Simulate: anchor on "important text" in base document.
+        // After a merge, content from another branch is inserted before it.
+        let anchor = make_anchor(
+            "base",
+            13,
+            27,
+            "important text",
+            "Start of doc\n",
+            "\nEnd of doc\n",
+        );
+
+        // After merge, new content inserted at beginning
+        let merged_content =
+            "Merged header\nSome new stuff\nStart of doc\nimportant text\nEnd of doc\n";
+        let result = reanchor(&anchor, merged_content, "merge_rev");
+
+        assert_eq!(result.state, AnchorState::Attached);
+        assert_eq!(result.anchor.exact, "important text");
+        // Verify it found the right position (after the merged content)
+        let chars: Vec<char> = merged_content.chars().collect();
+        let found: String = chars[result.anchor.start..result.anchor.end]
+            .iter()
+            .collect();
+        assert_eq!(found, "important text");
+    }
+
+    #[test]
+    fn test_reanchor_all_comments_multiple_types() {
+        // Test reanchor_all_comments with a mix of comments, suggestions, and edge cases
+        let comments = vec![
+            // Active comment with anchor
+            serde_json::json!({
+                "id": "c1", "type": "comment", "status": "active",
+                "anchor": {"rev": "old", "start": 0, "end": 5, "exact": "hello", "prefix": "", "suffix": " world"},
+                "thread_id": "c1", "parent_comment_id": null,
+                "contributor": "abc", "body": "note",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_modified": "2026-01-01T00:00:00Z",
+                "resolved_at": null, "resolved_by": null, "deleted_at": null
+            }),
+            // Pending suggestion with anchor
+            serde_json::json!({
+                "id": "s1", "type": "suggestion", "status": "pending",
+                "anchor": {"rev": "old", "start": 6, "end": 11, "exact": "world", "prefix": "hello ", "suffix": "\n"},
+                "thread_id": "s1", "parent_comment_id": null,
+                "contributor": "abc", "body": "change this",
+                "replacement": "universe",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_modified": "2026-01-01T00:00:00Z"
+            }),
+            // Resolved comment — should be skipped
+            serde_json::json!({
+                "id": "c2", "type": "comment", "status": "resolved",
+                "anchor": {"rev": "old", "start": 0, "end": 5, "exact": "hello", "prefix": "", "suffix": ""},
+                "thread_id": "c2", "parent_comment_id": null,
+                "contributor": "abc", "body": "old",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_modified": "2026-01-01T00:00:00Z",
+                "resolved_at": "2026-01-02T00:00:00Z", "resolved_by": "abc", "deleted_at": null
+            }),
+            // Accepted suggestion — should be skipped
+            serde_json::json!({
+                "id": "s2", "type": "suggestion", "status": "accepted",
+                "anchor": {"rev": "old", "start": 0, "end": 5, "exact": "hello", "prefix": "", "suffix": ""},
+                "thread_id": "s2", "parent_comment_id": null,
+                "contributor": "abc", "body": "done",
+                "replacement": "x",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_modified": "2026-01-01T00:00:00Z"
+            }),
+            // Document-level comment — should be skipped
+            serde_json::json!({
+                "id": "c3", "type": "comment", "status": "active",
+                "anchor": null,
+                "thread_id": "c3", "parent_comment_id": null,
+                "contributor": "abc", "body": "general note",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_modified": "2026-01-01T00:00:00Z",
+                "resolved_at": null, "resolved_by": null, "deleted_at": null
+            }),
+        ];
+
+        // Text moved: "prefix hello world\n"
+        let new_content = "prefix hello world\n";
+        let updates = reanchor_all_comments(&comments, new_content, "new_rev");
+
+        // Should only update c1 (active comment) and s1 (pending suggestion)
+        assert_eq!(
+            updates.len(),
+            2,
+            "should update active comment and pending suggestion"
+        );
+
+        let c1_update = updates.iter().find(|(v, _)| v["id"] == "c1").unwrap();
+        assert_eq!(c1_update.1, AnchorState::Attached);
+        assert_eq!(c1_update.0["anchor"]["start"], 7); // "prefix " = 7
+
+        let s1_update = updates.iter().find(|(v, _)| v["id"] == "s1").unwrap();
+        assert_eq!(s1_update.1, AnchorState::Attached);
+        assert_eq!(s1_update.0["anchor"]["start"], 13); // "prefix hello " = 13
+    }
+
+    #[test]
+    fn test_zero_length_anchor_follows_context() {
+        // Blank line 2 of "# Title\n\nOld line.\n".
+        let anchor = make_anchor("rev1", 8, 8, "", "# Title\n", "\nOld line.\n");
+
+        // Context intact but shifted by an inserted line above.
+        let result = reanchor(&anchor, "Intro.\n# Title\n\nOld line.\n", "rev2");
+        assert_eq!(result.state, AnchorState::Attached);
+        assert_eq!(result.anchor.rev, "rev2");
+        assert_eq!((result.anchor.start, result.anchor.end), (15, 15));
+    }
+
+    #[test]
+    fn test_zero_length_anchor_orphaned_when_context_changes() {
+        let anchor = make_anchor("rev1", 8, 8, "", "# Title\n", "\nOld line.\n");
+
+        // The heading changed, so offset 8 is now inside it.
+        let result = reanchor(&anchor, "# Title longer\n\nOld line.\n", "rev2");
+        assert_eq!(result.state, AnchorState::Orphaned);
+        assert_eq!(result.anchor.rev, "rev1");
+        assert_eq!(result.anchor.start, 8);
+
+        // No context at all can't establish a position, except in an empty
+        // document (spec §14 precondition).
+        let bare = make_anchor("rev1", 0, 0, "", "", "");
+        assert_eq!(
+            reanchor(&bare, "text\n", "rev2").state,
+            AnchorState::Orphaned
+        );
+        assert_eq!(reanchor(&bare, "", "rev2").state, AnchorState::Attached);
+
+        // Context longer than the document: no match, no panic.
+        let long = make_anchor("rev1", 3, 3, "", "a long prefix", "a long suffix");
+        assert_eq!(reanchor(&long, "ab", "rev2").state, AnchorState::Orphaned);
+    }
+
+    #[test]
+    fn test_zero_length_anchor_repeated_context() {
+        // Both blank lines share the block-clamped context "---\n" / "\n---\n".
+        let content = "---\n\n---\n\n---\n";
+        let second = make_anchor("rev1", 9, 9, "", "---\n", "\n---\n");
+
+        // Unchanged document: stays at its own offset.
+        let r = reanchor(&second, content, "rev2");
+        assert_eq!(r.state, AnchorState::Attached);
+        assert_eq!(r.anchor.start, 9);
+
+        // Shifted by a non-ASCII line above: the stored offset no longer
+        // matches and two positions do, so it can't be placed safely.
+        let shifted = format!("\u{e9}t\u{e9}\n{}", content);
+        assert_eq!(
+            reanchor(&second, &shifted, "rev2").state,
+            AnchorState::Orphaned
+        );
+
+        // Shifted, but the context is unique: follows it (USV offsets).
+        let anchor = make_anchor("rev1", 8, 8, "", "# Title\n", "\nOld line.\n");
+        let r = reanchor(&anchor, "\u{e9}t\u{e9}\n# Title\n\nOld line.\n", "rev2");
+        assert_eq!(r.state, AnchorState::Attached);
+        assert_eq!(r.anchor.start, 12);
+        assert_eq!(r.anchor.prefix, "# Title\n");
+    }
+
+    #[test]
+    fn test_zero_length_anchor_survives_neighbouring_edits_across_hops() {
+        let anchor = make_anchor("rev1", 8, 8, "", "# Title\n", "\nOld line.\n");
+
+        // Hop 1: a paragraph is added below; context unchanged.
+        let r1 = reanchor(&anchor, "# Title\n\nOld line.\n\nMore.\n", "rev2");
+        assert_eq!(r1.state, AnchorState::Attached);
+
+        // Hop 2: that later paragraph is edited; the blank line still resolves.
+        let r2 = reanchor(&r1.anchor, "# Title\n\nOld line.\n\nChanged.\n", "rev3");
+        assert_eq!(r2.state, AnchorState::Attached);
+        assert_eq!(r2.anchor.start, 8);
+    }
+
+    #[test]
+    fn test_reanchor_all_skips_unchanged_orphaned_records() {
+        let comments = vec![serde_json::json!({
+            "id": "s1", "type": "suggestion", "status": "pending",
+            "anchor": {"rev": "old", "start": 0, "end": 5, "exact": "hello", "prefix": "", "suffix": "\n"},
+            "replacement": "bye",
+            "last_modified": "2026-01-01T00:00:00Z"
+        })];
+
+        let first = reanchor_all_comments(&comments, "unrelated\n", "new_rev");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, AnchorState::Orphaned);
+        assert_eq!(first[0].0["anchor"]["rev"], "old");
+
+        // Re-running with the stored orphaned record (still on "old") writes nothing.
+        let stored = vec![first[0].0.clone()];
+        assert!(reanchor_all_comments(&stored, "unrelated\n", "newer_rev").is_empty());
+    }
+
+    #[test]
+    fn test_reanchor_unchanged_position_advances_suggestion_but_not_comment() {
+        let comments = vec![
+            serde_json::json!({
+                "id": "c1", "type": "comment", "status": "active",
+                "anchor": {"rev": "old", "start": 0, "end": 5, "exact": "hello", "prefix": "", "suffix": " world"},
+                "anchor_state": "attached",
+                "last_modified": "2026-01-01T00:00:00Z"
+            }),
+            serde_json::json!({
+                "id": "s1", "type": "suggestion", "status": "pending",
+                "anchor": {"rev": "old", "start": 6, "end": 11, "exact": "world", "prefix": "hello ", "suffix": "\n"},
+                "anchor_state": "attached",
+                "replacement": "universe",
+                "last_modified": "2026-01-01T00:00:00Z"
+            }),
+        ];
+
+        // Text appended after the anchors: neither position moves.
+        let updates = reanchor_all_comments(&comments, "hello world\nMore.\n", "new_rev");
+
+        assert_eq!(updates.len(), 1, "only the suggestion should be rewritten");
+        assert_eq!(updates[0].0["id"], "s1");
+        assert_eq!(updates[0].1, AnchorState::Attached);
+        assert_eq!(updates[0].0["anchor"]["rev"], "new_rev");
+        assert_eq!(updates[0].0["anchor"]["start"], 6);
+
+        // Re-running against the same revision is a no-op.
+        let advanced = vec![comments[0].clone(), updates[0].0.clone()];
+        assert!(reanchor_all_comments(&advanced, "hello world\nMore.\n", "new_rev").is_empty());
+    }
+
+    #[test]
+    fn test_reanchor_all_comments_renders_markdown_plaintext_once_per_batch() {
+        // Regression test: `markdown_plaintext_ws_map(new_content)` is
+        // the expensive step-2c Markdown render. Before this fix it lived
+        // inside `reanchor()` and ran once per anchor that reached step 2c,
+        // i.e. O(anchors × document_size) per commit. With N anchors all
+        // needing step 2c in the same batch, the render must happen exactly
+        // once — not N times.
+        const N: usize = 25;
+
+        let mut paragraphs = Vec::new();
+        let mut comments = Vec::new();
+        for i in 0..N {
+            let source = format!("Paragraph **number {i}** has *unique* rendered text here.");
+            let rendered = format!("Paragraph number {i} has unique rendered text here.");
+            paragraphs.push(source);
+
+            comments.push(serde_json::json!({
+                "id": format!("c{i}"),
+                "type": "comment",
+                "status": "active",
+                "anchor": {
+                    // Deliberately wrong stale position/rev so steps 1 and 2
+                    // (byte-exact) both miss, and 2b (whitespace-only) also
+                    // misses since the anchor text has no `**`/`*` markers —
+                    // forcing every anchor through to step 2c.
+                    "rev": "old_rev",
+                    "start": 0,
+                    "end": rendered.chars().count(),
+                    "exact": rendered,
+                    "prefix": "",
+                    "suffix": ""
+                },
+                "thread_id": format!("c{i}"),
+                "parent_comment_id": null,
+                "contributor": "abc",
+                "body": "test",
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_modified": "2026-01-01T00:00:00Z",
+                "resolved_at": null, "resolved_by": null, "deleted_at": null
+            }));
+        }
+        let new_content = paragraphs.join("\n\n");
+
+        MARKDOWN_PLAINTEXT_RENDER_COUNT.with(|c| c.set(0));
+        let updates = reanchor_all_comments(&comments, &new_content, "new_rev");
+        let render_count = MARKDOWN_PLAINTEXT_RENDER_COUNT.with(|c| c.get());
+
+        assert_eq!(updates.len(), N, "every anchor should resolve via step 2c");
+        for (obj, state) in &updates {
+            assert_eq!(*state, AnchorState::Attached);
+            let _ = obj;
+        }
+        assert_eq!(
+            render_count, 1,
+            "markdown_plaintext_ws_map should render new_content exactly once per batch, not once per anchor"
+        );
+    }
+
+    #[test]
+    fn test_reanchor_iterated_through_multiple_merges() {
+        // Simulate anchoring through a series of merge results where
+        // content shifts repeatedly.
+        let anchor = make_anchor("r1", 0, 11, "Hello World", "", "\nMore text\n");
+
+        // After merge 1: content shifted right
+        let after_merge1 = "NEW LINE\nHello World\nMore text\n";
+        let r1 = reanchor(&anchor, after_merge1, "m1");
+        assert_eq!(r1.state, AnchorState::Attached);
+        assert_eq!(r1.anchor.exact, "Hello World");
+
+        // After merge 2: more content added
+        let after_merge2 = "FIRST\nNEW LINE\nHello World\nMore text\nEXTRA\n";
+        let r2 = reanchor(&r1.anchor, after_merge2, "m2");
+        assert_eq!(r2.state, AnchorState::Attached);
+        assert_eq!(r2.anchor.exact, "Hello World");
+
+        // After merge 3: content before anchor changes significantly
+        let after_merge3 = "Completely different header\nHello World\nMore text\nEXTRA\n";
+        let r3 = reanchor(&r2.anchor, after_merge3, "m3");
+        assert_eq!(r3.state, AnchorState::Attached);
+        assert_eq!(r3.anchor.exact, "Hello World");
+
+        // Verify final position is correct
+        let chars: Vec<char> = after_merge3.chars().collect();
+        let found: String = chars[r3.anchor.start..r3.anchor.end].iter().collect();
+        assert_eq!(found, "Hello World");
+    }
+
+    // -- step 4 reference implementation --
+
+    /// The original step-4 implementation: one banded Levenshtein per
+    /// (offset, length) candidate, pruned against the best similarity so far.
+    /// Kept as the reference that [`step4_fuzzy_search`] must agree with.
+    fn step4_fuzzy_search_reference(
+        anchor: &Anchor,
+        new_rev: &str,
+        new_chars: &[char],
+        exact_chars: &[char],
+        doc_len: usize,
+    ) -> ReanchorResult {
+        let exact_len = exact_chars.len();
+
+        let window_start = anchor.start.saturating_sub(500);
+        let window_end = std::cmp::min(doc_len, anchor.start.saturating_add(exact_len + 500));
+
+        if window_start >= window_end {
+            return ReanchorResult {
+                state: AnchorState::Orphaned,
+                anchor: anchor.clone(),
+            };
+        }
+
+        let min_len = ((exact_len as f64 * 0.8).floor()) as usize;
+        let max_len = ((exact_len as f64 * 1.2).ceil()) as usize;
+
+        // Ensure we have valid length bounds
+        let min_len = std::cmp::max(min_len, 1);
+
+        let mut best_sim = f64::NEG_INFINITY;
+        let mut best_start: usize = 0;
+        let mut best_len: usize = 0;
+        let mut best_chars: &[char] = &[];
+        let mut seeded_start: Option<usize> = None;
+
+        // Reused across every similarity_chars_bounded call below, so the hot loop
+        // allocates its DP buffers once per step4_fuzzy_search invocation, not once
+        // per candidate.
+        let mut scratch = LevenshteinScratch::default();
+
+        // Seed the bound with the on-position candidate (same offset/length as the
+        // original anchor) so the loop below can prune aggressively from the start.
+        if exact_len >= min_len
+            && exact_len <= max_len
+            && anchor.start >= window_start
+            && anchor.start.saturating_add(exact_len) <= window_end
+        {
+            let candidate = &new_chars[anchor.start..anchor.start + exact_len];
+            // `floor_sim = NEG_INFINITY` clamps to 0.0 inside similarity_chars_bounded,
+            // which sets max_dist = max_len — i.e. an unbounded, exact computation.
+            // We need the true similarity here since it becomes the initial best_sim.
+            let sim =
+                similarity_chars_bounded(exact_chars, candidate, f64::NEG_INFINITY, &mut scratch);
+            best_sim = sim;
+            best_start = anchor.start;
+            best_len = exact_len;
+            best_chars = candidate;
+            seeded_start = Some(anchor.start);
+        }
+
+        for l in min_len..=max_len {
+            if l > window_end - window_start {
+                continue;
+            }
+            for i in window_start..=(window_end - l) {
+                // Already scored as the seed candidate above; skip the redundant call.
+                if l == exact_len && seeded_start == Some(i) {
+                    continue;
+                }
+                let candidate = &new_chars[i..i + l];
+
+                let sim = similarity_chars_bounded(
+                    exact_chars,
+                    candidate,
+                    best_sim.max(0.80),
+                    &mut scratch,
+                );
+                if !sim.is_finite() {
+                    continue;
+                }
+
+                // Tie-breaking per Section 14.6
+                let is_better = sim > best_sim
+                    || (sim == best_sim
+                        && is_better_fuzzy_tiebreak_chars(
+                            anchor.start,
+                            i,
+                            best_start,
+                            candidate,
+                            best_chars,
+                        ));
+
+                if is_better {
+                    best_sim = sim;
+                    best_start = i;
+                    best_len = l;
+                    best_chars = candidate;
+                }
+            }
+        }
+
+        let best_text: String = best_chars.iter().collect();
+
+        if best_sim < 0.80 {
+            return ReanchorResult {
+                state: AnchorState::Orphaned,
+                anchor: anchor.clone(),
+            };
+        }
+
+        let state = if best_sim >= 0.92 {
+            AnchorState::Attached
+        } else {
+            AnchorState::Stale
+        };
+
+        let end = best_start + best_len;
+        ReanchorResult {
+            state,
+            anchor: Anchor {
+                rev: new_rev.to_string(),
+                start: best_start,
+                end,
+                exact: best_text,
+                prefix: extract_prefix(new_chars, best_start),
+                suffix: extract_suffix(new_chars, end),
+            },
+        }
+    }
+
+    // -- PrefixLevenshtein: differential test against strsim --
+
+    /// Deterministic xorshift PRNG so these tests need no extra dependency.
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn test_prefix_levenshtein_matches_strsim_for_every_prefix() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        // Small alphabets force many matches; lengths straddle the 64-bit
+        // block boundaries.
+        let alphabets: [&[char]; 3] = [
+            &['a', 'b'],
+            &['a', 'b', 'c', 'd'],
+            &['x', 'é', '日', ' ', 'y'],
+        ];
+        let mut lengths: Vec<usize> = vec![1, 2, 63, 64, 65, 127, 128, 129, 200];
+        lengths.extend((0..20).map(|_| 1 + rng.below(150)));
+        for alphabet in alphabets {
+            for &m in &lengths {
+                let pattern: Vec<char> = (0..m)
+                    .map(|_| alphabet[rng.below(alphabet.len())])
+                    .collect();
+                // Text drawn from a superset, so some chars are absent from the pattern.
+                let text: Vec<char> = (0..1 + rng.below(2 * m + 10))
+                    .map(|_| {
+                        if rng.below(10) == 0 {
+                            'Z'
+                        } else {
+                            alphabet[rng.below(alphabet.len())]
+                        }
+                    })
+                    .collect();
+                let mut lev = PrefixLevenshtein::new(&pattern);
+                let classes: Vec<usize> = text.iter().map(|&c| lev.class_of(c)).collect();
+                let mut seen = 0;
+                lev.for_each_prefix(&classes, |j, dist| {
+                    seen += 1;
+                    assert_eq!(j, seen);
+                    let want = strsim::generic_levenshtein(&pattern, &text[..j].to_vec());
+                    assert_eq!(dist, want, "pattern={pattern:?} text={:?}", &text[..j]);
+                });
+                assert_eq!(seen, text.len());
+                // The state resets between calls.
+                lev.for_each_prefix(&classes[..1], |_, dist| {
+                    assert_eq!(
+                        dist,
+                        strsim::generic_levenshtein(&pattern, &text[..1].to_vec())
+                    );
+                });
+            }
+        }
+    }
+
+    /// Asserts step 4 returns `want` with the scan chosen by cost and with each
+    /// scan forced, and returns the cost-chosen result.
+    fn assert_step4_matches(
+        anchor: &Anchor,
+        new_chars: &[char],
+        exact_chars: &[char],
+        want: &ReanchorResult,
+        case: &str,
+    ) -> ReanchorResult {
+        let want_json = serde_json::to_value(&want.anchor).unwrap();
+        let mut results = Vec::new();
+        for force in [None, Some(Step4Scan::BitParallel), Some(Step4Scan::Banded)] {
+            let got = step4_fuzzy_search_with(anchor, new_chars, "r2", exact_chars, force);
+            assert_eq!(
+                got.state, want.state,
+                "{case}, scan {force:?}, anchor {anchor:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&got.anchor).unwrap(),
+                want_json,
+                "{case}, scan {force:?}, anchor {anchor:?}"
+            );
+            results.push(got);
+        }
+        results.swap_remove(0)
+    }
+
+    /// Long, barely changed anchor: the bit-parallel scan would
+    /// need ~470M word steps here, so the cost estimate must pick the
+    /// banded scan, whose seeded band is 3 wide.
+    #[test]
+    fn test_step4_long_barely_changed_anchor_uses_banded_scan_and_is_fast() {
+        let mut exact = "a".repeat(2_500);
+        exact.push('X');
+        exact.push_str(&"a".repeat(2_499));
+        let exact_chars: Vec<char> = exact.chars().collect();
+        let doc = "a".repeat(6_000);
+        let new_chars: Vec<char> = doc.chars().collect();
+        let anchor = make_anchor("r1", 500, 500 + exact_chars.len(), &exact, "", "");
+
+        let window = Step4Window {
+            start: 0,
+            end: new_chars.len(),
+            min_len: 4_000,
+            max_len: 6_000,
+        };
+        let mut scratch = LevenshteinScratch::default();
+        let seed = step4_seed(&anchor, &new_chars, &exact_chars, &window, &mut scratch);
+        assert_eq!(seed, Some(1.0 - 1.0 / 5_000.0));
+        assert_eq!(
+            choose_step4_scan(&exact_chars, &window, seed),
+            Step4Scan::Banded
+        );
+
+        // Generous bound for debug builds on CI; the bit-parallel scan takes
+        // minutes here.
+        let started = std::time::Instant::now();
+        let result = step4_fuzzy_search(&anchor, &new_chars, "r2", &exact_chars);
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 10.0, "step 4 took {elapsed:?}");
+        assert_eq!(result.state, AnchorState::Attached);
+        assert_eq!(result.anchor.start, 500);
+
+        // Same answer as the reference and the forced banded scan (the forced
+        // bit-parallel scan is too slow here).
+        let want =
+            step4_fuzzy_search_reference(&anchor, "r2", &new_chars, &exact_chars, new_chars.len());
+        let banded = step4_fuzzy_search_with(
+            &anchor,
+            &new_chars,
+            "r2",
+            &exact_chars,
+            Some(Step4Scan::Banded),
+        );
+        for got in [&result, &banded] {
+            assert_eq!(got.state, want.state);
+            assert_eq!(
+                serde_json::to_value(&got.anchor).unwrap(),
+                serde_json::to_value(&want.anchor).unwrap()
+            );
+        }
+    }
+
+    /// `step4_seed` returns the exact similarity whenever it is at least 0.80,
+    /// and `None` otherwise. Lengths 45, 165 and 650 put the 0.80 cap past each
+    /// widening step (8, 32, 128).
+    #[test]
+    fn test_step4_seed_matches_unbounded_similarity() {
+        let mut rng = XorShift(0x5EED_5EED_5EED_5EED);
+        let alphabet = ['a', 'b', 'c'];
+        let mut scratch = LevenshteinScratch::default();
+        for m in [1, 5, 45, 165, 650] {
+            for _ in 0..40 {
+                let exact: Vec<char> = (0..m).map(|_| alphabet[rng.below(3)]).collect();
+                let mut cand = exact.clone();
+                for _ in 0..rng.below(m / 3 + 2) {
+                    let pos = rng.below(cand.len());
+                    cand[pos] = alphabet[rng.below(3)];
+                }
+                // The seed candidate is `doc[start..start + m]`, so pad around it.
+                let mut doc = vec!['z'; 3];
+                doc.extend(&cand);
+                doc.extend(['z'; 3]);
+                let anchor = make_anchor("r1", 3, 3 + m, &exact.iter().collect::<String>(), "", "");
+                let window = Step4Window {
+                    start: 0,
+                    end: doc.len(),
+                    min_len: 1,
+                    max_len: 2 * m,
+                };
+                let got = step4_seed(&anchor, &doc, &exact, &window, &mut scratch);
+                let want = similarity(
+                    &exact.iter().collect::<String>(),
+                    &cand.iter().collect::<String>(),
+                );
+                if want >= 0.80 {
+                    assert_eq!(got, Some(want), "m={m}");
+                } else {
+                    assert_eq!(got, None, "m={m}, sim={want}");
+                }
+            }
+        }
+    }
+
+    /// A window too short for any candidate orphans before building the
+    /// bit-parallel mask table (a long anchor of distinct chars
+    /// would otherwise allocate hundreds of MiB for nothing).
+    #[test]
+    fn test_step4_no_room_for_any_candidate_orphans_without_scanning() {
+        let exact: String = (0..65_536u32)
+            .filter_map(|n| char::from_u32(0x4E00 + n % 20_000 + (n / 20_000) * 0x10000))
+            .collect();
+        let exact_chars: Vec<char> = exact.chars().collect();
+        let anchor = make_anchor("r1", 0, exact_chars.len(), &exact, "", "");
+        let result = step4_fuzzy_search(&anchor, &['a'], "r2", &exact_chars);
+        assert_eq!(result.state, AnchorState::Orphaned);
+        assert_eq!(result.anchor.exact, exact);
+    }
+
+    /// Anchors whose mask table would exceed `MAX_PEQ_WORDS` use the banded scan.
+    #[test]
+    fn test_step4_huge_mask_table_uses_banded_scan() {
+        let exact_chars: Vec<char> = (0..65_536u32)
+            .filter_map(|n| char::from_u32(0x4E00 + n % 20_000 + (n / 20_000) * 0x10000))
+            .collect();
+        let window = Step4Window {
+            start: 0,
+            end: 100_000,
+            min_len: 52_428,
+            max_len: 78_644,
+        };
+        assert_eq!(
+            choose_step4_scan(&exact_chars, &window, None),
+            Step4Scan::Banded
+        );
+    }
+
+    // -- step 4: new implementation agrees with the reference on a large fixture --
+
+    /// Takes `per_edit` anchors with lengths in `lens` from across `original`
+    /// (the spec, a ~120 KB real document, or a slice of it), edits it the ways that send anchors to
+    /// step 4 (word substitutions, an insertion that shifts every offset,
+    /// punctuation removal), and checks the new step 4 returns exactly what the
+    /// reference did: state, offsets, exact text and context. Returns how many
+    /// cases ended in each state.
+    fn compare_step4_on_spec_fixture(
+        seed: u64,
+        per_edit: usize,
+        lens: std::ops::Range<usize>,
+        original: &str,
+    ) -> std::collections::HashMap<String, usize> {
+        let orig_chars: Vec<char> = original.chars().collect();
+
+        let edits: Vec<String> = vec![
+            original.replace("the ", "a "),
+            original.replace(" is ", " was "),
+            format!(
+                "An inserted opening paragraph that moves every offset.\n\n{}",
+                original.replace("revision", "rev")
+            ),
+            original.replace("anchor", "anker").replace(", ", " "),
+            original.replace("ing ", "in "),
+        ];
+
+        let mut rng = XorShift(seed);
+        let mut outcomes = std::collections::HashMap::new();
+        for (edit_idx, edited) in edits.iter().enumerate() {
+            let new_chars: Vec<char> = edited.chars().collect();
+            for _ in 0..per_edit {
+                let len = lens.start + rng.below(lens.end - lens.start);
+                let start = rng.below(orig_chars.len() - len);
+                let exact_chars = &orig_chars[start..start + len];
+                let anchor = Anchor {
+                    rev: "r1".to_string(),
+                    start,
+                    end: start + len,
+                    exact: exact_chars.iter().collect(),
+                    prefix: extract_prefix(&orig_chars, start),
+                    suffix: extract_suffix(&orig_chars, start + len),
+                };
+                let want = step4_fuzzy_search_reference(
+                    &anchor,
+                    "r2",
+                    &new_chars,
+                    exact_chars,
+                    new_chars.len(),
+                );
+                let got = assert_step4_matches(
+                    &anchor,
+                    &new_chars,
+                    exact_chars,
+                    &want,
+                    &format!("edit {edit_idx}"),
+                );
+                *outcomes.entry(format!("{:?}", got.state)).or_insert(0) += 1;
+            }
+        }
+        outcomes
+    }
+
+    /// A frozen copy of the spec used as a realistic Markdown
+    /// corpus. It's a copy rather than the live spec so that editing the spec
+    /// doesn't change which anchors the seeded tests below sample.
+    const SPEC: &str = include_str!("../tests/fixtures/reanchor-step4-corpus.md");
+
+    /// Multi-block (> 64 USV) anchors against the reference, on a slice of the
+    /// spec small enough for debug builds.
+    #[test]
+    fn test_step4_matches_reference_multi_block_small_doc() {
+        let end = SPEC.char_indices().nth(1500).unwrap().0;
+        let outcomes = compare_step4_on_spec_fixture(0x0005_EED0_F661, 2, 65..200, &SPEC[..end]);
+        assert_eq!(outcomes.values().sum::<usize>(), 10);
+    }
+
+    /// Re-anchoring results must not change with the bit-parallel speed-up. Short and
+    /// medium anchors keep the slow reference fast enough for debug builds;
+    /// see the ignored test below for long ones.
+    #[test]
+    fn test_step4_matches_reference_on_large_fixture() {
+        let outcomes = compare_step4_on_spec_fixture(0x1234_5678_9ABC_DEF1, 12, 4..64, SPEC);
+        assert_eq!(outcomes.values().sum::<usize>(), 60);
+        for state in ["Attached", "Stale", "Orphaned"] {
+            assert!(
+                outcomes.contains_key(state),
+                "no {state} case; outcomes {outcomes:?}"
+            );
+        }
+    }
+
+    /// Long anchors spanning several 64-bit blocks. The reference takes
+    /// minutes on these in a debug build, so run this one in release:
+    /// `cargo test --release -p verso-core --lib -- --ignored step4_matches_reference_long`
+    #[test]
+    #[ignore = "slow in debug builds; run with --release"]
+    fn test_step4_matches_reference_long_anchors() {
+        let outcomes = compare_step4_on_spec_fixture(0x0BAD_F00D_DEAD_BEEF, 16, 64..320, SPEC);
+        assert_eq!(outcomes.values().sum::<usize>(), 80);
+        for state in ["Attached", "Orphaned"] {
+            assert!(
+                outcomes.contains_key(state),
+                "no {state} case; outcomes {outcomes:?}"
+            );
+        }
+    }
+
+    /// Edge cases near the document bounds and tiny anchors, compared with
+    /// the reference exhaustively over every start offset of a short document.
+    #[test]
+    fn test_step4_matches_reference_at_bounds() {
+        let docs = [
+            "",
+            "a",
+            "ab ab ab",
+            "hello world, hello there, help!",
+            "日本語のテキスト、日本語です",
+        ];
+        let exacts = ["a", "ab", "hello", "helo wrld", "日本", "zzz", "abab"];
+        for doc in docs {
+            let new_chars: Vec<char> = doc.chars().collect();
+            for exact in exacts {
+                let exact_chars: Vec<char> = exact.chars().collect();
+                for start in 0..new_chars.len() + 3 {
+                    let anchor = make_anchor("r1", start, start + exact_chars.len(), exact, "", "");
+                    let want = step4_fuzzy_search_reference(
+                        &anchor,
+                        "r2",
+                        &new_chars,
+                        &exact_chars,
+                        new_chars.len(),
+                    );
+                    assert_step4_matches(
+                        &anchor,
+                        &new_chars,
+                        &exact_chars,
+                        &want,
+                        &format!("doc {doc:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // -- bounded_levenshtein: differential test against unbounded strsim --
+
+    #[test]
+    fn test_bounded_levenshtein_matches_unbounded() {
+        let cases: Vec<(&str, &str)> = vec![
+            ("hello", "hello"),
+            ("hello", "hallo"),
+            ("hello", ""),
+            ("", ""),
+            ("kitten", "sitting"),
+            ("abcdefgh", "abcxefgh"),
+            ("abcdefgh", "hgfedcba"),
+            ("aaaaaaaaaa", "aaaaaaaaab"),
+            ("The quick brown fox", "The quick brown fox jumps"),
+            ("The quick brown fox", "A slow purple hen"),
+        ];
+
+        for (a, b) in cases {
+            let a_chars: Vec<char> = a.chars().collect();
+            let b_chars: Vec<char> = b.chars().collect();
+            let true_dist = strsim::generic_levenshtein(&a_chars, &b_chars);
+
+            let mut scratch = LevenshteinScratch::default();
+            for max_dist in 0..=(true_dist + 2) {
+                let result = bounded_levenshtein(&a_chars, &b_chars, max_dist, &mut scratch);
+                if max_dist >= true_dist {
+                    assert_eq!(
+                        result,
+                        Some(true_dist),
+                        "a={a:?} b={b:?} max_dist={max_dist} true_dist={true_dist}"
+                    );
+                } else {
+                    assert_eq!(
+                        result, None,
+                        "a={a:?} b={b:?} max_dist={max_dist} true_dist={true_dist}"
+                    );
+                }
+            }
+        }
+    }
+
+    // -- Performance regression: long anchors must not fall into cubic fuzzy search --
+
+    #[test]
+    fn test_step4_fuzzy_search_long_anchor_is_fast() {
+        // Regression test: a long `exact` anchor whose surrounding content
+        // shifted just enough to miss step 1/2/3 previously took tens of seconds in
+        // step4_fuzzy_search. The bound below is generous (well above the ~10ms this
+        // takes locally) to absorb CI runner variance in debug builds while still
+        // catching a regression back to the old cubic behavior.
+        let paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ";
+        let paragraph_len = paragraph.chars().count();
+        let repeats = 16_000_usize.div_ceil(paragraph_len);
+        let doc = paragraph.repeat(repeats);
+        let doc_chars: Vec<char> = doc.chars().collect();
+
+        let anchor_start = 5000;
+        let exact_len = 700;
+        let mut exact_chars: Vec<char> = doc_chars[anchor_start..anchor_start + exact_len].to_vec();
+        // Mutate one char in the middle so this text no longer appears verbatim
+        // anywhere in the document, forcing step 4 (fuzzy search) to run.
+        exact_chars[exact_len / 2] = 'X';
+        let exact: String = exact_chars.into_iter().collect();
+
+        let anchor = make_anchor(
+            "rev1",
+            anchor_start,
+            anchor_start + exact_len,
+            &exact,
+            "",
+            "",
+        );
+
+        let started = std::time::Instant::now();
+        let result = reanchor(&anchor, &doc, "rev2");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "reanchor took too long: {elapsed:?}"
+        );
+        assert_ne!(result.state, AnchorState::Orphaned);
+    }
+
+    #[test]
+    fn test_step2_resolves_long_hard_wrapped_anchor_without_fuzzy_search() {
+        // Regression test: comments/suggestions capture `exact` from
+        // rendered DOM text, where hard-wrapped source lines are joined by a
+        // single space. A byte-exact search of that text against the raw
+        // (hard-wrapped) Markdown source finds nothing, so every such anchor
+        // fell through to the expensive step4_fuzzy_search on every commit,
+        // even though the text is present verbatim modulo whitespace. Step 2
+        // must resolve this case directly and never reach step 4.
+        let line = "consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore";
+        let num_lines = 10; // ~600+ chars once joined, well over the fuzzy window budget
+        let hard_wrapped_source: String = std::iter::repeat_n(line, num_lines)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rendered_exact: String = std::iter::repeat_n(line, num_lines)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered_exact.chars().count() >= 600);
+
+        let old_content = format!("# Title\n\n{hard_wrapped_source}\n");
+        let anchor_start = old_content.find(line).unwrap();
+        let anchor = make_anchor(
+            "rev1",
+            anchor_start,
+            anchor_start + rendered_exact.chars().count(),
+            &rendered_exact,
+            "",
+            "",
+        );
+
+        // Shift offsets, mimicking the reported "move title into YAML
+        // frontmatter" edit: everything after the insertion point moves, so
+        // step 1 (exact position match) also misses.
+        let new_content = format!("---\ntitle: Title\n---\n\n{hard_wrapped_source}\n");
+
+        let started = std::time::Instant::now();
+        let result = reanchor(&anchor, &new_content, "rev2");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 1.0,
+            "reanchor took too long: {elapsed:?}"
+        );
+        assert_eq!(result.state, AnchorState::Attached);
+        // Step 2b leaves `exact` as the anchor's original rendered text
+        // (spec 14.2b); step 4 would instead rewrite `exact` to the
+        // best-matching source span. Asserting this pins the test to step 2b
+        // specifically, since step 4 could otherwise also
+        // satisfy the runtime/resolved-text assertions above.
+        assert_eq!(result.anchor.exact, rendered_exact);
+        let resolved_start = result.anchor.start;
+        let resolved_end = result.anchor.end;
+        let resolved: String = new_content
+            .chars()
+            .skip(resolved_start)
+            .take(resolved_end - resolved_start)
+            .collect();
+        assert_eq!(resolved, hard_wrapped_source);
+    }
+
+    #[test]
+    fn test_step2c_resolves_long_anchor_with_stripped_markdown_and_hard_wraps() {
+        // Regression test: real comment anchors capture `exact` from
+        // *rendered* DOM text, which strips inline Markdown syntax (bold,
+        // emphasis, ...) in addition to joining hard-wrapped lines. Step 2b's
+        // whitespace-only normalization still finds zero matches here
+        // since the source retains `**`/`*` markers the rendered text never
+        // had, so this anchor kept falling through to the slow step 4 fuzzy
+        // search (the real ~31s hang) even with step 2b in place. This must
+        // resolve via step 2 (not step 4) in well under 1s.
+        let line_src = "consectetur **adipiscing** elit sed do *eiusmod* tempor incididunt ut";
+        let line_rendered = "consectetur adipiscing elit sed do eiusmod tempor incididunt ut";
+        let num_lines = 10; // well over the 600-char threshold and the fuzzy window budget
+        let hard_wrapped_source: String = std::iter::repeat_n(line_src, num_lines)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rendered_exact: String = std::iter::repeat_n(line_rendered, num_lines)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered_exact.chars().count() >= 600);
+
+        let old_content = format!("# Title\n\n{hard_wrapped_source}\n");
+        let anchor_start = old_content.find(line_src).unwrap();
+        let anchor = make_anchor(
+            "rev1",
+            anchor_start,
+            anchor_start + rendered_exact.chars().count(),
+            &rendered_exact,
+            "",
+            "",
+        );
+
+        // Shift offsets, mimicking the reported "move title into YAML
+        // frontmatter" edit: everything after the insertion point moves, so
+        // step 1 (exact position match) also misses.
+        let new_content = format!("---\ntitle: Title\n---\n\n{hard_wrapped_source}\n");
+
+        let started = std::time::Instant::now();
+        let result = reanchor(&anchor, &new_content, "rev2");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 1.0,
+            "reanchor took too long: {elapsed:?}"
+        );
+        assert_eq!(result.state, AnchorState::Attached);
+        // Step 2c leaves `exact` as the anchor's original rendered text,
+        // consistent with step 2b (spec 14.2b); step 4 would instead rewrite
+        // `exact` to the best-matching source span.
+        assert_eq!(result.anchor.exact, rendered_exact);
+        let resolved_start = result.anchor.start;
+        let resolved_end = result.anchor.end;
+        let resolved: String = new_content
+            .chars()
+            .skip(resolved_start)
+            .take(resolved_end - resolved_start)
+            .collect();
+        assert_eq!(resolved, hard_wrapped_source);
+    }
+
+    /// Re-anchor a DOM-captured `exact` (no inline syntax, block boundaries as
+    /// single spaces) against `new_content`, after an edit that shifts it so
+    /// step 1 misses, and return the resolved source span.
+    fn reanchor_rendered_via_step2c(new_content: &str, exact: &str) -> String {
+        // Steps 2 and 2b must miss, or this wouldn't exercise step 2c.
+        assert!(!new_content.contains(exact));
+        assert!(find_ws_insensitive_matches(new_content, exact).is_empty());
+        let anchor = make_anchor("rev1", 0, exact.chars().count(), exact, "", "");
+        let result = reanchor(&anchor, new_content, "rev2");
+        assert_eq!(result.state, AnchorState::Attached);
+        // Step 4 would rewrite `exact` to the source span; step 2c keeps it.
+        assert_eq!(result.anchor.exact, exact);
+        new_content
+            .chars()
+            .skip(result.anchor.start)
+            .take(result.anchor.end - result.anchor.start)
+            .collect()
+    }
+
+    #[test]
+    fn test_markdown_plaintext_separates_blocks() {
+        let (plain, _) =
+            markdown_plaintext_ws_map("Para one:\n\n- Item A\n- Item B\n\nPara two.\n");
+        assert_eq!(plain, "Para one: Item A Item B Para two. ");
+
+        let (plain, _) = markdown_plaintext_ws_map("# Head\n\n---\n\n```\ncode\n```\n> quote\n");
+        assert_eq!(plain, "Head code quote ");
+
+        let (plain, _) = markdown_plaintext_ws_map("- outer\n  - inner\n");
+        assert_eq!(plain, "outer inner ");
+
+        let (plain, _) = markdown_plaintext_ws_map("| a | b |\n|---|---|\n| c | d |\n");
+        assert_eq!(plain, "a b c d ");
+
+        // Inline markup adds no separator.
+        let (plain, _) = markdown_plaintext_ws_map("a **b** *c* [d](u) `e` ~~f~~\n");
+        assert_eq!(plain, "a b c d e f ");
+    }
+
+    #[test]
+    fn test_markdown_plaintext_adds_no_separator_inside_a_paragraph() {
+        // One paragraph using the inline syntax of every `Options` flag the
+        // render enables (strikethrough, GFM autolinks, task lists, tables'
+        // inline content) plus core inline markup, with no whitespace around
+        // any of it: a separator anywhere would show up as a space.
+        let (plain, _) = markdown_plaintext_ws_map(
+            "a~~b~~c**d**e*f*g[j](u)k[l][r]m`n`o<https://p.q>r![alt](s.png)t<span>u</span>v\\\nw\n\n[r]: x\n",
+        );
+        assert_eq!(plain, "abcdefgjklmnohttps://p.qrtuv w ");
+
+        let (plain, _) =
+            markdown_plaintext_ws_map("- [x] a**b**c\n\n| d~~e~~f | g`h`i |\n|---|---|\n");
+        assert_eq!(plain, "abc def ghi ");
+    }
+
+    #[test]
+    fn test_markdown_plaintext_omits_image_alt_text() {
+        let (plain, _) = markdown_plaintext_ws_map("before ![the *alt*](x.png) after\n");
+        assert_eq!(plain, "before after ");
+    }
+
+    #[test]
+    fn test_step2c_resolves_anchor_spanning_paragraph_list_paragraph() {
+        let content = "# Title\n\nPara **one**:\n\n- Item A\n- Item B\n\nPara two.\n";
+        let resolved = reanchor_rendered_via_step2c(content, "one: Item A Item B Para two");
+        assert_eq!(resolved, "one**:\n\n- Item A\n- Item B\n\nPara two");
+    }
+
+    #[test]
+    fn test_step2c_resolves_anchor_spanning_adjacent_list_items() {
+        let content = "Intro.\n\n- First *item*\n- Second `item`\n- Third\n";
+        let resolved = reanchor_rendered_via_step2c(content, "item Second item");
+        assert_eq!(resolved, "item*\n- Second `item");
+    }
+
+    #[test]
+    fn test_step2c_resolves_anchor_spanning_table_cells() {
+        let content = "Intro.\n\n| **Name** | Value |\n|---|---|\n| foo | `bar` |\n\nAfter.\n";
+        let resolved = reanchor_rendered_via_step2c(content, "Name Value foo bar");
+        assert_eq!(resolved, "Name** | Value |\n|---|---|\n| foo | `bar");
+    }
+
+    #[test]
+    fn test_step2c_resolves_anchor_spanning_image() {
+        // `getSelection().toString()` drops the image entirely.
+        let content = "Intro.\n\nSee **this** ![diagram](d.png) figure.\n";
+        let resolved = reanchor_rendered_via_step2c(content, "this figure");
+        assert_eq!(resolved, "this** ![diagram](d.png) figure");
+    }
+
+    #[test]
+    fn test_step2c_span_starting_in_code_excludes_backticks() {
+        let content = "Intro.\n\nRun `` a`b `` **now** please.\n";
+        let resolved = reanchor_rendered_via_step2c(content, "a`b now please");
+        assert_eq!(resolved, "a`b `` **now** please");
+    }
+
+    #[test]
+    fn test_step2c_span_excludes_edge_whitespace_of_exact() {
+        // A DOM selection ending at a block edge often carries the trailing
+        // separator; it must not pull the next block's markers into the span.
+        let content = "Intro.\n\nEnds **here**\n\n## Next\n";
+        let resolved = reanchor_rendered_via_step2c(content, " Ends here ");
+        assert_eq!(resolved, "Ends **here");
+    }
+
+    #[test]
+    fn test_step2c_span_ending_before_image_excludes_it() {
+        // The image renders to nothing, so the next output character after
+        // `a` is `b`; the span must still end right after `a`.
+        let content = "Intro.\n\n**prefix** a![alt](x.png)*b*\n";
+        let resolved = reanchor_rendered_via_step2c(content, "prefix a");
+        assert_eq!(resolved, "prefix** a");
+    }
+
+    #[test]
+    fn test_step2c_span_ending_in_entity_covers_whole_entity() {
+        let content = "Intro.\n\n**x** a &amp; b\n";
+        let resolved = reanchor_rendered_via_step2c(content, "x a &");
+        assert_eq!(resolved, "x** a &amp;");
+    }
+
+    #[test]
+    fn test_step2c_span_ending_inside_multiline_code_stops_there() {
+        let content = "Intro.\n\n**prefix** `a\nb` c\n";
+        assert_eq!(
+            reanchor_rendered_via_step2c(content, "prefix a"),
+            "prefix** `a"
+        );
+        assert_eq!(
+            reanchor_rendered_via_step2c(content, "prefix a b"),
+            "prefix** `a\nb"
+        );
+        // The match starts on the code text, not the backtick, whether the
+        // continuation line keeps its indentation (a paragraph), loses a
+        // container prefix (blockquote, list item), or follows a CRLF.
+        for (content, want) in [
+            ("Intro.\n\nsee `a\n   b` **c**\n", "b` **c"),
+            ("Intro.\n\n> see `a\n> b` **c**\n", "b` **c"),
+            ("Intro.\n\n- see `a\n  b` **c**\n", "b` **c"),
+            ("Intro.\r\n\r\nsee `a\r\nb` **c**\r\n", "b` **c"),
+        ] {
+            assert_eq!(
+                reanchor_rendered_via_step2c(content, "b c"),
+                want,
+                "{content:?}"
+            );
+        }
+        let content = "Intro.\n\n> see `a\n> b` c\n";
+        assert_eq!(reanchor_rendered_via_step2c(content, "see a"), "see `a");
+    }
+
+    #[test]
+    fn test_step2c_span_never_splits_multi_char_entity() {
+        // `&acE;` decodes to two characters whose UTF-8 is five bytes, the
+        // same as the entity's source, but they aren't its source text.
+        let content = "Intro.\n\n**x** &acE; y\n";
+        let resolved = reanchor_rendered_via_step2c(content, "x \u{223E}");
+        assert_eq!(resolved, "x** &acE;");
+    }
+
+    #[test]
+    fn test_step2c_overlapping_repeats_are_ambiguous() {
+        // The render is `"a a a "`: `"a a"` occurs at 0 and, overlapping, at 2,
+        // so step 2c must not attach.
+        let content = "**a**\n\n**a**\n\n**a**\n";
+        let (plain, _) = markdown_plaintext_ws_map(content);
+        assert_eq!(plain, "a a a ");
+        let anchor = make_anchor("rev1", 0, 3, "a a", "", "");
+        let result = reanchor(&anchor, content, "rev2");
+        // Before the fix, step 2c attached to the first `a a`.
+        assert_ne!(result.state, AnchorState::Attached);
+    }
+
+    #[test]
+    fn test_step2b_overlapping_repeats_are_ambiguous() {
+        assert_eq!(find_ws_insensitive_matches("a\na\na", "a a").len(), 2);
+        assert_eq!(find_ws_insensitive_matches("aaa", "aa").len(), 2);
+        assert_eq!(find_ws_insensitive_matches("é é", "é").len(), 2);
+    }
+
+    #[test]
+    fn test_step2c_match_ending_at_block_end_excludes_trailing_newline() {
+        let content = "Intro.\n\nEnds **here**\n\nNext.\n";
+        let resolved = reanchor_rendered_via_step2c(content, "Ends here");
+        assert_eq!(resolved, "Ends **here");
+    }
+
+    #[test]
+    fn test_step2b_result_keeps_resolving_via_step2b_on_later_commits() {
+        // Regression test: spec 14.2b leaves
+        // `exact` as the anchor's original (rendered, unwrapped) text rather
+        // than the source span's literal whitespace, so an anchor resolved
+        // via step 2b never converges to a byte-exact or exact-position
+        // match — it re-enters step 2b on every subsequent commit. That's
+        // fine (step 2b is cheap), but it should stay stable: repeated
+        // commits must keep attaching via step 2b rather than degrading to
+        // step 4 or drifting to a different span.
+        let line = "consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore";
+        let hard_wrapped_source: String =
+            std::iter::repeat_n(line, 10).collect::<Vec<_>>().join("\n");
+        let rendered_exact: String = std::iter::repeat_n(line, 10).collect::<Vec<_>>().join(" ");
+
+        let old_content = format!("# Title\n\n{hard_wrapped_source}\n");
+        let anchor_start = old_content.find(line).unwrap();
+        let anchor = make_anchor(
+            "rev1",
+            anchor_start,
+            anchor_start + rendered_exact.chars().count(),
+            &rendered_exact,
+            "",
+            "",
+        );
+
+        let content_rev2 = format!("---\ntitle: Title\n---\n\n{hard_wrapped_source}\n");
+        let result_rev2 = reanchor(&anchor, &content_rev2, "rev2");
+        assert_eq!(result_rev2.state, AnchorState::Attached);
+        // exact is left unchanged per spec 14.2b, not converged to the
+        // source span's literal (hard-wrapped) whitespace.
+        assert_eq!(result_rev2.anchor.exact, rendered_exact);
+
+        // A further, unrelated commit: append a trailing section after the
+        // anchored paragraph. Step 1 (exact position) and step 2 (byte-exact)
+        // still can't match this anchor, so it must go through step 2b again.
+        let content_rev3 = format!("{content_rev2}\n## Appendix\n\nmore text here\n");
+        let started = std::time::Instant::now();
+        let result_rev3 = reanchor(&result_rev2.anchor, &content_rev3, "rev3");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 1.0,
+            "reanchor took too long: {elapsed:?}"
+        );
+        assert_eq!(result_rev3.state, AnchorState::Attached);
+        assert_eq!(result_rev3.anchor.exact, rendered_exact);
+        let resolved: String = content_rev3
+            .chars()
+            .skip(result_rev3.anchor.start)
+            .take(result_rev3.anchor.end - result_rev3.anchor.start)
+            .collect();
+        assert_eq!(resolved, hard_wrapped_source);
+    }
+
+    #[test]
+    fn test_step2b_multiple_normalized_matches_falls_through_to_step4() {
+        // Regression test: per spec 14.2b, when
+        // the whitespace-normalized search finds more than one match, it
+        // must not guess — it should fall through to step4_fuzzy_search
+        // (same as the zero-match case), which then resolves the ambiguity
+        // using position proximity rather than step 2b picking arbitrarily.
+        let rendered_exact = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        // A single extra space (collapses under normalize_ws) keeps this a
+        // zero byte-exact / whitespace-only difference from `rendered_exact`.
+        let occurrence = rendered_exact.replacen("beta gamma", "beta  gamma", 1);
+
+        let anchor = make_anchor(
+            "rev1",
+            0,
+            rendered_exact.chars().count(),
+            rendered_exact,
+            "",
+            "",
+        );
+
+        // Padding far larger than step 4's +/-500 USV window around
+        // anchor.start (0), so the second occurrence falls outside it.
+        let padding = "zzz ".repeat(400);
+        let new_content = format!("{occurrence}\n{padding}\n{occurrence}\n");
+
+        assert_eq!(find_all_exact(&new_content, rendered_exact).len(), 0);
+        assert_eq!(
+            find_ws_insensitive_matches(&new_content, rendered_exact).len(),
+            2
+        );
+
+        let result = reanchor(&anchor, &new_content, "rev2");
+
+        assert_eq!(result.state, AnchorState::Attached);
+        // Resolved near the in-window (first) occurrence, not the
+        // out-of-window duplicate later in the document.
+        assert!(
+            result.anchor.start < 200,
+            "expected step 4 to resolve near the in-window occurrence, got start={}",
+            result.anchor.start
+        );
+        let resolved: String = new_content
+            .chars()
+            .skip(result.anchor.start)
+            .take(result.anchor.end - result.anchor.start)
+            .collect();
+        assert_eq!(normalize_ws(&resolved), rendered_exact);
+    }
+
+    /// UTF-16 length of `s`, as a JS client's `[...str].length`-unaware
+    /// `str.length` would report it. Used to simulate the offsets a browser
+    /// actually hands to `build_anchor_from_utf16`.
+    fn utf16_len(s: &str) -> u32 {
+        s.encode_utf16().count() as u32
+    }
+
+    #[test]
+    fn test_build_anchor_from_utf16_position_match_survives_leading_astral_char() {
+        // "😀" is one USV but two UTF-16 code units; a UTF-16-offset builder
+        // that didn't convert to USVs would place `start` one too high here,
+        // causing step 1 to miss and step 2 to relocate it instead.
+        let content = "😀 hello world";
+        let byte_start = content.find("world").unwrap();
+        let byte_end = byte_start + "world".len();
+        let anchor = crate::anchor::build_anchor_from_utf16(
+            content,
+            "rev1",
+            utf16_len(&content[..byte_start]),
+            utf16_len(&content[..byte_end]),
+        );
+
+        let result = reanchor(&anchor, content, "rev2");
+
+        // Both assertions matter: `Attached` alone also passes for a step-2
+        // text-search relocation, which is exactly the silent degradation
+        // this regression test is meant to catch.
+        assert_eq!(result.state, AnchorState::Attached);
+        assert_eq!(result.anchor.start, anchor.start);
+    }
+
+    #[test]
+    fn test_build_anchor_from_utf16_disambiguates_duplicate_occurrence_via_context() {
+        // Two occurrences of "target"; only the USV-correct anchor captures
+        // the right prefix ("Y marks ") to disambiguate the second one once
+        // step 1's position match is forced to miss.
+        let original = "😀 X marks target here, Y marks target there.";
+        let byte_start = original.rfind("target").unwrap();
+        let byte_end = byte_start + "target".len();
+        let anchor = crate::anchor::build_anchor_from_utf16(
+            original,
+            "rev1",
+            utf16_len(&original[..byte_start]),
+            utf16_len(&original[..byte_end]),
+        );
+        assert_eq!(anchor.exact, "target");
+        assert!(anchor.prefix.ends_with("Y marks "));
+
+        // Remove the leading emoji so every USV offset shifts by one,
+        // forcing step 1 to miss and step 2/3 to disambiguate via context.
+        let shifted = "X marks target here, Y marks target there.";
+        let result = reanchor(&anchor, shifted, "rev2");
+
+        assert_eq!(result.state, AnchorState::Attached);
+        let expected_start = shifted[..shifted.rfind("target").unwrap()].chars().count();
+        assert_eq!(result.anchor.start, expected_start);
+    }
+}

@@ -1,0 +1,569 @@
+// What accepting a suggestion will do: its current and suggested text rendered as
+// prose, and the affected paragraph as it will read afterwards, with tracked-change
+// marks (struck deletions, marked insertions) from the Compare view's prose diff.
+
+import type { LinkBase } from './markdown';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkFrontmatter from 'remark-frontmatter';
+import remarkGfm from 'remark-gfm';
+import type { Anchor } from './types';
+import { MEDIA, nestingTooDeep, renderPassage, renderPassageDiff } from './proseDiff';
+
+export type SuggestionKind = 'replace' | 'delete' | 'insert';
+
+export interface SuggestionPreview {
+  kind: SuggestionKind;
+  /** See `SuggestionChange.whole`. */
+  whole: boolean;
+  /** The removed text rendered as prose: the anchored text, or for a deletion or
+   * insertion just the words it removes ('' for an insertion). */
+  currentHtml: string;
+  /** The added text rendered as prose: the replacement, or the inserted words ('' for a deletion). */
+  suggestedHtml: string;
+  /** The affected paragraph after accepting, with changes marked; null if the anchor can't be found. */
+  resultHtml: string | null;
+  /**
+   * When there is no resulting paragraph, a partial insertion or deletion is shown
+   * as the anchored text with its change marked, so the added or removed words keep
+   * their place. Null otherwise.
+   */
+  changeHtml: string | null;
+  /**
+   * A replacement whose two sides render the same (a link destination, say): the
+   * difference is only in the Markdown, so the sides should be shown as source.
+   */
+  sameRendering: boolean;
+}
+
+/** Paragraphs longer than this are not previewed in context (bounds the diff). */
+export const RESULT_MAX_CHARS = 20_000;
+
+export interface SuggestionChange {
+  kind: SuggestionKind;
+  /** Text the suggestion removes ('' for an insertion). */
+  removed: string;
+  /** Text the suggestion adds ('' for a deletion). */
+  added: string;
+  /** A deletion of the whole anchored passage, not just words at one end of it. */
+  whole: boolean;
+}
+
+/**
+ * What a suggestion does. Anchors are never empty, so an insertion arrives as the
+ * anchored text with words added before or after it, and a deletion as the anchored
+ * text with words dropped from one end. Only whole words at an end count: a change
+ * inside the text (or inside a word, code span or link) is shown as a replacement,
+ * since the added or removed piece wouldn't read on its own.
+ */
+export function classifySuggestion(exact: string, replacement: string): SuggestionChange {
+  if (!exact.trim() && replacement.trim()) return { kind: 'insert', removed: '', added: replacement, whole: false };
+  if (exact.trim() && !replacement.trim()) return { kind: 'delete', removed: exact, added: '', whole: true };
+  const added = edgeRun(replacement, exact);
+  if (added) return { kind: 'insert', removed: '', added, whole: false };
+  const removed = edgeRun(exact, replacement);
+  if (removed) return { kind: 'delete', removed, added: '', whole: false };
+  return { kind: 'replace', removed: exact, added: replacement, whole: false };
+}
+
+/** The words `longer` adds at either end of `shorter`, when split at whitespace; else null. */
+function edgeRun(longer: string, shorter: string): string | null {
+  const core = shorter.trim();
+  if (!core || longer.length <= shorter.length) return null;
+  // Try each occurrence: in `cat` -> `concat cat` the first is inside `concat`.
+  for (let at = longer.indexOf(core); at >= 0; at = longer.indexOf(core, at + 1)) {
+    const before = longer.slice(0, at);
+    const after = longer.slice(at + core.length);
+    if (before.trim() && after.trim()) continue;
+    const run = before.trim() ? before : after;
+    // The run must be separated from the kept text by whitespace.
+    if (before.trim() ? !/\s$/.test(before) : !/^\s/.test(after)) continue;
+    // Inline Markdown syntax may pair with text outside the run (`a **b` -> `**b`),
+    // so such runs wouldn't render on their own.
+    if (/[`*_~[\]<>\\]/.test(run)) return null;
+    return run.trim() || null;
+  }
+  return null;
+}
+
+/**
+ * The anchored span in `content`, as UTF-16 offsets. Mirrors the server's
+ * `find_anchor_in_content` (the first occurrence of `exact` whose prefix and suffix
+ * match), which is where accepting applies the replacement.
+ */
+export function locateAnchor(content: string, anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'>): { start: number; end: number } | null {
+  const { exact, prefix, suffix } = anchor;
+  const fits = (start: number, end: number) =>
+    (!prefix || (start >= prefix.length && content.startsWith(prefix, start - prefix.length)))
+    && (!suffix || content.startsWith(suffix, end));
+  // The server can't locate an empty anchor (and rejects creating one).
+  if (!exact) return null;
+  for (let at = content.indexOf(exact); at >= 0; at = content.indexOf(exact, at + exact.length)) {
+    // Non-overlapping, like Rust's `match_indices`: the server never checks an
+    // occurrence that overlaps an earlier one.
+    if (fits(at, at + exact.length)) return { start: at, end: at + exact.length };
+  }
+  return null;
+}
+
+// mdast nodes; kept loose to avoid depending on @types/mdast directly.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MNode = any;
+
+const parser = unified().use(remarkParse).use(remarkFrontmatter, ['yaml', 'toml']).use(remarkGfm);
+// Every card in the review panel asks about the same document.
+let treeCache: { content: string; tree: MNode } | null = null;
+
+function parseDoc(content: string): MNode {
+  if (treeCache?.content !== content) treeCache = { content, tree: parser.parse(content) };
+  return treeCache.tree;
+}
+
+/** A node's text, as `mdast-util-to-string` gives it by default (images by their alt).
+ *  Deliberately keeps alt text, unlike `markdownToPlainText` in `anchor.ts`: this only
+ *  builds labels and never matches anchors against the DOM. */
+function plainText(n: MNode): string {
+  if (typeof n.value === 'string' && n.type !== 'html') return n.value;
+  if (n.type === 'image' || n.type === 'imageReference') return n.alt ?? '';
+  return (n.children ?? []).map(plainText).join('');
+}
+
+/**
+ * Roughly where an anchor is, for labels that can live with a near miss: exactly
+ * (see locateAnchor) when it still fits, else the occurrence of `exact` that keeps
+ * its prefix or its suffix (the nearest to `start`, when given), else the only
+ * occurrence. Null when the text is gone, or is common and has lost both: an
+ * unrelated "the" would name the wrong section. Accepting one suggestion rewrites
+ * the text beside another on the same line, and the client keeps that one's old
+ * prefix and suffix (the server re-anchors it without telling the page), so the
+ * exact match fails.
+ */
+export function approximateAnchor(
+  content: string,
+  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'> & { start?: number },
+): number | null {
+  const exactly = locateAnchor(content, anchor);
+  if (exactly) return exactly.start;
+  const { exact, prefix, suffix, start } = anchor;
+  if (!exact) return null;
+  const all: number[] = [];
+  for (let at = content.indexOf(exact); at >= 0; at = content.indexOf(exact, at + exact.length)) all.push(at);
+  const keepsContext = all.filter(at =>
+    (!!prefix && at >= prefix.length && content.startsWith(prefix, at - prefix.length))
+    || (!!suffix && content.startsWith(suffix, at + exact.length)));
+  const candidates = keepsContext.length ? keepsContext : all.length === 1 ? all : [];
+  if (!candidates.length) return null;
+  if (start === undefined) return candidates[0];
+  const start16 = usvToUtf16(content, start);
+  return candidates.reduce((best, at) => (Math.abs(at - start16) < Math.abs(best - start16) ? at : best));
+}
+
+/** The UTF-16 offset of code point `usv` in `content` (anchor offsets count code points). */
+function usvToUtf16(content: string, usv: number): number {
+  let i = 0;
+  for (let n = 0; n < usv && i < content.length; n++) {
+    i += (content.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+  }
+  return i;
+}
+
+/**
+ * The title of the section a suggestion sits in: the last top-level heading that
+ * starts before its anchor, or null when the anchor can't be found or comes before
+ * any heading. Tells a review card where in the document the change is.
+ */
+export function sectionHeading(
+  content: string | null,
+  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'> & { start?: number },
+): string | null {
+  if (!content) return null;
+  const start = approximateAnchor(content, anchor);
+  if (start === null) return null;
+  let title: string | null = null;
+  for (const n of parseDoc(content).children) {
+    if (!n.position || startOf(n) > start) break;
+    if (n.type === 'heading') title = plainText(n).replace(/\s+/g, ' ').trim() || null;
+  }
+  return title;
+}
+
+const startOf = (n: MNode): number => n.position.start.offset;
+const endOf = (n: MNode): number => n.position.end.offset;
+
+function hits(nodes: MNode[], start: number, end: number): MNode[] {
+  const positioned = nodes.filter(n => n.position);
+  if (start === end) {
+    const at = positioned.find(n => startOf(n) <= start && start <= endOf(n));
+    return at ? [at] : [];
+  }
+  return positioned.filter(n => startOf(n) < end && endOf(n) > start);
+}
+
+/**
+ * The block(s) containing [start, end): top-level blocks, narrowed to a single list
+ * item when the change sits inside one, so a long list doesn't preview whole. Items
+ * inside a blockquote aren't narrowed: their source lines carry the quote's `>`.
+ * A list is only narrowed into when it holds the whole change (a CLI suggestion
+ * anchors a whole line, indentation included, which starts before a nested marker).
+ * The range always covers [start, end).
+ */
+export function affectedRange(content: string, start: number, end: number): { start: number; end: number } {
+  return rangeIn(parseDoc(content).children as MNode[], start, end);
+}
+
+function rangeIn(top: MNode[], start: number, end: number): { start: number; end: number } {
+  const cover = (s: number, e: number) => ({ start: Math.min(s, start), end: Math.max(e, end) });
+  const holds = (n: MNode) => startOf(n) <= start && end <= endOf(n);
+  let nodes = top;
+  for (;;) {
+    const hit = hits(nodes, start, end);
+    if (hit.length === 0) return { start, end };
+    if (hit.length > 1) return cover(startOf(hit[0]), endOf(hit[hit.length - 1]));
+    const n = hit[0];
+    if (n.type === 'list' && holds(n)) {
+      nodes = n.children;
+      continue;
+    }
+    if (n.type === 'listItem') {
+      const inner = hits(n.children, start, end);
+      if (inner.length === 1 && inner[0].type === 'list' && holds(inner[0])) {
+        nodes = inner[0].children;
+        continue;
+      }
+    }
+    return cover(startOf(n), endOf(n));
+  }
+}
+
+/**
+ * When [start, end) is exactly one or more items of a list that has other items
+ * (give or take surrounding whitespace: a CLI anchor covers the whole line, a
+ * nested item's indentation too), the span from the item before them to the item
+ * after. Null otherwise.
+ */
+export function neighbourItems(content: string, at: { start: number; end: number }): { start: number; end: number } | null {
+  let start = at.start;
+  let end = at.end;
+  while (start < end && /\s/.test(content[start])) start++;
+  while (end > start && /\s/.test(content[end - 1])) end--;
+  if (start === end) return null;
+  const find = (nodes: MNode[]): { start: number; end: number } | null => {
+    for (const n of nodes) {
+      if (!n.position || endOf(n) <= start || startOf(n) >= end) continue;
+      if (n.type === 'list') {
+        const items = (n.children as MNode[]).filter(c => c.position);
+        const first = items.findIndex(c => startOf(c) === start);
+        let last = -1;
+        for (let i = items.length - 1; i >= 0; i--) if (endOf(items[i]) === end) { last = i; break; }
+        if (first >= 0 && last >= first) {
+          if (first === 0 && last === items.length - 1) return null;
+          return {
+            start: startOf(items[Math.max(0, first - 1)]),
+            end: endOf(items[Math.min(items.length - 1, last + 1)]),
+          };
+        }
+      }
+      // Items inside a blockquote carry its `>` on their later lines: not narrowed into.
+      if (n.type !== 'blockquote' && n.children) {
+        const r = find(n.children);
+        if (r) return r;
+      }
+    }
+    return null;
+  };
+  return find(parseDoc(content).children as MNode[]);
+}
+
+/**
+ * Every link reference definition in `content`, with its real destination and
+ * title, one per line, so reference links and images in a passage render as they
+ * do in the document. (`referenceDefinitionsSource` swaps destinations for `#`,
+ * which suits text matching but would break reference images here.)
+ */
+export function renderDefinitions(content: string): string {
+  if (defsCache?.content !== content) defsCache = { content, defs: definitionsOf(parseDoc(content)) };
+  return defsCache.defs;
+}
+
+function definitionsOf(tree: MNode): string {
+  const out: string[] = [];
+  const walk = (n: MNode) => {
+    if (n.type === 'definition' && typeof n.label === 'string') {
+      // Rebuilt from the parsed node rather than sliced, so a definition inside a
+      // container doesn't carry its `>` marker.
+      const label = n.label.replace(/[ \t\r\n]+/g, ' ');
+      const url = String(n.url ?? '').replace(/[<>\\]/g, c => `\\${c}`);
+      const title = n.title ? ` "${String(n.title).replace(/["\\]/g, c => `\\${c}`).replace(/\s+/g, ' ')}"` : '';
+      // `label` is the source text of the label, escapes included, so it goes back as is.
+      out.push(`[${label}]: <${url}>${title}`);
+      return;
+    }
+    n.children?.forEach(walk);
+  };
+  walk(tree);
+  return out.join('\n');
+}
+
+/** A line that may be a link reference definition. */
+const DEFINITION_LINE = /^[ \t>]*\[[^\]\n]+\]:/m;
+
+/** CommonMark label matching: case-folded, whitespace runs collapsed. */
+const labelKey = (label: string) => label.trim().replace(/[ \t\r\n]+/g, ' ').toLowerCase();
+
+/** `defs` without the labels `md` itself defines. */
+function withoutLabelsOf(defs: string, md: string): string {
+  const own = new Set<string>();
+  const walk = (n: MNode) => {
+    if (n.type === 'definition' && typeof n.label === 'string') own.add(labelKey(n.label));
+    n.children?.forEach(walk);
+  };
+  walk(parser.parse(md));
+  if (!own.size) return defs;
+  return defs.split('\n').filter(line => {
+    const m = /^\[(.*)\]: </.exec(line);
+    return !m || !own.has(labelKey(m[1]));
+  }).join('\n');
+}
+
+let defsCache: { content: string; defs: string } | null = null;
+
+/**
+ * The source range (in `content`) to preview for replacing [start, end) with
+ * `replacement`: the affected blocks before accepting, together with those after.
+ * An edit can merge blocks (`# Heading` -> `a continuation` joins the paragraph
+ * above; dropping a list marker continues the previous item; dropping a closing
+ * fence turns what follows into code), so the context is found in the accepted text
+ * too and mapped back. Only the neighbourhood of the change is re-parsed, widened
+ * until the resulting block ends inside it. Null when that takes more than
+ * RESULT_MAX_CHARS: the preview can't say where the result ends.
+ */
+export function acceptedContext(content: string, start: number, end: number, replacement: string): { start: number; end: number } | null {
+  const before = affectedRange(content, start, end);
+  const top = (parseDoc(content).children as MNode[]).filter(n => n.position);
+  const lo = Math.min(start, before.start);
+  const hi = Math.max(end, before.end);
+  // Top-level blocks the change touches.
+  let first = top.findIndex(n => endOf(n) >= lo);
+  if (first < 0) first = top.length;
+  let last = -1;
+  for (let i = top.length - 1; i >= 0; i--) if (startOf(top[i]) <= hi) { last = i; break; }
+  const shift = end - start - replacement.length;
+  // Widen by 1, 2, 4, ... neighbouring blocks on each side until the result is inside.
+  for (let pad = 1; ; pad *= 2) {
+    const f = Math.max(0, first - pad);
+    const l = Math.min(top.length - 1, last + pad);
+    let ws = lo;
+    let we = hi;
+    if (f <= l && top.length) {
+      ws = Math.min(ws, startOf(top[f]));
+      we = Math.max(we, endOf(top[l]));
+    }
+    // To the start of its line (`lastIndexOf(_, -1)` would find a leading newline).
+    if (ws > 0) ws = content.lastIndexOf('\n', ws - 1) + 1;
+    const atDocStart = ws === 0;
+    const atDocEnd = l >= top.length - 1 || we >= content.length;
+    if (atDocEnd) we = content.length;
+    if (we - ws > RESULT_MAX_CHARS) return null;
+    const windowNew = content.slice(ws, start) + replacement + content.slice(end, we);
+    const tree = parser.parse(windowNew) as MNode;
+    const after = rangeIn(tree.children, start - ws, start - ws + replacement.length);
+    // The resulting block runs to an edge of the window: it may go on past it.
+    const openEnd = !atDocEnd && after.end >= windowNew.trimEnd().length;
+    const openStart = !atDocStart && after.start <= windowNew.length - windowNew.trimStart().length;
+    if ((openEnd || openStart) && (f > 0 || l < top.length - 1)) continue;
+    // Back to `content` offsets: text before the change is shared; after it, shifted.
+    const afterStart = ws + Math.min(after.start, start - ws);
+    const afterEnd = ws + Math.max(after.end, start - ws + replacement.length) + shift;
+    return { start: Math.min(before.start, afterStart), end: Math.max(before.end, afterEnd) };
+  }
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+}
+
+/**
+ * A passage with the document's reference definitions. Prepended, not appended: a
+ * passage can end inside an unclosed code fence (a CLI suggestion changing a fence's
+ * opening line), which would swallow trailing definitions as code (as in
+ * `plainTextWithDefinitions` in anchor.ts). Definitions render to nothing, and the
+ * blank line keeps them from joining the passage's first block. A passage that opens
+ * with frontmatter keeps it first, so it is still recognised as frontmatter.
+ */
+function withDefs(md: string, defs: string): string {
+  if (!defs || /^(---|\+\+\+)[ \t]*(\n|$)/.test(md)) return md;
+  return `${defs}\n\n${md}`;
+}
+
+/** Rendered HTML that shows nothing: no text and no image, rule or checkbox. */
+const MEDIA_TAG = new RegExp(`<(${[...MEDIA].join('|')})\\b`);
+
+function showsNothing(html: string): boolean {
+  return !MEDIA_TAG.test(html) && !html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, '').trim();
+}
+
+function passage(md: string, defs: string, base: LinkBase): string {
+  if (!md.trim()) return '';
+  // Too deep to render quickly, or at all: shown as source.
+  if (nestingTooDeep(md)) return `<pre class="preview-source">${escapeHtml(md)}</pre>`;
+  let html: string;
+  try {
+    html = renderPassage(withDefs(md, defs), base);
+  } catch {
+    return `<p>${escapeHtml(md)}</p>`;
+  }
+  // Markdown that renders to nothing (a reference definition, frontmatter) is shown
+  // as source, so a deletion never offers Accept over an empty box.
+  return showsNothing(html) ? `<pre class="preview-source">${escapeHtml(md)}</pre>` : html;
+}
+
+/**
+ * Preview a suggestion against the document `content` (null when it isn't loaded):
+ * its kind, its two sides as prose, and (with `withResult`) the paragraph it lands
+ * in after accepting.
+ */
+export function suggestionPreview(
+  content: string | null,
+  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'>,
+  replacement: string,
+  base: LinkBase = '',
+  withResult = true,
+): SuggestionPreview {
+  // Memoized per document text, so re-rendering the review panel (a status change,
+  // a suggestion arriving over WS) doesn't redo every card's diff. One document at a
+  // time: every caller today previews against `$doc.content`; callers alternating
+  // between documents would clear it on each switch.
+  if (memo.content !== content) memo = { content, previews: new Map() };
+  const key = JSON.stringify([anchor.exact, anchor.prefix, anchor.suffix, replacement, base, withResult]);
+  let preview = memo.previews.get(key);
+  if (!preview) {
+    if (memo.previews.size >= MEMO_MAX) memo.previews.clear();
+    preview = buildPreview(content, anchor, replacement, base, withResult);
+    memo.previews.set(key, preview);
+  }
+  return preview;
+}
+
+const MEMO_MAX = 500;
+let memo: { content: string | null; previews: Map<string, SuggestionPreview> } = { content: null, previews: new Map() };
+
+function buildPreview(
+  content: string | null,
+  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'>,
+  replacement: string,
+  base: LinkBase,
+  withResult: boolean,
+): SuggestionPreview {
+  const { kind, removed, added, whole } = classifySuggestion(anchor.exact, replacement);
+  const at = content === null ? null : locateAnchor(content, anchor);
+  // Reference links resolve against the document's definitions: the current text
+  // against the document as it is, the suggested text against the document as it
+  // will be, in case the suggestion edits a definition (Markdown uses the first
+  // definition of a label, so prepending the old one would win).
+  let defs = '';
+  let newDefs = '';
+  try {
+    defs = content ? renderDefinitions(content) : '';
+    newDefs = defs;
+    if (DEFINITION_LINE.test(anchor.exact) || DEFINITION_LINE.test(replacement)) {
+      newDefs = content !== null && at
+        ? definitionsOf(parser.parse(content.slice(0, at.start) + replacement + content.slice(at.end)))
+        : withoutLabelsOf(defs, replacement);
+    }
+  } catch { /* render without them */ }
+  const resultHtml = content === null || !at || !withResult ? null : resultParagraph(content, at, replacement, defs, newDefs, base);
+  const currentHtml = passage(removed, defs, base);
+  const suggestedHtml = passage(added, newDefs, base);
+  return {
+    kind,
+    whole,
+    currentHtml,
+    suggestedHtml,
+    // Link titles carry destinations; compare what's visible.
+    sameRendering: kind === 'replace' && removed !== added && visible(currentHtml) === visible(suggestedHtml),
+    resultHtml,
+    changeHtml: resultHtml === null && kind !== 'replace' && !whole ? changeDiff(anchor.exact, replacement, defs, newDefs, base) : null,
+  };
+}
+
+/**
+ * What a reader can tell apart: link titles (destinations) only show on hover, and
+ * every heading level is styled alike in a preview, so neither counts.
+ */
+const visible = (html: string) => html.replace(/ title="[^"]*"/g, '').replace(/ preview-h[1-6]/g, '');
+
+function changeDiff(exact: string, replacement: string, defs: string, newDefs: string, base: LinkBase): string | null {
+  if (exact.length + replacement.length > RESULT_MAX_CHARS) return null;
+  try {
+    const html = renderPassageDiff(withDefs(exact, defs), withDefs(replacement, newDefs), base)?.html;
+    return html === undefined || showsNothing(html) ? null : html;
+  } catch {
+    return null;
+  }
+}
+
+const TAB_STOP = 4;
+
+/** Display column after `ws` (spaces and tabs), with CommonMark's tab stop of 4. */
+function columnOf(ws: string): number {
+  let col = 0;
+  for (const c of ws) col = c === '\t' ? col + TAB_STOP - (col % TAB_STOP) : col + 1;
+  return col;
+}
+
+/** Remove up to `cols` columns of leading spaces and tabs from `line`; a tab cut in two leaves spaces. */
+function stripColumns(line: string, cols: number): string {
+  let col = 0;
+  let i = 0;
+  while (i < line.length && col < cols && (line[i] === ' ' || line[i] === '\t')) {
+    col = line[i] === '\t' ? col + TAB_STOP - (col % TAB_STOP) : col + 1;
+    i++;
+  }
+  return ' '.repeat(Math.max(0, col - cols)) + line.slice(i);
+}
+
+function resultParagraph(
+  content: string,
+  at: { start: number; end: number },
+  replacement: string,
+  defs: string,
+  newDefs: string,
+  base: LinkBase,
+): string | null {
+  // A preview must never take down the popover or the review panel.
+  try {
+    let block = acceptedContext(content, at.start, at.end, replacement);
+    if (!block) return null;
+    let cut = at;
+    // A deletion of whole list items would preview as nothing but the struck items:
+    // show their neighbours too, so the reader sees what remains.
+    // Only an empty replacement: whitespace left behind stays on its own line.
+    const items = replacement ? null : neighbourItems(content, at);
+    if (items) {
+      block = { start: Math.min(block.start, items.start), end: Math.max(block.end, items.end) };
+      // Accepting leaves the item's line blank, which would loosen the list and
+      // mark every neighbour as reformatted. The preview drops that line, as
+      // `verso suggest apply` does, so only the removed items are marked.
+      const from = Math.max(content.lastIndexOf('\n', at.start - 1) + 1, block.start);
+      // The line ends after the anchor, or inside it when it took the line break.
+      const rest = content[at.end - 1] === '\n' ? [''] : /^[ \t]*\n/.exec(content.slice(at.end, block.end));
+      if (rest && !content.slice(from, at.start).trim()) cut = { start: from, end: at.end + rest[0].length };
+    }
+    if (block.end - block.start > RESULT_MAX_CHARS) return null;
+    // A nested item starts at its marker, but its later lines keep the document's
+    // indentation: dedent them by the item's column so its structure survives.
+    const lineStart = content.lastIndexOf('\n', block.start - 1) + 1;
+    const lead = content.slice(lineStart, block.start);
+    const indent = /^[ \t]*$/.test(lead) ? columnOf(lead) : 0;
+    const dedent = (md: string) =>
+      indent ? md.split('\n').map((line, i) => (i === 0 ? line : stripColumns(line, indent))).join('\n') : md;
+    const before = dedent(content.slice(block.start, block.end));
+    const after = dedent(content.slice(block.start, cut.start) + replacement + content.slice(cut.end, block.end));
+    const html = renderPassageDiff(withDefs(before, defs), withDefs(after, newDefs), base)?.html;
+    // Too deeply nested, or nothing visible changes (a reference definition edited):
+    // no paragraph to show.
+    return html === undefined || showsNothing(html) ? null : html;
+  } catch {
+    return null;
+  }
+}

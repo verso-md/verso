@@ -1,0 +1,35 @@
+[package]
+name = "verso-core"
+description = "Core library for the verso document format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+sha2 = "0.11"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+unicode-normalization = "0.1"
+# Held at 2: similar 3 changes diff output on ambiguous inputs (even with
+# Algorithm::RawMyers), which changes 3-way merge results (spec §8). See
+# tests/golden_determinism.rs before bumping.
+similar = "2"
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+thiserror = "2"
+strsim = "0.11"
+regex = "1"
+http = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+proptest = "1"

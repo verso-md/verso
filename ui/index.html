@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <!-- This is a verso document. You're viewing the HTML renderer.
+         For machine-readable Markdown, fetch this URL with ".md" appended,
+         or (if your client supports it) send Accept: text/markdown.
+         If you don't know verso: https://vso.pub/agents/v1.md -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- The hosted server matches this exact
+         string to substitute the document title and append OG/Twitter meta tags at
+         request time, so unfurlers and crawlers see real metadata without running JS.
+         Once booted, App.svelte owns the live tab title. -->
+    <title>verso</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <!-- The hosted server matches this exact string to fill the href at request time -->
+    <link rel="alternate" type="text/markdown" href="" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <!-- Must stay in <head>, before <body> is parsed, so the browser never paints
+         #md-fallback or the server-rendered #ssr document body: non-JS clients
+         (which never add the "js" class) see them plainly, and get a scrollable
+         page: app.css gives #app height:100% and body overflow:hidden, which
+         would otherwise push #ssr below the fold. #ssr is scoped to body>#ssr
+         because the SPA can render a heading whose generated id is ssr. -->
+    <!-- Sets the "js" class on every page this template serves (home and local
+         `verso serve` included, which have no server-injected bootstrap), so the
+         html:not(.js) no-JS layout rules below never apply when JS runs. -->
+    <script>document.documentElement.classList.add('js')</script>
+    <style>.js #md-fallback,.js body>#ssr{display:none}html:not(.js),html:not(.js) body,html:not(.js) #app{height:auto}html:not(.js) body{overflow:auto}</style>
+  </head>
+  <body>
+    <!-- The hosted server matches this exact string to inject a Markdown fallback link -->
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

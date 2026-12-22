@@ -1,0 +1,1372 @@
+//! Tests of [`super`] against an in-process remote that keeps its document
+//! in a store of its own and, like the hosted server, refuses pushes that aren't
+//! fast-forwards.
+
+use super::*;
+use base64::Engine as _;
+use serde_json::json;
+use std::path::Path;
+use verso_core::annotations::to_storage_json;
+use verso_core::objects::{compute_asset_hash, AssetEntry, Contributor, Revision};
+use verso_core::store::RemoteConfig;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+// ---------------------------------------------------------------------------
+// Replicas
+// ---------------------------------------------------------------------------
+
+pub(crate) fn contributor(name: &str) -> Contributor {
+    let email = format!("{}@example.com", name.to_lowercase());
+    Contributor {
+        id: verso_core::objects::compute_contributor_id(&email),
+        name: name.to_string(),
+        email,
+        agent: None,
+    }
+}
+
+/// A store named `doc` in a directory of its own under `root`.
+fn replica(root: &Path, name: &str) -> Store {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    Store::init(&dir, "doc").unwrap()
+}
+
+/// Record `text` (with `assets`) as a revision on top of `parents`, as
+/// `who`, without touching HEAD or the file.
+pub(crate) fn revision(
+    store: &Store,
+    parents: &[&str],
+    who: &Contributor,
+    text: &str,
+    assets: Vec<AssetEntry>,
+) -> String {
+    if !store
+        .read_contributors()
+        .unwrap()
+        .iter()
+        .any(|c| c.id == who.id)
+    {
+        store.append_contributor(who).unwrap();
+    }
+    let canonical = canon::canonicalize(text);
+    let content_hash = canon::content_hash(&canonical);
+    store
+        .store_object(&content_hash, canonical.as_bytes())
+        .unwrap();
+    let mut parents: Vec<String> = parents.iter().map(|p| p.to_string()).collect();
+    parents.sort();
+    let rev_id = Revision::compute_id(&parents, &who.id, Some("edit"), &content_hash, &assets);
+    store
+        .store_revision(&Revision {
+            rev_id: rev_id.clone(),
+            parents,
+            contributor: who.id.clone(),
+            message: Some("edit".to_string()),
+            content_hash,
+            assets,
+            created_at: crate::time::now_iso8601(),
+            session: None,
+        })
+        .unwrap();
+    rev_id
+}
+
+/// Commit `text` on top of HEAD, as `verso commit` would.
+pub(crate) fn commit(store: &Store, who: &Contributor, text: &str) -> String {
+    commit_with_assets(store, who, text, Vec::new())
+}
+
+fn commit_with_assets(
+    store: &Store,
+    who: &Contributor,
+    text: &str,
+    assets: Vec<AssetEntry>,
+) -> String {
+    let head = store.read_head().unwrap();
+    let parents: Vec<&str> = head.iter().map(String::as_str).collect();
+    let id = revision(store, &parents, who, text, assets);
+    store
+        .overwrite_working_copy(&canon::canonicalize(text))
+        .unwrap();
+    store.write_head(&id).unwrap();
+    id
+}
+
+/// A copy of `from`'s history, contributors and file in a new replica.
+pub(crate) fn clone(from: &Store, root: &Path, name: &str) -> Store {
+    let store = replica(root, name);
+    store.copy_objects_from(from).unwrap();
+    for c in from.read_contributors().unwrap() {
+        store.append_contributor(&c).unwrap();
+    }
+    let head = from.read_head().unwrap().unwrap();
+    store
+        .overwrite_working_copy(&from.read_working_copy().unwrap())
+        .unwrap();
+    store.write_head(&head).unwrap();
+    store
+}
+
+pub(crate) fn comment(id: &str, rev: &str, who: &Contributor) -> Value {
+    json!({
+        "id": id, "type": "comment", "thread_id": id, "parent_comment_id": null,
+        "contributor": who.id, "body": "a note",
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "last_modified": "2026-01-01T00:00:00.000Z",
+        "anchor": { "rev": rev, "start": 7, "end": 13, "exact": "Second",
+                    "prefix": "First\n\n", "suffix": " line.\n" },
+        "status": "active", "resolved_at": null, "resolved_by": null, "deleted_at": null,
+    })
+}
+
+fn suggestion(id: &str, rev: &str, who: &Contributor) -> Value {
+    json!({
+        "id": id, "type": "suggestion", "contributor": who.id, "replacement": "2nd",
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "last_modified": "2026-01-01T00:00:00.000Z",
+        "anchor": { "rev": rev, "start": 7, "end": 13, "exact": "Second",
+                    "prefix": "First\n\n", "suffix": " line.\n" },
+        "status": "pending", "applied_at": null, "applied_in_rev": null,
+    })
+}
+
+fn ids(store: &Store) -> Vec<String> {
+    let mut ids: Vec<String> = store
+        .read_comments()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+pub(crate) fn set_auto_resolve(store: &Store, on: bool) {
+    let mut config = store.read_config().unwrap();
+    config.merge.auto_resolve = on;
+    store.write_config(&config).unwrap();
+}
+
+/// HEAD, the file, and `comments.jsonl`, to check a sync left them alone.
+pub(crate) fn snapshot(store: &Store) -> (Option<String>, String, String) {
+    let comments = std::fs::read_to_string(store.verso_dir().join("comments.jsonl")).unwrap();
+    (
+        store.read_head().unwrap(),
+        std::fs::read_to_string(store.working_copy_path()).unwrap(),
+        comments,
+    )
+}
+
+pub(crate) const BASE: &str = "# Doc\n\nFirst\n\nSecond line.\n\nThird.\n";
+
+// ---------------------------------------------------------------------------
+// The remote
+// ---------------------------------------------------------------------------
+
+type PushHook = Box<dyn FnOnce(&Store) + Send>;
+
+struct RemoteState {
+    store: Store,
+    /// Runs once, before the next push is handled: another replica's push.
+    before_push: Option<PushHook>,
+    pushes: usize,
+    pulls: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct Remote(Arc<Mutex<RemoteState>>);
+
+impl Remote {
+    pub(crate) fn store(&self) -> Store {
+        let state = self.0.lock().unwrap();
+        Store::open_for_file(&state.store.working_copy_path()).unwrap()
+    }
+
+    pub(crate) fn head(&self) -> String {
+        self.store().read_head().unwrap().unwrap()
+    }
+
+    pub(crate) fn pushes(&self) -> usize {
+        self.0.lock().unwrap().pushes
+    }
+
+    pub(crate) fn pulls(&self) -> usize {
+        self.0.lock().unwrap().pulls
+    }
+
+    pub(crate) fn before_next_push(&self, hook: impl FnOnce(&Store) + Send + 'static) {
+        self.0.lock().unwrap().before_push = Some(Box::new(hook));
+    }
+}
+
+/// Serve `store` as the document `doc123456789`, and make it the `origin`
+/// of each of `replicas`.
+async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
+    let remote = Remote(Arc::new(Mutex::new(RemoteState {
+        store,
+        before_push: None,
+        pushes: 0,
+        pulls: 0,
+    })));
+    let state = remote.clone();
+    let app = axum::Router::new().route(
+        "/graphql",
+        axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+            let state = state.clone();
+            async move { axum::Json(answer(&state, &req)) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for store in replicas {
+        let mut config = store.read_config().unwrap();
+        config.remotes.insert(
+            "origin".to_string(),
+            RemoteConfig {
+                url: url.clone(),
+                doc_id: "doc123456789".to_string(),
+            },
+        );
+        store.write_config(&config).unwrap();
+    }
+    remote
+}
+
+fn answer(remote: &Remote, req: &Value) -> Value {
+    let query = req["query"].as_str().unwrap_or_default();
+    let input = &req["variables"]["input"];
+    let mut state = remote.0.lock().unwrap();
+    if query.contains("push(") {
+        if let Some(hook) = state.before_push.take() {
+            hook(&state.store);
+        }
+        state.pushes += 1;
+        match push(&state.store, input) {
+            Ok(head) => json!({ "data": { "push": { "head": head, "revisionCount": 1 } } }),
+            Err(e) => json!({ "data": null, "errors": [{ "message": format!("{e:#}") }] }),
+        }
+    } else if query.contains("pull(") {
+        state.pulls += 1;
+        json!({ "data": { "pull": pull(&state.store, input) } })
+    } else {
+        let head = state.store.read_head().unwrap();
+        json!({ "data": { "document": { "head": head } } })
+    }
+}
+
+fn history(store: &Store, head: &str) -> Vec<Revision> {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = vec![head.to_string()];
+    let mut found = Vec::new();
+    while let Some(id) = next.pop() {
+        if seen.insert(id.clone()) {
+            let rev = store.read_revision(&id).unwrap();
+            next.extend(rev.parents.iter().cloned());
+            found.push(rev);
+        }
+    }
+    found
+}
+
+fn pull(store: &Store, input: &Value) -> Value {
+    let strings = |v: &Value| -> Vec<String> {
+        let items = v.as_array().cloned().unwrap_or_default();
+        items
+            .iter()
+            .filter_map(|s| Some(s.as_str()?.to_string()))
+            .collect()
+    };
+    let have = strings(&input["have"]);
+    let have_blobs = strings(&input["haveAssetHashes"]);
+    let Some(head) = store.read_head().unwrap() else {
+        let none: [Value; 0] = [];
+        return json!({
+            "head": null, "objects": none, "comments": none, "suggestions": none,
+            "assetBlobs": none, "contributors": none,
+        });
+    };
+    let revisions = history(store, &head);
+    let objects: Vec<Value> = revisions
+        .iter()
+        .filter(|r| !have.contains(&r.rev_id))
+        .map(|r| {
+            json!({
+                "revisionData": r.to_storage_format(),
+                "contentBlob": B64.encode(store.read_object(&r.content_hash).unwrap()),
+            })
+        })
+        .collect();
+    let mut blobs = Vec::new();
+    for asset in revisions.iter().flat_map(|r| &r.assets) {
+        if !have_blobs.contains(&asset.hash)
+            && !blobs.iter().any(|b: &Value| b["hash"] == *asset.hash)
+        {
+            let data = store.read_asset_blob(&asset.hash).unwrap();
+            blobs.push(
+                json!({ "hash": asset.hash, "size": data.len(), "content": B64.encode(data) }),
+            );
+        }
+    }
+    let (suggestions, comments): (Vec<Value>, Vec<Value>) = store
+        .read_comments()
+        .unwrap()
+        .into_iter()
+        .partition(|r| r["type"] == "suggestion");
+    json!({
+        "head": head,
+        "objects": objects,
+        "comments": comments,
+        "suggestions": suggestions,
+        "assetBlobs": blobs,
+        "contributors": store.read_contributors().unwrap(),
+    })
+}
+
+fn push(store: &Store, input: &Value) -> Result<String> {
+    let new_head = input["newHead"].as_str().context("no newHead")?;
+    for object in input["objects"].as_array().context("no objects")? {
+        let rev = Revision::from_storage_format_strict(object["revisionData"].as_str().unwrap())?;
+        let content = B64.decode(object["contentBlob"].as_str().unwrap())?;
+        store.store_object(&rev.content_hash, &content)?;
+        store.store_revision(&rev)?;
+    }
+    if let Some(head) = store.read_head()? {
+        anyhow::ensure!(
+            head == new_head || cli::is_ancestor(store, &head, new_head)?,
+            "not a fast-forward: the server's head is {head}"
+        );
+    }
+    for blob in input["assetBlobs"].as_array().context("no assetBlobs")? {
+        let data = B64.decode(blob["content"].as_str().unwrap())?;
+        let hash = blob["hash"].as_str().unwrap();
+        anyhow::ensure!(compute_asset_hash(&data).0 == hash, "bad blob {hash}");
+        store.store_asset_blob(hash, &data)?;
+    }
+    for rev in history(store, new_head) {
+        for asset in rev.assets {
+            anyhow::ensure!(
+                store.asset_blob_exists(&asset.hash),
+                "missing blob {}",
+                asset.hash
+            );
+        }
+    }
+    let known = store.read_contributors()?;
+    for c in input["contributors"]
+        .as_array()
+        .context("no contributors")?
+    {
+        // Like the hosted server, the incoming record replaces the stored one,
+        // except that a stored `agent` is kept (by `read_contributors`).
+        let c: Contributor = serde_json::from_value(c.clone())?;
+        if !known.contains(&c) {
+            store.append_contributor(&c)?;
+        }
+    }
+    let incoming = [
+        input["comments"].as_array().cloned().unwrap_or_default(),
+        input["suggestions"].as_array().cloned().unwrap_or_default(),
+    ]
+    .concat();
+    let mut records = store.read_comments()?;
+    for i in merge_annotations(&mut records, &incoming) {
+        store.append_comment(&to_storage_json(&records[i]))?;
+    }
+    store.write_head(new_head)?;
+    Ok(new_head.to_string())
+}
+
+/// A replica `a` with one commit, the remote holding the same, and the
+/// temporary directory they are in.
+pub(crate) async fn setup() -> (tempfile::TempDir, Store, Remote) {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    commit(&a, &contributor("Ann"), BASE);
+    let server = clone(&a, tmp.path(), "server");
+    let remote = serve_remote(server, &[&a]).await;
+    (tmp, a, remote)
+}
+
+/// What another replica's push of `text`, on top of the remote's head,
+/// leaves on the remote.
+pub(crate) fn push_from_elsewhere(remote: &Remote, text: &str) -> String {
+    let server = remote.store();
+    let head = remote.head();
+    let id = revision(&server, &[&head], &contributor("Bob"), text, Vec::new());
+    server.write_head(&id).unwrap();
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_to_date_sync_pushes_nothing() {
+    let (_tmp, a, remote) = setup().await;
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::Unchanged);
+    assert!(!report.pushed);
+    assert_eq!(remote.pushes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clean_copy_fast_forwards() {
+    let (_tmp, a, remote) = setup().await;
+    let theirs = BASE.replace("Third.", "Third, edited.");
+    let r2 = push_from_elsewhere(&remote, &theirs);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::FastForward);
+    assert_eq!(a.read_head().unwrap().as_deref(), Some(r2.as_str()));
+    assert_eq!(a.read_working_copy().unwrap(), theirs);
+    assert!(!report.pushed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_commits_are_pushed_but_not_uncommitted_edits() {
+    let (_tmp, a, remote) = setup().await;
+    let ours = BASE.replace("First", "First, committed");
+    let l2 = commit(&a, &contributor("Ann"), &ours);
+    std::fs::write(a.working_copy_path(), format!("{ours}\nNot committed.\n")).unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert!(report.pushed);
+    assert_eq!(remote.head(), l2);
+    let server = remote.store();
+    let text = server.read_object(&server.read_revision(&l2).unwrap().content_hash);
+    assert!(!String::from_utf8(text.unwrap())
+        .unwrap()
+        .contains("Not committed"));
+    // The edit is still only on disk.
+    assert!(a.read_working_copy().unwrap().contains("Not committed."));
+    assert_eq!(a.read_head().unwrap().as_deref(), Some(l2.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dirty_copy_is_remote_ahead_and_untouched() {
+    let (_tmp, a, remote) = setup().await;
+    let r2 = push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let server = remote.store();
+    let bob = contributor("Bob");
+    server
+        .append_comment(&to_storage_json(&comment("c1c1c1c1c1c1c1c1", &r2, &bob)))
+        .unwrap();
+    std::fs::write(a.working_copy_path(), format!("{BASE}\nMine.\n")).unwrap();
+    let before = snapshot(&a);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::RemoteAhead);
+    assert_eq!(report.change, HeadChange::Unchanged);
+    assert!(!report.pushed);
+    assert_eq!(
+        snapshot(&a),
+        before,
+        "HEAD, the file and comments are unchanged"
+    );
+    // The remote's revision is stored for later, and its comment held back.
+    assert!(a.read_revision(&r2).is_ok());
+    let staged: Vec<&str> = report
+        .staged
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(staged, ["c1c1c1c1c1c1c1c1"]);
+    assert_eq!(remote.pushes(), 0);
+
+    // Once the edit is committed, the next sync merges, and writes the comment.
+    commit(&a, &contributor("Ann"), &format!("{BASE}\nMine.\n"));
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::Merge);
+    assert!(report.staged.is_empty());
+    let text = a.read_working_copy().unwrap();
+    assert!(text.contains("3rd.") && text.contains("Mine."), "{text}");
+    assert_eq!(ids(&a), ["c1c1c1c1c1c1c1c1"]);
+    assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dirty_and_diverged_is_remote_ahead() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+    std::fs::write(a.working_copy_path(), "# Doc\n\nRewritten.\n").unwrap();
+    let before = snapshot(&a);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::RemoteAhead);
+    assert_eq!(snapshot(&a), before);
+    assert_eq!(remote.pushes(), 0, "a push would be refused anyway");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unrelated_histories_are_a_conflict() {
+    let (_tmp, a, remote) = setup().await;
+    // The remote's document starts over, from a history of its own.
+    let server = remote.store();
+    let other = revision(&server, &[], &contributor("Bob"), "# Other\n", Vec::new());
+    server.write_head(&other).unwrap();
+    let before = snapshot(&a);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Conflict);
+    let message = report.message.unwrap();
+    assert!(message.contains("unrelated"), "{message}");
+    let command = format!("`verso merge --allow-unrelated doc.md {}`", &other[..12]);
+    assert!(message.contains(&command), "{message}");
+    assert_eq!(snapshot(&a), before);
+    assert!(!a.read_working_copy().unwrap().contains("<<<<<<<"));
+    assert_eq!(remote.pushes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_edits_without_auto_resolve_are_a_conflict() {
+    let (_tmp, a, remote) = setup().await;
+    set_auto_resolve(&a, false);
+    push_from_elsewhere(&remote, &BASE.replace("Second line.", "Theirs."));
+    commit(
+        &a,
+        &contributor("Ann"),
+        &BASE.replace("Second line.", "Ours."),
+    );
+    let before = snapshot(&a);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Conflict);
+    assert!(report.message.unwrap().contains("auto_resolve"));
+    assert_eq!(snapshot(&a), before);
+    assert_eq!(remote.pushes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_that_dont_overlap_merge_without_auto_resolve() {
+    let (_tmp, a, remote) = setup().await;
+    set_auto_resolve(&a, false);
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::Merge);
+    assert_eq!(report.lww_count, 0);
+    assert!(report.pushed);
+    let text = a.read_working_copy().unwrap();
+    assert!(text.contains("1st") && text.contains("3rd."), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_edits_with_auto_resolve_merge_without_markers() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Second line.", "Theirs."));
+    commit(
+        &a,
+        &contributor("Ann"),
+        &BASE.replace("Second line.", "Ours."),
+    );
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::Merge);
+    assert!(report.pushed);
+    let text = a.read_working_copy().unwrap();
+    assert!(
+        !text.contains("<<<<<<<") && !text.contains(">>>>>>>"),
+        "{text}"
+    );
+    let head = a.read_head().unwrap().unwrap();
+    assert_eq!(remote.head(), head);
+    assert_eq!(a.read_revision(&head).unwrap().parents.len(), 2);
+}
+
+/// A commit lands between the fetch and the decision: the sync must merge
+/// with it, not fast-forward over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_between_fetch_and_write_is_merged_not_lost() {
+    let (_tmp, a, remote) = setup().await;
+    let r2 = push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let pulled = cli::fetch_pull(&a, "origin", None, &AssetsMode::All)
+        .await
+        .unwrap();
+
+    let l2 = commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+    let applied = apply(&a, &pulled, None).unwrap();
+
+    assert_eq!(applied.report.state, SyncState::Synced);
+    assert_eq!(applied.report.change, HeadChange::Merge);
+    assert!(applied.push);
+    let head = a.read_head().unwrap().unwrap();
+    let mut parents = vec![l2, r2];
+    parents.sort();
+    assert_eq!(a.read_revision(&head).unwrap().parents, parents);
+    let text = a.read_working_copy().unwrap();
+    assert!(text.contains("1st") && text.contains("3rd."), "{text}");
+}
+
+/// The file is edited between the fetch and the decision: the sync must see
+/// a dirty copy and leave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_between_fetch_and_write_is_kept() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let pulled = cli::fetch_pull(&a, "origin", None, &AssetsMode::All)
+        .await
+        .unwrap();
+
+    let edited = format!("{BASE}\nTyped meanwhile.\n");
+    std::fs::write(a.working_copy_path(), &edited).unwrap();
+    let before = snapshot(&a);
+    let applied = apply(&a, &pulled, None).unwrap();
+
+    assert_eq!(applied.report.state, SyncState::RemoteAhead);
+    assert!(!applied.push);
+    assert_eq!(snapshot(&a), before);
+}
+
+/// Another program saves the file after the sync read it, before the rename:
+/// the file keeps that text and HEAD stays put.
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_during_the_write_is_kept() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let pulled = cli::fetch_pull(&a, "origin", None, &AssetsMode::All)
+        .await
+        .unwrap();
+    let head = a.read_head().unwrap();
+
+    let edited = format!("{BASE}\nSaved by an editor.\n");
+    let _edit = ops::outside_edit::before_next_write(&edited);
+    let applied = apply(&a, &pulled, None).unwrap();
+
+    assert_eq!(applied.report.state, SyncState::RemoteAhead);
+    assert_eq!(applied.report.change, HeadChange::Unchanged);
+    assert_eq!(a.read_head().unwrap(), head);
+    assert_eq!(a.read_working_copy().unwrap(), edited);
+}
+
+/// The same when merging: the merge revision may be stored, but HEAD doesn't
+/// move to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_during_a_merge_write_is_kept() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let l2 = commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+    let pulled = cli::fetch_pull(&a, "origin", None, &AssetsMode::All)
+        .await
+        .unwrap();
+
+    let edited = "# Doc\n\nSaved by an editor.\n";
+    let _edit = ops::outside_edit::before_next_write(edited);
+    let applied = apply(&a, &pulled, None).unwrap();
+
+    assert_eq!(applied.report.state, SyncState::RemoteAhead);
+    assert!(!applied.push);
+    assert_eq!(a.read_head().unwrap(), Some(l2));
+    assert_eq!(a.read_working_copy().unwrap(), edited);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_loses_a_race_pulls_merges_and_retries() {
+    let (_tmp, a, remote) = setup().await;
+    commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+    // Bob's push lands after this sync fetched, before its push.
+    remote.before_next_push(|server| {
+        let head = server.read_head().unwrap().unwrap();
+        let theirs = BASE.replace("Third.", "3rd.");
+        let id = revision(server, &[&head], &contributor("Bob"), &theirs, Vec::new());
+        server.write_head(&id).unwrap();
+    });
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::Merge);
+    assert!(report.pushed);
+    assert_eq!(remote.pushes(), 2);
+    let head = a.read_head().unwrap().unwrap();
+    assert_eq!(remote.head(), head);
+    let text = a.read_working_copy().unwrap();
+    assert!(text.contains("1st") && text.contains("3rd."), "{text}");
+}
+
+/// `--` keeps clap from reading a file named `-draft.md` as an option.
+#[test]
+fn the_merge_command_guards_a_file_that_looks_like_an_option() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::init(tmp.path(), "-draft").unwrap();
+    assert_eq!(
+        merge_command(&store, &["merge"], "0123456789abcdef"),
+        "verso merge -- -draft.md 0123456789ab"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_is_announced_before_a_push_that_fails() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Second line.", "Theirs."));
+    commit(
+        &a,
+        &contributor("Ann"),
+        &BASE.replace("Second line.", "Ours."),
+    );
+    remote.before_next_push(|server| std::fs::remove_dir_all(server.verso_dir()).unwrap());
+
+    let mut reports = Vec::new();
+    let options = SyncOptions::default();
+    let err = sync_document_with(&a, "origin", options, |r| reports.push(r.clone()))
+        .await
+        .unwrap_err();
+    assert!(is_push_failure(&err), "{err:#}");
+    assert!(format!("{err:#}").starts_with("push failed: "), "{err:#}");
+    let [report] = &reports[..] else {
+        panic!("{reports:?}");
+    };
+    assert_eq!(report.change, HeadChange::Merge);
+    assert_eq!(report.lww_count, 1);
+    assert_eq!(report.head, a.read_head().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_keeps_tracked_images_and_adds_the_remotes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    let ann = contributor("Ann");
+    let text = format!("{BASE}\n![p]({PIC})\n");
+    std::fs::create_dir_all(a.root.join("assets")).unwrap();
+    std::fs::write(a.root.join(PIC), b"base").unwrap();
+    let base = pic(&a, b"base");
+    commit_with_assets(&a, &ann, &text, vec![base.clone()]);
+    let server = clone(&a, tmp.path(), "server");
+    pic(&server, b"base");
+    let remote = serve_remote(server, &[&a]).await;
+    let ours = text.replace("First", "1st");
+    commit_with_assets(&a, &ann, &ours, vec![base.clone()]);
+    let server = remote.store();
+    let added = AssetEntry {
+        path: "assets/q.png".to_string(),
+        ..pic(&server, b"added")
+    };
+    let theirs = format!("{text}\n![q](assets/q.png)\n");
+    let assets = vec![base.clone(), added.clone()];
+    let id = revision(
+        &server,
+        &[&remote.head()],
+        &contributor("Bob"),
+        &theirs,
+        assets.clone(),
+    );
+    server.write_head(&id).unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.change, HeadChange::Merge);
+    let merged = a.read_revision(&report.head.unwrap()).unwrap();
+    assert_eq!(merged.assets, assets);
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"base");
+    assert_eq!(
+        std::fs::read(a.root.join("assets/q.png")).unwrap(),
+        b"added"
+    );
+}
+
+/// Give `to` the remotes of `from`.
+pub(crate) fn same_remotes(from: &Store, to: &Store) {
+    let mut config = to.read_config().unwrap();
+    config.remotes = from.read_config().unwrap().remotes;
+    to.write_config(&config).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_empty_replica_fast_forwards() {
+    let (tmp, a, _remote) = setup().await;
+    let fresh = replica(tmp.path(), "fresh");
+    same_remotes(&a, &fresh);
+
+    let report = sync_document(&fresh, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::FastForward);
+    assert_eq!(fresh.read_head().unwrap(), a.read_head().unwrap());
+    assert_eq!(fresh.read_working_copy().unwrap(), BASE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_in_a_replica_with_no_revisions_is_kept() {
+    let (tmp, a, _remote) = setup().await;
+    let fresh = replica(tmp.path(), "fresh");
+    same_remotes(&a, &fresh);
+    std::fs::write(fresh.working_copy_path(), "# Mine\n").unwrap();
+    let before = snapshot(&fresh);
+
+    let report = sync_document(&fresh, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::RemoteAhead);
+    assert_eq!(snapshot(&fresh), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_file_is_not_recreated() {
+    let (_tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let head = a.read_head().unwrap();
+    std::fs::remove_file(a.working_copy_path()).unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::RemoteAhead);
+    assert!(report.message.unwrap().contains("missing"));
+    assert!(!a.working_copy_path().exists());
+    assert_eq!(a.read_head().unwrap(), head);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_with_no_revisions_is_pushed_to() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    let head = commit(&a, &contributor("Ann"), BASE);
+    let remote = serve_remote(replica(tmp.path(), "server"), &[&a]).await;
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert!(report.pushed);
+    assert_eq!(report.remote_head.as_deref(), Some(head.as_str()));
+    assert_eq!(remote.head(), head);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_sync_is_kept() {
+    let (_tmp, a, _remote) = setup().await;
+    let syncer = Syncer::default();
+    assert!(syncer.last("x").is_none());
+    syncer.sync("x", &a).await.unwrap();
+    assert_eq!(syncer.last("x").unwrap().report.state, SyncState::Synced);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn document_arrives_with_assets_contributors_comments_and_suggestions() {
+    let (tmp, a, remote) = setup().await;
+    let b = clone(&a, tmp.path(), "b");
+    same_remotes(&a, &b);
+
+    // Cat adds an image, a comment and a suggestion on replica a.
+    let cat = contributor("Cat");
+    let image = b"\x89PNG not really".to_vec();
+    let (hash, size) = compute_asset_hash(&image);
+    a.store_asset_blob(&hash, &image).unwrap();
+    std::fs::create_dir_all(a.root.join("assets")).unwrap();
+    std::fs::write(a.root.join("assets/pic.png"), &image).unwrap();
+    let text = format!("{BASE}\n![pic](assets/pic.png)\n");
+    let entry = AssetEntry {
+        path: "assets/pic.png".to_string(),
+        hash: hash.clone(),
+        size,
+    };
+    let l2 = commit_with_assets(&a, &cat, &text, vec![entry]);
+    a.append_comment(&to_storage_json(&comment("c1c1c1c1c1c1c1c1", &l2, &cat)))
+        .unwrap();
+    a.append_comment(&to_storage_json(&suggestion("5a5a5a5a5a5a5a5a", &l2, &cat)))
+        .unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert!(report.pushed);
+    assert_eq!(remote.head(), l2);
+
+    let report = sync_document(&b, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::FastForward);
+    assert_eq!(b.read_head().unwrap().as_deref(), Some(l2.as_str()));
+    assert_eq!(b.read_working_copy().unwrap(), canon::canonicalize(&text));
+    assert_eq!(b.read_asset_blob(&hash).unwrap(), image);
+    assert_eq!(std::fs::read(b.root.join("assets/pic.png")).unwrap(), image);
+    assert!(b
+        .read_contributors()
+        .unwrap()
+        .iter()
+        .any(|c| c.id == cat.id));
+    assert_eq!(ids(&b), ["5a5a5a5a5a5a5a5a", "c1c1c1c1c1c1c1c1"]);
+    for record in b.read_comments().unwrap() {
+        assert_eq!(record["anchor"]["rev"], l2.as_str(), "{record}");
+    }
+
+    // Nothing is left to send either way.
+    let pushes = remote.pushes();
+    assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+    assert!(!sync_document(&b, "origin", None).await.unwrap().pushed);
+    assert_eq!(remote.pushes(), pushes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolved_comment_is_pushed() {
+    let (_tmp, a, remote) = setup().await;
+    let head = a.read_head().unwrap().unwrap();
+    let ann = contributor("Ann");
+    let mut record = comment("c1c1c1c1c1c1c1c1", &head, &ann);
+    a.append_comment(&to_storage_json(&record)).unwrap();
+    sync_document(&a, "origin", None).await.unwrap();
+
+    record["status"] = "resolved".into();
+    record["last_modified"] = "2026-02-01T00:00:00.000Z".into();
+    a.append_comment(&to_storage_json(&record)).unwrap();
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert!(report.pushed);
+    let server = remote.store().read_comments().unwrap();
+    assert_eq!(server[0]["status"], "resolved");
+}
+
+/// Who reviewed a suggestion, and why, reaches a replica that already has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewed_suggestion_reaches_the_other_replica() {
+    let (tmp, a, remote) = setup().await;
+    let b = clone(&a, tmp.path(), "b");
+    same_remotes(&a, &b);
+    let head = a.read_head().unwrap().unwrap();
+    // A legacy record, without the review fields.
+    let mut record = suggestion("5a5a5a5a5a5a5a5a", &head, &contributor("Ann"));
+    a.append_comment(&to_storage_json(&record)).unwrap();
+    sync_document(&a, "origin", None).await.unwrap();
+    sync_document(&b, "origin", None).await.unwrap();
+    assert_eq!(b.read_comments().unwrap()[0]["status"], "pending");
+
+    record["status"] = "rejected".into();
+    record["last_modified"] = "2026-02-01T00:00:00.000Z".into();
+    record["accepted_by"] = "a1".into();
+    record["rejected_by"] = "b2".into();
+    record["rejection_reason"] = "off topic".into();
+    a.append_comment(&to_storage_json(&record)).unwrap();
+    assert!(sync_document(&a, "origin", None).await.unwrap().pushed);
+    sync_document(&b, "origin", None).await.unwrap();
+    for store in [&remote.store(), &b] {
+        let got = &store.read_comments().unwrap()[0];
+        assert_eq!(got["accepted_by"], "a1");
+        assert_eq!(got["rejected_by"], "b2");
+        assert_eq!(got["rejection_reason"], "off topic");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn syncer_needs_a_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    commit(&a, &contributor("Ann"), BASE);
+    let err = Syncer::default().sync("x", &a).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no remote"), "{err:#}");
+}
+
+// ---------------------------------------------------------------------------
+// Asset conflicts and contributor renames
+// ---------------------------------------------------------------------------
+
+pub(crate) const PIC: &str = "assets/p.png";
+
+/// Store `bytes` as the blob of `PIC` in `store`, and return its entry.
+fn pic(store: &Store, bytes: &[u8]) -> AssetEntry {
+    let (hash, size) = compute_asset_hash(bytes);
+    store.store_asset_blob(&hash, bytes).unwrap();
+    AssetEntry {
+        path: PIC.to_string(),
+        hash,
+        size,
+    }
+}
+
+/// A replica and remote whose history has `PIC`, then a local commit and a
+/// later remote one that each change its bytes, and nothing else.
+pub(crate) async fn both_change_the_image() -> (tempfile::TempDir, Store, Remote) {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    let text = format!("{BASE}\n![p]({PIC})\n");
+    let ann = contributor("Ann");
+    std::fs::create_dir_all(a.root.join("assets")).unwrap();
+    std::fs::write(a.root.join(PIC), b"base").unwrap();
+    let base = pic(&a, b"base");
+    commit_with_assets(&a, &ann, &text, vec![base]);
+    let server = clone(&a, tmp.path(), "server");
+    pic(&server, b"base");
+    let remote = serve_remote(server, &[&a]).await;
+
+    std::fs::write(a.root.join(PIC), b"ours").unwrap();
+    let ours = pic(&a, b"ours");
+    commit_with_assets(&a, &ann, &text, vec![ours]);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let server = remote.store();
+    let theirs = pic(&server, b"theirs");
+    let head = remote.head();
+    let id = revision(&server, &[&head], &contributor("Bob"), &text, vec![theirs]);
+    server.write_head(&id).unwrap();
+    (tmp, a, remote)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_both_sides_changed_is_a_conflict_without_auto_resolve() {
+    let (_tmp, a, remote) = both_change_the_image().await;
+    set_auto_resolve(&a, false);
+    let before = snapshot(&a);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Conflict);
+    assert!(report.message.unwrap().contains("1 asset file(s)"));
+    assert_eq!(snapshot(&a), before);
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"ours");
+    assert_eq!(remote.pushes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_both_sides_changed_is_reported_with_auto_resolve() {
+    let (_tmp, a, _remote) = both_change_the_image().await;
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::Merge);
+    assert_eq!(report.lww_count, 0);
+    assert_eq!(report.asset_conflict_count, 1);
+    assert!(report.pushed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_of_this_replicas_author_is_pushed() {
+    let (_tmp, a, remote) = setup().await;
+    let renamed = Contributor {
+        name: "Ann Smith".to_string(),
+        ..contributor("Ann")
+    };
+    let mut config = a.read_config().unwrap();
+    config.author = Some(verso_core::store::AuthorConfig {
+        name: renamed.name.clone(),
+        email: renamed.email.clone(),
+        contributor_id: Some(renamed.id.clone()),
+    });
+    a.write_config(&config).unwrap();
+    a.append_contributor(&renamed).unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert!(report.pushed);
+    let name = |store: &Store| {
+        let all = store.read_contributors().unwrap();
+        all.into_iter().find(|c| c.id == renamed.id).unwrap().name
+    };
+    assert_eq!(name(&a), "Ann Smith");
+    assert_eq!(name(&remote.store()), "Ann Smith");
+    assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+}
+
+/// An `agent` only one side has reaches the other, whichever side that is,
+/// and whether or not the record is this replica's own author.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_survives_sync_in_either_direction() {
+    for own in [false, true] {
+        for local_has_it in [false, true] {
+            let (_tmp, a, remote) = setup().await;
+            let without = Contributor {
+                id: "fa72eac7a672613c".to_string(),
+                name: "Alice".to_string(),
+                email: "alice@example.com".to_string(),
+                agent: None,
+            };
+            let with = Contributor {
+                agent: Some("claude".to_string()),
+                ..without.clone()
+            };
+            if own {
+                let mut config = a.read_config().unwrap();
+                config.author = Some(verso_core::store::AuthorConfig {
+                    name: without.name.clone(),
+                    email: without.email.clone(),
+                    contributor_id: Some(without.id.clone()),
+                });
+                a.write_config(&config).unwrap();
+            }
+            let (local, theirs) = if local_has_it {
+                (&with, &without)
+            } else {
+                (&without, &with)
+            };
+            a.append_contributor(local).unwrap();
+            remote.store().append_contributor(theirs).unwrap();
+
+            let report = sync_document(&a, "origin", None).await.unwrap();
+            assert_eq!(report.pushed, local_has_it);
+            for store in [&a, &remote.store()] {
+                assert!(store.read_contributors().unwrap().contains(&with));
+            }
+            assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+        }
+    }
+}
+
+/// Two replicas of one author that spell the agent differently settle on the
+/// remote's spelling instead of pushing over each other. A local rename is
+/// still pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_spelling_of_own_author_settles_on_the_remotes() {
+    let (_tmp, a, remote) = setup().await;
+    let record = |name: &str, agent: &str| Contributor {
+        id: "fa72eac7a672613c".to_string(),
+        name: name.to_string(),
+        email: "alice@example.com".to_string(),
+        agent: Some(agent.to_string()),
+    };
+    let mut config = a.read_config().unwrap();
+    config.author = Some(verso_core::store::AuthorConfig {
+        name: "Alice".to_string(),
+        email: "alice@example.com".to_string(),
+        contributor_id: Some("fa72eac7a672613c".to_string()),
+    });
+    a.write_config(&config).unwrap();
+    a.append_contributor(&record("Alice", "Claude")).unwrap();
+    let theirs = record("Alice", "claude");
+    remote.store().append_contributor(&theirs).unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert!(!report.pushed);
+    assert!(a.read_contributors().unwrap().contains(&theirs));
+
+    let renamed = record("Alice L.", "claude");
+    config.author.as_mut().unwrap().name = renamed.name.clone();
+    a.write_config(&config).unwrap();
+    a.append_contributor(&renamed).unwrap();
+    assert!(sync_document(&a, "origin", None).await.unwrap().pushed);
+    for store in [&a, &remote.store()] {
+        assert!(store.read_contributors().unwrap().contains(&renamed));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_contributors_rename_arrives() {
+    let (_tmp, a, remote) = setup().await;
+    let renamed = Contributor {
+        name: "Ann Smith".to_string(),
+        ..contributor("Ann")
+    };
+    // Ann renamed herself elsewhere; this replica's author is someone else.
+    remote.store().append_contributor(&renamed).unwrap();
+    let mut config = a.read_config().unwrap();
+    let bob = contributor("Bob");
+    config.author = Some(verso_core::store::AuthorConfig {
+        name: bob.name,
+        email: bob.email,
+        contributor_id: Some(bob.id),
+    });
+    a.write_config(&config).unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert!(!report.pushed);
+    let all = a.read_contributors().unwrap();
+    assert_eq!(
+        all.iter().find(|c| c.id == renamed.id).unwrap().name,
+        "Ann Smith"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Asset files on disk, files with no revisions, and a remote that changes
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncommitted_image_change_holds_the_remote_back() {
+    let (_tmp, a, remote) = both_change_the_image().await;
+    // Undo the local commit's image change on disk: HEAD records "ours",
+    // the file holds something else.
+    std::fs::write(a.root.join(PIC), b"edited, not committed").unwrap();
+    let before = snapshot(&a);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::RemoteAhead);
+    assert!(report.message.unwrap().contains(PIC));
+    assert_eq!(snapshot(&a), before);
+    assert_eq!(
+        std::fs::read(a.root.join(PIC)).unwrap(),
+        b"edited, not committed"
+    );
+    assert_eq!(remote.pushes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_saved_during_its_replacement_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    let text = format!("{BASE}\n![p]({PIC})\n");
+    std::fs::create_dir_all(a.root.join("assets")).unwrap();
+    std::fs::write(a.root.join(PIC), b"base").unwrap();
+    let base = pic(&a, b"base");
+    commit_with_assets(&a, &contributor("Ann"), &text, vec![base]);
+    let server = clone(&a, tmp.path(), "server");
+    pic(&server, b"base");
+    let remote = serve_remote(server, &[&a]).await;
+    let server = remote.store();
+    let theirs = pic(&server, b"theirs");
+    let head = remote.head();
+    let r2 = revision(&server, &[&head], &contributor("Bob"), &text, vec![theirs]);
+    server.write_head(&r2).unwrap();
+    let pulled = cli::fetch_pull(&a, "origin", None, &AssetsMode::All)
+        .await
+        .unwrap();
+
+    // The second write is the image's: an editor saves it just before.
+    let mut writes = 0;
+    let _edit = ops::outside_edit::before_each_write(move |store| {
+        writes += 1;
+        if writes == 2 {
+            std::fs::write(store.root.join(PIC), b"saved by an editor").unwrap();
+        }
+    });
+    let applied = apply(&a, &pulled, None).unwrap();
+    assert_eq!(applied.report.change, HeadChange::FastForward);
+    assert_eq!(
+        std::fs::read(a.root.join(PIC)).unwrap(),
+        b"saved by an editor"
+    );
+    let stray = std::fs::read_dir(a.root.join("assets")).unwrap().count();
+    assert_eq!(stray, 1, "the temporary file is removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_image_write_is_reported_and_retried() {
+    let (tmp, a, remote) = setup().await;
+    let _ = tmp;
+    let server = remote.store();
+    let text = format!("{BASE}\n![p]({PIC})\n");
+    let theirs = pic(&server, b"theirs");
+    let head = remote.head();
+    let r2 = revision(&server, &[&head], &contributor("Bob"), &text, vec![theirs]);
+    server.write_head(&r2).unwrap();
+    // A file where the image's directory should be.
+    std::fs::write(a.root.join("assets"), b"in the way").unwrap();
+
+    let syncer = Syncer::default();
+    let last = syncer.sync("a", &a).await.unwrap();
+    assert_eq!(last.report.change, HeadChange::FastForward);
+    assert!(last.report.asset_restore_error.is_some());
+    assert!(!a.root.join(PIC).exists());
+
+    std::fs::remove_file(a.root.join("assets")).unwrap();
+    let last = syncer.sync("a", &a).await.unwrap();
+    assert_eq!(last.report.change, HeadChange::Unchanged);
+    assert!(last.report.asset_restore_error.is_none());
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
+}
+
+/// An image that couldn't be replaced holds its old bytes, which must not
+/// pass for an edit: not in the retry, nor when more revisions arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_image_replacement_is_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    let text = format!("{BASE}\n![p]({PIC})\n");
+    std::fs::create_dir_all(a.root.join("assets")).unwrap();
+    std::fs::write(a.root.join(PIC), b"base").unwrap();
+    let base = pic(&a, b"base");
+    commit_with_assets(&a, &contributor("Ann"), &text, vec![base]);
+    let server = clone(&a, tmp.path(), "server");
+    pic(&server, b"base");
+    let remote = serve_remote(server, &[&a]).await;
+    let server = remote.store();
+    let push = |text: &str| {
+        let assets = vec![pic(&server, b"theirs")];
+        let id = revision(
+            &server,
+            &[&remote.head()],
+            &contributor("Bob"),
+            text,
+            assets,
+        );
+        server.write_head(&id).unwrap();
+        id
+    };
+    let r2 = push(&text);
+    // Something in the way of the temporary file.
+    let temp = format!("assets/.verso-restore-{}.tmp", std::process::id());
+    let in_the_way = a.root.join(temp);
+    std::fs::create_dir(&in_the_way).unwrap();
+
+    let syncer = Syncer::default();
+    let last = syncer.sync("a", &a).await.unwrap();
+    assert_eq!(last.report.change, HeadChange::FastForward);
+    assert!(last.report.asset_restore_error.is_some());
+    let r3 = push(&text.replace("Third.", "3rd."));
+    let last = syncer.sync("a", &a).await.unwrap();
+    assert!(last.report.asset_restore_error.is_some());
+    assert_eq!(a.read_head().unwrap().unwrap(), r2);
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"base");
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    let last = syncer.sync("a", &a).await.unwrap();
+    assert!(last.report.asset_restore_error.is_none());
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
+    assert_eq!(a.read_head().unwrap().unwrap(), r3);
+}
+
+/// The command a conflict suggests leaves the winning image on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_merge_restores_the_image_that_won() {
+    let (_tmp, a, remote) = both_change_the_image().await;
+    set_auto_resolve(&a, false);
+    let theirs = remote.head();
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Conflict);
+
+    let options = cli::MergeOptions::default();
+    cli::cmd_merge(a.working_copy_path(), theirs, options, true).unwrap();
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert!(report.pushed);
+    assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
+}
+
+/// Asset files are read only when there is something to bring in. A bad
+/// `assets_dirs`, which makes looking at them fail, shows when they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_up_to_date_sync_does_not_read_assets() {
+    let (_tmp, a, remote) = setup().await;
+    let mut config = a.read_config().unwrap();
+    config.document.assets_dir = None;
+    config.document.assets_dirs = Some(vec!["/elsewhere".to_string()]);
+    a.write_config(&config).unwrap();
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let err = sync_document(&a, "origin", None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("/elsewhere"), "{err:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_with_no_revisions_keeps_whitespace_and_a_missing_file() {
+    let (tmp, a, _remote) = setup().await;
+    for (name, text) in [("blank", Some("  \n")), ("gone", None)] {
+        let fresh = replica(tmp.path(), name);
+        same_remotes(&a, &fresh);
+        match text {
+            Some(text) => std::fs::write(fresh.working_copy_path(), text).unwrap(),
+            None => std::fs::remove_file(fresh.working_copy_path()).unwrap(),
+        }
+        let report = sync_document(&fresh, "origin", None).await.unwrap();
+        assert_eq!(report.state, SyncState::RemoteAhead, "{name}");
+        assert_eq!(fresh.read_head().unwrap(), None, "{name}");
+        let now = std::fs::read_to_string(fresh.working_copy_path()).ok();
+        assert_eq!(now.as_deref(), text, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_uses_the_remote_the_sync_started_with() {
+    let (_tmp, a, remote) = setup().await;
+    commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+    // During the first push, Bob pushes and the origin is pointed elsewhere.
+    let config_path = a.verso_dir().join("config.toml");
+    remote.before_next_push(move |server| {
+        let head = server.read_head().unwrap().unwrap();
+        let theirs = BASE.replace("Third.", "3rd.");
+        let id = revision(server, &[&head], &contributor("Bob"), &theirs, Vec::new());
+        server.write_head(&id).unwrap();
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        let moved = config.replace("http://127.0.0.1:", "http://127.0.0.1:1#");
+        std::fs::write(&config_path, moved).unwrap();
+    });
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert!(report.pushed);
+    assert_eq!(remote.pushes(), 2);
+    assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
+}

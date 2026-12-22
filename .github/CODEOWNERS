@@ -1,0 +1,16 @@
+# Review gate for sensitive paths — see CLAUDE.md "Review Gate".
+#
+# Listed owners are auto-requested for review on any PR touching these paths.
+# Do not merge these PRs on CI + self-verification alone.
+
+# Core library — algorithms, data model, storage, merge, re-anchoring
+/crates/verso-core/    @fotoetienne
+
+# Normative specification
+/spec/                 @fotoetienne
+
+# Dependency manifests — supply-chain / API surface (match at any depth)
+Cargo.toml             @fotoetienne
+Cargo.lock             @fotoetienne
+package.json           @fotoetienne
+package-lock.json      @fotoetienne

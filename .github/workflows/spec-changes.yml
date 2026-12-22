@@ -1,0 +1,38 @@
+name: Spec changes
+
+# A pull request that changes spec/verso-spec.md must add an entry to
+# spec/CHANGES.md or carry the `spec-editorial` label. See "Spec Changelog" in
+# CLAUDE.md. Separate from ci.yml so that adding a label re-runs only this.
+
+on:
+  pull_request:
+    # `edited` covers changing the base branch, which changes the diff.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+# The newest event has the current labels, so it replaces any earlier run.
+concurrency:
+  group: spec-changes-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  spec-changes:
+    name: Spec changelog
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The check needs the merge base with the target branch.
+          fetch-depth: 0
+
+      - name: Test the check
+        run: scripts/test-check-spec-changes.sh
+
+      - name: Check for a spec/CHANGES.md entry
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          SPEC_EDITORIAL: ${{ contains(github.event.pull_request.labels.*.name, 'spec-editorial') }}
+        run: scripts/check-spec-changes.sh "origin/$BASE_REF"

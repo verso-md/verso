@@ -1,0 +1,139 @@
+## Project Overview
+
+**verso** is a portable, Markdown-native document format with deterministic revision history, comments, suggestions, and optional hosted collaboration. Local-first authoring, deterministic merges, long-term portability.
+
+## Repository Structure
+
+Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is a separate, closed-source project that implements `spec/verso-protocol.md`:
+
+- `spec/verso-spec.md` — document format specification
+- `spec/CHANGES.md` — change history of the format specification
+- `spec/verso-protocol.md` — sync protocol (GraphQL wire protocol, authorization, live sessions)
+- `spec/verso-cli.md` — CLI reference (commands, config, exit codes)
+- `crates/verso-core/` — shared library (canon, objects, store, merge, reanchor, blocks)
+- `crates/verso-cli/` — CLI binary (`verso` command)
+- `ui/` — Svelte 5 + Vite SPA (viewer/editor, embedded into CLI)
+
+### verso-core
+- `src/canon.rs` — Markdown canonicalization (7 steps) + content hashing
+- `src/objects.rs` — Revision, Comment, Suggestion structs + deterministic ID computation
+- `src/store.rs` — On-disk `.verso/` directory (JSONL append-only, content-addressed objects)
+- `src/merge.rs` — 3-way merge with diff3, auto-resolution, last-writer-wins
+- `src/reanchor.rs` — Anchor re-anchoring algorithm
+- `src/blocks.rs` — Splits a document into leaf blocks, with a content-based token for each (`verso read`)
+- `src/slug.rs` — Heading anchor IDs (GitHub-style slugs), shared by hosted servers and `verso validate`
+
+### verso-cli
+- `src/cli.rs` — Clap CLI: new, commit, status, read, log, diff, show, merge, comment, suggest, pack, unpack, share, push, pull, remote
+- `src/ops.rs` — What the read, comment, suggest, commit, status and log commands do, as functions that return data and typed errors; `cli.rs` prints the result
+- `src/catalog.rs` — What the daemon knows about each indexed document (state, counts, recent activity) and the events when it changes
+- `src/search/` — Full-text search index over local working copies (Markdown chunker, manifest, Tantivy index), a disposable cache in `~/.verso/search/`
+- `src/index.rs` — The index of documents used on this machine: lookups and updates in `state.db`
+- `src/state.rs` — Opens `~/.verso/state.db` (SQLite): schema migrations, `index.jsonl` import, change detection for the daemon
+- `src/graphql.rs` — The daemon's `/graphql` schema and WebSocket transport
+- `src/main.rs` — Entry point
+
+## Key Implementation Details
+
+- Revision IDs: SHA256 of canonicalized content + sorted parents + metadata subset (`Revision::compute_id()`)
+- Merges: parents sorted lexicographically, auto-merge author `verso-merge <>`, message `auto-merge`
+- Storage: `comments.jsonl` append-only with last-record-wins per ID
+- Author resolution: `config.toml` > env vars > git config
+- Remote config: `.verso/remotes/<name>.toml` with `url` and `doc_id`
+- Server protocol: GraphQL over HTTP, revisions sent as text storage format + base64 content blobs
+- Servers validate revision ID integrity on push and require fast-forward. The hosted server also relies on strings in `ui/index.html` marked there; don't change them casually
+
+### ui (verso-ui)
+- Components: TopBar, DocumentView, DiffView, RevisionSidebar, CommentPopover, CommentTooltip
+- Markdown rendering: unified/remark/rehype pipeline with source position attributes
+- Comment anchoring: text selection → source offset mapping → anchor with prefix/suffix
+
+**Conventions:** use Svelte 5 runes (`$state`, `$derived`, `$effect`); no `export let`, `$:`, or `onDestroy` — use `$effect` return for cleanup.
+
+## UI Development Workflow
+
+Two-terminal setup for fast iteration with hot reload:
+
+**Terminal 1** — backend API (serves REST + WebSocket from a verso document):
+```
+verso serve examples/demo --no-open
+```
+
+**Terminal 2** — Vite dev server (hot reload, proxies /api to backend):
+```
+just ui-dev
+```
+
+Open `http://localhost:5173` (not 3773). Svelte/CSS changes appear instantly via HMR. Backend changes require restarting `verso serve` (or `cargo build --bin verso` + restart).
+
+### Running servers as an agent
+
+Ports 3773 and 5173 belong to the maintainer's own dev setup, and other agents run verification servers on the same machine. When you start a server:
+
+- **Use your own ports, never 3773 or 5173, and pass `--strict-port`** so a busy port fails loudly instead of silently moving you somewhere else. Point the Vite proxy at your backend with `VERSO_API_PORT`.
+- **Record the PID of everything you start**, and stop only those PIDs. The ports below are examples; pick your own unused ones so you don't collide with another agent copying the same lines. The vite line needs `ui/node_modules` (`cd ui && npm ci` in a fresh worktree).
+  ```
+  T=$(mktemp -d)
+  verso serve examples/demo --no-open --port 4801 --strict-port & echo $! > "$T/serve.pid"
+  (cd ui && VERSO_API_PORT=4801 exec node_modules/.bin/vite --port 4802 --strict-port) & echo $! > "$T/vite.pid"
+  # ...
+  kill $(cat "$T/serve.pid") $(cat "$T/vite.pid")
+  ```
+  `verso` on `PATH` is usually the globally installed binary, not this worktree's build. When testing backend changes, run `cargo build --bin verso` and use `target/debug/verso` in place of `verso` (not `cargo run`, whose `$!` would be cargo's PID).
+  The `exec` matters: without it (or via `npx` / `just ui-dev`), `$!` is a wrapper process, and killing it leaves vite running on your port.
+  If you lost the PID and are sure the port is yours, stop by port: `lsof -ti tcp:<port> -sTCP:LISTEN | xargs kill`.
+- **Never stop processes by name or pattern** (`pkill -f "verso serve"`, `pkill -f vite`, `killall`). `pkill -f` matches every process whose command line contains the string, so it kills the maintainer's dev servers, other agents' servers mid-test, and (for `vite`) any `vitest` run in progress.
+- **Never use the maintainer's daemon.** `verso open` and `verso daemon` talk to the shared daemon on 3773 in `~/.verso/`, and `verso daemon stop|restart` would stop it. Give each run your own state directory and port: `export VERSO_HOME=$(mktemp -d) VERSO_DAEMON_PORT=<your port>` (or `0` for any free one; `verso open` prints the URL), and `VERSO_HOME=… target/debug/verso daemon stop` when done. Never run `verso daemon stop|restart` without them. Tests and scripts that run `verso` at all should set `VERSO_HOME` too, so they don't fill the maintainer's `~/.verso/state.db`.
+- **Leave anything you didn't start running**, even if it looks stale or holds a port you wanted.
+
+To build for production and install the CLI (the SPA is embedded in the binary):
+```
+just install             # rebuilds the SPA first if anything under ui/ changed
+```
+
+## Verifying Your Work
+
+Before opening a PR, verify — don't assume:
+
+- **Code review via subagent.** Use the `code-review` skill (or spawn a `code-reviewer` subagent) on the diff, and address findings before opening the PR.
+- **Exercise the real app.** Use the `verify` skill to run the change and observe actual behavior, not just unit tests. Follow [Running servers as an agent](#running-servers-as-an-agent): your own ports with `--strict-port`, stop only PIDs you started, never `pkill -f` / `killall`.
+- **For UI work, drive the browser with Chrome DevTools** (chrome-devtools MCP / `chrome-devtools` skill) against the two-terminal dev setup above (on your own ports), exercise each acceptance criterion, and embed screenshots of the key states in the PR description as proof.
+
+## Review Gate (core / spec / dependencies)
+
+Changes under `crates/verso-core/`, `spec/`, or any dependency manifest (`Cargo.toml`,
+`Cargo.lock`, `ui/package.json`, `ui/package-lock.json`) require an **independent** review
+before merge — a human, or a `code-reviewer` subagent run as a separate pass from whoever
+authored the change (see "Verifying Your Work"). Passing CI and the author's own
+verification are **not** sufficient: these paths hide edge cases — offset/Unicode handling,
+spec conformance, per-item cost, new-dependency surface — that behavioral checks miss. Do
+not merge such a PR off self-verification alone.
+
+`.github/CODEOWNERS` auto-requests the review on these paths. UI-only, docs-only,
+and test/fixture-only PRs are exempt.
+
+### Spec Changelog
+
+A PR that changes `spec/verso-spec.md` must also add an entry at the end of `spec/CHANGES.md`.
+CI fails otherwise (`.github/workflows/spec-changes.yml`). The check fires on any change to the
+file, because normative constants often sit on lines with no MUST or SHOULD.
+
+If the change has no normative effect (typo, section renumbering, clearer wording), add the
+**`spec-editorial`** label to the PR and the check passes. Don't use the label for anything that
+changes what an implementation does; a changed number or formula is never editorial. Reviewers
+should check the label is justified.
+
+Run `just spec-changes-check` locally after committing. `just changelog` is unrelated: it
+generates the repo's own `CHANGELOG.md` for release notes.
+
+## Repo Setup
+
+After cloning, run `just setup` to point `core.hooksPath` at `.githooks/`. The pre-commit hook runs `just fmt-check`; the pre-push hook runs `just fmt-check && just lint`. Tests and the UI build only run via the full `just check` and in CI — run `just check` yourself before pushing anything you want to be confident about.
+
+## Not Yet Implemented
+
+- Live editing sessions
+
+## Design Context
+
+See `.impeccable.md` for full design context, brand principles, and aesthetic direction.

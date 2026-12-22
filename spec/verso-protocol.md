@@ -1,0 +1,578 @@
+# verso Sync Protocol v1.0 (draft)
+
+> How verso replicas exchange revisions, comments, suggestions, and asset blobs with a collaboration server.
+
+**Status:** 1.0 draft. It may change until the first release of the reference implementation, v0.1.0.
+
+## Known gaps
+
+The `verso` CLI needs a few things from a server that this draft does not specify yet:
+
+- **Contributors and filename.** The CLI sends `contributors: [JSON]` in `CreateDocumentInput` and `PushInput`, and `filename: String` in `PushInput`. It selects `contributors` from `PullResult`. The schema in Section 3.2 omits all four, and a server without them rejects the CLI's requests.
+- **Rejected pushes.** The CLI recognizes a push that is not a fast-forward by an error message that starts with `not a fast-forward: `. An error code will replace this.
+- **Limits.** The CLI shows the server's message unchanged when `extensions.code` is `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`.
+- **Share links.** The CLI prints and accepts links of the form `{url}/d/{doc_id}`, optionally followed by `/` and the document's name.
+- **Assets over HTTP.** Section 5.6 requires serving assets over HTTP but gives no URL pattern. The CLI does not use it.
+- **Sign-in.** The CLI does not send the `Authorization` header described in Section 6.3.
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+
+---
+
+# 1. Scope
+
+This document defines the sync protocol: the replica model, the GraphQL wire protocol, comment and asset synchronization, authorization, and live editing sessions. It builds on the document format defined in the [verso Specification](verso-spec.md). References written **spec §N** point to that document. A bare "Section N" refers to this one.
+
+An implementation can conform to the document format without implementing this protocol. The command-line behavior of the reference client (`verso push`, `verso pull`, `verso share`) is described in the [CLI Reference](verso-cli.md).
+
+These sections were sections 17–21 of the v1.0 specification before it was split, together with §23.5 (asset sync), §24.3 item 11 (concurrent pushes), Appendix B.5, and Appendix F.5. Appendix C maps the old section numbers to the new ones.
+
+---
+
+# 2. Synchronization Model
+
+Each local copy is a **replica**. Replicas store the full revision DAG, comments, suggestions, and sync cursors.
+
+## 2.1 Push
+
+```
+verso push <stem>.md [<remote>]
+```
+
+`<remote>` is a remote name (default: `origin`) or a document share URL (CLI Reference, `verso share`).
+
+| Condition | Result |
+|-----------|--------|
+| Remote HEAD is ancestor of local HEAD | Fast-forward push |
+| Heads are equal | No-op |
+| Local HEAD is ancestor of remote HEAD | Push rejected (pull first) |
+| Diverged | Push rejected (pull and merge first) |
+
+## 2.2 Pull
+
+```
+verso pull <target> [<remote>]
+```
+
+`<target>` is `<stem>.md` or a document share URL (CLI Reference, `verso share`). `<remote>` (default: `origin`) is allowed only when `<target>` is `<stem>.md`. With a URL target, it MUST NOT be given. Pull fetches revision objects, comments, and suggestions. If remote HEAD descends from local HEAD, fast-forward. If diverged, inform the user that a merge is required (do NOT auto-merge).
+
+If a fast-forward pull from a non-null local HEAD encounters uncommitted changes in the working copy, the implementation MUST still store the fetched revision objects, asset blobs, comments, and suggestions, MUST NOT overwrite the working copy, and MUST NOT advance HEAD. It MUST fail with an error telling the user to commit their changes before pulling again, so the subsequent pull sees diverged histories and directs a merge instead of fast-forwarding. Keeping HEAD unchanged prevents the next commit from descending from the remote revision with pre-pull text and silently reverting remote edits.
+
+When a pull succeeds and either advances HEAD or finds local HEAD equal to or ahead of remote HEAD, the implementation MUST re-anchor all comments and suggestions to HEAD. When histories have diverged or a fast-forward is refused, it MUST NOT re-anchor them against local HEAD.
+
+**Background sync.** The local daemon (CLI Reference, `verso daemon sync`) and `verso serve --sync` sync without a user at the terminal. Unlike interactive `verso pull`, a background sync MAY auto-merge diverged histories, under these rules:
+
+1. It MUST do its network I/O without holding the store lock. Then, holding the lock, it MUST read HEAD, the working copy, and the comments and suggestions again, and decide from that state, not the state before the fetch.
+2. It MUST store fetched revision objects, asset blobs and contributors whatever it decides, except that the record of the replica's own author (`[author]` in its `config.toml`) keeps its local name and email, so that a change to them is pushed rather than undone. An `agent` that only one copy of a record has is kept (spec §5.1.4). If both copies have one, the remote's is kept, even for the replica's own author, so that replicas spelling it differently (`Claude` and `claude` share an ID) converge.
+3. If the working copy or an asset file HEAD tracks or the working copy references has uncommitted changes, or the working copy is missing, and remote HEAD has revisions local HEAD lacks, it MUST NOT change HEAD, the working copy, or the stored comments and suggestions. It reports the document as **remote ahead**. It MAY hold the remote's comments and suggestions in memory, for display, until a later sync can merge.
+4. With a clean working copy, it fast-forwards, or merges as `verso merge` does (spec §8, §12.1). If the histories have no common ancestor, or `[merge] auto_resolve = false` and the merge settled any overlapping edit by last-writer-wins (in the text, or an asset file both sides changed, spec §23.5), it MUST NOT merge, and MUST NOT change HEAD, the working copy, or the stored comments and suggestions. It reports a **conflict** until the user merges.
+5. It MUST NOT write conflict markers into the working copy.
+6. It MUST replace the working copy only if the file still holds the text it read under the lock, by writing a temporary file and renaming it over the working copy, and MUST do so before moving HEAD. If the file changed, HEAD stays, and the document is remote ahead. With no local HEAD, only an existing empty working copy counts as clean. Asset files are updated after HEAD moves, the same way: each is replaced only if it still holds the bytes it was checked to hold, and is otherwise kept. An asset file that can't be written is reported, and written by a later sync.
+7. After moving HEAD, it MUST merge the remote's comments and suggestions (Section 4.2) and re-anchor them to HEAD, as a pull does.
+8. It pushes only committed state (Section 2.1), never the working copy. When a push is rejected as not a fast-forward, it MAY repeat the sync from step 1.
+
+Interactive `verso pull` keeps the rules above this paragraph: it never auto-merges.
+
+---
+
+# 3. Wire Protocol
+
+## 3.1 Discovery
+
+Remote endpoints are configured in the `[remotes]` section of `.verso.<stem>/config.toml` (spec §6.3):
+
+```toml
+[remotes]
+origin = { url = "https://example.com", doc_id = "DOC_ID" }
+```
+
+The `url` field is the base server URL. The `doc_id` field is the server-assigned document identifier; it MAY be absent until after `verso share` or equivalent initial sync. The GraphQL endpoint is `{url}/graphql`.
+
+## 3.2 GraphQL Schema
+
+The wire protocol uses GraphQL over HTTP. All operations are sent as POST requests to the `/graphql` endpoint. All revision IDs are lowercase hex strings.
+
+### Schema Overview
+
+```graphql
+scalar JSON
+
+schema {
+  query: QueryRoot
+  mutation: MutationRoot
+}
+
+type QueryRoot {
+  document(id: ID!): Document
+  documentSyncStates(ids: [ID!]!): [DocumentSyncState!]!
+}
+
+type MutationRoot {
+  createDocument(input: CreateDocumentInput!): CreateDocumentResult!
+  push(id: ID!, input: PushInput!): PushResult!
+  pull(id: ID!, input: PullInput!): PullResult!
+}
+
+type Document {
+  id: ID!
+  head: String!
+  revisionCount: Int!
+}
+
+type DocumentSyncState {
+  docId: ID!
+  head: String
+  "Digest over the synced state of comments and suggestions (Section 4.4)."
+  commentsDigest: String!
+  updatedAt: String
+}
+
+input CreateDocumentInput {
+  initialHead: String!
+  objects: [RevisionObjectInput!]!
+  comments: [JSON]
+  suggestions: [JSON]
+  assetBlobs: [AssetBlobInput!]
+}
+
+input PushInput {
+  newHead: String!
+  objects: [RevisionObjectInput!]!
+  comments: [JSON]
+  suggestions: [JSON]
+  assetBlobs: [AssetBlobInput!]
+}
+
+input PullInput {
+  clientHead: String!
+  have: [String!]
+  haveAssetHashes: [String!]
+  "When given, assetBlobs includes only these hashes, within assetsScope."
+  wantAssetHashes: [String!]
+  "Asset transfer scope: \"all\" (default), \"recent:<N>\", or \"head\" (spec §23.5)."
+  assetsScope: String
+}
+
+input RevisionObjectInput {
+  "The revision in verso's text storage format."
+  revisionData: String!
+  "Base64-encoded content blob."
+  contentBlob: String!
+}
+
+input AssetBlobInput {
+  "Lowercase hex SHA256 of the asset's contents."
+  hash: String!
+  size: Int!
+  "Base64-encoded asset bytes."
+  content: String!
+}
+
+type CreateDocumentResult {
+  id: ID!
+  head: String!
+}
+
+type PushResult {
+  head: String!
+  revisionCount: Int!
+}
+
+type PullResult {
+  head: String!
+  objects: [RevisionObjectOutput!]!
+  comments: [JSON]!
+  suggestions: [JSON]!
+  assetBlobs: [AssetBlobOutput!]!
+}
+
+type RevisionObjectOutput {
+  revisionData: String!
+  contentBlob: String!
+}
+
+type AssetBlobOutput {
+  hash: String!
+  size: Int!
+  content: String!
+}
+```
+
+`haveAssetHashes` on `PullInput` lists asset blob hashes the client already holds, so the server's `PullResult.assetBlobs` omits them. `wantAssetHashes` limits `assetBlobs` to the listed hashes (Section 5.2). There is no equivalent field on `PushInput`: `push` has no result-side `assetBlobs` for a server to trim, and v1.0 defines no query the client could use beforehand to learn which hashes the server already has, so a client-declared "what I have" on push would have no consumer. A pushing client MUST send `assetBlobs` for every new or changed asset referenced by the pushed revisions; the server MUST deduplicate by hash on receipt (an already-known hash is a no-op, not an error) rather than relying on the client to have skipped it. `assetBlobs` carries the binary content itself; the server MUST NOT merge asset blobs by path or by timestamp — blobs are immutable and content-addressed, so a hash either is or is not already present.
+
+Subscriptions are reserved for future live editing sessions (Section 7).
+
+### createDocument
+
+Create a new shared document on the server. Used by `verso share` on first push.
+
+```graphql
+mutation CreateDocument($input: CreateDocumentInput!) {
+  createDocument(input: $input) {
+    id
+    head
+  }
+}
+```
+
+The `initialHead` MUST reference a revision present in the provided `objects` array. The server validates each revision by recomputing its `rev_id` from the text storage format and rejects objects with mismatched IDs. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if any required blob is missing or fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID and returns it.
+
+Comments, suggestions, and contributors in the input are validated as for `push`: the server MUST apply the same comment and suggestion validation, including the contributor-registration rules (spec §4.2 and §4.3).
+
+The client MUST save the server URL and returned `doc_id` in the `[remotes]` section of `.verso.<stem>/config.toml`.
+
+### document (query)
+
+Returns document metadata and current head. This serves as the equivalent of an info endpoint.
+
+```graphql
+query GetDocument($id: ID!) {
+  document(id: $id) {
+    id
+    head
+    revisionCount
+  }
+}
+```
+
+Returns `null` if the document does not exist.
+
+### documentSyncStates (query)
+
+Returns the head and comments digest of several documents in one request, so a client can find the documents that need a sync without pulling each one. It is read-only.
+
+```graphql
+query GetSyncStates($ids: [ID!]!) {
+  documentSyncStates(ids: $ids) {
+    docId
+    head
+    commentsDigest
+    updatedAt
+  }
+}
+```
+
+- The result has one entry per distinct ID that names a document, in the order requested. The server MUST leave out IDs that do not exist or are malformed, rather than fail the request. Clients MUST match entries by `docId`, not by position.
+- If reading a document from storage fails while the server answers the request, it MUST return a GraphQL error rather than leave that document out.
+- A document needs a sync when `head` differs from the client's head or `commentsDigest` differs from the digest the client computes over its own records (Section 4.4).
+- `updatedAt` is the latest timestamp recorded on the head revision or on any comment or suggestion, or `null` if there is none. It comes from client clocks and is informational: clients MUST NOT use it to decide whether a document changed.
+- The server MAY limit the number of IDs per GraphQL request, adding up the distinct IDs of each `documentSyncStates` field in it. A request over the limit MUST fail with a GraphQL error whose `extensions.code` is `TOO_MANY_IDS` and whose `extensions.limit` is the limit. The limit SHOULD be at least 100.
+
+### push
+
+Push new revisions to the server. Only valid if the server's current head is an ancestor of `newHead` (fast-forward).
+
+```graphql
+mutation Push($id: ID!, $input: PushInput!) {
+  push(id: $id, input: $input) {
+    head
+    revisionCount
+  }
+}
+```
+
+The server validates each revision object by recomputing its `rev_id` and verifying the fast-forward constraint. If `newHead` is not a descendant of the server's current head, the server MUST return a GraphQL error with a message indicating the push was rejected (not a fast-forward).
+
+For each object, the server MUST verify that the SHA256 of the decoded `contentBlob` matches the revision's `content_hash`, and that the decoded content is in canonical form: applying the canonicalization of spec §3 to it MUST return the same bytes. If either check fails for any object, the server MUST reject the whole push and store nothing from it. A matching hash does not imply canonical content, and merges are only guaranteed to be byte-identical across implementations on canonical input (spec §8.4). The error for non-canonical content SHOULD name the revision. This requirement applies to content received on `push` and `createDocument`; content a server stored before enforcing it MAY still be returned by `pull`.
+
+> **Unicode versions:** spec §3.7 requires NFC but does not fix a Unicode version. A server whose normalization data is newer than the client's may normalize newly encoded characters differently, and so reject content the client considers canonical. This affects only content containing characters that the client's Unicode version does not define.
+
+For every asset entry newly introduced by the pushed revisions, `assetBlobs` MUST include the corresponding blob; the server MUST verify each blob's SHA256 against its declared `hash` and reject the push if any required blob is missing or fails verification (Section 5.3). A blob whose hash the server already holds MAY be omitted by the client and MUST be treated as a no-op by the server if sent again.
+
+Comments and suggestions are JSON values matching the schemas defined in spec §4.2 and §4.3. The server MUST merge them into its stored set as defined in Section 4.2.
+
+### pull
+
+Pull revisions the client does not have.
+
+```graphql
+mutation Pull($id: ID!, $input: PullInput!) {
+  pull(id: $id, input: $input) {
+    head
+    objects {
+      revisionData
+      contentBlob
+    }
+    comments
+    suggestions
+    assetBlobs {
+      hash
+      size
+      content
+    }
+  }
+}
+```
+
+The `have` array SHOULD contain all known revision IDs. The server returns all revisions reachable from its head that are not in the `have` set. Clients MUST validate each received revision by recomputing its `rev_id`.
+
+`assetsScope` selects which asset blobs `assetBlobs` includes, using the transfer scopes of spec §23.5: `"all"` (default, or if omitted) returns every blob the returned revisions reference that is not already listed in `haveAssetHashes`; `"recent:<N>"` and `"head"` narrow that set as spec §23.5 defines for those modes. `haveAssetHashes` applies within whatever scope `assetsScope` selects — it never causes the server to return blobs outside that scope. Clients MUST verify each received blob's SHA256 against its declared `hash` before writing it to the local cache (Section 5.3).
+
+## 3.3 Transport Requirements
+
+1. HTTPS MUST be used for the built-in default server and for any URL the implementation did not get from the user. Implementations MAY accept an `http://` URL the user gives explicitly (for example, a local development server). Implementations MUST NOT fall back to plaintext HTTP on their own.
+2. Implementations SHOULD support HTTP/2.
+3. All GraphQL operations MUST be sent as HTTP POST requests with `Content-Type: application/json`. The request body MUST be a JSON object with `query` (string) and optionally `variables` (object) fields.
+4. Payloads larger than 1 MB SHOULD use gzip compression (`Content-Encoding: gzip`).
+5. Implementations SHOULD set timeouts: 60s for queries, 300s for mutations.
+6. Implementations SHOULD retry transient failures (5xx, timeouts) with exponential backoff, up to 3 retries.
+7. GraphQL errors (non-2xx status or `errors` array in response) MUST be surfaced to the user, except a `PULL_TOO_LARGE` error that the client recovers from by pulling in batches (Section 5.2). For push rejections, the error message indicates whether the failure is due to a non-fast-forward or other validation error.
+
+---
+
+# 4. Comment Synchronization
+
+## 4.1 Record-Level Merge
+
+Sync uses **last-writer-wins (LWW)** per record, keyed by `last_modified`. One version of a comment or suggestion wins as a whole; its fields are never combined with those of the losing version.
+
+| Field | Strategy |
+|-------|----------|
+| `status`, `last_modified` | Taken from the winning record. |
+| `resolved_at`, `resolved_by`, `deleted_at` (comments) | Taken from the winning record. |
+| `applied_at`, `applied_in_rev`, `accepted_by`, `rejected_by`, `rejection_reason` (suggestions) | Taken from the winning record. |
+| `body`, `replacement`, and the other fields set at creation | Immutable after creation. Edits to a comment are expressed as reply comments. |
+| `anchor` | Local to each replica. Sent with a new record as its starting point, then re-computed based on local HEAD. Never overwritten by a merge. |
+
+The fields in the first three rows are the **mutable synced fields**.
+
+## 4.2 Sync Operations
+
+Pull and push MUST apply the same rules:
+
+1. **New objects:** If an ID from the incoming records is not present, add the record.
+2. **Updated objects:** If the ID is present, the incoming record wins if:
+   - its `last_modified` is a later instant than the existing record's, or
+   - both are the same instant and its canonical synced JSON (Section 4.4) is greater, comparing UTF-8 bytes.
+
+   Timestamps MUST be compared as parsed instants, not as strings: `2026-01-01T00:00:00Z` and `2026-01-01T00:00:00.000Z` are equal. A timestamp parses only if it matches the `date-time` rule of [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339#section-5.6) and names a valid date and time; a space in place of `T` does not match. Fractional digits after the ninth are ignored. Second `60` is valid in any minute and falls after second `59` and before the next minute. A `last_modified` that is missing or does not parse is earlier than any that does; two of them compare by the bytes of the original strings (a missing one as the empty string), then by canonical synced JSON.
+
+   When the incoming record wins, the replica MUST copy only the mutable synced fields onto its existing record, treating a missing field as `null`. It MUST keep its own `anchor` and any state derived from it. When the incoming record does not win, the existing record is unchanged.
+
+   An incoming record whose `type` differs from that of the existing record with the same ID is malformed and MUST NOT replace it. A missing `type` counts as `"comment"`. An ID MUST NOT be used by both a comment and a suggestion: the server MUST reject a `push` or `createDocument` that would add such a pair.
+
+   Some JSON libraries give a special meaning to an object key of their own, so a record holding that key may not parse again once stored. An implementation MAY refuse a comment, suggestion or contributor record that contains such a key at any depth, or a bundle holding one, and SHOULD name the key in the error. The reference implementation refuses `$serde_json::private::RawValue`. If its JSON library has already replaced the object holding the key with other JSON, it checks the result instead.
+
+   JSON libraries also limit how deeply they read nested values. An implementation MAY refuse a record nested more than 100 levels deep, counting the record itself as the first.
+3. **Deleted objects:** Tombstone with `"status": "deleted"` and `deleted_at`. Tombstones MUST be retained for at least 90 days.
+
+## 4.3 Sync Order
+
+Sync MUST proceed in this order:
+
+1. Push/pull revision objects first.
+2. Transfer asset blobs the receiver does not already have (Section 5).
+3. Sync comments and suggestions.
+4. Re-anchor comments and suggestions to local HEAD when required by Section 2.2.
+
+This ordering is REQUIRED. Implementations MUST NOT interleave revision sync with comment sync.
+
+## 4.4 Comments Digest
+
+The comments digest tells replicas whether their comments and suggestions are in the same synced state. Replicas whose records match have the same digest even when their anchors differ.
+
+The **canonical synced JSON** of a record is a JSON object with exactly these keys, in this order:
+
+```
+{"id":...,"type":"comment","status":...,"last_modified":...,"resolved_at":...,"resolved_by":...,"deleted_at":...}
+{"id":...,"type":"suggestion","status":...,"last_modified":...,"applied_at":...,"applied_in_rev":...,"accepted_by":...,"rejected_by":...,"rejection_reason":...}
+```
+
+1. The first form is for comments and the second for suggestions. A record whose `type` is not `"suggestion"` uses the first form.
+2. The JSON has no whitespace between tokens. A field missing from the record is written as `null`. Values are written as stored; timestamps are not reformatted.
+3. In strings, `"` and `\` are escaped as `\"` and `\\`. U+0008, U+0009, U+000A, U+000C, and U+000D are escaped as `\b`, `\t`, `\n`, `\f`, and `\r`. Other characters below U+0020 are escaped as `\u00xx` with lowercase hex digits. All other characters are literal UTF-8.
+
+To compute the digest:
+
+1. Take the current record for each ID, comments and suggestions together. Leave out records with no `id`.
+2. Sort by `id` in ascending byte order.
+3. Write each record's canonical synced JSON followed by one `\n` (U+000A). With no records, the result is the empty string.
+4. The digest is the lowercase hex SHA-256 of those UTF-8 bytes.
+
+`anchor`, `anchor_state`, `contributor_name`, and `contributor_email` are left out because they are local or display-only. The fields set at creation are left out because the `id` commits to them (spec §4.4).
+
+---
+
+# 5. Asset Synchronization
+
+Spec §23 defines assets, their transfer scopes (spec §23.5), and how asset lists merge. This section defines how asset blobs move during sync.
+
+## 5.1 Sync Order
+
+Assets travel with revisions. Sync order is defined in Section 4.3: revision objects (which include asset metadata) first, then the asset blobs the receiver does not already have (Section 5.2), then comments and suggestions. A single `push` or `createDocument` request carries all of these together; the order governs how the receiver processes them.
+
+## 5.2 Transfer Scope
+
+By default, sync transfers **all** blobs the receiver lacks, not merely those referenced by the new head, so a recipient can check out any revision in the document's history and see its assets as they were. A client MAY narrow this with one of the transfer scopes in spec §23.5 (`all`, `recent:<N>`, `head`), sent as `assetsScope` on pull.
+
+On pull, the protocol MUST support a `have_asset_hashes` field (`haveAssetHashes` in the GraphQL schema) listing hashes the client already holds, so the server skips blobs already present in its response; this is independent of transfer scope and applies at every scope level. Push has no equivalent negotiation in v1.0 (Section 5.5) — a pushing client sends every blob its own new/changed asset entries require, and the server deduplicates by hash on receipt.
+
+A server MAY cap the asset bytes it returns in one GraphQL request, counted as the base64-encoded length of the selected blobs. Each blob counts at least once, and once for each time the query selects its `content`. If a request contains several `pull` fields, they share the cap. When the blobs a pull selects do not fit in what is left of the cap, the server MUST fail the whole pull with a GraphQL error rather than omit blobs. The error MUST carry `extensions.code` = `"PULL_TOO_LARGE"` and the cap in bytes as `extensions.limit`, and its message SHOULD tell the client to narrow `assetsScope`. A pull that does not select `assetBlobs` is never subject to the cap.
+
+`wantAssetHashes` limits `assetBlobs` to the listed hashes. The server returns the listed blobs that `assetsScope` selects and `haveAssetHashes` does not list, and ignores any other listed hash. If the field is omitted, every blob in scope that the client lacks is returned. A server that caps pulls MUST support it.
+
+A client that receives `PULL_TOO_LARGE` MAY narrow `assetsScope`, or MAY fetch the same blobs over several pulls:
+
+1. Pull without selecting `assetBlobs`, and save the revisions.
+2. Apply the caller's scope to those revisions, starting from the `head` field of the result, to get the hashes and sizes of the blobs it lacks.
+3. Request those blobs in batches that fit within `limit`, one pull per request, listing each batch in `wantAssetHashes` with `assetsScope` set to `"all"`.
+
+The client has already applied the caller's scope in step 2. Using `"all"` in step 3 keeps every listed blob in scope even if the server's head moves between batches.
+
+## 5.3 Integrity
+
+Whichever side receives an asset blob — a server receiving `assetBlobs` on `createDocument` or `push`, or a client receiving `assetBlobs` on `pull` — MUST compute the SHA256 of the decoded bytes and reject the blob if it does not match the declared `hash`, and MUST reject the blob if the decoded byte length does not match the declared `size`. A receiver MUST NOT write a blob to its cache before this check passes. This is the sync-time analog of the checks spec §22.5 and §22.6 already require for bundles: without it, a corrupt or malicious sender could poison the content-addressed cache under a hash the receiver will later trust without re-verification.
+
+## 5.4 API Fields
+
+`createDocument`, push, and pull all carry a field for binary content (hash, size, base64-encoded bytes) — `createDocument` and push so the server can validate and store the blobs a new head or new revisions require, pull so the server can return them. Pull additionally has a `have_asset_hashes`-style negotiation field so the server can omit blobs the client already has, a `wantAssetHashes` field so the client can ask for specific blobs, and a transfer-scope field mapping to the scopes in spec §23.5; push and `createDocument` have no such fields, since neither response carries blobs for the client to trim, and v1.0 defines no query a client could use beforehand to learn which hashes the server already holds. See Section 3.2 for the GraphQL schema (`assetBlobs`, `haveAssetHashes`, `wantAssetHashes`, `assetsScope`).
+
+## 5.5 Push Negotiation
+
+**Push negotiation is a deferred scope decision, not an oversight.** A pushing client therefore re-uploads any blob the server already holds — the server deduplicates by hash on receipt, so this costs bandwidth, not correctness, but it is a real inefficiency, not a free simplification. It works against any future tightening of the server's request-size limit, since a redundant `assetBlobs` payload inflates exactly the request bodies such a limit would constrain. v1.0 accepts this cost because closing it needs either a client-side "what does the server have" query before push, or a hashes-held field on `PushResult` the client can cache for next time — both are additive, backward-compatible extensions, not changes to what is specified here, so they are left to a follow-up.
+
+## 5.6 HTTP Serving
+
+A hosted document's assets MUST be reachable over HTTP. A request path is looked up in the **head revision's own asset list** to obtain a blob hash; a path absent from that list is a 404. The server does not consult `assets_dirs` — the asset list is an exact allowlist for the revision, so a lookup miss is the whole access-control check.
+
+---
+
+# 6. Authorization
+
+The protocol uses a minimal authorization model. The hosted service is responsible for access control.
+
+## 6.1 Access Levels
+
+| Level | Description |
+|-------|-------------|
+| **Read** | Retrieve revisions, comments, suggestions |
+| **Comment** | Create/modify comments and suggestions. Implies Read. |
+| **Write** | Push revisions, resolve comments, apply suggestions, open sessions. Implies Comment. |
+
+## 6.2 Operations and Required Access
+
+| Operation | Required Access |
+|-----------|----------------|
+| Pull revisions | Read |
+| Push revisions | Write |
+| Create/modify comments | Comment |
+| Create/modify suggestions | Comment |
+| Resolve comments | Write |
+| Apply suggestions | Write |
+| Open live session | Write |
+| Join live session | Configurable (Read or Write) |
+| Fetch asset blob (Section 5.6) | Read |
+
+## 6.3 Mechanism
+
+- Bearer tokens via `Authorization: Bearer <token>` header.
+- Token format/issuance is outside scope.
+- Invalid or missing tokens MUST result in a GraphQL error (or HTTP 401 if rejected at the transport layer before reaching the GraphQL endpoint). Insufficient access MUST result in a GraphQL error describing the required access level.
+- Local-only usage requires no authorization.
+
+---
+
+# 7. Live Editing Sessions
+
+> **Not yet implemented.** No released server or client supports live editing sessions. This section records the intended design and may change before it is implemented.
+
+Live editing sessions allow real-time collaborative editing via a hosted service.
+
+## 7.1 Session Model
+
+- Created by the hosted service (the "host").
+- Starts from a base revision: `session_base = <rev_id>`.
+- Has a unique `session_id` (UUID v4).
+- Internal editing protocol (CRDT, OT) is NOT specified by verso.
+- Produces periodic **checkpoints**: materialized revisions committed to the DAG.
+
+## 7.2 Session Lifecycle
+
+### Open
+Host creates session, records `session_id` and `session_base`. The `session_base` MUST be an existing revision.
+
+### Active
+Participants edit collaboratively. Internal state is opaque to verso.
+
+### Checkpoint
+Host materializes current state as a new revision:
+
+- First checkpoint: `parents = [session_base]`
+- Subsequent checkpoints: `parents = [last_checkpoint]`
+- All checkpoints MUST include: the revision's `session` line (spec §4.1.2) set to the session ID, and `contributor = "session:<session_id>"` (a reserved identity per spec §5.5)
+
+Checkpoints SHOULD be created every 5 minutes or every 50 edits, whichever comes first.
+
+### Close
+Final checkpoint created. Session marked `"status": "closed"`. No further edits accepted.
+
+## 7.3 Concurrent Push During Session
+
+If a push arrives while a session is active:
+
+1. The pushed revision MUST be added to the DAG immediately.
+2. The session continues from its current base.
+3. At the next checkpoint, if the pushed revision is not an ancestor of the session base, a merge is required.
+4. The host SHOULD auto-merge and rebase the session onto the result. Merges always produce clean output (spec §8.3.5); the number of LWW-resolved edits MUST be reported to the session participant.
+
+## 7.4 Session Metadata
+
+Sessions are tracked in `.verso.<stem>/sessions.jsonl` (created on first session use, not at `verso new`):
+
+```json
+{
+  "session_id": "<uuid>",
+  "base_rev": "<rev_id>",
+  "status": "active",
+  "opened_at": "<ISO8601>",
+  "closed_at": null,
+  "checkpoints": ["<rev_id_1>"],
+  "host_url": "https://..."
+}
+```
+
+Implementations MUST append new records (append-only). When a session closes, a new line with `"status": "closed"` is appended. Readers MUST use the last record for a given `session_id`.
+
+---
+
+# 8. Edge Cases
+
+1. **Concurrent pushes.** Server MUST serialize pushes. Losers get a GraphQL error indicating a non-fast-forward rejection.
+2. **Disjoint histories.** Merge rules for replicas with no common ancestor are in spec §24.3.
+
+---
+
+# Appendix A: Transport Security
+
+- HTTPS MUST be used for the built-in default server and for any URL the implementation did not get from the user. Implementations MAY accept an `http://` URL the user gives explicitly (for example, a local development server), and MUST NOT fall back to plaintext HTTP on their own (Section 3.3).
+- Every HTTPS connection, including to a user-supplied server, MUST use TLS 1.2 or later.
+- Server certificates MUST be validated against system trust store.
+- Bearer tokens MUST be stored with permissions no more than `0600`.
+
+Content integrity, identity, and privacy considerations for the document itself are in spec Appendix B.
+
+---
+
+# Appendix B: Design Rationale
+
+## B.1 Why GraphQL over HTTP
+
+The protocol is three mutations and two queries sent as JSON POST requests to a single `/graphql` endpoint (Section 3.2), so a client needs only an HTTP library and a JSON encoder, and requests can be inspected with standard HTTP tools. The schema is the contract between client and server, and subscriptions give live editing sessions (Section 7) a place to attach without changing the existing operations.
+
+---
+
+# Appendix C: Section Map
+
+Sections in this document and where they were in the v1.0 specification before the split:
+
+| Old (verso-spec.md) | New (this document) |
+|---|---|
+| §17 Synchronization Model | Section 2 |
+| §18 Wire Protocol | Section 3 |
+| §19 Comment Synchronization | Section 4 |
+| §23.5 Synchronization Protocol: sync order, `have_asset_hashes`, Integrity, API, push negotiation, HTTP serving | Section 5 (transfer scopes and asset merge stay in spec §23.5) |
+| §21 Authorization | Section 6 |
+| §20 Live Editing Sessions | Section 7 |
+| §24.3 item 11, Concurrent pushes | Section 8 |
+| Appendix B.5 Transport Security | Appendix A |
+| Appendix F.5 Why a REST wire protocol | Appendix B.1 (rewritten: the protocol is GraphQL) |

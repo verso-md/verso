@@ -1,0 +1,406 @@
+name: Release
+
+# Push a `v<version>` tag to build the `verso` CLI for macOS and Linux,
+# publish it as a GitHub Release, and (for full releases) publish verso-core
+# and verso-cli to crates.io. See docs/dev/releasing.md.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Check tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the main-branch check below can see origin/main.
+          fetch-depth: 0
+
+      - name: Compare tag with workspace.package.version
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match workspace.package.version $version in Cargo.toml (expected tag v$version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # SemVer pre-release versions (0.1.0-rc.1) publish as pre-releases.
+          case "$version" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              # A full release becomes "latest", which install.sh installs by
+              # default, so it must come from main. Pre-releases may be
+              # tagged from any branch.
+              if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+                echo "::error::Tag $TAG points at a commit that is not on main. Tag a commit on main, or use a pre-release version (e.g. $version-rc.1)."
+                exit 1
+              fi
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+  ui:
+    name: Build UI
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+
+      # Same as `just ui-build`, but `npm ci` so the release uses exactly
+      # the versions in package-lock.json.
+      - name: Build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload UI
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-dist
+          path: ui/dist
+          if-no-files-found: error
+          # The crates job downloads this too, and may be re-run later to
+          # finish a partial crates.io publish (docs/dev/releasing.md).
+          retention-days: 30
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [version, ui]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          # musl builds are statically linked, so one binary runs on any
+          # Linux distribution regardless of its glibc version.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          # ring, zstd-sys and libsqlite3-sys compile C code; point cc-rs at the musl wrapper.
+          target_env=$(echo "${{ matrix.target }}" | tr '-' '_')
+          echo "CC_${target_env}=musl-gcc" >> "$GITHUB_ENV"
+
+      - name: Download UI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-dist
+          path: ui/dist
+
+      - name: Build verso
+        run: cargo build --release --locked -p verso-cli --bin verso --target ${{ matrix.target }}
+
+      # The Intel macOS build is cross-compiled on an arm64 runner, so it
+      # runs under Rosetta when the runner has it and is skipped otherwise.
+      - name: Smoke test
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="target/$TARGET/release/verso"
+          if [ "$TARGET" = x86_64-apple-darwin ] && [ "$(uname -m)" = arm64 ]; then
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              arch -x86_64 "$bin" --version
+            else
+              echo "::warning::Rosetta is not installed on this runner; skipping the x86_64-apple-darwin smoke test"
+              file "$bin"
+            fi
+          else
+            "$bin" --version
+          fi
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="verso-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/verso" LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verso-${{ matrix.target }}
+          path: dist/verso-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verso-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum verso-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          assets="dist/verso-*.tar.gz dist/SHA256SUMS"
+          if [ "$PRERELEASE" = true ]; then
+            flags="--prerelease --latest=false"
+          else
+            flags="--latest"
+          fi
+          # A re-run after a partial upload finds the release already there;
+          # replace its assets instead of failing on create.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists; re-uploading assets"
+            # shellcheck disable=SC2086
+            gh release upload "$TAG" $assets --repo "$GITHUB_REPOSITORY" --clobber
+            # gh release create makes a draft and publishes it only after every
+            # upload succeeds, so an interrupted run can leave a draft behind.
+            # Publish it now that the assets are complete.
+            draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+            if [ "$draft" = true ]; then
+              echo "Release $TAG is a draft; publishing it"
+              # shellcheck disable=SC2086
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false $flags
+            fi
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          gh release create "$TAG" $assets \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "verso ${TAG#v}" \
+            --generate-notes \
+            $flags
+
+  crates:
+    name: Publish to crates.io
+    needs: [version, release]
+    # crates.io versions can't be deleted, only yanked, so pre-releases (which
+    # may be tagged from any branch to try the workflow) stay off crates.io.
+    if: needs.version.outputs.prerelease == 'false'
+    # CARGO_REGISTRY_TOKEN is a secret of this environment, not of the
+    # repository. Set up as in docs/dev/releasing.md, the environment only
+    # gives it to v* tags and, once a required reviewer is set, holds each
+    # run for that reviewer's approval.
+    environment: crates-io
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Install Just
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: just
+
+      - name: Download UI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-dist
+          path: ui/dist
+
+      # verso-cli's package ships a copy of the UI in crates/verso-cli/ui-dist/
+      # (see crates/verso-cli/build.rs).
+      - name: Stage UI into verso-cli
+        run: just stage-cli-ui
+
+      # cargo counts the gitignored ui-dist/ as uncommitted, so publish runs
+      # with --allow-dirty. Check here that nothing else is modified, so the
+      # crates match the tagged commit.
+      - name: Check working tree is clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "::error::Working tree has changes besides the staged UI; refusing to publish"
+            exit 1
+          fi
+
+      # Package and compile both crates the way crates.io will, and check the
+      # .crate sizes, before the token is exposed to any step: the verify build
+      # runs every dependency's build script. The publish step below then
+      # skips verification.
+      - name: Verify packages
+        run: just publish-check
+
+      # verso-cli depends on verso-core by version, so verso-core goes first;
+      # cargo waits for it to appear in the index before the second publish.
+      # A version already on crates.io is skipped, so re-running the job after
+      # a partial publish finishes the rest.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not set; add a crates.io token as a secret of the crates-io environment (docs/dev/releasing.md), then re-run this job"
+            exit 1
+          fi
+          published() {
+            # Sparse index path for names of 4+ characters: first two / next two.
+            name=$1
+            path="$(echo "$name" | cut -c1-2)/$(echo "$name" | cut -c3-4)/$name"
+            # A 404 means the crate has never been published. Any other curl
+            # failure is also treated as "not published", on purpose: the
+            # publish then fails with "already exists" if it was, which is
+            # loud and harmless, and re-running the job retries the check.
+            index=$(curl -fsS "https://index.crates.io/$path" 2>/dev/null) || return 1
+            printf '%s\n' "$index" | grep -qF "\"vers\":\"$VERSION\""
+          }
+          for crate in verso-core verso-cli; do
+            if published "$crate"; then
+              echo "$crate $VERSION is already on crates.io; skipping"
+              continue
+            fi
+            cargo publish --locked --allow-dirty --no-verify -p "$crate"
+          done
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [version, release]
+    # Pre-releases aren't "latest", so `brew install` keeps the last full
+    # release.
+    if: needs.version.outputs.prerelease == 'false'
+    # One tap update at a time across all tags, so the latest-release check
+    # and the push below can't interleave with another release's job and
+    # roll the formula back. A newer pending job replaces an older pending
+    # one, which is fine: the older one would skip itself anyway.
+    concurrency:
+      group: homebrew-tap
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Re-running this job for an older tag would roll the tap back, so only
+      # the repository's latest release updates it.
+      - name: Check this is the latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$latest" != "$TAG" ]; then
+            echo "::warning::$TAG is not the latest release ($latest); leaving the Homebrew tap unchanged"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Read the checksums back from the published release, so the formula
+      # matches the files `brew install` downloads.
+      - name: Download SHA256SUMS
+        if: steps.latest.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir dist
+
+      - name: Render formula
+        if: steps.latest.outputs.skip != 'true'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          .github/scripts/homebrew-formula.sh "$VERSION" dist/SHA256SUMS > verso.rb
+          cat verso.rb
+
+      # A re-run with an unchanged formula makes no commit, so re-running the
+      # job is safe.
+      - name: Push to verso-md/homebrew-tap
+        if: steps.latest.outputs.skip != 'true'
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::error::HOMEBREW_TAP_DEPLOY_KEY secret is not set; add the private half of a read-write deploy key on verso-md/homebrew-tap as a repository secret (docs/dev/releasing.md), then re-run this job"
+            exit 1
+          fi
+          # Write the deploy key to a 0600 file outside the workspace and
+          # remove it when the step exits, however it exits.
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/tap-ssh.XXXXXX")
+          trap 'rm -rf "$ssh_dir"' EXIT
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" > "$ssh_dir/key")
+          # github.com's published host keys (https://api.github.com/meta,
+          # ssh_keys), pinned so ssh refuses any other host.
+          cat > "$ssh_dir/known_hosts" <<'KEYS'
+          github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+          github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+          KEYS
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --depth 1 git@github.com:verso-md/homebrew-tap.git tap
+          cd tap
+          # An empty tap repo has no branch yet; start main.
+          git rev-parse --verify -q HEAD >/dev/null || git checkout -b main
+          mkdir -p Formula
+          cp ../verso.rb Formula/verso.rb
+          git add Formula/verso.rb
+          if git diff --cached --quiet; then
+            echo "Formula/verso.rb is already up to date for $VERSION"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "verso $VERSION"
+          git push origin HEAD

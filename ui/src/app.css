@@ -1,0 +1,301 @@
+:root {
+  --bg: #f6f4f0;
+  --bg-raised: #edeae4;
+  --bg-sunken: #e8e5de;
+  --ink: #1d1b18;
+  --ink-dim: #65615d;
+  --ink-faint: #6d6965; /* 4.95:1 on --bg, 4.53:1 on --bg-raised (WCAG AA) */
+  --ink-ghost: #c0bcb6;
+  --accent: #8b6834; /* --bg labels on it measure 4.63:1; keep at or above 4.5:1 */
+  --accent-dim: #a68b5b;
+  --accent-bg: rgba(139, 104, 52, 0.08);
+  --accent-bg-strong: rgba(139, 104, 52, 0.15);
+  /* Hover fill for primary (accent) buttons. Mixing toward --ink darkens
+     the accent in light mode and lightens it in dark mode, so the --bg
+     label gains contrast in both: 5.58:1 light, 7.33:1 dark (base accent
+     is 4.63:1 / 6.77:1). Defined once; it picks up the dark --accent and
+     --ink below. Don't use opacity for hover: it washes the fill toward
+     the surface behind it and drops the label under 4.5:1. */
+  --accent-hover: color-mix(in srgb, var(--accent) 85%, var(--ink));
+  /* Accent text on an --accent-bg or --accent-bg-strong fill. Plain --accent
+     is only 4.20:1 / 3.84:1 there in light mode; this mix is 5.06:1 / 4.63:1.
+     Dark mode keeps --accent (5.80:1), set below. */
+  --accent-on-tint: color-mix(in srgb, var(--accent) 85%, var(--ink));
+  /* Text selection: the accent at a strength that still shows over a
+     comment highlight. */
+  --selection-bg: rgba(139, 104, 52, 0.28);
+  --comment-bg: rgba(139, 104, 52, 0.10);
+  --comment-border: rgba(139, 104, 52, 0.35);
+  --comment-active-bg: rgba(139, 104, 52, 0.18);
+  --suggestion-hl-bg: oklch(92% 0.06 85 / 0.55);
+  --suggestion-hl-border: oklch(72% 0.12 75 / 0.60);
+  --suggestion-hl-active-bg: oklch(88% 0.09 80 / 0.65);
+  --suggestion-del-border: oklch(55% 0.14 30);
+  --suggestion-add-bg: oklch(92% 0.06 145 / 0.35);
+  --suggestion-icon: oklch(65% 0.14 75);
+  /* Fill for the "suggest deletion" submit button, with a --bg label.
+     The raw --suggestion-del-border is only 4.09:1 under that label in
+     dark mode, so mix toward --ink as --accent-hover does: 5.72:1 light,
+     4.64:1 dark; hover 6.52:1 / 5.10:1. Picks up the dark values below. */
+  --del-fill: color-mix(in srgb, var(--suggestion-del-border) 85%, var(--ink));
+  --del-fill-hover: color-mix(in srgb, var(--suggestion-del-border) 75%, var(--ink));
+  --flash-color: rgba(180, 150, 60, 0.20);
+  --diff-add-bg: rgba(60, 120, 60, 0.12);
+  --diff-add-border: rgba(60, 120, 60, 0.35);
+  --diff-del-bg: rgba(160, 50, 50, 0.10);
+  --diff-del-border: rgba(160, 50, 50, 0.30);
+  --diff-add-text: #3a6e3a;
+  --diff-del-text: #8b3535;
+  --status-connected: #5a8a5a;
+  --status-disconnected: #a05a5a;
+  --sidebar-width: 300px;
+  --outline-width: 220px;
+  --topbar-height: 42px;
+  --content-max-width: 720px;
+  --diff-max-width: 1200px;
+  --margin-gutter: 48px;
+  --font-body: 'Literata', 'Georgia', serif;
+  --font-mono: 'JetBrains Mono', 'Menlo', monospace;
+  --font-size-body: 16.5px;
+  --font-size-small: 13px;
+  --font-size-xs: 11.5px;
+  --line-height: 1.7;
+  --border: 1px solid rgba(0, 0, 0, 0.08);
+  --border-strong: 1px solid rgba(0, 0, 0, 0.14);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1917;
+    --bg-raised: #242320;
+    --bg-sunken: #141312;
+    --ink: #d4cfc6;
+    --ink-dim: #9a9690;
+    --ink-faint: #8e8a84; /* 5.12:1 on --bg, 4.58:1 on --bg-raised */
+    --ink-ghost: #3e3b36;
+    --accent: #c49a54;
+    --accent-dim: #9e7d48;
+    --accent-bg: rgba(196, 154, 84, 0.10);
+    --accent-bg-strong: rgba(196, 154, 84, 0.18);
+    --accent-on-tint: var(--accent);
+    --selection-bg: rgba(196, 154, 84, 0.32);
+    --comment-bg: rgba(196, 154, 84, 0.08);
+    --comment-border: rgba(196, 154, 84, 0.30);
+    --comment-active-bg: rgba(196, 154, 84, 0.16);
+    --suggestion-hl-bg: oklch(30% 0.07 85 / 0.50);
+    --suggestion-hl-border: oklch(60% 0.12 75 / 0.55);
+    --suggestion-hl-active-bg: oklch(35% 0.09 80 / 0.60);
+    --suggestion-del-border: oklch(60% 0.18 30);
+    --suggestion-add-bg: oklch(30% 0.08 145 / 0.35);
+    --suggestion-icon: oklch(70% 0.14 75);
+    --flash-color: rgba(196, 154, 84, 0.15);
+    --diff-add-bg: rgba(90, 160, 90, 0.12);
+    --diff-add-border: rgba(90, 160, 90, 0.30);
+    --diff-del-bg: rgba(180, 70, 70, 0.10);
+    --diff-del-border: rgba(180, 70, 70, 0.25);
+    --diff-add-text: #7ab87a;
+    --diff-del-text: #c47070;
+    --status-connected: #7ab87a;
+    --status-disconnected: #c47070;
+    --border: 1px solid rgba(255, 255, 255, 0.06);
+    --border-strong: 1px solid rgba(255, 255, 255, 0.12);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  font-size: var(--font-size-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html, body, #app {
+  height: 100%;
+  width: 100%;
+}
+
+body {
+  font-family: var(--font-body);
+  background: var(--bg);
+  color: var(--ink);
+  line-height: var(--line-height);
+  overflow: hidden;
+}
+
+code, pre {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+pre {
+  background: var(--bg-sunken);
+  border: var(--border);
+  border-radius: 4px;
+  padding: 12px 16px;
+  overflow-x: auto;
+}
+
+/* Selected text turns ink: accent links on the tinted background fall
+   below 4.5:1 (3.2:1 light, 3.7:1 dark) if they keep their own color. */
+::selection {
+  background: var(--selection-bg);
+  color: var(--ink);
+}
+
+/* One keyboard focus ring for every button, light and dark. Component
+   rules may adjust outline-offset but should keep the accent color. */
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --topbar-height: 52px;
+  }
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ink-ghost);
+  border-radius: 4px;
+  border: 2px solid var(--bg);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-faint);
+}
+
+@keyframes content-flash {
+  0% { background-color: var(--flash-color); }
+  100% { background-color: transparent; }
+}
+
+.updated-flash {
+  animation: content-flash 0.6s ease-out;
+}
+
+/* Reduced motion: nothing animates or transitions, and nothing scrolls
+   smoothly. One rule here rather than a guard in every component; script
+   scrolls use scrollBehavior() (lib/scroll.ts) and columnGlide checks the
+   query itself. `none` rather than a near-zero duration: the flashes and the
+   link hint are removed by a timer, so they show without fading instead of
+   jumping to their faded end state. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* "Document not found" hint shown when a workspace link has no target. */
+.verso-link-hint {
+  background: var(--bg-raised, #333);
+  color: var(--ink, #fff);
+  font-size: 0.8rem;
+  padding: 4px 10px;
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+  pointer-events: none;
+  animation: hint-fade 3s ease-out forwards;
+}
+@keyframes hint-fade {
+  0%, 70% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+/* Print: only the document, flowing across pages, black ink on white.
+ * `!important` because component rules are scoped (higher specificity). */
+@media print {
+  :root {
+    --bg: #fff;
+    --bg-raised: #f2f2f2;
+    --bg-sunken: #f5f5f5;
+    --ink: #000;
+    --ink-dim: #333;
+    --ink-faint: #555;
+    --ink-ghost: #999;
+    --accent: #000;
+    --accent-bg: transparent;
+    --accent-bg-strong: #999;
+    --border: 1px solid #ccc;
+    --border-strong: 1px solid #999;
+    /* The light-mode Compare colors, which also hold up on paper. */
+    --diff-add-bg: rgba(60, 120, 60, 0.12);
+    --diff-add-border: rgba(60, 120, 60, 0.35);
+    --diff-del-bg: rgba(160, 50, 50, 0.10);
+    --diff-del-border: rgba(160, 50, 50, 0.30);
+    --diff-add-text: #3a6e3a;
+    --diff-del-text: #8b3535;
+  }
+
+  @page {
+    margin: 2cm;
+  }
+
+  /* The app scrolls inside <main>; let the page flow instead. */
+  html, body, #app,
+  .app-layout, .app-body, .content-area {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--ink);
+  }
+
+  .skip-link,
+  .topbar,
+  .sync-banner,
+  .outline-pane,
+  .sidebar,
+  .review-panel,
+  [data-panel-backdrop],
+  .toast-stack,
+  .revision-strip,
+  .tooltip,
+  .popover-anchor,
+  .frontmatter-bar,
+  .verso-link-hint,
+  .prose .heading-anchor {
+    display: none !important;
+  }
+
+  .document-view {
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  /* The document's own print rules are at the end of prose.css. */
+}

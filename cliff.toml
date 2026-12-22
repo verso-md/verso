@@ -1,0 +1,32 @@
+# git-cliff config for `just changelog`: the repo's own CHANGELOG.md, for
+# release notes. It is built from commit subjects, so it is not a record of
+# what changed in the format spec. That is spec/CHANGES.md, written by hand.
+
+[changelog]
+header = """
+# Changelog
+
+Changes to the verso CLI and web UI, generated from commit subjects.
+For changes to the document format, see [spec/CHANGES.md](spec/CHANGES.md).
+
+"""
+body = """
+{% if version %}\
+## {{ version }} ({{ timestamp | date(format="%Y-%m-%d") }})
+{% else %}\
+## Unreleased
+{% endif %}
+{% for commit in commits %}\
+- {{ commit.message | split(pat="\n") | first | trim }}
+{% endfor %}
+"""
+trim = true
+
+[git]
+# Commit subjects are pull request titles ("Fixes #123: ..."), not
+# conventional commits.
+conventional_commits = false
+filter_unconventional = false
+# Only release tags.
+tag_pattern = "^v[0-9]"
+sort_commits = "newest"

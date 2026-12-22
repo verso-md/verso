@@ -1,0 +1,7 @@
+/target
+ui/node_modules/
+ui/dist/
+crates/verso-cli/ui-dist/
+ui/.svelte-check/
+examples/*
+!examples/demo/

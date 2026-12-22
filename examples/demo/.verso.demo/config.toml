@@ -1,0 +1,12 @@
+spec_version = "1.0"
+
+[document]
+assets_dir = "assets"
+
+[author]
+name = "Alice Example"
+email = "alice@example.com"
+contributor_id = "ff8d9819fc0e12bf"
+
+[merge]
+auto_resolve = true

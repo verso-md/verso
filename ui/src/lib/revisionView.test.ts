@@ -1,0 +1,199 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
+import { oldRevisionView, shownRevision, viewRevision, clearRevisionSelection, recordLiveDoc } from './revisionView';
+import { currentDocId, doc, selectedRevision } from './stores';
+import type { Doc, Revision } from './types';
+
+vi.mock('./api', () => ({
+  getRevision: vi.fn(),
+}));
+import { getRevision } from './api';
+
+function rev(id: string, message: string | null = null): Revision {
+  return { rev_id: id, parents: [], contributor: 'c', message, created_at: '2026-08-21T12:00:00Z', content_hash: 'h' };
+}
+
+const revisions = [rev('head1', 'latest'), rev('old1', 'Initial draft')];
+
+describe('oldRevisionView', () => {
+  it('is null when nothing is selected', () => {
+    expect(oldRevisionView(null, 'head1', revisions)).toBeNull();
+  });
+
+  it('is null when HEAD itself is selected', () => {
+    expect(oldRevisionView('head1', 'head1', revisions)).toBeNull();
+  });
+
+  it('describes a selected older revision', () => {
+    expect(oldRevisionView('old1', 'head1', revisions)).toEqual({ revId: 'old1', revision: revisions[1] });
+  });
+
+  it('still reports an old revision missing from the list', () => {
+    expect(oldRevisionView('gone', 'head1', revisions)).toEqual({ revId: 'gone', revision: null });
+  });
+});
+
+describe('viewRevision', () => {
+  const baseDoc = { content: 'live content', head: 'head1' } as Doc;
+
+  function deferred() {
+    let resolve: (v: unknown) => void = () => {};
+    const promise = new Promise(r => { resolve = r as (v: unknown) => void; });
+    return { promise, resolve };
+  }
+
+  /** Load the live doc, then show `old1` the way the sidebar does. */
+  async function showOld() {
+    doc.set(baseDoc);
+    vi.mocked(getRevision).mockResolvedValueOnce({ ...rev('old1'), content: 'old content' });
+    expect(await viewRevision('old1')).toBe(true);
+  }
+
+  afterEach(() => {
+    vi.mocked(getRevision).mockReset();
+    selectedRevision.set(null);
+    currentDocId.set(null);
+    doc.set(null);
+  });
+
+  it('back to latest restores the live working copy without fetching', async () => {
+    await showOld();
+    vi.mocked(getRevision).mockClear();
+    await viewRevision(null);
+    expect(getRevision).not.toHaveBeenCalled();
+    expect(get(selectedRevision)).toBeNull();
+    expect(get(doc)?.content).toBe('live content');
+  });
+
+  it('back to latest includes live updates received while viewing old', async () => {
+    await showOld();
+    // WS handler's old-revision branch: same HEAD, new working-copy text.
+    recordLiveDoc('edited outside', 'head1');
+    await viewRevision(null);
+    expect(get(doc)?.content).toBe('edited outside');
+    // Push: HEAD moved too.
+    await showOld();
+    recordLiveDoc('pushed content', 'head2');
+    doc.update(d => (d ? { ...d, head: 'head2' } : d));
+    await viewRevision(null);
+    expect(get(doc)).toMatchObject({ content: 'pushed content', head: 'head2' });
+  });
+
+  it('keeps the current view until the revision has loaded', async () => {
+    doc.set(baseDoc);
+    const old = deferred();
+    vi.mocked(getRevision).mockImplementationOnce(() => old.promise as never);
+    const pending = viewRevision('old1');
+    expect(get(selectedRevision)).toBeNull();
+    expect(get(doc)?.content).toBe('live content');
+    old.resolve({ ...rev('old1'), content: 'old content' });
+    await pending;
+    expect(get(selectedRevision)).toBe('old1');
+    expect(get(doc)?.content).toBe('old content');
+  });
+
+  it('leaves the current view in place when loading fails', async () => {
+    doc.set(baseDoc);
+    vi.mocked(getRevision).mockRejectedValueOnce(new Error('network'));
+    await expect(viewRevision('old1')).rejects.toThrow('network');
+    expect(get(selectedRevision)).toBeNull();
+    expect(get(doc)?.content).toBe('live content');
+  });
+
+  it('back to latest cancels a pending history click', async () => {
+    doc.set(baseDoc);
+    const old = deferred();
+    vi.mocked(getRevision).mockImplementationOnce(() => old.promise as never);
+    const first = viewRevision('old1');
+    expect(await viewRevision(null)).toBe(true);
+    old.resolve({ ...rev('old1'), content: 'old content' });
+    // Superseded: says so, so the caller doesn't act on it.
+    expect(await first).toBe(false);
+    expect(get(selectedRevision)).toBeNull();
+    expect(get(doc)?.content).toBe('live content');
+  });
+
+  it('clearRevisionSelection discards an in-flight fetch', async () => {
+    doc.set(baseDoc);
+    const old = deferred();
+    vi.mocked(getRevision).mockImplementationOnce(() => old.promise as never);
+    const pending = viewRevision('old1');
+    clearRevisionSelection();
+    old.resolve({ ...rev('old1'), content: 'old content' });
+    await pending;
+    expect(get(selectedRevision)).toBeNull();
+    expect(get(doc)?.content).toBe('live content');
+  });
+
+  it('a live update during a history click does not cancel it', async () => {
+    doc.set(baseDoc);
+    const old = deferred();
+    vi.mocked(getRevision).mockImplementationOnce(() => old.promise as never);
+    const pending = viewRevision('old1');
+    // WS handler's apply branch while nothing is selected yet.
+    doc.update(d => (d ? { ...d, content: 'newer live' } : d));
+    old.resolve({ ...rev('old1'), content: 'old content' });
+    await pending;
+    expect(get(selectedRevision)).toBe('old1');
+    expect(get(doc)?.content).toBe('old content');
+    // And back to latest returns the newer live text, not the pre-click one.
+    await viewRevision(null);
+    expect(get(doc)?.content).toBe('newer live');
+  });
+
+  it('fetches from the current workspace document', async () => {
+    doc.set(baseDoc);
+    currentDocId.set('designs/spec');
+    vi.mocked(getRevision).mockResolvedValueOnce({ ...rev('old1'), content: 'old content' });
+    await viewRevision('old1');
+    expect(getRevision).toHaveBeenCalledWith('old1', 'designs/spec');
+    expect(get(doc)?.content).toBe('old content');
+  });
+
+  it('drops a response that lands after the reader opened another document', async () => {
+    doc.set(baseDoc);
+    currentDocId.set('designs/spec');
+    const old = deferred();
+    vi.mocked(getRevision).mockImplementationOnce(() => old.promise as never);
+    const pending = viewRevision('old1');
+    currentDocId.set('notes/notes');
+    old.resolve({ ...rev('old1'), content: 'old content' });
+    await pending;
+    expect(get(selectedRevision)).toBeNull();
+    expect(get(doc)?.content).toBe('live content');
+  });
+
+  it('treats selecting HEAD as no selection', async () => {
+    await showOld();
+    await viewRevision('head1');
+    expect(get(selectedRevision)).toBeNull();
+    expect(get(doc)?.content).toBe('live content');
+  });
+});
+
+describe('exitCompare', () => {
+  it('returns to the document view and drops the revision pair', async () => {
+    const { diffRevisions, viewMode } = await import('./stores');
+    const { exitCompare } = await import('./revisionView');
+    viewMode.set('diff');
+    diffRevisions.set(['a', 'b']);
+    exitCompare();
+    expect(get(viewMode)).toBe('doc');
+    expect(get(diffRevisions)).toBeNull();
+  });
+});
+
+describe('shownRevision', () => {
+  it('is HEAD when nothing older is selected', () => {
+    expect(shownRevision(null, 'h2', [])).toBe('h2');
+    expect(shownRevision('h2', 'h2', [])).toBe('h2');
+  });
+
+  it('is the selected revision while an old one is on screen', () => {
+    expect(shownRevision('h1', 'h2', [])).toBe('h1');
+  });
+
+  it('is null for a document with no HEAD', () => {
+    expect(shownRevision(null, null, [])).toBeNull();
+  });
+});

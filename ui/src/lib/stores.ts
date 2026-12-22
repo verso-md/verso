@@ -1,0 +1,278 @@
+import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
+import type { Doc, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem, Anchor } from './types';
+import { latestWins } from './latestWins';
+import type { ModeSwitchAnchor } from './modeSwitchAnchor';
+
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
+
+export interface Toast {
+  id: number;
+  message: string;
+  action?: ToastAction;
+  /** The message names an agent, so mark it with an icon. */
+  agent?: boolean;
+}
+
+function localStorageBool(key: string, defaultValue: boolean) {
+  let stored: string | null = null;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      stored = localStorage.getItem(key);
+    } catch {
+      stored = null;
+    }
+  }
+  const initial = stored === null ? defaultValue : stored === 'true';
+  const store = writable(initial);
+  store.subscribe(v => {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(key, String(v));
+      } catch {
+        // Ignore storage write failures and keep the in-memory store value.
+      }
+    }
+  });
+  return store;
+}
+
+export interface ContributorIdentity {
+  name: string;
+  email: string;
+}
+
+function localStorageJson<T>(key: string, defaultValue: T | null): Writable<T | null> {
+  let initial: T | null = defaultValue;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw !== null) initial = JSON.parse(raw) as T;
+    } catch {
+      initial = defaultValue;
+    }
+  }
+  const store = writable<T | null>(initial);
+  store.subscribe(v => {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        if (v === null) {
+          localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, JSON.stringify(v));
+        }
+      } catch {
+        // Ignore storage write failures.
+      }
+    }
+  });
+  return store;
+}
+
+export const doc = writable<Doc | null>(null);
+export const loadError = writable<'network' | 'not-found' | 'signed-out' | 'unreadable' | null>(null);
+export const revisions = writable<Revision[]>([]);
+export const comments = writable<Comment[]>([]);
+export const suggestions = writable<Suggestion[]>([]);
+export const contributors = writable<Contributor[]>([]);
+/** Every loader of `contributors` writes through this, so a slow older fetch
+ *  can't drop an agent that a newer one just added. */
+export const contributorsOrder = latestWins();
+export const viewMode = writable<'doc' | 'diff'>('doc');
+export const sidebarOpen = writable(false);
+export const reviewPanelOpen = writable(false);
+export const selectedRevision = writable<string | null>(null);
+export const diffRevisions = writable<[string, string] | null>(null);
+/** How many revisions are picked in the sidebar's compare mode (0-2), so the
+ *  diff area's empty state can name the same step as the sidebar. */
+export const diffPickCount = writable(0);
+// 'connecting' only before the first WebSocket attempt settles, so the top
+// bar doesn't flash "offline" on every page load.
+export const connectionStatus = writable<'connecting' | 'connected' | 'disconnected' | 'reconnecting'>('connecting');
+
+/** The local server that no longer accepts this browser's session (it answered
+ *  401), or null while all is well. */
+export const signedOutOf = writable<'daemon' | 'serve' | null>(null);
+
+/** Local ID of the open document (`/d/<id>` on `verso serve`), or null for the
+ *  default document at `/` and for hosted documents. */
+export const currentDocId = writable<string | null>(null);
+/** Available documents in the workspace. */
+export const workspaceDocs = writable<WorkspaceDoc[]>([]);
+
+export const outlinePaneOpen = localStorageBool('outlinePaneOpen', false);
+export const outlineItems = writable<OutlineItem[]>([]);
+export const activeHeadingId = writable<string | null>(null);
+/**
+ * Whether the document's title heading (its first H1) is on screen in
+ * reading mode. The top bar shows the title only once the heading scrolls
+ * away, so it doesn't repeat the H1 right below it. DocumentView owns this
+ * and sets false when the document has no H1.
+ *
+ * Defaults to true, and DocumentView resets it to true on unmount, so the
+ * bar doesn't flash the title before a freshly mounted view seeds the real
+ * value after its first render. The editor and diff view have no rendered
+ * H1; the top bar shows the title there without consulting this store.
+ */
+export const titleHeadingInView = writable(true);
+
+/** Contributor identity stored in localStorage. Null until the user provides it. */
+export const contributorIdentity = localStorageJson<ContributorIdentity>('contributorIdentity', null);
+
+/**
+ * The identity writes are attributed to. A local server with an `[author]` in
+ * its config.toml reports it on the document and attributes every write to
+ * it, so it wins over anything the user entered; otherwise it's the identity
+ * the user entered (persisted in `contributorIdentity`), or null when the UI
+ * must ask.
+ */
+export interface EffectiveIdentity extends ContributorIdentity {
+  /** True when the identity comes from the server's config and can't be changed here. */
+  configured: boolean;
+}
+
+export function effectiveIdentityFor(
+  d: Pick<Doc, 'author'> | null,
+  entered: ContributorIdentity | null,
+): EffectiveIdentity | null {
+  if (d?.author) return { name: d.author.name, email: d.author.email, configured: true };
+  if (entered) return { name: entered.name, email: entered.email, configured: false };
+  return null;
+}
+
+export const effectiveIdentity: Readable<EffectiveIdentity | null> = derived(
+  [doc, contributorIdentity],
+  ([d, entered]) => effectiveIdentityFor(d, entered),
+);
+
+/** Whether to show all suggestion history (true) or pending-only (false). Shared across components; resets to false on page load. */
+export const showSuggestionHistory = writable(false);
+
+/** Whether to show resolved comment threads. Resets to false on page load. */
+export const showResolvedComments = writable(false);
+
+/**
+ * Set to an Anchor to request DocumentView to scroll to and highlight that anchor.
+ * DocumentView resets this to null after handling the request.
+ */
+export const scrollToAnchorRequest = writable<Anchor | null>(null);
+
+/**
+ * Set to a comment ID to request DocumentView to scroll to its passage and open
+ * its thread popover (a Review panel card click). DocumentView resets this to
+ * null after handling the request.
+ */
+export const openThreadRequest = writable<string | null>(null);
+
+/**
+ * Set to a thread root comment ID to request ReviewPanel to scroll to and expand that thread.
+ * ReviewPanel resets this to null after handling the request.
+ */
+export const reviewPanelScrollToThread = writable<string | null>(null);
+
+/** Latest /api/sync-status snapshot, null while not yet fetched or when sync is unavailable. */
+export const syncStatus = writable<SyncStatus | null>(null);
+
+/** Whether the user has dismissed the most recent sync error banner. Reset whenever the error message changes. */
+export const syncErrorDismissed = writable<string | null>(null);
+
+/** Whether the document is open in source edit mode. */
+export const editMode = writable(false);
+
+/** Whether the source editor has unsaved changes relative to the loaded content. */
+export const isDirty = writable(false);
+
+/** Current content of the source editor while in edit mode. Null when the editor is not mounted. */
+export const editorContent = writable<string | null>(null);
+
+/**
+ * Revision the source editor's content descends from: sent as `base_rev` on
+ * save so the server can merge if HEAD has moved. Null when the editor is not
+ * mounted.
+ */
+export const editorBaseRev = writable<string | null>(null);
+
+/**
+ * The text the source editor's unsaved changes are made against (its clean
+ * baseline): sent as `base_content` on save so the local server can tell
+ * whether the file changed on disk since. Null when the editor is not mounted.
+ */
+export const editorBaseContent = writable<string | null>(null);
+
+/**
+ * Whether the file changed on disk (without a new revision) while the editor
+ * held unsaved changes: 0 if not, otherwise a number that grows with each
+ * such change, so a save can tell whether one arrived while it ran. Shown as
+ * a notice; cleared once the editor is clean.
+ */
+export const diskChanged = writable(0);
+
+/**
+ * Bumped on every `doc` event the app handles, including ones that change
+ * the text without moving HEAD. A fetch of the document records it first;
+ * if it changed by the time the fetch is applied, a newer document already
+ * arrived and the fetched one may be older.
+ */
+export const docEventGeneration = writable(0);
+
+let diskChangeSeq = 0;
+/** Show (or, with false, clear) the "File changed on disk" notice. */
+export function markDiskChanged(on: boolean) {
+  diskChanged.set(on ? ++diskChangeSeq : 0);
+}
+
+/**
+ * Editor text a save is sending right now, null when no save is in flight.
+ * Leaving edit mode mid-save uses it to hold back the "kept as a draft"
+ * notice until the save's outcome is known.
+ */
+export const savingContent = writable<string | null>(null);
+
+/**
+ * Saves not yet settled: sent, or sent and still having their result fetched
+ * and applied (TopBar's reconcileHead outlives savingContent). The reading
+ * view holds a mode-switch place until this is 0.
+ */
+export const savesSettling = writable(0);
+
+/**
+ * Identifies the mounted source editor; drafts it writes carry it as
+ * `origin`. Null when no editor is mounted. A save that finishes after its
+ * editor closed uses it to tell that editor's draft from one written since
+ * (another tab, or a later edit).
+ */
+export const editorDraftOrigin = writable<string | null>(null);
+
+/**
+ * The draft slot the mounted source editor writes, fixed when it mounted.
+ * Null when no editor is mounted.
+ */
+export const editorDraftKey = writable<string | null>(null);
+
+/** Ephemeral toast notifications. */
+export const toasts = writable<Toast[]>([]);
+
+let toastSeq = 0;
+export function pushToast(message: string, ttlMs = 4000, action?: ToastAction, agent = false) {
+  const id = ++toastSeq;
+  toasts.update(list => [...list, { id, message, action, agent }]);
+  setTimeout(() => {
+    toasts.update(list => list.filter(t => t.id !== id));
+  }, ttlMs);
+}
+
+/**
+ * The place to restore after switching between Read and Edit, handed from
+ * the view being unmounted to the one mounting (see modeSwitchAnchor.ts).
+ * The mounting view reads and clears it.
+ */
+export const modeSwitchAnchor = writable<ModeSwitchAnchor | null>(null);
+
+/** Read and clear `modeSwitchAnchor`; the anchor only if it was meant for `target`. */
+export function takeModeSwitchAnchor(target: ModeSwitchAnchor['target']): ModeSwitchAnchor | null {
+  const anchor = get(modeSwitchAnchor);
+  modeSwitchAnchor.set(null);
+  return anchor?.target === target ? anchor : null;
+}

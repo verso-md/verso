@@ -1,0 +1,1589 @@
+//! End-to-end tests of `verso open` and `verso daemon`, against real daemon
+//! processes. Each test has its own `VERSO_HOME` and an OS-assigned port, so
+//! they never touch the user's daemon on 3773.
+
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const VERSO: &str = env!("CARGO_BIN_EXE_verso");
+
+struct Env {
+    tmp: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        Env {
+            tmp: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.tmp.path().join("home")
+    }
+
+    fn command(&self, exe: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .current_dir(self.tmp.path())
+            .env("VERSO_HOME", self.home())
+            .env("VERSO_DAEMON_PORT", "0")
+            .env("VERSO_AUTHOR_NAME", "Test")
+            .env_remove("VERSO_AGENT")
+            .env("VERSO_AUTHOR_EMAIL", "test@example.com");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(Path::new(VERSO), args).output().unwrap()
+    }
+
+    /// Run a command that must succeed, and return its stdout.
+    fn ok(&self, args: &[&str]) -> String {
+        stdout_of(args, self.run(args))
+    }
+
+    /// Run a command that must fail, and return its stderr.
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert_eq!(out.status.code(), Some(1), "verso {args:?}: {out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    }
+
+    /// Create a document in a directory of its own.
+    fn doc(&self, dir: &str, stem: &str) -> String {
+        let dir = self.tmp.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{stem}.md"));
+        let file = file.to_str().unwrap().to_string();
+        self.ok(&["new", &file]);
+        std::fs::write(&file, format!("# Title of {stem}\n")).unwrap();
+        file
+    }
+
+    fn info(&self) -> Value {
+        serde_json::from_slice(&std::fs::read(self.home().join("daemon.json")).unwrap()).unwrap()
+    }
+
+    fn port(&self) -> u16 {
+        self.info()["port"].as_u64().unwrap() as u16
+    }
+
+    /// The `Authorization` header with the daemon's token.
+    fn bearer(&self) -> String {
+        let token = std::fs::read_to_string(self.home().join("daemon.token")).unwrap();
+        format!("Authorization: Bearer {token}\r\n")
+    }
+
+    /// Start `verso serve` on `port` with its output in `serve.log`, and wait
+    /// until it answers.
+    fn serve(&self, port: u16, args: &[&str]) -> Killed {
+        let log = std::fs::File::create(self.serve_log()).unwrap();
+        let port_arg = port.to_string();
+        let mut cmd = self.command(Path::new(VERSO), &["serve"]);
+        cmd.args(args)
+            .args(["--no-open", "--strict-port", "--port", &port_arg])
+            .stdout(Stdio::null())
+            .stderr(log);
+        let server = Killed(cmd.spawn().unwrap());
+        wait_for("verso serve", || {
+            TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        server
+    }
+
+    fn serve_log(&self) -> PathBuf {
+        self.tmp.path().join("serve.log")
+    }
+
+    /// The index's rows: each document's path, `local_id` and `doc_id`.
+    fn index(&self) -> Vec<(String, String, Option<String>)> {
+        let conn = rusqlite::Connection::open(self.home().join("state.db")).unwrap();
+        let sql = "SELECT path, local_id, doc_id FROM documents ORDER BY path";
+        let mut query = conn.prepare(sql).unwrap();
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    /// Delete the index, which no daemon may have open. Returns whether there was one.
+    fn delete_index(&self) -> bool {
+        for file in ["state.db-wal", "state.db-shm"] {
+            let _ = std::fs::remove_file(self.home().join(file));
+        }
+        std::fs::remove_file(self.home().join("state.db")).is_ok()
+    }
+
+    /// Run all of `commands` at once. They must succeed, without warnings.
+    fn ok_at_once(&self, commands: &[Vec<&str>]) {
+        let running: Vec<_> = commands
+            .iter()
+            .map(|args| {
+                let mut cmd = self.command(Path::new(VERSO), args);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                (args, cmd.spawn().unwrap())
+            })
+            .collect();
+        for (args, child) in running {
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "verso {args:?}: {stderr}");
+            assert!(!stderr.contains("warning"), "verso {args:?}: {stderr}");
+        }
+    }
+
+    fn pid(&self) -> u64 {
+        self.info()["pid"].as_u64().unwrap()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.run(&["daemon", "stop"]);
+    }
+}
+
+fn stdout_of(args: &[&str], out: Output) -> String {
+    assert!(out.status.success(), "verso {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Send an HTTP request and return the status and body.
+fn http(port: u16, method: &str, path: &str, headers: &str) -> (u16, String) {
+    let (status, _, body) = http_full(port, method, path, headers);
+    (status, body)
+}
+
+/// The `Host` header for `port`, unless `headers` has another.
+fn host_header(port: u16, headers: &str) -> String {
+    match headers.contains("Host: ") {
+        true => String::new(),
+        false => format!("Host: 127.0.0.1:{port}\r\n"),
+    }
+}
+
+/// [`http`], also returning the response's status line and headers.
+fn http_full(port: u16, method: &str, path: &str, headers: &str) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.0\r\n{}{headers}\r\n",
+        host_header(port, headers)
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_string(), body.to_string())
+}
+
+fn get_json(port: u16, path: &str, headers: &str) -> Value {
+    let (status, body) = http(port, "GET", path, headers);
+    assert_eq!(status, 200, "{path}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// `http://127.0.0.1:<port>/<path>` → (`<port>`, `/<path>`)
+fn split_link(url: &str) -> (u16, String) {
+    let rest = url.trim().strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, path) = rest.split_once('/').unwrap();
+    (port.parse().unwrap(), format!("/{path}"))
+}
+
+/// The port and page of the link `verso open --no-open` prints:
+/// `http://127.0.0.1:<port>/auth?nonce=<nonce>&next=/d/<id>`
+/// → (`<port>`, `/d/<id>`)
+fn split_url(url: &str) -> (u16, String) {
+    let (port, path) = split_link(url);
+    assert!(path.starts_with("/auth?nonce="), "{url}");
+    let (_, page) = path.split_once("&next=").unwrap();
+    (port, page.to_string())
+}
+
+/// Follow a sign-in link as a browser would. Returns the `Cookie` header of
+/// the session it starts.
+fn sign_in(port: u16, link: &str) -> String {
+    let (status, head, _) = http_full(port, "GET", link, "Accept: text/html\r\n");
+    assert_eq!(status, 302, "{head}");
+    let cookie = head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: "))
+        .unwrap_or_else(|| panic!("no cookie in {head}"));
+    assert!(cookie.starts_with(&format!("verso_session_{port}=")));
+    assert!(cookie.contains("; HttpOnly; SameSite=Strict"), "{cookie}");
+    format!("Cookie: {}\r\n", cookie.split(';').next().unwrap())
+}
+
+/// A process that is killed when the test ends, however it ends.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A port that was free a moment ago, for tests that need to know it.
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn open_reuses_one_daemon_across_directories() {
+    let env = Env::new();
+    let (a, b) = (env.doc("one", "alpha"), env.doc("two/deep", "beta"));
+
+    let (port, page_a) = split_url(&env.ok(&["open", "--no-open", &a]));
+    let pid = env.pid();
+    let (port_b, page_b) = split_url(&env.ok(&["open", "--no-open", &b]));
+    assert_eq!((port, pid), (port_b, env.pid()), "one shared daemon");
+    assert_ne!(page_a, page_b);
+    let auth = env.bearer();
+
+    for (page, title) in [(&page_a, "Title of alpha"), (&page_b, "Title of beta")] {
+        assert_eq!(
+            get_json(port, &format!("{page}/api/doc"), &auth)["title"],
+            title
+        );
+    }
+    assert_eq!(
+        get_json(port, "/health", ""),
+        serde_json::json!({"status": "ok", "kind": "daemon"})
+    );
+    assert_eq!(
+        get_json(port, "/api/workspace", &auth)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // There is no default document.
+    assert_eq!(http(port, "GET", "/api/doc", &auth).0, 404);
+
+    // Documents other commands record show up without a restart, and deleted
+    // ones drop out.
+    let gamma = env.doc("three", "gamma");
+    env.ok(&["commit", "-m", "write", &gamma]);
+    std::fs::remove_file(&a).unwrap();
+    let listed = get_json(port, "/api/workspace", &auth);
+    let titles: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Title of gamma", "Title of beta"]);
+
+    // IDs outlive the daemon.
+    env.ok(&["daemon", "stop"]);
+    let (_, again) = split_url(&env.ok(&["open", "--no-open", &b]));
+    assert_eq!(again, page_b);
+}
+
+/// A document opened through a symlinked directory stays that document when
+/// the link is pointed somewhere else.
+#[cfg(unix)]
+#[test]
+fn open_through_a_symlink_keeps_the_document() {
+    let env = Env::new();
+    env.doc("real", "doc");
+    let other = env.doc("other", "doc");
+    std::fs::write(&other, "# Someone else\n").unwrap();
+    let link = env.tmp.path().join("link");
+    std::os::unix::fs::symlink(env.tmp.path().join("real"), &link).unwrap();
+
+    let through_link = link.join("doc.md");
+    let (port, page) = split_url(&env.ok(&["open", "--no-open", through_link.to_str().unwrap()]));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(env.tmp.path().join("other"), &link).unwrap();
+    assert_eq!(
+        get_json(port, &format!("{page}/api/doc"), &env.bearer())["title"],
+        "Title of doc"
+    );
+}
+
+/// `../` links reach assets directories with no document next to them, if a
+/// registered document contains the link and its `assets_dirs` allow it.
+#[test]
+fn daemon_serves_linked_assets_outside_the_document_directory() {
+    let env = Env::new();
+    // As the daemon does: `/var` is a symlink on macOS.
+    let tmp = env.tmp.path().canonicalize().unwrap();
+    let write = |path: &str| {
+        let file = tmp.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, path).unwrap();
+    };
+    let served = [
+        "delta/assets/red.png",
+        "delta/shared/assets/my pic.png",
+        "delta/media/m.png",
+        // Folders above the project may have any name.
+        ".work/target/p/assets/w.png",
+    ];
+    // Linked too, but not in an allowed folder.
+    let mut refused = vec![
+        "delta/secret.txt",
+        "delta/other/media/m.png",
+        // Only `sibling.md` lists `figs`, and it doesn't link to the file.
+        "delta/figs/f.png",
+        "delta/assets/.private/key.png",
+        "delta/.hidden/assets/h.png",
+        "delta/node_modules/assets/n.png",
+        "delta/target/assets/t.png",
+        // `gamma` holds a document, which goes by its own `assets_dirs`.
+        "gamma/media/g.png",
+        // The smallest folder with both the document and the file is `$HOME`.
+        "assets/home.png",
+    ];
+    for path in served.iter().chain(&refused) {
+        write(path);
+    }
+    write("delta/assets/unlinked.png");
+    write("outside/real.png");
+    #[cfg(unix)]
+    for (target, link) in [
+        ("outside/real.png", "delta/assets/link.png"),
+        ("delta/secret.txt", "delta/assets/secret.png"),
+        ("outside", "delta/linked/assets"),
+        ("delta/.hidden", "delta/visible"),
+        ("delta/assets/.private", "delta/assets/pub"),
+    ] {
+        let link = tmp.join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(tmp.join(target), link).unwrap();
+    }
+    refused.extend([
+        "delta/assets/link.png",
+        "delta/assets/secret.png",
+        "delta/linked/assets/real.png",
+        "delta/visible/assets/h.png",
+        "delta/assets/pub/key.png",
+        "delta/sub/.verso.lone/HEAD",
+        "delta/assets",
+        "delta/assets/missing.png",
+    ]);
+
+    let doc = env.doc("delta/sub", "lone");
+    let work_doc = env.doc(".work/target/p/sub", "work");
+    std::fs::write(&work_doc, "![](../assets/w.png)\n").unwrap();
+    let neighbor = env.doc("gamma", "neighbor");
+    let sibling = env.doc("delta/sibling", "sibling");
+    for (store, dirs) in [
+        ("delta/sub/.verso.lone", r#"["assets", "media"]"#),
+        ("delta/sibling/.verso.sibling", r#"["figs"]"#),
+    ] {
+        let config = tmp.join(store).join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let listed = format!("[document]\nassets_dirs = {dirs}");
+        let changed = text.replace("[document]", &listed);
+        assert!(changed.contains(&listed), "{text}");
+        std::fs::write(&config, changed).unwrap();
+    }
+    let links: String = served
+        .iter()
+        .chain(&refused)
+        .map(|path| format!("![](<../../{path}>)\n\n"))
+        .collect();
+    std::fs::write(&doc, &links).unwrap();
+
+    let open = |file: &str| {
+        let args = ["open", "--no-open", file];
+        let mut cmd = env.command(Path::new(VERSO), &args);
+        split_url(&stdout_of(&args, cmd.env("HOME", &tmp).output().unwrap()))
+    };
+    let (port, page) = open(&doc);
+    open(&work_doc);
+    open(&neighbor);
+    open(&sibling);
+    let auth = env.bearer();
+    // The URL the page requests: the file's path from the filesystem root.
+    // Its segments are encoded: on Windows they include `?` and `C:`.
+    let root = tmp.to_str().unwrap().replace('\\', "/");
+    let root: Vec<String> = root
+        .trim_start_matches('/')
+        .split('/')
+        .map(|s| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string())
+        .collect();
+    let root = root.join("/");
+    let get = |path: &str| {
+        let url = format!("/d/{root}/{}", path.replace(' ', "%20"));
+        http_full(port, "GET", &url, &auth)
+    };
+
+    for path in served {
+        let (status, head, body) = get(path);
+        assert_eq!((status, body.as_str()), (200, path), "{head}");
+        assert!(head.contains("content-type: image/png"), "{head}");
+    }
+    refused.extend([
+        "delta/assets/unlinked.png",
+        "delta/assets/../secret.txt",
+        "delta/assets/..%2Fsecret.txt",
+        "delta/assets/%2e%2e/secret.txt",
+        "delta/sub/../assets/red.png",
+        "delta/sub/%2e%2e/assets/red.png",
+    ]);
+    for path in refused {
+        assert_eq!(get(path).0, 404, "{path}");
+    }
+    assert_eq!(
+        http(port, "GET", &format!("{page}/../assets/red.png"), &auth).0,
+        404
+    );
+
+    // `figs` was refused above for want of a link from the document listing it.
+    std::fs::write(&sibling, "![](../figs/f.png)\n").unwrap();
+    assert_eq!(get("delta/figs/f.png").0, 200);
+
+    // A link may spell a folder in another case where the filesystem allows
+    // it: the shared folder is still `delta`, not `$HOME` above it.
+    std::fs::write(&doc, format!("{links}![](../../DELTA/assets/red.png)\n")).unwrap();
+    let expected = match tmp.join("DELTA").exists() {
+        true => 200,
+        false => 404,
+    };
+    assert_eq!(get("DELTA/assets/red.png").0, expected);
+
+    // A file stops being served along with the link to it.
+    std::fs::write(&doc, "# No images\n").unwrap();
+    assert_eq!(get("delta/assets/red.png").0, 404);
+}
+
+#[test]
+fn open_accepts_a_directory_or_nothing() {
+    let env = Env::new();
+    let (port, page) = split_url(&env.ok(&["open", "--no-open"]));
+    assert_eq!(page, "/");
+    let (status, body) = http(
+        port,
+        "GET",
+        "/",
+        &format!("Accept: text/html\r\n{}", env.bearer()),
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("verso open"), "no documents yet: {body}");
+
+    env.doc("docs", "a");
+    let dir = env.tmp.path().join("docs");
+    let dir = dir.to_str().unwrap();
+    assert!(split_url(&env.ok(&["open", "--no-open", dir]))
+        .1
+        .starts_with("/d/"));
+    env.doc("docs", "b");
+    assert_eq!(split_url(&env.ok(&["open", "--no-open", dir])).1, "/home");
+
+    // A store whose working copy is gone has nothing to open.
+    let stale = env.doc("stale", "gone");
+    std::fs::remove_file(&stale).unwrap();
+    let err = env.fails(&["open", "--no-open", &stale]);
+    assert!(err.contains("file not found"), "{err}");
+    let stale_dir = env.tmp.path().join("stale");
+    let err = env.fails(&["open", "--no-open", stale_dir.to_str().unwrap()]);
+    assert!(err.contains("no verso document found"), "{err}");
+
+    let empty = env.tmp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let err = env.fails(&["open", "--no-open", empty.to_str().unwrap()]);
+    assert!(err.contains("no verso document found"), "{err}");
+}
+
+#[test]
+fn concurrent_opens_share_a_daemon() {
+    let env = Env::new();
+    // A fixed port, as on 3773: late starters find it taken by the winner.
+    let port = free_port();
+    let docs: Vec<String> = (0..4).map(|i| env.doc(&format!("d{i}"), "doc")).collect();
+    let children: Vec<Child> = docs
+        .iter()
+        .map(|doc| {
+            env.command(Path::new(VERSO), &["open", "--no-open", doc])
+                .env("VERSO_DAEMON_PORT", port.to_string())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let ports: Vec<u16> = children
+        .into_iter()
+        .map(|c| split_url(&stdout_of(&["open"], c.wait_with_output().unwrap())).0)
+        .collect();
+    assert_eq!(ports, [port; 4]);
+
+    // The starts that lost the race don't take over once the winner stops.
+    env.ok(&["daemon", "stop"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(env.fails(&["daemon", "status"]).contains("not running"));
+}
+
+#[test]
+fn daemon_lifecycle() {
+    let env = Env::new();
+    let not_running = "not running";
+    assert!(env.fails(&["daemon", "status"]).contains(not_running));
+    assert!(env.fails(&["daemon", "token"]).contains(not_running));
+    assert!(env.ok(&["daemon", "stop"]).contains(not_running));
+
+    env.ok(&["daemon", "start"]);
+    let first_pid = env.pid();
+    let err = env.fails(&["daemon", "start"]);
+    assert!(err.contains("already running"), "{err}");
+
+    let doc = env.doc("docs", "listed");
+    env.ok(&["commit", "-m", "write", &doc]);
+    let status = env.ok(&["daemon", "status"]);
+    for expected in [
+        format!("pid:          {first_pid}"),
+        format!("port:         {}", env.port()),
+        format!("version:      {}", env!("CARGO_PKG_VERSION")),
+        "uptime:".to_string(),
+        "active syncs: 0".to_string(),
+        "documents:    1".to_string(),
+        "listed.md".to_string(),
+    ] {
+        assert!(status.contains(&expected), "{expected:?} in {status}");
+    }
+    // The control routes need the token.
+    let token = env.ok(&["daemon", "token"]).trim().to_string();
+    for headers in ["", "Authorization: Bearer wrong\r\n"] {
+        assert_eq!(http(env.port(), "POST", "/daemon/shutdown", headers).0, 401);
+        assert_eq!(http(env.port(), "GET", "/daemon/status", headers).0, 401);
+    }
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    // A shutdown meant for a daemon that has since been replaced.
+    let stale = "/daemon/shutdown?pid=1";
+    assert_eq!(http(env.port(), "POST", stale, &auth).0, 409);
+    assert_eq!(http(env.port(), "GET", "/daemon/status", &auth).0, 200);
+
+    // Stopping and starting keeps the token; restarting replaces it.
+    env.ok(&["daemon", "stop"]);
+    assert!(!env.home().join("daemon.json").exists());
+    env.ok(&["daemon", "start"]);
+    assert_eq!(env.ok(&["daemon", "token"]).trim(), token);
+    let pid = env.pid();
+    env.ok(&["daemon", "restart"]);
+    assert_ne!(env.pid(), pid);
+    assert_ne!(env.ok(&["daemon", "token"]).trim(), token);
+}
+
+/// A copy of verso in the test's directory: another build, by its path and
+/// modification time.
+fn copy_of_verso(env: &Env) -> PathBuf {
+    let exe = env
+        .tmp
+        .path()
+        .join(format!("verso{}", std::env::consts::EXE_SUFFIX));
+    rebuild(&exe, 1_000_000_000);
+    exe
+}
+
+/// Make `exe` look rebuilt in place. Replaced, as an install does: macOS
+/// kills a program whose file was opened for writing after it started.
+fn rebuild(exe: &Path, mtime: u64) {
+    let new = exe.with_extension("new");
+    std::fs::copy(VERSO, &new).unwrap();
+    std::fs::File::options()
+        .append(true)
+        .open(&new)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(mtime))
+        .unwrap();
+    std::fs::rename(&new, exe).unwrap();
+}
+
+#[test]
+fn open_restarts_a_daemon_rebuilt_in_place() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let exe = copy_of_verso(&env);
+    let run = |args: &[&str]| env.command(&exe, args).output().unwrap();
+    stdout_of(&["daemon", "start"], run(&["daemon", "start"]));
+    let (old_pid, token) = (env.pid(), env.ok(&["daemon", "token"]));
+    rebuild(&exe, 1_100_000_000);
+
+    let status = run(&["daemon", "status"]);
+    let err = String::from_utf8_lossy(&status.stderr);
+    assert!(err.contains("older build"), "{err}");
+    assert_eq!(env.pid(), old_pid, "status only reports it");
+
+    // A setting the new daemon can't start with must not cost the old one.
+    let args = ["open", "--no-open", &doc];
+    let out = env
+        .command(&exe, &args)
+        .env("VERSO_DAEMON_PORT", "nonsense")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(env.pid(), old_pid);
+
+    // With no port set, the restart stays on the port open tabs are using.
+    let port = env.port();
+    let out = env
+        .command(&exe, &args)
+        .env_remove("VERSO_DAEMON_PORT")
+        .output()
+        .unwrap();
+    assert_eq!(split_url(&stdout_of(&args, out)).0, port);
+    assert_ne!(env.pid(), old_pid);
+    assert_eq!(
+        stdout_of(&["daemon", "token"], run(&["daemon", "token"])),
+        token,
+        "open tabs keep working"
+    );
+    let pid = env.pid();
+    stdout_of(&args, run(&args));
+    assert_eq!(env.pid(), pid, "the same build is reused");
+}
+
+#[test]
+fn open_keeps_a_daemon_from_another_copy_of_verso() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let exe = copy_of_verso(&env);
+    let args = ["daemon", "start"];
+    stdout_of(&args, env.command(&exe, &args).output().unwrap());
+    let pid = env.pid();
+
+    // As with an installed verso and a worktree's build: neither replaces
+    // the other's daemon.
+    let out = env.run(&["open", "--no-open", &doc]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("different build"));
+    assert_eq!(env.pid(), pid);
+    let status = env.run(&["daemon", "status"]);
+    assert!(String::from_utf8_lossy(&status.stderr).contains("verso daemon restart"));
+}
+
+#[test]
+fn open_reports_a_serve_holding_the_port() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let port = free_port();
+    let port_arg = port.to_string();
+    let _serve = env.serve(port, &[&doc]);
+    assert_eq!(
+        get_json(port, "/health", ""),
+        serde_json::json!({"status": "ok", "kind": "serve"})
+    );
+
+    for args in [
+        &["open", "--no-open", &doc][..],
+        &["daemon", "start"],
+        &["daemon", "run"],
+    ] {
+        let out = env
+            .command(Path::new(VERSO), args)
+            .env("VERSO_DAEMON_PORT", &port_arg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("`verso serve` is running on port"), "{err}");
+        assert!(err.contains("verso serve --port"), "{err}");
+    }
+
+    // Moving a running daemon onto the taken port fails before it is stopped.
+    env.ok(&["daemon", "start"]);
+    let pid = env.pid();
+    let out = env
+        .command(Path::new(VERSO), &["daemon", "restart"])
+        .env("VERSO_DAEMON_PORT", &port_arg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("`verso serve` is running on port"));
+    assert_eq!(env.pid(), pid);
+    env.ok(&["daemon", "status"]);
+}
+
+#[test]
+fn run_on_another_port_needs_verso_home() {
+    let env = Env::new();
+    let out = env
+        .command(
+            Path::new(VERSO),
+            &["daemon", "run", "--foreground", "--port", "0"],
+        )
+        .env_remove("VERSO_HOME")
+        .env("HOME", env.home())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("set VERSO_HOME"), "{err}");
+    assert!(!env.home().exists(), "nothing was created");
+}
+
+#[test]
+fn foreground_daemon_serves_open_and_stops() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let mut daemon = Killed(
+        env.command(Path::new(VERSO), &["daemon", "run", "--foreground"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("daemon.json", || env.home().join("daemon.json").exists());
+    env.ok(&["open", "--no-open", &doc]);
+    assert_eq!(env.pid(), u64::from(daemon.0.id()));
+
+    env.ok(&["daemon", "stop"]);
+    assert!(daemon.0.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+fn signal(pid: u64, name: &str) {
+    let status = Command::new("kill")
+        .args([name, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_survives_hangup_and_recovers_from_a_crash() {
+    let env = Env::new();
+    env.ok(&["daemon", "start"]);
+    let pid = env.pid();
+    signal(pid, "-HUP");
+    env.ok(&["daemon", "status"]);
+
+    signal(pid, "-KILL");
+    wait_for("the daemon to die", || {
+        !env.run(&["daemon", "status"]).status.success()
+    });
+    // `daemon.json` still names the dead process.
+    assert_eq!(env.pid(), pid);
+    env.ok(&["open", "--no-open"]);
+    assert_ne!(env.pid(), pid);
+}
+
+/// A daemon that can't answer is terminated through the OS.
+#[cfg(unix)]
+#[test]
+fn stop_kills_a_hung_daemon() {
+    let env = Env::new();
+    // Installed under a long path, and with COLUMNS exported: `ps` must not
+    // cut off the command line `stop` recognizes the daemon by.
+    let dir = env.tmp.path().join("long-directory-name".repeat(8));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("verso");
+    std::fs::copy(VERSO, &exe).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = env.command(&exe, args);
+        stdout_of(args, cmd.env("COLUMNS", "80").output().unwrap())
+    };
+    run(&["daemon", "start"]);
+    signal(env.pid(), "-STOP");
+    let out = run(&["daemon", "stop"]);
+    assert!(out.contains("stopped"), "{out}");
+    assert!(env.fails(&["daemon", "status"]).contains("not running"));
+}
+
+/// Open a WebSocket and return the status of the handshake.
+fn websocket(port: u16, path: &str, headers: &str) -> u16 {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\n{}Connection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{headers}\r\n",
+        host_header(port, headers)
+    )
+    .unwrap();
+    let mut head = [0; 12];
+    stream.read_exact(&mut head).unwrap();
+    std::str::from_utf8(&head[9..]).unwrap().parse().unwrap()
+}
+
+#[test]
+fn daemon_requests_need_a_session_or_the_token() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let (port, link) = split_link(&env.ok(&["open", "--no-open", &doc]));
+    let (_, page) = link.split_once("&next=").unwrap();
+    let (api, ws) = (format!("{page}/api/doc"), format!("{page}/api/ws"));
+
+    for path in [
+        "/",
+        "/home",
+        "/assets/x.png",
+        "/api/workspace",
+        page,
+        &api,
+        "/nope",
+    ] {
+        assert_eq!(http(port, "GET", path, "").0, 401, "{path}");
+    }
+    assert_eq!(http(port, "POST", &api, "").0, 401);
+    assert_eq!(http(port, "POST", "/daemon/nonce", "").0, 401);
+    assert_eq!(websocket(port, &ws, ""), 401);
+    let (_, html) = http(port, "GET", page, "Accept: text/html\r\n");
+    assert!(html.contains("verso open"), "{html}");
+
+    let cookie = sign_in(port, &link);
+    assert_eq!(http(port, "GET", &link, "").0, 401, "the link works once");
+    assert_eq!(get_json(port, &api, &cookie)["title"], "Title of doc");
+    let own = format!("Origin: http://127.0.0.1:{port}\r\n");
+    let foreign = "Origin: http://127.0.0.1:1\r\n";
+    assert_eq!(websocket(port, &ws, &format!("{cookie}{own}")), 101);
+    assert_eq!(websocket(port, &ws, &format!("{cookie}{foreign}")), 403);
+    assert_eq!(websocket(port, &ws, &cookie), 403);
+    assert_eq!(websocket(port, &ws, &env.bearer()), 101);
+    // Another local server sees the cookie, so it can't control the daemon.
+    assert_eq!(http(port, "POST", "/daemon/shutdown", &cookie).0, 401);
+
+    // Sessions last until the token is replaced.
+    let restarted = |args: &[&str]| {
+        let mut cmd = env.command(Path::new(VERSO), args);
+        let out = cmd.env("VERSO_DAEMON_PORT", port.to_string()).output();
+        stdout_of(args, out.unwrap());
+    };
+    env.ok(&["daemon", "stop"]);
+    restarted(&["daemon", "start"]);
+    assert_eq!(http(port, "GET", &api, &cookie).0, 200);
+    restarted(&["daemon", "restart"]);
+    assert_eq!(http(port, "GET", &api, &cookie).0, 401);
+}
+
+#[test]
+fn no_auth_is_for_foreground_daemons() {
+    let env = Env::new();
+    let args = ["daemon", "run", "--detached", "--no-auth"];
+    assert_eq!(env.run(&args).status.code(), Some(2));
+
+    let doc = env.doc("docs", "doc");
+    let _daemon = Killed(
+        env.command(
+            Path::new(VERSO),
+            &[
+                "daemon",
+                "run",
+                "--no-auth",
+                "--allow-origin",
+                "http://localhost:5174",
+            ],
+        )
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    wait_for("daemon.json", || env.home().join("daemon.json").exists());
+    let (port, page) = split_url(&env.ok(&["open", "--no-open", &doc]));
+    let api = format!("{page}/api/doc");
+    assert_eq!(http(port, "GET", &api, "").0, 200);
+    assert_eq!(
+        http(port, "GET", &api, "Origin: http://localhost:5174\r\n").0,
+        200
+    );
+    assert_eq!(
+        http(port, "GET", &api, "Origin: http://localhost:5175\r\n").0,
+        403
+    );
+    assert_eq!(http(port, "POST", "/daemon/shutdown", "").0, 401);
+    let mutation = "mutation { registerDocument(path: \"/x.md\") { id } }";
+    let (_, refused) = post_graphql(port, "", mutation);
+    assert!(refused.contains("needs the token"), "{refused}");
+}
+
+#[test]
+fn serve_needs_no_auth_and_leaves_the_index_alone() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    env.doc("docs", "other");
+    env.delete_index();
+
+    let dir = Path::new(&doc).parent().unwrap().to_str().unwrap();
+    for args in [&[&*doc][..], &[dir], &["--workspace", dir]] {
+        let port = free_port();
+        let _serve = env.serve(port, args);
+        let title = &get_json(port, "/api/doc", "")["title"];
+        assert_eq!(title, "Title of doc", "{args:?}");
+        let id = get_json(port, "/api/doc", "")["local_id"].clone();
+        let page = format!("/d/{}/api", id.as_str().unwrap());
+        let json = "Content-Type: application/json\r\nContent-Length: 15\r\n";
+        let comment = format!("{json}\r\n{{\"body\":\"hi\"}}");
+        let comments = format!("{page}/comments");
+        // The length counts the line break `http` adds: closing a connection
+        // with unread bytes could reset it before the response is read.
+        assert_eq!(http(port, "POST", &comments, &comment).0, 201, "{args:?}");
+        assert_eq!(websocket(port, &format!("{page}/ws"), ""), 101);
+
+        let foreign = "Origin: https://evil.example\r\n";
+        assert_eq!(http(port, "GET", "/api/doc", foreign).0, 403);
+        assert_eq!(websocket(port, &format!("{page}/ws"), foreign), 403);
+        let cross_site = "Sec-Fetch-Site: cross-site\r\n";
+        assert_eq!(http(port, "POST", &comments, cross_site).0, 403);
+        let (_, head, _) = http_full(port, "GET", "/api/doc", "");
+        assert!(!head.contains("access-control-allow-origin"), "{head}");
+        // GraphQL is the daemon's.
+        assert_eq!(http(port, "POST", "/graphql", "").0, 405);
+    }
+    assert!(!env.delete_index());
+}
+
+#[test]
+fn serve_auth_prints_a_link_and_a_token() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let port = free_port();
+    let _serve = env.serve(port, &[&doc, "--auth"]);
+    let mut log = String::new();
+    wait_for("the token", || {
+        log = std::fs::read_to_string(env.serve_log()).unwrap();
+        log.contains("Bearer ") && log.ends_with('\n')
+    });
+
+    assert_eq!(http(port, "GET", "/api/doc", "").0, 401);
+    assert_eq!(http(port, "GET", "/health", "").0, 200);
+    let (_, token) = log.split_once("Bearer ").unwrap();
+    let bearer = format!("Authorization: Bearer {}\r\n", &token[..64]);
+    assert_eq!(http(port, "GET", "/api/doc", &bearer).0, 200);
+    let (_, link) = log.split_once(&format!("localhost:{port}")).unwrap();
+    let cookie = sign_in(port, link.lines().next().unwrap());
+    assert_eq!(http(port, "GET", "/api/doc", &cookie).0, 200);
+}
+
+/// Send a GraphQL request, and return the status and body.
+fn post_graphql(port: u16, headers: &str, query: &str) -> (u16, String) {
+    let body = serde_json::json!({ "query": query }).to_string();
+    // The line break `http` adds after the headers is part of the body.
+    let headers = format!(
+        "{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len() + 2
+    );
+    http(port, "POST", "/graphql", &headers)
+}
+
+/// Run a GraphQL request that must succeed, and return its `data`.
+fn graphql(port: u16, auth: &str, query: &str) -> Value {
+    let (status, body) = post_graphql(port, auth, query);
+    assert_eq!(status, 200, "{body}");
+    let mut body: Value = serde_json::from_str(&body).unwrap();
+    assert!(body.get("errors").is_none(), "{body}");
+    body["data"].take()
+}
+
+/// A GraphQL subscription over a WebSocket.
+struct Events(tungstenite::WebSocket<TcpStream>);
+
+impl Events {
+    /// Subscribe to `field`, and wait until the subscription is running.
+    fn subscribe(port: u16, auth: &str, field: &str, query: &str) -> Self {
+        let mut events = Self::subscribe_raw(port, auth, query);
+        let first = events.next();
+        assert_eq!(
+            first["payload"]["data"][field]["type"], "SUBSCRIBED",
+            "{first}"
+        );
+        events
+    }
+
+    fn subscribe_raw(port: u16, auth: &str, query: &str) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let token = auth.trim().strip_prefix("Authorization: ").unwrap();
+        let request = tungstenite::http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}/graphql"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Protocol", "graphql-transport-ws")
+            .header("Authorization", token)
+            .body(())
+            .unwrap();
+        let (socket, _) = tungstenite::client(request, stream).unwrap();
+        let mut events = Events(socket);
+        events.send(serde_json::json!({"type": "connection_init"}));
+        assert_eq!(events.next()["type"], "connection_ack");
+        events.send(serde_json::json!({
+            "id": "1", "type": "subscribe", "payload": {"query": query}
+        }));
+        events
+    }
+
+    fn send(&mut self, message: Value) {
+        self.0.send(message.to_string().into()).unwrap();
+    }
+
+    fn next(&mut self) -> Value {
+        let message = self.0.read().expect("a message in time");
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    /// Wait for an event of subscription `field` that `matches`.
+    fn wait_for(&mut self, field: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let mut message = self.next();
+            let event = message["payload"]["data"][field].take();
+            if !event.is_null() && matches(&event) {
+                return event;
+            }
+        }
+    }
+}
+
+#[test]
+fn graphql_requests_need_credentials_and_this_origin() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let (port, link) = split_link(&env.ok(&["open", "--no-open", &doc]));
+    let (cookie, bearer) = (sign_in(port, &link), env.bearer());
+    let own = format!("Origin: http://127.0.0.1:{port}\r\n");
+    let foreign = "Origin: https://evil.example\r\n";
+    let query = "{ documents { path } }";
+
+    let host = "Host: evil.example\r\n";
+    // Without a body: one that a refusal leaves unread could reset the
+    // connection before the response is read.
+    let refused = |headers: &str| http(port, "POST", "/graphql", headers).0;
+    assert_eq!(refused(""), 401);
+    for auth in [&bearer, &cookie] {
+        assert_eq!(refused(&format!("{auth}{foreign}")), 403);
+        assert_eq!(refused(&format!("{auth}{host}")), 403);
+    }
+    for auth in [&bearer, &cookie, &format!("{cookie}{own}")] {
+        let docs = &graphql(port, auth, query)["documents"];
+        assert_eq!(docs.as_array().unwrap().len(), 1);
+    }
+    // Queries, and so mutations, aren't run by following a link.
+    let link = "/graphql?query=%7Bcapabilities%7BlocalDocuments%7D%7D";
+    assert_ne!(http(port, "GET", link, &cookie).0, 200);
+
+    let protocol = "Sec-WebSocket-Protocol: graphql-transport-ws\r\n";
+    let ws = |headers: &str| websocket(port, "/graphql", &format!("{headers}{protocol}"));
+    assert_eq!(ws(""), 401);
+    assert_eq!(ws(&own), 401);
+    assert_eq!(ws(&format!("{bearer}{foreign}")), 403);
+    assert_eq!(ws(&format!("{cookie}{foreign}")), 403);
+    assert_eq!(ws(&cookie), 403, "a browser always sends its origin");
+    assert_eq!(ws(&format!("{bearer}{host}")), 403);
+    assert_eq!(ws(&bearer), 101);
+    assert_eq!(ws(&format!("{cookie}{own}")), 101);
+    assert_eq!(websocket(port, "/graphql", &bearer), 400, "no subprotocol");
+}
+
+#[test]
+fn graphql_lists_and_registers_documents() {
+    let env = Env::new();
+    let shared = env.doc("a", "shared");
+    env.ok(&["commit", "-m", "write", &shared]);
+    env.ok(&["comment", &shared, "add", "Why?"]);
+    env.ok(&[
+        "remote",
+        &shared,
+        "add",
+        "origin",
+        "http://127.0.0.1:1",
+        "--doc-id",
+        "abcdefghijkl",
+    ]);
+    let local = env.doc("b", "local");
+    let gone = env.doc("c", "gone");
+    std::fs::remove_file(&gone).unwrap();
+    env.ok(&["daemon", "start"]);
+    let (port, auth) = (env.port(), env.bearer());
+
+    let list = |args: &str| {
+        let fields = "id path title state dirty unresolvedCommentCount pendingSuggestionCount";
+        let query = format!("{{ documents{args} {{ {fields} }} }}");
+        let docs = graphql(port, &auth, &query)["documents"].take();
+        docs.as_array().unwrap().clone()
+    };
+    let find = |docs: &[Value], file: &str| {
+        // The index has the path with symlinks resolved.
+        let doc = docs.iter().find(|d| {
+            Path::new(d["path"].as_str().unwrap()).file_name() == Path::new(file).file_name()
+        });
+        doc.unwrap_or_else(|| panic!("no {file} in {docs:?}"))
+            .clone()
+    };
+    // Read in the background, as only its own config names its remote.
+    let mut docs = Vec::new();
+    wait_for("the documents to be read", || {
+        docs = list("");
+        find(&docs, &shared)["state"] == "ACTIVE" && !find(&docs, &local)["dirty"].is_null()
+    });
+    assert_eq!(docs.len(), 3);
+    let doc = find(&docs, &shared);
+    assert_eq!(doc["title"], "Title of shared");
+    assert_eq!(doc["dirty"], false);
+    assert_eq!(doc["unresolvedCommentCount"], 1);
+    assert_eq!(doc["pendingSuggestionCount"], 0);
+    assert_eq!(find(&docs, &local)["state"], "COLD");
+    assert_eq!(find(&docs, &local)["dirty"], true);
+    assert_eq!(find(&docs, &gone)["state"], "MISSING");
+    assert_eq!(list("(includeCold: false)").len(), 1);
+
+    let query = "{ recentActivity(unresolvedOnly: true) { __typename
+        ... on CommentActivity { snippet author documentTitle } } }";
+    assert_eq!(
+        graphql(port, &auth, query)["recentActivity"],
+        serde_json::json!([{
+            "__typename": "CommentActivity",
+            "snippet": "Why?",
+            "author": "Test",
+            "documentTitle": "Title of shared",
+        }])
+    );
+    let status = "{ daemonStatus { pid documentCount activeDocumentCount unreadDocumentCount } }";
+    assert_eq!(
+        graphql(port, &auth, status)["daemonStatus"],
+        serde_json::json!({
+            "pid": env.pid(), "documentCount": 3,
+            "activeDocumentCount": 1, "unreadDocumentCount": 0,
+        })
+    );
+
+    // Not by deleting the file, which the daemon has open.
+    let conn = rusqlite::Connection::open(env.home().join("state.db")).unwrap();
+    assert_eq!(conn.execute("DELETE FROM documents", []).unwrap(), 3);
+    drop(conn);
+    let register = |path: &str| {
+        let path = Value::from(path);
+        let query = format!("mutation {{ registerDocument(path: {path}) {{ id title }} }}");
+        post_graphql(port, &auth, &query).1
+    };
+    let registered: Value = serde_json::from_str(&register(&local)).unwrap();
+    let doc = &registered["data"]["registerDocument"];
+    assert_eq!(doc["title"], "Title of local", "{registered}");
+    let page = format!("/d/{}/api/doc", doc["id"].as_str().unwrap());
+    assert_eq!(get_json(port, &page, &auth)["title"], "Title of local");
+    // A session isn't enough: other local servers are sent its cookie.
+    let (_, link) = split_link(&env.ok(&["open", "--no-open"]));
+    let mutation = "mutation { registerDocument(path: \"/x.md\") { id } }";
+    let (_, refused) = post_graphql(port, &sign_in(port, &link), mutation);
+    assert!(refused.contains("needs the token"), "{refused}");
+    assert!(register("local.md").contains("not absolute"));
+    assert!(register(&gone).contains("file not found"));
+}
+
+#[test]
+fn local_changes_reach_graphql_subscribers() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let (port, page) = split_url(&env.ok(&["open", "--no-open", &doc]));
+    let (id, auth) = (page.strip_prefix("/d/").unwrap(), env.bearer());
+
+    let all = "subscription { daemonEvents { type documentId
+        document { title head dirty unresolvedCommentCount }
+        activity { __typename ... on CommentActivity { snippet } } } }";
+    let one = format!("subscription {{ documentEvents(docId: \"{id}\") {{ type head }} }}");
+
+    // On its own first, as following one document also watches its files.
+    let mut daemon = Events::subscribe(port, &auth, "daemonEvents", all);
+    env.ok(&["commit", "-m", "write", &doc]);
+    let event = daemon.wait_for("daemonEvents", |e| e["document"]["dirty"] == false);
+    assert_eq!(
+        (&event["type"], &event["documentId"]),
+        (&"DOCUMENT_UPDATED".into(), &id.into())
+    );
+    env.ok(&["comment", &doc, "add", "From the terminal"]);
+    let commented = |snippet: &'static str| move |e: &Value| e["activity"][0]["snippet"] == snippet;
+    let event = daemon.wait_for("daemonEvents", commented("From the terminal"));
+    assert_eq!(event["document"]["unresolvedCommentCount"], 1);
+    // Through the daemon, as the web UI does.
+    // The length counts the line break `http` adds.
+    let json = "Content-Type: application/json\r\nContent-Length: 29\r\n";
+    let body = format!("{auth}{json}\r\n{{\"body\":\"From the browser\"}}");
+    let comments = format!("{page}/api/comments");
+    assert_eq!(http(port, "POST", &comments, &body).0, 201);
+    let event = daemon.wait_for("daemonEvents", commented("From the browser"));
+    assert_eq!(event["document"]["unresolvedCommentCount"], 2);
+
+    let mut document = Events::subscribe(port, &auth, "documentEvents", &one);
+    std::fs::write(&doc, "# New title\n").unwrap();
+    env.ok(&["commit", "-m", "rename", &doc]);
+    let event = daemon.wait_for("daemonEvents", |e| {
+        e["document"]["title"] == "New title" && e["document"]["dirty"] == false
+    });
+    let head = event["document"]["head"].clone();
+    document.wait_for("documentEvents", |e| {
+        e["type"] == "CONTENT_CHANGED" && e["head"] == head
+    });
+    env.ok(&["comment", &doc, "add", "Again"]);
+    document.wait_for("documentEvents", |e| e["type"] == "REVIEW_CHANGED");
+    // A comment changes neither the text nor the revision.
+    let mut document = Events::subscribe(port, &auth, "documentEvents", &one);
+    env.ok(&["comment", &doc, "add", "Once more"]);
+    let event = document.wait_for("documentEvents", |_| true);
+    assert_eq!(event["type"], "REVIEW_CHANGED");
+    std::fs::write(&doc, "# Newer title\n").unwrap();
+    let event = document.wait_for("documentEvents", |e| e["type"] != "REVIEW_CHANGED");
+    assert_eq!(event["type"], "CONTENT_CHANGED");
+
+    env.doc("more", "another");
+    daemon.wait_for("daemonEvents", |e| e["type"] == "DOCUMENT_ADDED");
+
+    let path = Value::from(doc.as_str());
+    let mutation = format!("mutation {{ registerDocument(path: {path}) {{ id }} }}");
+    let registered = Events::subscribe_raw(port, &auth, &mutation).next();
+    assert_eq!(registered["payload"]["data"]["registerDocument"]["id"], id);
+
+    let unknown = "subscription { documentEvents(docId: \"nope\") { type } }";
+    let mut unknown = Events::subscribe_raw(port, &auth, unknown);
+    assert!(unknown.next().to_string().contains("document not found"));
+}
+
+/// The `documents` query counts what the CLI adds while the daemon runs.
+#[test]
+fn documents_count_comments_and_suggestions_made_elsewhere() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let (port, _) = split_url(&env.ok(&["open", "--no-open", &doc]));
+    let auth = env.bearer();
+    env.ok(&["commit", &doc]);
+    env.ok(&["comment", &doc, "add", "hi"]);
+    env.ok(&["suggest", &doc, "create", "--line", "1", "# New"]);
+    let query = "{ documents { unresolvedCommentCount pendingSuggestionCount } }";
+    let counts = serde_json::json!([{"unresolvedCommentCount": 1, "pendingSuggestionCount": 1}]);
+    wait_for("the counts", || {
+        graphql(port, &auth, query)["documents"] == counts
+    });
+}
+
+/// A running daemon learns of documents and changes from the index.
+#[test]
+fn commands_that_write_record_the_document() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let records = |args: &[&str]| {
+        env.delete_index();
+        env.ok(args);
+        env.home().join("state.db").exists()
+    };
+    // With `.md` or without.
+    for name in ["new.md", "bare"] {
+        assert!(records(&["new", name]), "{name}");
+    }
+    assert!(records(&["migrate", "bare"]));
+    assert!(records(&["commit", "-m", "write", &doc]));
+    assert!(records(&["comment", &doc, "add", "hi"]));
+    assert!(!records(&["comment", &doc, "list"]));
+    assert!(records(&[
+        "suggest", &doc, "create", "--line", "1", "# New"
+    ]));
+    assert!(!records(&["suggest", &doc, "list"]));
+    let url = "http://127.0.0.1:1";
+    let add = [
+        "remote",
+        &doc,
+        "add",
+        "origin",
+        url,
+        "--doc-id",
+        "abcdefghijkl",
+    ];
+    assert!(records(&add));
+    assert!(!records(&["remote", &doc, "list"]));
+    assert!(records(&["remote", &doc, "remove", "origin"]));
+    assert!(records(&["migrate", &doc]));
+
+    env.ok(&["pack", &doc]);
+    let bundle = Path::new(&doc).with_extension("verso");
+    let copy = env.tmp.path().join("copy.verso");
+    std::fs::copy(bundle, &copy).unwrap();
+    assert!(records(&["unpack", copy.to_str().unwrap()]));
+    let index = env.index();
+    assert!(index[0].0.ends_with("copy.md"), "{index:?}");
+}
+
+#[test]
+fn processes_starting_at_once_import_the_old_index_once() {
+    let env = Env::new();
+    let docs: Vec<String> = (0..6).map(|i| env.doc("docs", &format!("d{i}"))).collect();
+    env.delete_index();
+    // The first has no ID yet, and there is a line that isn't JSON.
+    let mut lines = vec!["{\"path\": \"/cut/sho".to_string()];
+    for (i, doc) in docs.iter().enumerate() {
+        let id = (i > 0).then(|| format!("AAAAAAAAAAA{i}"));
+        lines.push(
+            serde_json::json!({"path": doc, "slug": "d", "last_seen": "2026-01-01T00:00:00.000Z",
+                "local_id": id, "doc_id": format!("remote{i}")})
+            .to_string(),
+        );
+    }
+    let content = lines.join("\n");
+    std::fs::write(env.home().join("index.jsonl"), &content).unwrap();
+
+    let mut commands = vec![vec!["recent"]; 4];
+    for doc in &docs {
+        commands.extend([vec!["status", doc], vec!["comment", doc, "add", "hi"]]);
+    }
+    env.ok_at_once(&commands);
+
+    let index = env.index();
+    assert_eq!(index.len(), docs.len(), "{index:?}");
+    for (i, (path, id, doc_id)) in index.iter().enumerate() {
+        assert!(Path::new(path).ends_with(format!("docs/d{i}.md")), "{path}");
+        assert!(i == 0 || *id == format!("AAAAAAAAAAA{i}"), "{id}");
+        assert_eq!(doc_id.as_deref(), Some(&*format!("remote{i}")));
+    }
+    assert!(!env.home().join("index.jsonl").exists());
+    let migrated = env.home().join("index.jsonl.migrated");
+    assert_eq!(std::fs::read_to_string(migrated).unwrap(), content);
+
+    // Links from before still open.
+    let (_, page) = split_url(&env.ok(&["open", "--no-open", &docs[3]]));
+    assert_eq!(page, "/d/AAAAAAAAAAA3");
+}
+
+#[test]
+fn processes_writing_at_once_lose_nothing() {
+    let env = Env::new();
+    // Not `doc`, which would create the index.
+    let new: Vec<String> = (0..12).map(|i| format!("new{i}.md")).collect();
+    env.ok_at_once(&new.iter().map(|f| vec!["new", f]).collect::<Vec<_>>());
+    let before = env.index();
+    assert_eq!(before.len(), new.len(), "{before:?}");
+
+    // Three each for four of them, and some more documents.
+    let more: Vec<String> = (0..4).map(|i| format!("more{i}.md")).collect();
+    let mut commands: Vec<_> = more.iter().map(|f| vec!["new", f]).collect();
+    for _ in 0..3 {
+        commands.extend(new.iter().take(4).map(|f| vec!["status", f]));
+    }
+    env.ok_at_once(&commands);
+    let after = env.index();
+    assert_eq!(after.len(), new.len() + more.len(), "{after:?}");
+    assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
+}
+
+/// Commands that only record a document go on without the index; those that
+/// are about the index say what's wrong.
+#[test]
+fn an_index_from_a_newer_verso_is_left_alone() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let db = env.home().join("state.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+    let before = std::fs::read(&db).unwrap();
+
+    let out = env.run(&["commit", "-m", "write", &doc]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: could not update"), "{stderr}");
+    assert!(stderr.contains("newer version of verso"), "{stderr}");
+    let error = env.fails(&["recent"]);
+    assert!(error.contains("newer version of verso"), "{error}");
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+/// A document whose lock is held must not hold up queries, or stopping.
+#[test]
+fn a_locked_document_does_not_hold_up_the_daemon() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    let store = Path::new(&doc).with_file_name(".verso.doc");
+    let lock = std::fs::File::open(store.join("lock")).unwrap();
+    lock.lock().unwrap();
+    env.ok(&["daemon", "start"]);
+    let pid = env.pid();
+    let started = Instant::now();
+    let query = "{ documents { unresolvedCommentCount } }";
+    let docs = graphql(env.port(), &env.bearer(), query);
+    assert!(docs["documents"][0]["unresolvedCommentCount"].is_null());
+    env.ok(&["daemon", "stop"]);
+    // The CLI kills a daemon that takes 5 seconds.
+    assert!(started.elapsed() < Duration::from_secs(5), "pid {pid}");
+}
+
+/// A remote that holds what the document at `file` has committed (its
+/// revisions and contributors), and counts the pushes it is sent.
+fn store_remote(file: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pushes = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = pushes.clone();
+    let file = PathBuf::from(file);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let pull = move || {
+        let store = verso_core::store::Store::open_for_file(&file).unwrap();
+        let head = store.read_head().unwrap().unwrap();
+        let mut objects = Vec::new();
+        let mut next = vec![head.clone()];
+        while let Some(id) = next.pop() {
+            let rev = store.read_revision(&id).unwrap();
+            let content = store.read_object(&rev.content_hash).unwrap();
+            objects.push(serde_json::json!({
+                "revisionData": rev.to_storage_format(),
+                "contentBlob": base64::engine::general_purpose::STANDARD.encode(content),
+            }));
+            next.extend(rev.parents);
+        }
+        serde_json::json!({
+            "head": head, "objects": objects, "comments": [], "suggestions": [],
+            "assetBlobs": [], "contributors": store.read_contributors().unwrap(),
+        })
+    };
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let answer = move |axum::Json(req): axum::Json<Value>| {
+                let (pull, counter) = (pull.clone(), counter.clone());
+                async move {
+                    let query = req["query"].as_str().unwrap_or_default();
+                    if query.contains("push(") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    axum::Json(serde_json::json!({ "data": { "pull": pull() } }))
+                }
+            };
+            let app = axum::Router::new().route("/graphql", axum::routing::post(answer));
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    (url, pushes)
+}
+
+/// Point `file`'s `origin` at `url`.
+fn set_origin(env: &Env, file: &str, url: &str) {
+    let _ = env.run(&["remote", file, "remove", "origin"]);
+    env.ok(&[
+        "remote",
+        file,
+        "add",
+        "origin",
+        url,
+        "--doc-id",
+        "abcdefghijkl",
+    ]);
+}
+
+#[test]
+fn daemon_sync_syncs_a_document_and_reports_its_state() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+
+    let err = env.fails(&["daemon", "sync", &file]);
+    assert!(err.contains("no remote"), "{err}");
+
+    let (url, pushes) = store_remote(&file);
+    set_origin(&env, &file, &url);
+    assert_eq!(env.ok(&["daemon", "sync", &file]), "Already up to date.\n");
+    assert_eq!(pushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let (port, auth) = (env.port(), env.bearer());
+    let docs = graphql(port, &auth, "{ documents { id path syncState } }");
+    let doc = docs["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["path"].as_str().unwrap().ends_with("/a/plan.md"))
+        .unwrap()
+        .clone();
+    assert_eq!(doc["syncState"], "SYNCED", "{doc}");
+    let id = doc["id"].as_str().unwrap();
+    let query = format!("{{ documentSync(docId: \"{id}\") {{ state headChange pushed }} }}");
+    let last = graphql(port, &auth, &query)["documentSync"].take();
+    assert_eq!(
+        last,
+        serde_json::json!({ "state": "SYNCED", "headChange": "UNCHANGED", "pushed": false })
+    );
+
+    // A remote that can't be reached fails the sync.
+    set_origin(&env, &file, "http://127.0.0.1:1");
+    env.fails(&["daemon", "sync", &file]);
+}
+
+#[test]
+fn daemon_sync_leaves_uncommitted_edits_and_conflicts_alone() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    // A copy of it that has moved on.
+    let dir = env.tmp.path();
+    copy_dir(&dir.join("a"), &dir.join("r"));
+    let ahead = dir.join("r/plan.md").to_str().unwrap().to_string();
+    std::fs::write(&ahead, "# Title of plan\n\nMore.\n").unwrap();
+    env.ok(&["commit", "-m", "more", &ahead]);
+
+    let (url, _) = store_remote(&ahead);
+    set_origin(&env, &file, &url);
+    std::fs::write(&file, "# Title of plan\n\nTyping.\n").unwrap();
+    let head = std::fs::read_to_string(dir.join("a/.verso.plan/HEAD")).unwrap();
+    let out = env.run(&["daemon", "sync", &file]);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("weren't brought in"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# Title of plan\n\nTyping.\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a/.verso.plan/HEAD")).unwrap(),
+        head
+    );
+
+    // A remote whose history is unrelated. Another author, or its first
+    // revision would be the same as this one's.
+    env.ok(&["commit", "-m", "typed", &file]);
+    std::fs::create_dir_all(dir.join("u")).unwrap();
+    let other = dir.join("u/plan.md").to_str().unwrap().to_string();
+    for args in [&["new", &other][..], &["commit", "-m", "other", &other]] {
+        let mut cmd = env.command(Path::new(VERSO), args);
+        let out = cmd
+            .env("VERSO_AUTHOR_EMAIL", "other@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        std::fs::write(&other, "# Another plan\n").unwrap();
+    }
+    let (url, _) = store_remote(&other);
+    set_origin(&env, &file, &url);
+    let head = std::fs::read_to_string(dir.join("a/.verso.plan/HEAD")).unwrap();
+    let err = env.fails(&["daemon", "sync", &file]);
+    assert!(err.contains("unrelated"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# Title of plan\n\nTyping.\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a/.verso.plan/HEAD")).unwrap(),
+        head
+    );
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}

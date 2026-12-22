@@ -1,0 +1,726 @@
+{
+  "specVersion": "1.0",
+  "fixtureSetVersion": 1,
+  "cases": [
+    {
+      "id": "tight-list-item/prefix-excludes-marker",
+      "section": "13.2",
+      "description": "prefix clamps to the paragraph inside a tight list item, not the item",
+      "content": "- alpha bravo\n- charlie delta\n",
+      "contentHexUtf8": "2d20616c70686120627261766f0a2d20636861726c69652064656c74610a",
+      "start": 24,
+      "end": 29,
+      "expected": {
+        "rev": "rev1",
+        "start": 24,
+        "end": 29,
+        "exact": "delta",
+        "exactHexUtf8": "64656c7461",
+        "prefix": "charlie ",
+        "prefixHexUtf8": "636861726c696520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "tight-list-item/first-item-suffix",
+      "section": "13.2",
+      "description": "suffix stops at the end of the tight item's text",
+      "content": "- alpha bravo\n- charlie delta\n",
+      "contentHexUtf8": "2d20616c70686120627261766f0a2d20636861726c69652064656c74610a",
+      "start": 2,
+      "end": 7,
+      "expected": {
+        "rev": "rev1",
+        "start": 2,
+        "end": 7,
+        "exact": "alpha",
+        "exactHexUtf8": "616c706861",
+        "prefix": "",
+        "prefixHexUtf8": "",
+        "suffix": " bravo",
+        "suffixHexUtf8": "20627261766f"
+      }
+    },
+    {
+      "id": "tight-list-item/ordered",
+      "section": "13.2",
+      "description": "ordered list marker is excluded from prefix",
+      "content": "1. alpha bravo\n2. charlie delta\n",
+      "contentHexUtf8": "312e20616c70686120627261766f0a322e20636861726c69652064656c74610a",
+      "start": 26,
+      "end": 31,
+      "expected": {
+        "rev": "rev1",
+        "start": 26,
+        "end": 31,
+        "exact": "delta",
+        "exactHexUtf8": "64656c7461",
+        "prefix": "charlie ",
+        "prefixHexUtf8": "636861726c696520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "tight-list-item/task",
+      "section": "13.2",
+      "description": "task-list checkbox is excluded from prefix",
+      "content": "- [ ] alpha bravo\n- [x] charlie delta\n",
+      "contentHexUtf8": "2d205b205d20616c70686120627261766f0a2d205b785d20636861726c69652064656c74610a",
+      "start": 32,
+      "end": 37,
+      "expected": {
+        "rev": "rev1",
+        "start": 32,
+        "end": 37,
+        "exact": "delta",
+        "exactHexUtf8": "64656c7461",
+        "prefix": "charlie ",
+        "prefixHexUtf8": "636861726c696520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "loose-list-item/prefix-excludes-marker",
+      "section": "13.2",
+      "description": "loose list items carry a paragraph; marker excluded",
+      "content": "- alpha bravo\n\n- charlie delta\n\n- echo foxtrot\n",
+      "contentHexUtf8": "2d20616c70686120627261766f0a0a2d20636861726c69652064656c74610a0a2d206563686f20666f7874726f740a",
+      "start": 25,
+      "end": 30,
+      "expected": {
+        "rev": "rev1",
+        "start": 25,
+        "end": 30,
+        "exact": "delta",
+        "exactHexUtf8": "64656c7461",
+        "prefix": "charlie ",
+        "prefixHexUtf8": "636861726c696520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "nested-list/inner-item",
+      "section": "13.2",
+      "description": "inner list item excludes both markers' text from context",
+      "content": "- outer one\n  - inner two three\n- outer four\n",
+      "contentHexUtf8": "2d206f75746572206f6e650a20202d20696e6e65722074776f2074687265650a2d206f7574657220666f75720a",
+      "start": 26,
+      "end": 31,
+      "expected": {
+        "rev": "rev1",
+        "start": 26,
+        "end": 31,
+        "exact": "three",
+        "exactHexUtf8": "7468726565",
+        "prefix": "inner two ",
+        "prefixHexUtf8": "696e6e65722074776f20",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "blockquote/list-item",
+      "section": "13.2",
+      "description": "list item inside a block quote: both markers are excluded",
+      "content": "> - alpha bravo\n> - charlie delta\n",
+      "contentHexUtf8": "3e202d20616c70686120627261766f0a3e202d20636861726c69652064656c74610a",
+      "start": 28,
+      "end": 33,
+      "expected": {
+        "rev": "rev1",
+        "start": 28,
+        "end": 33,
+        "exact": "delta",
+        "exactHexUtf8": "64656c7461",
+        "prefix": "charlie ",
+        "prefixHexUtf8": "636861726c696520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "blockquote/paragraph",
+      "section": "13.2",
+      "description": "block quote marker is excluded from prefix",
+      "content": "> alpha bravo charlie\n",
+      "contentHexUtf8": "3e20616c70686120627261766f20636861726c69650a",
+      "start": 8,
+      "end": 13,
+      "expected": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 13,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": "alpha ",
+        "prefixHexUtf8": "616c70686120",
+        "suffix": " charlie",
+        "suffixHexUtf8": "20636861726c6965"
+      }
+    },
+    {
+      "id": "heading/atx",
+      "section": "13.2",
+      "description": "ATX heading: the `#` marker is part of the heading block, so it stays in the prefix",
+      "content": "# Title words here\n\nBody text.\n",
+      "contentHexUtf8": "23205469746c6520776f72647320686572650a0a426f647920746578742e0a",
+      "start": 8,
+      "end": 13,
+      "expected": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 13,
+        "exact": "words",
+        "exactHexUtf8": "776f726473",
+        "prefix": "# Title ",
+        "prefixHexUtf8": "23205469746c6520",
+        "suffix": " here",
+        "suffixHexUtf8": "2068657265"
+      }
+    },
+    {
+      "id": "heading/setext",
+      "section": "13.2",
+      "description": "setext heading: the underline is part of the heading block, so it appears in the suffix",
+      "content": "Title words here\n================\n\nBody text.\n",
+      "contentHexUtf8": "5469746c6520776f72647320686572650a3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d0a0a426f647920746578742e0a",
+      "start": 12,
+      "end": 16,
+      "expected": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 16,
+        "exact": "here",
+        "exactHexUtf8": "68657265",
+        "prefix": "Title words ",
+        "prefixHexUtf8": "5469746c6520776f72647320",
+        "suffix": "\n================",
+        "suffixHexUtf8": "0a3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d"
+      }
+    },
+    {
+      "id": "code/fenced-inside",
+      "section": "13.2",
+      "description": "selection inside a fenced code block",
+      "content": "Before.\n\n```rust\nlet x = 1;\nlet y = 2;\n```\n\nAfter.\n",
+      "contentHexUtf8": "4265666f72652e0a0a606060727573740a6c65742078203d20313b0a6c65742079203d20323b0a6060600a0a41667465722e0a",
+      "start": 32,
+      "end": 37,
+      "expected": {
+        "rev": "rev1",
+        "start": 32,
+        "end": 37,
+        "exact": "y = 2",
+        "exactHexUtf8": "79203d2032",
+        "prefix": "```rust\nlet x = 1;\nlet ",
+        "prefixHexUtf8": "606060727573740a6c65742078203d20313b0a6c657420",
+        "suffix": ";\n```",
+        "suffixHexUtf8": "3b0a606060"
+      }
+    },
+    {
+      "id": "code/indented",
+      "section": "13.2",
+      "description": "indented code block",
+      "content": "Before.\n\n    let x = 1;\n    let y = 2;\n\nAfter.\n",
+      "contentHexUtf8": "4265666f72652e0a0a202020206c65742078203d20313b0a202020206c65742079203d20323b0a0a41667465722e0a",
+      "start": 32,
+      "end": 37,
+      "expected": {
+        "rev": "rev1",
+        "start": 32,
+        "end": 37,
+        "exact": "y = 2",
+        "exactHexUtf8": "79203d2032",
+        "prefix": "    let x = 1;\n    let ",
+        "prefixHexUtf8": "202020206c65742078203d20313b0a202020206c657420",
+        "suffix": ";",
+        "suffixHexUtf8": "3b"
+      }
+    },
+    {
+      "id": "html/block",
+      "section": "13.2",
+      "description": "HTML block",
+      "content": "Before.\n\n<div>\nalpha bravo\n</div>\n\nAfter.\n",
+      "contentHexUtf8": "4265666f72652e0a0a3c6469763e0a616c70686120627261766f0a3c2f6469763e0a0a41667465722e0a",
+      "start": 21,
+      "end": 26,
+      "expected": {
+        "rev": "rev1",
+        "start": 21,
+        "end": 26,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": "<div>\nalpha ",
+        "prefixHexUtf8": "3c6469763e0a616c70686120",
+        "suffix": "\n</div>",
+        "suffixHexUtf8": "0a3c2f6469763e"
+      }
+    },
+    {
+      "id": "table/cell",
+      "section": "13.2",
+      "description": "GFM table cell: context stays within the table",
+      "content": "| a | b |\n|---|---|\n| one | two |\n\nAfter.\n",
+      "contentHexUtf8": "7c2061207c2062207c0a7c2d2d2d7c2d2d2d7c0a7c206f6e65207c2074776f207c0a0a41667465722e0a",
+      "start": 28,
+      "end": 31,
+      "expected": {
+        "rev": "rev1",
+        "start": 28,
+        "end": 31,
+        "exact": "two",
+        "exactHexUtf8": "74776f",
+        "prefix": "| a | b |\n|---|---|\n| one | ",
+        "prefixHexUtf8": "7c2061207c2062207c0a7c2d2d2d7c2d2d2d7c0a7c206f6e65207c20",
+        "suffix": " |",
+        "suffixHexUtf8": "207c"
+      }
+    },
+    {
+      "id": "thematic-break/after-paragraph",
+      "section": "13.2",
+      "description": "thematic break adjacent to a paragraph does not leak into context",
+      "content": "alpha bravo\n***\ncharlie delta\n",
+      "contentHexUtf8": "616c70686120627261766f0a2a2a2a0a636861726c69652064656c74610a",
+      "start": 6,
+      "end": 11,
+      "expected": {
+        "rev": "rev1",
+        "start": 6,
+        "end": 11,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": "alpha ",
+        "prefixHexUtf8": "616c70686120",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "paragraph/blank-line-boundary",
+      "section": "13.2",
+      "description": "a blank line is a block boundary",
+      "content": "alpha bravo.\n\ncharlie delta.\n",
+      "contentHexUtf8": "616c70686120627261766f2e0a0a636861726c69652064656c74612e0a",
+      "start": 14,
+      "end": 21,
+      "expected": {
+        "rev": "rev1",
+        "start": 14,
+        "end": 21,
+        "exact": "charlie",
+        "exactHexUtf8": "636861726c6965",
+        "prefix": "",
+        "prefixHexUtf8": "",
+        "suffix": " delta.",
+        "suffixHexUtf8": "2064656c74612e"
+      }
+    },
+    {
+      "id": "usv/astral-before-selection",
+      "section": "13.2",
+      "description": "astral characters before the selection count as one USV each",
+      "content": "😀😀 alpha bravo\n",
+      "contentHexUtf8": "f09f9880f09f988020616c70686120627261766f0a",
+      "start": 9,
+      "end": 14,
+      "expected": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 14,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": "😀😀 alpha ",
+        "prefixHexUtf8": "f09f9880f09f988020616c70686120",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "usv/combining-mark",
+      "section": "13.2",
+      "description": "combining marks are separate USVs",
+      "content": "café alpha bravo\n",
+      "contentHexUtf8": "63616665cc8120616c70686120627261766f0a",
+      "start": 6,
+      "end": 11,
+      "expected": {
+        "rev": "rev1",
+        "start": 6,
+        "end": 11,
+        "exact": "alpha",
+        "exactHexUtf8": "616c706861",
+        "prefix": "café ",
+        "prefixHexUtf8": "63616665cc8120",
+        "suffix": " bravo",
+        "suffixHexUtf8": "20627261766f"
+      }
+    },
+    {
+      "id": "context/64-usv-truncation-prefix",
+      "section": "13.2",
+      "description": "prefix is truncated to 64 USVs inside a long block",
+      "content": "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 target tail\n",
+      "contentHexUtf8": "3031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383920746172676574207461696c0a",
+      "start": 101,
+      "end": 107,
+      "expected": {
+        "rev": "rev1",
+        "start": 101,
+        "end": 107,
+        "exact": "target",
+        "exactHexUtf8": "746172676574",
+        "prefix": "789012345678901234567890123456789012345678901234567890123456789 ",
+        "prefixHexUtf8": "37383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383920",
+        "suffix": " tail",
+        "suffixHexUtf8": "207461696c"
+      }
+    },
+    {
+      "id": "context/64-usv-truncation-suffix",
+      "section": "13.2",
+      "description": "suffix is truncated to 64 USVs inside a long block",
+      "content": "head target 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n",
+      "contentHexUtf8": "686561642074617267657420303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738390a",
+      "start": 5,
+      "end": 11,
+      "expected": {
+        "rev": "rev1",
+        "start": 5,
+        "end": 11,
+        "exact": "target",
+        "exactHexUtf8": "746172676574",
+        "prefix": "head ",
+        "prefixHexUtf8": "6865616420",
+        "suffix": " 012345678901234567890123456789012345678901234567890123456789012",
+        "suffixHexUtf8": "20303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132"
+      }
+    },
+    {
+      "id": "context/short-block-after-long",
+      "section": "13.2",
+      "description": "block boundary wins over the 64 USV cap",
+      "content": "first paragraph is quite long and goes on for a while so that it exceeds the cap.\n\nshort target\n",
+      "contentHexUtf8": "666972737420706172616772617068206973207175697465206c6f6e6720616e6420676f6573206f6e20666f722061207768696c6520736f2074686174206974206578636565647320746865206361702e0a0a73686f7274207461726765740a",
+      "start": 89,
+      "end": 95,
+      "expected": {
+        "rev": "rev1",
+        "start": 89,
+        "end": 95,
+        "exact": "target",
+        "exactHexUtf8": "746172676574",
+        "prefix": "short ",
+        "prefixHexUtf8": "73686f727420",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "selection/spans-block-boundary",
+      "section": "13.2",
+      "description": "selection spanning two paragraphs: prefix clamps to the start block, suffix to the end block",
+      "content": "alpha bravo\n\ncharlie delta\n",
+      "contentHexUtf8": "616c70686120627261766f0a0a636861726c69652064656c74610a",
+      "start": 6,
+      "end": 20,
+      "expected": {
+        "rev": "rev1",
+        "start": 6,
+        "end": 20,
+        "exact": "bravo\n\ncharlie",
+        "exactHexUtf8": "627261766f0a0a636861726c6965",
+        "prefix": "alpha ",
+        "prefixHexUtf8": "616c70686120",
+        "suffix": " delta",
+        "suffixHexUtf8": "2064656c7461"
+      }
+    },
+    {
+      "id": "selection/whole-document",
+      "section": "13.2",
+      "description": "selection covering the whole document has empty context",
+      "content": "alpha bravo\n",
+      "contentHexUtf8": "616c70686120627261766f0a",
+      "start": 0,
+      "end": 11,
+      "expected": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 11,
+        "exact": "alpha bravo",
+        "exactHexUtf8": "616c70686120627261766f",
+        "prefix": "",
+        "prefixHexUtf8": "",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "selection/empty-document",
+      "section": "13.2",
+      "description": "empty document",
+      "content": "",
+      "contentHexUtf8": "",
+      "start": 0,
+      "end": 0,
+      "expected": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 0,
+        "exact": "",
+        "exactHexUtf8": "",
+        "prefix": "",
+        "prefixHexUtf8": "",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-in-blockquote",
+      "section": "13.2",
+      "description": "indented code in a block quote: quote marker excluded, code indent kept",
+      "content": "> Before\n>\n>     code one\n>     code two\n",
+      "contentHexUtf8": "3e204265666f72650a3e0a3e2020202020636f6465206f6e650a3e2020202020636f64652074776f0a",
+      "start": 37,
+      "end": 40,
+      "expected": {
+        "rev": "rev1",
+        "start": 37,
+        "end": 40,
+        "exact": "two",
+        "exactHexUtf8": "74776f",
+        "prefix": "    code one\n>     code ",
+        "prefixHexUtf8": "20202020636f6465206f6e650a3e2020202020636f646520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-in-list-item",
+      "section": "13.2",
+      "description": "indented code in a list item: item indent excluded, code indent kept",
+      "content": "- item\n\n      code one\n      code two\n",
+      "contentHexUtf8": "2d206974656d0a0a202020202020636f6465206f6e650a202020202020636f64652074776f0a",
+      "start": 34,
+      "end": 37,
+      "expected": {
+        "rev": "rev1",
+        "start": 34,
+        "end": 37,
+        "exact": "two",
+        "exactHexUtf8": "74776f",
+        "prefix": "    code one\n      code ",
+        "prefixHexUtf8": "20202020636f6465206f6e650a202020202020636f646520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "heading/setext-dash-underline",
+      "section": "13.2",
+      "description": "setext heading with a dash underline",
+      "content": "Title\nmore words\n---\n\nAfter.\n",
+      "contentHexUtf8": "5469746c650a6d6f726520776f7264730a2d2d2d0a0a41667465722e0a",
+      "start": 11,
+      "end": 16,
+      "expected": {
+        "rev": "rev1",
+        "start": 11,
+        "end": 16,
+        "exact": "words",
+        "exactHexUtf8": "776f726473",
+        "prefix": "Title\nmore ",
+        "prefixHexUtf8": "5469746c650a6d6f726520",
+        "suffix": "\n---",
+        "suffixHexUtf8": "0a2d2d2d"
+      }
+    },
+    {
+      "id": "code/indented-tab",
+      "section": "13.2",
+      "description": "tab-indented code block",
+      "content": "Before.\n\n\tlet x = 1;\n\tlet y = 2;\n\nAfter.\n",
+      "contentHexUtf8": "4265666f72652e0a0a096c65742078203d20313b0a096c65742079203d20323b0a0a41667465722e0a",
+      "start": 26,
+      "end": 31,
+      "expected": {
+        "rev": "rev1",
+        "start": 26,
+        "end": 31,
+        "exact": "y = 2",
+        "exactHexUtf8": "79203d2032",
+        "prefix": "\tlet x = 1;\n\tlet ",
+        "prefixHexUtf8": "096c65742078203d20313b0a096c657420",
+        "suffix": ";",
+        "suffixHexUtf8": "3b"
+      }
+    },
+    {
+      "id": "current-behavior/blockquote-continuation-line",
+      "section": "13.2",
+      "description": "current behavior, unspecified: a continuation line's `> ` marker stays in context",
+      "content": "> alpha bravo\n> charlie delta\n",
+      "contentHexUtf8": "3e20616c70686120627261766f0a3e20636861726c69652064656c74610a",
+      "start": 16,
+      "end": 23,
+      "expected": {
+        "rev": "rev1",
+        "start": 16,
+        "end": 23,
+        "exact": "charlie",
+        "exactHexUtf8": "636861726c6965",
+        "prefix": "alpha bravo\n> ",
+        "prefixHexUtf8": "616c70686120627261766f0a3e20",
+        "suffix": " delta",
+        "suffixHexUtf8": "2064656c7461"
+      }
+    },
+    {
+      "id": "current-behavior/list-item-continuation-line",
+      "section": "13.2",
+      "description": "current behavior, unspecified: a continuation line's indent stays in context",
+      "content": "- alpha\n  bravo charlie\n",
+      "contentHexUtf8": "2d20616c7068610a2020627261766f20636861726c69650a",
+      "start": 16,
+      "end": 23,
+      "expected": {
+        "rev": "rev1",
+        "start": 16,
+        "end": 23,
+        "exact": "charlie",
+        "exactHexUtf8": "636861726c6965",
+        "prefix": "alpha\n  bravo ",
+        "prefixHexUtf8": "616c7068610a2020627261766f20",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-tab-document-start",
+      "section": "13.2",
+      "description": "tab-indented code block at the start of the document",
+      "content": "\talpha bravo\n",
+      "contentHexUtf8": "09616c70686120627261766f0a",
+      "start": 7,
+      "end": 12,
+      "expected": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 12,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": "\talpha ",
+        "prefixHexUtf8": "09616c70686120",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-tab-in-blockquote",
+      "section": "13.2",
+      "description": "tab-indented code inside a block quote (the tab after `>` is partly consumed by the quote marker)",
+      "content": "> Before\n>\n> \t  code one\n> \t  code two\n",
+      "contentHexUtf8": "3e204265666f72650a3e0a3e20092020636f6465206f6e650a3e20092020636f64652074776f0a",
+      "start": 35,
+      "end": 38,
+      "expected": {
+        "rev": "rev1",
+        "start": 35,
+        "end": 38,
+        "exact": "two",
+        "exactHexUtf8": "74776f",
+        "prefix": "\t  code one\n> \t  code ",
+        "prefixHexUtf8": "092020636f6465206f6e650a3e20092020636f646520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-mixed-space-tab",
+      "section": "13.2",
+      "description": "two spaces then a tab still make an indented code block",
+      "content": "Before.\n\n  \tcode one\n  \tcode two\n",
+      "contentHexUtf8": "4265666f72652e0a0a202009636f6465206f6e650a202009636f64652074776f0a",
+      "start": 29,
+      "end": 32,
+      "expected": {
+        "rev": "rev1",
+        "start": 29,
+        "end": 32,
+        "exact": "two",
+        "exactHexUtf8": "74776f",
+        "prefix": "  \tcode one\n  \tcode ",
+        "prefixHexUtf8": "202009636f6465206f6e650a202009636f646520",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-mixed-space-tab-first-line",
+      "section": "13.2",
+      "description": "one space then a tab at the start of the document",
+      "content": " \talpha bravo\n",
+      "contentHexUtf8": "2009616c70686120627261766f0a",
+      "start": 8,
+      "end": 13,
+      "expected": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 13,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": " \talpha ",
+        "prefixHexUtf8": "2009616c70686120",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-on-list-item-first-line",
+      "section": "13.2",
+      "description": "indented code starting on a list item's first line: code indent kept",
+      "content": "-     alpha bravo\n",
+      "contentHexUtf8": "2d2020202020616c70686120627261766f0a",
+      "start": 12,
+      "end": 17,
+      "expected": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 17,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": "    alpha ",
+        "prefixHexUtf8": "20202020616c70686120",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    },
+    {
+      "id": "code/indented-tab-after-container-tab",
+      "section": "13.2",
+      "description": "an earlier tab in a container prefix shifts later tab stops",
+      "content": ">\t> >   \talpha bravo\n",
+      "contentHexUtf8": "3e093e203e20202009616c70686120627261766f0a",
+      "start": 15,
+      "end": 20,
+      "expected": {
+        "rev": "rev1",
+        "start": 15,
+        "end": 20,
+        "exact": "bravo",
+        "exactHexUtf8": "627261766f",
+        "prefix": "  \talpha ",
+        "prefixHexUtf8": "202009616c70686120",
+        "suffix": "",
+        "suffixHexUtf8": ""
+      }
+    }
+  ]
+}

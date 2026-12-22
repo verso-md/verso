@@ -1,0 +1,454 @@
+/* Reading-column typography for rendered Markdown, shared by the document view and
+ * the Compare prose view. */
+
+.prose {
+  padding-left: 2rem;
+  /* A long word or URL breaks to stay inside the column instead of making the
+   * page scroll sideways. Code blocks and tables scroll inside themselves. */
+  overflow-wrap: break-word;
+}
+
+.prose img {
+  max-width: 100%;
+  height: auto;
+}
+
+/* In place of an image that failed to load (see lib/brokenImages.ts). The
+   note is a pseudo-element so it adds no text that anchors match against. */
+.prose .img-missing {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0.25em 0.6em;
+  border: var(--border-strong);
+  border-style: dashed;
+  border-radius: 4px;
+  color: var(--ink-faint);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.prose .img-missing::before {
+  content: attr(data-label);
+}
+
+.prose h1,
+.prose h2,
+.prose h3,
+.prose h4,
+.prose h5,
+.prose h6 {
+  position: relative;
+}
+
+.prose h1 {
+  font-size: 2rem;
+  font-weight: 700;
+  line-height: 1.2;
+  margin-bottom: 0.4em;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.prose h2 {
+  font-size: 1.45rem;
+  font-weight: 600;
+  line-height: 1.3;
+  margin-top: 2.2em;
+  margin-bottom: 0.5em;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.prose h3 {
+  font-size: 1.2rem;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1.8em;
+  margin-bottom: 0.4em;
+  color: var(--ink);
+}
+
+.prose h4 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 1.5em;
+  margin-bottom: 0.35em;
+  color: var(--ink-dim);
+}
+
+.prose h5 {
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 1.4em;
+  margin-bottom: 0.3em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+}
+
+.prose h6 {
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 1.2em;
+  margin-bottom: 0.3em;
+  color: var(--ink-faint);
+}
+
+.prose p {
+  margin-bottom: 1.1em;
+  color: var(--ink);
+}
+
+.prose ul, .prose ol {
+  margin-bottom: 1.1em;
+}
+
+/* The indent is on each item, not the list, so an item whose direction differs
+ * from its list's still has room for its marker on its own start side. */
+.prose li {
+  margin-bottom: 0.35em;
+  margin-inline-start: 1.6em;
+}
+
+.prose code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--bg-raised);
+  padding: 1px 5px;
+  border-radius: 2px;
+  border: var(--border);
+}
+
+.prose pre {
+  background: var(--bg-sunken);
+  border: var(--border);
+  border-radius: 3px;
+  padding: 16px 18px;
+  margin-bottom: 1.1em;
+  overflow-x: auto;
+}
+
+.prose pre code {
+  font-size: 0.84em;
+  background: none;
+  border: none;
+  padding: 0;
+  line-height: 1.55;
+}
+
+.prose blockquote {
+  border-inline-start: 3px solid var(--ink-ghost);
+  padding-inline-start: 18px;
+  margin-bottom: 1.1em;
+  color: var(--ink-dim);
+  font-style: italic;
+}
+
+.prose strong {
+  font-weight: 600;
+}
+
+.prose a {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid var(--accent-bg-strong);
+  transition: border-color 0.15s;
+}
+
+.prose a:hover {
+  border-bottom-color: var(--accent);
+}
+
+/* The shared accent focus ring (see button:focus-visible in app.css), in
+   place of the browser's thin blue one. Heading anchors get it too. */
+.prose a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.prose hr {
+  border: none;
+  border-top: var(--border);
+  margin: 2em 0;
+}
+
+/* A table wider than the column (many columns, or a long word in a cell)
+ * scrolls inside its .table-scroll wrapper (added by wrapTables), which hugs
+ * the table up to the column's width. The table keeps display: table, so
+ * screen readers still treat it as one. The wrapper is a tab stop so the
+ * keyboard can scroll it. */
+.prose .table-scroll {
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin-bottom: 1.1em;
+}
+
+.prose .table-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* The spacing below a table is on its .table-scroll wrapper; a table nested in a
+ * cell (raw HTML) isn't wrapped and needs none. */
+.prose table {
+  border-collapse: collapse;
+  font-size: var(--font-size-small);
+}
+
+.prose th,
+.prose td {
+  border: var(--border-strong);
+  padding: 8px 12px;
+  text-align: start;
+}
+
+/* URLs and code in cells (headers too) may break anywhere. Unbroken, a long
+ * URL sets its column's minimum width and the table squeezes the other columns
+ * into tall rows; in print a row can't split, so one could fill a page. Plain
+ * text keeps break-word: overflow-wrap: anywhere on a whole cell lowers its
+ * minimum width too, and the table then squeezes short columns until words like
+ * "Done" break mid-word. A long plain word still widens the table, which then
+ * scrolls. On a phone the column is too narrow for that to help: a URL broken
+ * into a few letters per line reads worse than a table that scrolls. */
+@media print, (min-width: 641px) {
+  .prose th a,
+  .prose td a,
+  .prose th code,
+  .prose td code {
+    overflow-wrap: anywhere;
+  }
+}
+
+.prose th {
+  background: var(--bg-raised);
+  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ink-dim);
+}
+
+.prose tr:hover {
+  background: var(--accent-bg);
+}
+
+/* The Compare view may wrap an item's content (checkbox included) in <ins>/<del>. */
+/* Reading view: in a <label class="task-check">, directly or in a loose item's <p>. */
+.prose li:is(:has(> .task-check), :has(> p:first-child > .task-check:first-child), :has(> input[type="checkbox"]), :has(> ins > input[type="checkbox"]), :has(> del > input[type="checkbox"])) {
+  list-style: none;
+  margin-inline-start: 0.4em;
+}
+
+.prose input[type="checkbox"] {
+  margin-inline-end: 0.4em;
+  accent-color: var(--accent);
+}
+
+.prose .task-check:has(input:enabled),
+.prose .task-check input:enabled {
+  cursor: pointer;
+}
+
+.prose .task-check input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .prose .task-check {
+    position: relative;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .prose .task-check input {
+    position: relative;
+    z-index: 1; /* above a neighbour's hit area */
+    width: 20px;
+    height: 20px;
+    margin-block: 0;
+    vertical-align: -4px;
+  }
+
+  /* 44px square, reaching into the margin rather than over the item's text.
+     Neighbours overlap: see retargetToNearestBox. */
+  .prose .task-check:has(input:enabled)::after {
+    content: '';
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-end: 0;
+    width: 44px;
+    height: 44px;
+    transform: translateY(-50%);
+  }
+
+  /* Links and highlights in the text around a box stay on top of its hit area. */
+  .prose :is(p, li) :is(a[href], mark) {
+    position: relative;
+    z-index: 1;
+  }
+}
+
+.prose .mermaid-diagram {
+  margin-bottom: 1.1em;
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+}
+
+.prose .mermaid-diagram svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Mermaid's HTML labels are <p>s inside the SVG. Let them inherit the
+   label color mermaid sets (e.g. classDef color:#fff) instead of taking
+   .prose p's ink. */
+.prose .mermaid-diagram p {
+  color: inherit;
+}
+
+.prose pre.mermaid-error::before {
+  content: attr(data-mermaid-error);
+  display: block;
+  margin-bottom: 0.75em;
+  padding: 0.5em 0.75em;
+  border-inline-start: 3px solid var(--diff-del-border);
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.prose .heading-anchor {
+  position: absolute;
+  left: -1em;
+  top: 0;
+  padding-right: 1em;   /* invisible hit area bridges gap to heading text */
+  opacity: 0;
+  font-size: 1em;
+  /* --ink-faint, not --ink-ghost: the '#' is text and needs 4.5:1 when
+     shown (4.95:1 light, 5.12:1 dark on --bg). */
+  color: var(--ink-faint);
+  text-decoration: none;
+  border-bottom: none;
+  transition: opacity 120ms ease 150ms;  /* fade-out delayed for forgiveness */
+}
+
+.prose h1:hover .heading-anchor,
+.prose h2:hover .heading-anchor,
+.prose h3:hover .heading-anchor,
+.prose h4:hover .heading-anchor,
+.prose h5:hover .heading-anchor,
+.prose h6:hover .heading-anchor,
+.prose .heading-anchor:hover,
+.prose .heading-anchor:focus-visible {
+  transition-delay: 0ms;
+  opacity: 1;
+}
+
+/* color shifts to accent only on direct # hover/focus, not on parent heading hover */
+.prose .heading-anchor:hover,
+.prose .heading-anchor:focus-visible {
+  color: var(--accent);
+}
+
+/* Touch / no-hover devices have no way to reveal a hover-only marker, and
+ * the inline '#' clutters every heading. Hide it; mobile users still get
+ * heading permalinks via the selection-tooltip 'Copy link' affordance. */
+@media (hover: none) {
+  .prose .heading-anchor {
+    display: none;
+  }
+}
+
+/* Also hide on narrow viewports (≤640px): the gutter collapses to zero at this
+ * breakpoint so the absolute-positioned anchor would overflow outside the prose
+ * area regardless of hover support. Kept separate from (hover: none) because
+ * the two conditions are independent — a wide touch tablet still has a gutter. */
+@media (max-width: 640px) {
+  .prose {
+    padding-left: 0;
+  }
+
+  .prose .heading-anchor {
+    display: none;
+  }
+}
+
+/* Print: paper doesn't scroll and has no hover, so the column flows across pages.
+ * The app's chrome is hidden in app.css; these come after the screen rules above so
+ * they win at equal specificity. */
+@media print {
+  .prose {
+    padding-left: 0;
+  }
+
+  /* Comment and suggestion highlights are review UI, not content. */
+  /* Settled suggestions (with history shown) fade and strike their text; on paper
+     it is ordinary document text. */
+  .prose mark {
+    background: none !important;
+    border: none !important;
+    color: inherit !important;
+    opacity: 1 !important;
+    text-decoration: none !important;
+    outline: none !important;
+    box-shadow: none !important;
+  }
+
+  .prose a {
+    color: var(--ink);
+    border-bottom: none;
+    text-decoration: underline;
+  }
+
+  /* Paper doesn't scroll: wrap code and fit tables to the page. */
+  .prose pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: visible;
+  }
+
+  .prose .table-scroll {
+    width: auto;
+    max-width: none;
+    overflow: visible;
+  }
+
+  .prose table {
+    width: 100%;
+  }
+
+  .prose h1, .prose h2, .prose h3,
+  .prose h4, .prose h5, .prose h6 {
+    break-after: avoid;
+    break-inside: avoid;
+  }
+
+  .prose pre,
+  .prose blockquote,
+  .prose tr,
+  .prose img,
+  .prose .img-missing,
+  .prose .mermaid-diagram {
+    break-inside: avoid;
+  }
+
+  .prose p, .prose li {
+    orphans: 3;
+    widows: 3;
+  }
+}

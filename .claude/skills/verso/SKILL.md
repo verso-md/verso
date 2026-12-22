@@ -1,0 +1,266 @@
+---
+name: verso
+description: >
+  Guide users through working with verso, a portable Markdown-native document format
+  with deterministic revision history, comments, suggestions, and merge capabilities.
+  Use this skill whenever the user mentions verso documents, the verso CLI, `.verso.*/`
+  directories, or tasks like creating versioned Markdown documents, committing revisions,
+  merging document branches, resolving merge conflicts in verso, or checking document
+  status/history. Also trigger when users reference verso commands (verso new, verso commit,
+  verso merge, etc.) or ask about deterministic document versioning for Markdown files.
+---
+
+# verso — Markdown-native document versioning
+
+verso gives Markdown files a built-in revision history with deterministic merges. Think of it like git, but for a single document — no repo needed, just a `.verso.<stem>/` directory co-located with your `.md` file.
+
+**Check `verso guide` first.** The installed binary carries workflow notes that match its own version: `verso guide` lists the topics (`remotes`, `anchors`, `review`, `merge`), and `verso guide <topic>` prints one. This file can lag behind the binary; when they disagree, trust `verso guide` and `verso <cmd> --help`. Errors that a topic explains end with a pointer such as `see: verso guide merge`.
+
+## If you are an agent, say so
+
+Set `VERSO_AGENT` to your name, or pass `--agent <name>`, on **every** command that writes: `new`, `commit`, `comment add`, `comment resolve`, `suggest create`, `suggest apply --commit`. verso doesn't detect agents, so without it your work is recorded as the person's own.
+
+```bash
+export VERSO_AGENT=claude                    # for the whole shell session
+verso commit --agent claude -m "Fix typos"   # or per command, if exports don't persist
+```
+
+- Use the same name every time: a different name is a different contributor. Case doesn't matter.
+- The person's name and email are still resolved as usual (see [Configuration](#configuration)), and output shows `claude for Alice <alice@example.com>`. Don't put the agent's name in `VERSO_AUTHOR_NAME` or `config.toml`.
+- `--agent ""` records the person even when `VERSO_AGENT` is set. Use it only for work the person did themselves.
+- `verso serve` and the daemon ignore both, so edits made in the browser stay the person's.
+
+## Quick reference
+
+| Command | What it does |
+|---------|-------------|
+| `verso new <file>` | Create a new versioned document, or start tracking an existing Markdown file, keeping its text (`file` is required; accepts a bare stem or a `.md` path) |
+| `verso commit -m "message"` | Save a new revision of the document |
+| `verso status` | Show current revision, author, and whether the working copy is modified |
+| `verso log` | Show revision history (add `--oneline` for compact view, `--limit N` to cap) |
+| `verso diff [file] [rev_a] [rev_b]` | Show differences (default: HEAD vs working copy) |
+| `verso read [file]` | Print the current document (the working copy). `--grep TEXT`, `--offset N`, `--limit N` and `--max-block-chars N` print part of it; `--anchors` puts a token before each block; `--json` adds line numbers and block counts |
+| `verso show [file] <rev_id>` | Display a revision's metadata and content (file is optional; when given, it comes before the revision). `--assets [--out DIR]` extracts that revision's recorded assets instead |
+| `verso merge <rev_id_or_path>` | Merge another revision or another verso repo into HEAD (always produces clean output) |
+| `verso comment <file> add <body> --line N` | Add a comment anchored to a line |
+| `verso comment <file> add <body> --quote TEXT [--occurrence N]` | Add a comment anchored to the span matching `TEXT` exactly in HEAD (may span paragraphs). If `TEXT` matches more than once, the error lists candidates; `--occurrence N` (1-based) picks one |
+| `verso suggest <file> create --line N <replacement>` | Suggest a replacement for a line |
+| `verso gc [file] --assets [--keep-recent N]` | Prune asset blobs no retained revision references (default: keep only HEAD's; `N` must be at least 1). Asks first; `--yes` skips the prompt |
+| `verso pack [file] [--assets all\|recent:N\|head]` | Bundle the document + full history into a portable `<stem>.verso` file (tar+zstd) |
+| `verso unpack <bundle.verso>` | Restore the store and check out the working copy from a bundle |
+| `verso bundle-push <file> <output>` | Write the document to a `.verso` bundle file at `output` |
+| `verso bundle-pull <file> <bundle>` | Pull revisions from a `.verso` bundle and merge them into the local document |
+| `verso open [path]` | Open a document in the browser through the shared background daemon (port 3773), starting it if needed. `--no-open` prints a sign-in link that works once. Every request needs that browser session or `Authorization: Bearer $(verso daemon token)` |
+| `verso daemon start\|stop\|status\|restart\|run\|token` | Control that daemon. It belongs to the user: agents should not stop or restart it, and should test with their own `VERSO_HOME` and `VERSO_DAEMON_PORT` |
+| `verso serve [path]` | Start the local REST + WebSocket server with the embedded viewer/editor UI. Needs no token unless `--auth` is given. Requests from another origin or `Host` get 403; `--allow-origin` permits one |
+| `verso share <file> [--server URL\|NAME]` | Publish the document to a server and print a share URL. Server order: `--server` or server argument > configured remote > `VERSO_SERVER` > `default_server` in `~/.verso/config.toml` > https://vso.pub. A name (no `://`) is looked up in `[servers]` in `~/.verso/config.toml`; unknown names are an error. Using either default asks first, and fails without `--yes` when not on a terminal. `--remote` takes a remote name, not a URL |
+| `verso push <file> [remote]` | Push new local revisions to the remote (default remote: `origin`) |
+| `verso pull <file> [remote]` | Pull and merge revisions others have pushed (`<file>` may instead be a share URL) |
+| `verso remote [file] add\|list\|remove` | Manage remotes. `add <name> <url> [--doc-id ID]` |
+| `verso migrate <file>` | Upgrade a legacy `.verso/` store to `.verso.<stem>/`, and rewrite the deprecated `assets_dir` config key to `assets_dirs` |
+| `verso validate <file> [--strict] [--json]` | Check the store's integrity (structure, config, objects, HEAD, assets, comments) and warn about referenced assets missing from disk and dead `#fragment` links. `--strict` fails on warnings |
+| `verso recent` | List recently accessed documents |
+| `verso guide [topic]` | Print version-matched workflow notes (`remotes`, `anchors`, `review`, `merge`); no topic lists them |
+
+Most commands take the `.md` file as a **positional** argument; it is inferred only when the current directory contains exactly one verso document. There is no `--dir` flag — when you are not in the document's directory, pass the file path explicitly (e.g. `verso commit -m "msg" path/to/doc.md`). When a command does take a file, argument order is **file first**: `verso show [file] <rev>`, `verso diff [file] [rev_a] [rev_b]`, `verso comment [file] add ...`. The exception is `verso serve`, whose optional `path` argument can point at a specific `.md` file to serve, or at a directory to discover and serve every verso document under it.
+
+## Core workflow
+
+### Starting a new document
+
+```bash
+# Bare stem — creates proposal.md
+verso new proposal
+
+# Explicit .md path — from scratch or from an existing Markdown file
+verso new draft.md
+```
+
+This creates a `.verso.<stem>/` directory alongside the file with the initial revision. The Markdown file becomes the "working copy."
+
+### Making revisions
+
+Edit the Markdown file normally with any editor, then commit:
+
+```bash
+verso commit -m "Add introduction section"
+```
+
+verso canonicalizes the Markdown (normalizing whitespace, line endings, Unicode) before hashing, so trivial formatting differences don't create spurious revisions. If nothing meaningful changed, it prints "no changes."
+
+### Reading a document
+
+To read the current text, use `verso read`, not `verso show` (which needs a revision ID and prints a metadata header). For a long document, read only what you need:
+
+```bash
+verso read doc.md                                  # the file, as it is
+verso read doc.md --json --limit 0                 # just the counts: total_blocks
+verso read doc.md --offset 0 --limit 40 --anchors  # the first 40 blocks, with tokens
+verso read doc.md --grep "retry" --json            # blocks that mention "retry", with line numbers
+verso read doc.md --max-block-chars 80             # the start of every block
+```
+
+- A block is a heading, paragraph, list item, code block, table row, HTML block or front matter. `--offset` and `--limit` count blocks, or with `--grep` the blocks that match.
+- `start_line` in the JSON is what `comment add --line` and `suggest create --line` take, as long as `modified` is false. If it is true, commit first.
+- To see what surrounds a match, take its `index` from the JSON and read again with `--offset` a little before it and `--limit`.
+- JSON `text` leaves out list markers, task checkboxes and code fences. The plain output shows them, but `--grep` doesn't search them, so `--grep mermaid` doesn't find ` ```mermaid ` blocks.
+- A token (`[3f9a12cd]`) names a block by its text, so it survives edits elsewhere but not edits to that block. Tokens aren't part of the document: never write them into the `.md` file. `comment` and `suggest` don't take them yet.
+
+### Checking status and history
+
+```bash
+verso status          # shows HEAD revision, author, modification state
+verso log             # full history
+verso log --oneline   # compact: abbreviated ID + message per line
+verso diff            # what changed since last commit
+```
+
+### Sharing and publishing
+
+A committed revision is **local only**. To let others see it, publish to a remote:
+
+```bash
+verso share doc.md --server https://vso.pub   # first time: registers the doc on the server, prints a share URL
+verso commit -m "edit" doc.md
+verso push doc.md           # send new local revisions to the remote
+verso pull doc.md           # fetch and merge revisions others have pushed
+```
+
+Name the server explicitly (`--server <url|name>` or a server argument). A bare `verso share doc.md` with no remote and no `VERSO_SERVER` prompts before publishing to the default server (`default_server` in `~/.verso/config.toml`, else the public https://vso.pub), and fails in non-interactive use unless you pass `--yes`. `--remote` takes a remote name such as `origin`; passing a URL there is an error.
+
+Key rule: on a shared document, readers with the share URL see **only pushed revisions**. `verso commit` does not publish. Always `verso push` after committing when the doc is shared, otherwise your revision stays invisible to other readers and to other sessions that pull it.
+
+### Packing, unpacking, and serving locally
+
+For offline transfer (email, USB drive, air-gapped systems) without a remote server, pack the full history into a single portable file:
+
+```bash
+verso pack doc.md            # writes doc.verso (tar+zstd) alongside doc.md
+verso unpack doc.verso       # elsewhere: restores the store and checks out doc.md
+```
+
+To browse or edit a document with the viewer/editor UI instead of the CLI, start the local server:
+
+```bash
+verso serve doc.md           # serves one document; opens a browser tab by default
+verso serve --workspace .    # serves every verso document found under a directory
+```
+
+`verso serve` accepts `--port`, `--no-open` (skip auto-opening a browser), and `--strict-port` (fail instead of scanning for a free port).
+
+When an agent starts `verso serve` in the background, pick its own `--port` (never 3773, the default other people use), pass `--strict-port`, record the PID (`verso serve doc.md --no-open --port 4801 --strict-port & echo $! > "$T/serve.pid"`, with `T=$(mktemp -d)`), and stop only that PID with `kill`. Never stop servers by name or pattern (`pkill -f "verso serve"`, `killall`): that kills every `verso serve` on the machine, including ones other people and agents are using. In the verso repo, see [Running servers as an agent](../../../CLAUDE.md#running-servers-as-an-agent).
+
+### Merging
+
+verso supports merging from a revision ID within the same document, or from another verso repo on disk:
+
+```bash
+# Merge from another copy of the document
+verso merge ../colleague-copy/
+
+# Merge a specific revision by ID (minimum 8 hex chars)
+verso merge a1b2c3d4e5f6
+```
+
+Merges use 3-way diff3 with automatic conflict resolution for common cases (both sides inserted at the same point, whitespace-only changes, sub-line edits that don't overlap). If conflicts remain, they're written to the working copy with standard `<<<<<<<`/`=======`/`>>>>>>>` markers.
+
+### Resolving conflicts
+
+All merges produce clean output. Most overlapping edits are auto-resolved (keep-both, whitespace, sub-line, superset). The rare case where both sides edit the exact same words differently is resolved by last-writer-wins: the revision with the later timestamp wins, ties break by lex-smaller revision ID. If both sides changed, to different text, and either adds plus removes more than 2,000 lines, last-writer-wins applies to the whole document. The losing text is always recoverable via `verso show <parent_rev_id>`.
+
+## Configuration
+
+Author identity is resolved in this order:
+1. `.verso.<stem>/config.toml` `[author]` section
+2. Environment variables `VERSO_AUTHOR_NAME` and `VERSO_AUTHOR_EMAIL`
+3. `[author]` in the user config `~/.verso/config.toml`
+4. `git config user.name` / `git config user.email`
+
+An agent name from `--agent` or `VERSO_AGENT` is added to whichever identity that gives. It is never saved to a config file.
+
+The user config `~/.verso/config.toml` is shared by every document. Besides `[author]` it can name servers and set the default for `verso share`:
+
+```toml
+default_server = "https://vso.pub"   # URL or a [servers] name
+
+[servers]
+local = "http://localhost:3894"
+```
+
+The per-document `.verso.<stem>/config.toml` sets asset directories and merge behavior:
+
+```toml
+spec_version = "1.0"
+
+[document]
+assets_dirs = ["assets"]   # list, relative to the .md file; default ["assets"]
+
+[author]
+name = "Your Name"
+email = "you@example.com"
+contributor_id = "546e981eb985c243"   # generated on first commit
+
+[merge]
+auto_resolve = true   # set to false to disable automatic conflict resolution
+```
+
+Older stores may have the singular `assets_dir = "assets"`. It still works as a deprecated alias for a one-element list, and `verso migrate <file>` rewrites it. Setting both `assets_dir` and `assets_dirs` is an error.
+
+## Assets
+
+Images and other media referenced from the Markdown are versioned with the document:
+
+- **Tracked at commit.** `verso commit` records every inline media reference under one of the `assets_dirs`: `![...](assets/x.png)`, or `<img>`, `<video>`, `<audio>`, `<source>` with `src="assets/..."`. A plain link (`[...](assets/x.pdf)`) is not tracked. Images outside `assets_dirs` aren't tracked either. Commit warns about one that exists on disk in some other directory (`![x](images/x.png)`), but not about an image next to the `.md` file (`![x](x.png)`).
+- **Part of the revision.** Each revision carries an asset list of `path`, `hash`, and `size` entries, and that list is part of the revision ID. Changing an image's bytes and committing produces a new revision even if the text is unchanged.
+- **Blobs are content-addressed** in `.verso.<stem>/asset-blobs/<sha256>`. The working-copy files stay in the assets directory, never inside `.verso.<stem>/`.
+- **History.** `verso log` and `verso diff` list the assets each revision added, removed, or modified. `verso show [file] <rev> --assets [--out DIR]` writes a past revision's images out so you can see them as they were.
+- **`verso status`** reports assets against HEAD's asset list: **new** (referenced, on disk, not yet tracked), **modified** (tracked, file changed), **de-referenced** (tracked, no longer referenced in the Markdown), and **missing** (referenced, not on disk). A missing file warns at commit but doesn't fail it; HEAD's entry carries forward.
+- **Packing.** `verso pack --assets <all|recent:N|head>` picks which blobs go in the bundle (default `all`). `head` leaves history in place but makes older revisions' images unviewable. `pack` checks that every blob in scope is present and aborts otherwise.
+- **Not yet: push/pull assets.** The spec defines `--assets` for `push` and `pull`, but the CLI doesn't have the flag, and push and pull don't transfer asset blobs for current stores. Revisions still carry their asset lists, so a pulled revision can reference images whose blobs you don't have, and packing after such a pull can fail under any mode. To hand someone a document with its images, `verso pack` it from the store where it was committed.
+- **`verso gc --assets`** deletes blobs not referenced by HEAD, or with `--keep-recent N`, not referenced by the N revisions nearest HEAD. Older revisions lose their images, permanently. Blobs are never pruned automatically.
+
+## Directory structure
+
+Each document gets its own co-located, stem-named store — `<stem>.md` pairs with `.verso.<stem>/`:
+
+```
+my-doc/
+  document.md            # the working copy (editable Markdown)
+  .verso.document/
+    HEAD                 # current revision ID
+    config.toml          # document configuration
+    comments.jsonl       # comments and suggestions (append-only)
+    contributors.jsonl   # known contributor identities
+    objects/             # content-addressed blobs and revision objects
+    asset-blobs/         # content-addressed embedded assets (images, etc.)
+```
+
+Remotes (added via `verso remote add`) are stored in `config.toml`, not as a separate directory. Asset working copies live in the `assets_dirs` directories next to the `.md` file (see [Assets](#assets)).
+
+A legacy single `.verso/` store from older documents can be upgraded with `verso migrate <file>`.
+
+## Key concepts
+
+- **Revisions are immutable** — each revision gets a deterministic SHA256 ID computed from its content, parents, contributor, message, and asset list. Same inputs always produce the same ID.
+- **Merges are deterministic** — auto-merge revisions use a fixed contributor identity (`verso-merge <>`) and message (`auto-merge`) so any two implementations produce identical merge revisions.
+- **Revision IDs can be abbreviated** — use at least 8 hex characters when referencing a revision.
+- **The working copy is canonical** — verso normalizes Markdown on commit (BOM removal, line ending normalization, trailing whitespace handling, blank line collapsing, Unicode NFC). Your content is preserved, but formatting is made consistent.
+
+## Verifying changes and common gotchas
+
+- **Argument order is file-first.** When you pass a file, it comes before any revision: `verso show [file] <rev>`, `verso diff [file] [rev_a] [rev_b]` — not rev-first. Passing a file after the revision errors. The file is optional and inferred when the current directory holds exactly one verso document, so pass it explicitly otherwise.
+- **Do not pipe verso through `2>/dev/null | grep -c`.** If the command errors (for example, wrong argument order), the suppressed error plus an empty grep reads back as a misleading `0` that looks like real data. Run the command bare first to confirm its output, then grep.
+- **Verify after commit and push**, especially on a shared doc: `verso diff [file]` should be empty, and `verso show [file] <rev>` should contain your change. Treat `verso status` and `verso diff` as the authoritative "is anything pending" signal.
+- **verso assumes a single writer per document.** If several agents or people edit one shared working copy at the same time, `status` can read "clean" while the file differs from a given revision, and concurrent edits can interleave. Prefer one writer at a time and append-only edits, and verify explicitly after pushing. For many concurrent authors, give each their own document rather than sharing one working copy.
+
+## Helping the user
+
+When the user asks about verso, guide them through the appropriate workflow. A few tips:
+
+- If they haven't set up author info yet, verso will try to pull from git config automatically and save it to `config.toml`. If that fails, suggest they add `[author]` to `.verso.<stem>/config.toml` or set `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL` env vars.
+- If they're confused about revision IDs, explain that they're SHA256 hashes and can be abbreviated to 8+ characters. `verso log --oneline` shows the abbreviated form.
+- For merges, explain that all merges produce clean output. Overlapping edits use last-writer-wins. The losing text can be recovered with `verso show` on the parent revision.
+- When the verso document isn't in the current directory, pass its `.md` path explicitly as the positional argument — there is no `--dir` flag.
+- verso is not git — it versions a single document, not a whole repository. Each `.verso.<stem>/` directory tracks one co-located document.
+
+For questions about the spec or internals, read `references/spec-summary.md` in this skill directory.

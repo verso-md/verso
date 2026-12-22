@@ -1,0 +1,586 @@
+# verso CLI Reference v1.0
+
+> Commands, options, configuration, and output of the `verso` command-line client.
+
+**Status:** v1.0
+**Date:** 2026-03-10
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+
+---
+
+# 1. Scope
+
+This document describes the `verso` CLI: its commands, options, exit codes, environment variables, the per-user configuration file, and output conventions. Requirements here apply to the reference CLI and to other tools that offer a `verso`-compatible command line. They are not part of the document format: a tool can read and write conformant verso documents without implementing any of them.
+
+The document format is defined in the [verso Specification](verso-spec.md), and the server protocol in the [Sync Protocol](verso-protocol.md). References written **spec §N** and **protocol §N** point to those documents. A bare "Section N" refers to this one.
+
+These sections were sections 5.2, 5.3, 22.7, 25, and 26 of the v1.0 specification before it was split, together with the CLI rules from §6.4 (file extension for `verso new`), §8.3.6 (`--no-auto-resolve`), §16.2, §22.5–22.6, and §23.1–23.8 (see Appendix A). Appendix A maps the old section numbers to the new ones.
+
+---
+
+# 2. Invocation
+
+```
+verso [global-options] <command> [command-options] [arguments]
+```
+
+If no command is given, print usage and exit with code 2.
+
+# 3. Global Options
+
+| Option | Description |
+|--------|-------------|
+| `--verbose` | Verbose output to stderr |
+| `--quiet` | Suppress non-error output |
+| `--agent <name>` | Name of the agent running the command for the configured person (Section 8). Overrides `VERSO_AGENT` |
+| `--version` | Print `verso <semver>` and exit |
+| `--help` | Print help and exit |
+
+`--verbose` and `--quiet` are mutually exclusive (exit code 2 if both given).
+
+# 4. Commands
+
+## `verso new <stem>`
+
+Create a new verso document, or start tracking an existing Markdown file. Creates `<stem>.md` (if it does not already exist) and `.verso.<stem>/` in the current directory. If `<stem>.md` exists, its content becomes the initial revision, and the file is changed only by canonicalization (spec §3). If the argument ends in `.md`, the extension is stripped before deriving the stem — `verso new notes` and `verso new notes.md` are equivalent.
+
+- `verso new notes` → creates `notes.md` + `.verso.notes/`
+- `verso new notes.md` → same as above
+- `verso new meeting-2026` → creates `meeting-2026.md` + `.verso.meeting-2026/`
+
+The new store is laid out as spec §6.4 requires. If a file argument has an extension other than `.md` (e.g., `.txt`, `.rst`), implementations MUST reject it with an error. Bare stems without an extension MUST be accepted and MUST be treated as if `.md` were appended.
+
+**Output:** `Created <stem>.md: <rev_id_short>`, or `Now tracking existing file <stem>.md: <rev_id_short>` if `<stem>.md` already existed
+**Errors:** `.verso.<stem>/` exists → `error: .verso.<stem>/ already exists in <dir>` (exit 1), leaving the file and the store untouched. Argument has a non-`.md` extension → `error: unsupported file type` (exit 2).
+
+## `verso commit <stem>.md -m <message>`
+
+Create a new revision from the working copy. Canonicalize, compare with HEAD, create revision if different. Asset handling and commit-time warnings are in Section 15.1.
+
+**Output:** `[<rev_id_short>] <message>` or `no changes`
+**Errors:** No `.verso.<stem>/` → exit 1. No message → exit 2.
+
+## `verso status <stem>.md`
+
+Show current revision, working copy state, comment/suggestion counts. Asset state is reported as described in Section 15.3.
+
+**Output:**
+```
+On revision: <rev_id_short>
+Contributor: [<agent> for ]<name> <<email>>
+Message: <last_commit_message>
+
+Working copy: <modified|clean>
+Comments: <N> active, <N> resolved
+Suggestions: <N> pending, <N> applied
+```
+
+## `verso log [--limit <n>] [--oneline]`
+
+Walk DAG from HEAD in reverse topological order. Revisions at the same topological depth MUST be ordered by `rev_id` descending (lexicographic).
+
+Asset changes are displayed as described in Section 15.2.
+
+**Default output:** Full revision blocks with metadata.
+**`--oneline`:** `<rev_id_short> <message>` per line.
+
+## `verso diff [<rev_a>] [<rev_b>]`
+
+No args: HEAD vs working copy. One arg: `<rev_a>` vs working copy. Two args: `<rev_a>` vs `<rev_b>`.
+
+Output in unified diff format with 3 lines of context. Asset differences are reported as described in Section 15.2.
+
+## `verso read [<stem>.md] [--anchors] [--offset <n>] [--limit <n>] [--max-block-chars <n>] [--grep <text>] [--json]`
+
+Print the current document: the working copy, committed or not. Without options, the output is the file byte for byte. If the working copy has uncommitted changes, a note on stderr says so.
+
+The options work on the document's blocks, in its canonical form (spec §3), parsed as the reader does, with front matter only at the start of the document. A block is a heading, a paragraph, a list item (its own text, without the marker, the task checkbox or nested items), a fenced or indented code block (without the fence lines), a table row (including the header row, but not the delimiter row), an HTML block, or front matter. Paragraphs of a list item after its first are blocks of their own. Blank lines around a block aren't part of it, and what has no text, such as an empty list item or code block, isn't a block. Thematic breaks, link reference definitions and the `[!NOTE]` line of a GitHub alert aren't either.
+
+- `--anchors` prints each block's token, in brackets, on a line of its own before the block's first line (for fenced code, before the opening fence).
+- `--grep <text>` keeps only blocks whose text contains `<text>`, ignoring case and treating any run of whitespace as one space, so `<text>` can match across a line break (except in a block quote, where the `>` of the next line is part of the text). What isn't in a block's text, such as the language of a code block or a task checkbox, isn't searched.
+- `--offset <n>` skips the first `<n>` blocks, and `--limit <n>` prints at most `<n>`. With `--grep`, they count only the blocks it keeps.
+- `--max-block-chars <n>` cuts the text of longer blocks to `<n>` characters (Unicode scalar values) and marks the cut with `… [<m> more characters]`. The token of a cut block is still for the whole block.
+- `--json` prints an object instead of text, whether or not the other options are given.
+
+A selected block is printed with the whole lines it is on, so with its list marker or code fences. A blank line separates it from the block printed before it if blocks between them were left out.
+
+**Tokens.** A token is a prefix, at least 8 hex characters, of the SHA-256 of the block's text. It is longer when the texts of two blocks in the document would otherwise share it. When several blocks have the same text, the token also has the block's position among them and their number: `3f9a12cd.2of3`. So a token stays the same when other blocks change, and names nothing once its own block does. When the number of identical blocks changes, their old tokens are an error rather than a guess at which one was meant. Implementations MUST NOT write tokens to the document or the store.
+
+**`--json` output:**
+
+| Field | Value |
+|-------|-------|
+| `head` | The HEAD revision ID |
+| `modified` | Whether the working copy has uncommitted changes |
+| `total_blocks` | The number of blocks in the document, whatever the options |
+| `matching_blocks` | The number of blocks `--grep` keeps, before `--offset` and `--limit`; without `--grep`, the same as `total_blocks` |
+| `blocks` | The selected blocks, in order |
+
+Each block has `index` (the number of blocks before it in the document, so the `--offset` that starts at it), `token`, `kind` (`heading`, `paragraph`, `list_item`, `code`, `table_row`, `html` or `front_matter`), `start_line` and `end_line` (1-based and inclusive, in the canonical text, which is what `--line` counts), `text`, and `cut` (whether `--max-block-chars` cut `text`; the cut isn't marked in `text` itself).
+
+## `verso show <rev_id>`
+
+Display revision metadata and content. Accepts abbreviated IDs (minimum 8 hex chars).
+
+## `verso share <stem>.md [<server>] [--server <server>] [--remote <name>] [--yes]`
+
+Push if needed, then return a shareable URL from the remote. `<server>` is a URL or a `[servers]` name from the global config (Section 9).
+
+`--remote` names the remote to share through (default: `origin`). The value MUST match `[a-zA-Z0-9_-]+` (spec §6.3, "Remotes in `config.toml`"); implementations MUST reject anything else, including URLs, rather than treat it as an unconfigured remote. The positional `<server>` and `--server` both name the server explicitly; implementations MUST reject a command that gives both. A value without `://` is a `[servers]` name (Section 9). A positional URL MUST start with `http://` or `https://` and MAY be any URL on the server, such as a document URL; only its scheme, host, and port are used. `--server` is used as given, so name a server mounted under a path (e.g. `https://host/verso`) with `--server`.
+
+**Already shared.** If the remote is configured with a `doc_id`, `verso share` pushes to it (as `verso push`) instead of creating a new document. If an explicit server (`<server>` or `--server`) names a different server from the remote's `url`, implementations MUST fail without pushing, rather than ignore the requested server. Servers are compared by scheme, host (case-insensitive), port (the scheme's default port if none is given), and path (ignoring a trailing `/`); two URLs that agree on all four name the same server.
+
+**Server resolution.** For a remote with no `doc_id` (absent or empty), `verso share` creates a new document (`createDocument`, protocol §3.2) on the first of:
+
+1. An explicit server (`<server>` or `--server`).
+2. The remote's configured `url`.
+3. The `VERSO_SERVER` environment variable, unless empty or only whitespace.
+4. The global config's `default_server` (Section 9), unless empty.
+5. The built-in default server, `https://vso.pub`.
+
+This is the order in Section 10.
+
+Before uploading, implementations SHOULD print the resolved server and the rule that selected it (e.g. `Server: https://vso.pub (built-in default)`) to stderr, unless `--quiet` is given.
+
+**Confirmation for the default server.** Sharing makes a document readable by anyone with the URL, so publishing to a default server (rule 4 or 5) when nothing more specific selected one MUST NOT happen silently:
+
+- With `--yes` (`-y`), implementations MUST proceed without asking.
+- Otherwise, if stdin and stderr are both terminals, implementations MUST ask for confirmation naming the server (e.g. `Publish <stem>.md publicly to https://vso.pub? [y/N]`) and proceed only on an affirmative answer (`y` or `yes`, case-insensitive). Any other answer, including an empty one, declines.
+- Otherwise (stdin or stderr is not a terminal), implementations MUST fail with an error that names `--yes` and `--server`.
+
+Servers chosen by rules 1–3 are explicit choices and MUST NOT prompt. `--quiet` MUST NOT skip the confirmation. A declined or failed confirmation MUST exit with a non-zero status, MUST upload nothing, and MUST NOT write or change remote configuration.
+
+After the document is created, implementations MUST record the server URL and returned `doc_id` in the remote (spec §6.3). If the remote already existed without a `doc_id`, its `url` is replaced by the server the document was created on.
+
+## `verso push <stem>.md [<remote>]`
+
+Push local revisions to remote (default: `origin`). `<remote>` is a remote name or a document share URL (`…/d/<doc_id>[/<slug>]`). Query server head, send missing objects. Push has no `--assets` option: the push wire format carries no transfer scope, and a pushing client MUST include every asset blob its new revisions introduce (protocol §3.2, §5.2).
+
+**Remote mode** (`<remote>` is a name, or omitted): the output is the document's share URL on its own line. The reference CLI does not print a revision count.
+
+**URL mode** (`<remote>` is a share URL): before pushing, implementations first record the URL as a remote of the document. They reuse the remote that already has this `doc_id` (updating its `url` if the server changed), else write `origin`, or `remote-<first 8 characters of doc_id>` if `origin` already points at a different document. The fallback name is not checked for collisions: if a remote of that name already exists for a different document, it is overwritten. Rename or remove such a remote beforehand. This writes the document's `config.toml` (spec §6.3) and then updates the local document index (in `~/.verso/state.db`, a CLI-local record of where each `doc_id` lives on this machine, outside the document format). The remote is written before the push and stays if the push fails; the index is updated only after a successful push. The output is `Pushed to <remote> (head: <rev_id_short>)` followed by `URL: <share URL>`, or `Already up to date.` when the server already has the local head and there is nothing else to send.
+
+In remote mode, a successful push likewise refreshes the index entry when the remote can be read. `--quiet` suppresses all of the output above.
+
+**Errors:** Behind → `push rejected: local is behind remote (pull first)`. Diverged → `push rejected: histories have diverged (pull and merge first)`.
+
+## `verso pull <target> [<remote>] [--assets <all|recent:N|head>]`
+
+Pull revisions from remote (default: `origin`). `<target>` is `<stem>.md` or a document share URL. With a URL, the local copy is located (or downloaded) and `<remote>` MUST NOT be given. Fast-forward if possible. If a fast-forward would overwrite uncommitted changes in the working copy, the fetched objects are stored, HEAD and the working copy are left untouched, and `verso pull` exits with an error directing the user to commit first (protocol §2.2). If diverged, print merge instructions. `--assets` narrows asset blob transfer scope (default `all`; see spec §23.5) and maps to `assetsScope` in the pull query (protocol §3.2). If the server refuses the pull with `PULL_TOO_LARGE`, the assets in scope are fetched over several requests (protocol §5.2).
+
+**Output** (reference CLI; it prints no revision count):
+- Fast-forward: `Fast-forward: <old_short> -> <new_short>`. When the local store has no HEAD yet (a first-time download), the old side is the literal string `null`: `Fast-forward: null -> <new_short>`.
+- Already current: `Already up to date.`, or `Already up to date (local is ahead).` when local HEAD is ahead of the remote
+- Diverged: merge instructions on stderr
+- A URL pull that downloads a new local copy first prints `Downloaded to <path>`, then one of the lines above.
+
+A successful pull refreshes the document's local index entry whenever the remote can be read (always, for a URL pull). A pull by URL also records the remote. If the index already locates a local copy, the remote is chosen as in `verso push` URL mode. A first-time download instead initializes a new store and writes `origin` unconditionally; that store and remote remain if the pull then fails.
+
+## `verso merge <rev_id> [--no-auto-resolve] [--allow-unrelated]`
+
+Merge a revision into HEAD. Find LCA, perform 3-way merge with auto-resolution (spec §8.3) unless `--no-auto-resolve` is given. All merges produce clean output — overlapping edits that cannot be auto-resolved use Last-Writer-Wins (spec §8.3.5), and so does the whole document when both sides differ from the base and from each other and either side's changes exceed the edit distance cap (spec §8.2.1).
+
+If HEAD and `<rev_id>` share no common ancestor, fail without changing anything unless `--allow-unrelated` is given (spec §9.3.1).
+
+The CLI MUST support `--no-auto-resolve`, which disables auto-resolution for that merge as spec §8.3.6 describes. Without the flag, the document's `[merge] auto_resolve` setting applies.
+
+Create merge revision using sentinel contributor `verso-merge` and message `auto-merge` (spec §12.1), update HEAD and working copy. If conflicts were auto-resolved, report the count (e.g., `Merged cleanly (2 conflicts auto-resolved, 1 overlapping edit(s) resolved last-writer-wins)`).
+
+## `verso comments [--all] [--resolved]`
+
+List comments. Default: active only. Re-anchor to current HEAD for display.
+
+## `verso suggestions [--all]`
+
+List suggestions. Default: pending only.
+
+## `verso apply-suggestion <suggestion_id>`
+
+Apply a suggestion to the working copy. Does NOT auto-commit: the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8).
+
+## `verso suggest [<stem>.md] reject <suggestion_id> [--reason <text>]`
+
+Reject a pending suggestion. The document is not changed. Records the current author as `rejected_by` and, with `--reason`, the text as `rejection_reason` (spec §16.1). A blank reason counts as none. Fails when no author can be resolved (Section 8).
+
+## `verso resolve-comment <thread_id>`
+
+Mark a comment thread as resolved.
+
+## `verso remote [<stem>.md] add <name> <url> [--doc-id <doc_id>]`
+
+Add a remote to the `[remotes]` section of `.verso.<stem>/config.toml`. Name must match `[a-zA-Z0-9_-]+`. Value is the server base URL (SHOULD be HTTPS; see spec §6.3).
+
+Options: `--doc-id <id>` records the document ID on the server as the remote's `doc_id`, attaching the remote to a document that already exists there.
+
+`<url>` MAY instead be a document URL of the form `<base>/d/<id>` or `<base>/d/<id>/<slug>` (the link `verso share` prints), where `<base>` is the server base URL and may itself have a path; the document part is at the end of the URL. When both readings fit (`<base>/d/d/<id>`), the slugless form, ending at the last `/d/<id>`, wins. A URL that fits neither form is a server base URL. Implementations MUST then record `<base>` as the remote's `url` and `<id>` as its `doc_id`; the slug is ignored. If `--doc-id` is also given and differs from `<id>`, the command MUST fail without writing the remote.
+
+A remote added without a `doc_id` has no document to push to or pull from yet. `verso push` and `verso pull` on such a remote MUST fail with an error that names the remote. The push error SHOULD give the `verso share` command (with `--remote=<name>` for a remote other than `origin`; the `=` form keeps a name starting with `-` from being read as a flag) that creates the document. The pull error SHOULD first explain how to attach the remote to an existing document (re-add it with its document URL or `--doc-id`), and mention `verso share` only for a document that isn't on the server yet.
+
+For all `verso remote` actions, `<stem>.md` comes before the action and MAY be omitted when the current directory contains exactly one verso document.
+
+## `verso remote [<stem>.md] remove <name>`
+
+Remove a remote. `<stem>.md` is optional, as for `verso remote add`.
+
+## `verso remote [<stem>.md] list`
+
+List remotes, one per line: the name, a tab, and the URL. If the remote has a `doc_id`, the URL is followed by ` (doc: <first 8 characters of doc_id>)`. `<stem>.md` is optional, as for `verso remote add`.
+
+## `verso pack <stem>.md [--force] [--assets <all|recent:N|head>]`
+
+Pack the document into a portable `<stem>.verso` bundle in the same directory (see spec §22.5 and Section 14.1). Aborts if the working copy has uncommitted changes unless `--force` is given. `--assets` narrows which asset blobs are included (default `all`; see spec §23.6).
+
+**Output:** `Packed <N> revisions into <stem>.verso`
+
+## `verso unpack <stem>.verso [--force]`
+
+Restore a bundle to unpacked form: extracts `.verso.<stem>/` and checks out `<stem>.md` from the HEAD blob (see spec §22.6). Aborts if `.verso.<stem>/` already exists unless `--force` is given; `--force` replaces the store but preserves any existing working copy (Section 14.2).
+
+**Output:** `Unpacked <N> revisions into .verso.<stem>/`
+**Errors:** Store already exists (without `--force`) → exit 1. Corrupt or invalid bundle → exit 1.
+
+## `verso migrate <stem>.md`
+
+Rewrite deprecated config keys to their current form — currently, a singular `assets_dir` string to a one-element `assets_dirs` list (spec §23.1). Idempotent; a no-op if no deprecated keys are present.
+
+**Output:** `Migrated <stem>.md config` or `no changes`
+**Errors:** Both `assets_dir` and `assets_dirs` present → `error: config has both assets_dir and assets_dirs; remove one and retry` (exit 1); implementations MUST NOT guess which one to keep. `verso migrate` MUST refuse to run (rather than guess) when both keys are present, and instead report the conflict for the user to resolve by hand (spec §23.1).
+
+## `verso gc [--assets] [--keep-recent <N>]`
+
+Prune asset blobs not referenced by any retained revision (spec §23.8). `--assets` selects asset blob collection (the only supported target). `--keep-recent <N>` retains blobs referenced by the N revisions nearest HEAD, selected as defined for `recent:<N>` in spec §23.5, instead of only HEAD. Always opt-in; blobs are never pruned automatically. See Section 15.4.
+
+**Output:** Warns before deleting, then reports `Reclaimed <N> bytes across <M> blob(s)`.
+
+## `verso validate <stem>.md [--strict] [--json]`
+
+Check the document. Integrity checks cover the store: structure, config, objects (each revision's ID and each blob's hash), HEAD, asset blobs, and `comments.jsonl`. Every entry in the HEAD revision's asset list MUST have its blob in `asset-blobs/`; a missing one is an integrity error, whether or not the working copy still references the path. Only HEAD's list is checked, because older revisions can legitimately lack blobs after `verso gc --assets` or a pull with a narrower `--assets` scope. Content checks scan the working copy `<stem>.md`, committed or not:
+
+- **V-01, asset missing and not in HEAD.** A referenced asset that is not on disk and not in the HEAD revision's asset list is a warning: `line 12: asset assets/chart.png is not on disk and not in the head revision`.
+- **V-02, dead in-document heading links.** Every Markdown link whose destination is a fragment only (`[text](#some-heading)`, or a reference definition whose destination is `#some-heading`) should match the anchor ID of a heading in the same document; one that doesn't is a warning naming the line and the fragment, with the closest heading ID when one is a likely typo: `line 42: link #instalation matches no heading (did you mean #installation?)`. Heading IDs are the ones the reader assigns: [github-slugger](https://github.com/Flet/github-slugger) applied to each heading's text content (image alt text and line breaks contribute nothing), in document order, with `-1`, `-2`, … appended to repeats. Headings written as raw HTML blocks count: an explicit `id` attribute is used as-is and doesn't advance the repeat counter, and one without an `id` is slugged from its text. Character references in raw HTML headings decode as in HTML (the full HTML5 named-entity table), except that legacy references written without a semicolon (`&copy`) MAY be left undecoded. Raw HTML headings inside a paragraph, and raw HTML `<a href>` links, are not checked. Links with anything before the `#` (`other.md#x`, URLs), a bare `#`, and `#top` are not checked, nor are links inside code spans or code blocks. The fragment is percent-decoded before matching.
+- **V-03, asset missing but recoverable.** A referenced asset that is not on disk, but is in the HEAD revision's asset list with its blob in `asset-blobs/`, is a warning naming the blob to copy back.
+
+V-01 and V-03 look only at the asset paths a commit of the working copy would track (spec §23.3), each reported once, at the line of its first reference. As in a commit, and unlike V-02, references inside code spans and code blocks count. An asset that is on disk is never reported, committed or not. One that is in HEAD's list with its blob missing gets the integrity error above and neither warning. Implementations MUST NOT derive these warnings from a listing of `asset-blobs/`, which keeps superseded blobs, or of an assets directory, which several documents can share.
+
+`--strict` exits 1 when there are warnings; without it, warnings are printed and only integrity errors set the exit code. `--json` replaces the human-readable report on stdout with a JSON array holding one object per finding: `rule` (`"V-01"`, `"V-02"`, `"V-03"`, or `"store"` / `"content"` for integrity and working-copy findings), `severity` (`"error"`, `"warning"` or `"info"`; `info` never affects the exit code), `line` (1-based, or `null`), `message`, and `suggestion` (for example `"#installation"`) when there is one. The two flags combine. A non-zero exit still writes a one-line reason to stderr under `--json`, so read findings from stdout and don't expect stderr to be empty.
+
+**Output:** One `✓` or `✗` line per check, then warnings (`⚠`), notes (`ℹ`), and a count of errors and warnings.
+**Errors:** Integrity errors → exit 1. Warnings with `--strict` → exit 1.
+
+## `verso open [<path>] [--no-open]`
+
+Show a document in the browser. All documents share one background server, the local daemon, whatever directories they are in: `verso open` starts it on `127.0.0.1:3773` if it isn't running, registers the document with it, records the document in the document index (Section 9), and opens `/d/<local_id>`. `<path>` is a `.md` file, or a directory, which registers every document directly in it and opens the document list when there are several. Without `<path>`, opens `/`.
+
+The browser is sent through a single-use sign-in link, `/auth?nonce=<nonce>&next=/d/<local_id>`, that expires after five minutes (see `verso daemon`).
+
+`--no-open` prints that link instead of opening a browser.
+
+If the running daemon was started by an older version of `verso`, or by another build of the same executable (rebuilt or reinstalled in place), `verso open` restarts it, keeping its token, and its port unless `VERSO_DAEMON_PORT` is set. A daemon started by another build at a different path, or with `verso daemon run`, is used as it is, with a warning: two installed copies of `verso` MUST NOT keep replacing each other's daemon.
+
+**Output:** The document's URL on stdout, or with `--no-open` the sign-in link. Notices about starting or restarting the daemon go to stderr.
+**Errors:** Port held by `verso serve` → exit 1 with a hint to stop it or move it to another port. Port held by any other process → exit 1. No document at `<path>` → exit 1, without starting the daemon.
+
+## `verso daemon <start|stop|status|restart|run|token|sync>`
+
+Control the local daemon. There is at most one per state directory (Section 9), enforced by a lock on `daemon.lock` that the daemon holds for as long as it runs.
+
+- **`start`**: start the daemon in the background and wait until it answers. Exit 1 if it is already running or the port is taken.
+- **`stop`**: ask the daemon to shut down, then terminate its process if it doesn't. Succeeds when the daemon isn't running.
+- **`status`**: print the PID, version and build, port, uptime, number of documents syncing in the background, and registered documents, and warn when the daemon is a different build from the CLI. Exit 1 if it isn't running.
+- **`restart`**: stop the daemon if it is running and start it with a new token, on the same port unless `VERSO_DAEMON_PORT` is set. This is the only command that replaces the token.
+- **`run [--foreground] [--port <port>] [--allow-origin <origin>] [--no-auth]`**: run the daemon in the terminal until interrupted. `--foreground` is the default and may be given for clarity. A port other than 3773 requires `VERSO_HOME` to be set, so a second daemon can't share the default state directory. The daemon never scans for another port. `--no-auth`, for development, serves documents without credentials (the `/daemon/...` routes still need the token). `--allow-origin` is described under `verso serve`.
+- **`token`**: print the daemon's Bearer token. Exit 1 if it isn't running.
+- **`sync [<file>]`**: have the daemon sync the document with its remote now, starting the daemon if it isn't running, and registering the document. `<file>` may be omitted when the current directory holds one document. The daemon uses the document's `origin` remote, or, without one, the first remote by name. It follows the background sync rules (Protocol Section 2.2): uncommitted edits are never pushed or overwritten, and `HEAD` doesn't move while the file has any. Prints what changed (`Fast-forwarded to <rev>`, `Merged the remote's changes as <rev>`, `Pushed (remote head: <rev>)`, or `Already up to date.`), and after a merge, a line for the overlapping edits and the asset files it settled by last-writer-wins, if any. When the remote has revisions that weren't brought in because the file has uncommitted edits, prints a warning to stderr and exits 0; commit and sync again to merge. When the remote's changes need a manual `verso merge` (unrelated histories, or overlapping edits to the text or an asset file with `[merge] auto_resolve = false`), exits 1 and leaves `HEAD` and the file unchanged. A remote that can't be reached, or stops answering for two minutes, exits 1. Documents don't yet sync by themselves.
+
+The daemon listens on `127.0.0.1` only and applies the request checks described under `verso serve`. Every request except `GET /auth` and `GET /health` MUST carry credentials, or it gets `401`:
+
+- `Authorization: Bearer <token>`, for scripts. The control routes (`/daemon/...`) accept nothing else.
+- A session cookie, for browsers. `GET /auth?nonce=<nonce>&next=<path>` uses up a nonce, sets the `HttpOnly; SameSite=Strict` cookie `verso_session_<port>`, and goes to `next`, which MUST be a path on the same server: by a `302`, or, when the link was followed from another site, by a `Refresh` header, because browsers hold a `Strict` cookie back from such a redirect. For the same reason, a page opened from another site without the cookie gets a `401` whose script opens it again through `/auth?next=<path>`, which needs no nonce when the browser has a session. Cookies belong to one host name and `verso open` uses `127.0.0.1`, so the daemon redirects pages opened on `localhost` without the cookie there. A WebSocket opened with the cookie MUST also send an `Origin`. Sessions last until the browser drops the cookie or the token is replaced; the UI then asks the user to run `verso open`.
+
+Browsers send a cookie to every port of a host. A server that the user visits on another port of `127.0.0.1` therefore receives the session cookie and could use it to read and change documents, though not to control the daemon or learn its token. `verso daemon restart` ends all sessions.
+
+The daemon has a GraphQL API at `/graphql`, with the same checks and credentials: queries and mutations by `POST` with a JSON body, and all operations, subscriptions included, over a WebSocket with the `graphql-transport-ws` subprotocol. `verso serve` doesn't have it.
+
+- **`documents`** lists every document in the document index, most recently used first (by `lastUsedAt`, below), each with its state: `ACTIVE` (the 50 most recently used documents that have a remote), `COLD` (any other), or `MISSING` (no longer on disk). At startup the daemon reads the Active documents first, and the Cold ones in the background. Until a document has been read, its `head`, `dirty`, comment count and suggestion count are null. `lastUsedAt` is the later of the document's `last_seen` in the index and its most recent activity: the newest `created_at` among its 50 latest revisions (walking back from `HEAD`), and the newest `created_at` or `last_modified` among its comments and suggestions, ignoring deleted comments. Each of the two is ignored if it is later than now, so a wrong clock can't keep a document first. It is null if neither is known.
+- **`recentActivity`** lists the latest revisions, comments and suggestions across documents. For an agent's item, `author` names the agent and the person it acted for, such as `claude for Alice`. **`daemonStatus`** describes the process, and **`capabilities`** what the server offers.
+- **`syncDocument(docId)`** syncs a document with its remote, as `verso daemon sync` does, and returns the outcome: its `state` (`SYNCED`, `REMOTE_AHEAD` or `CONFLICT`, with a `message` saying why for the last two), what happened to `head` (`headChange`: `UNCHANGED`, `FAST_FORWARD` or `MERGE`), whether it `pushed`, how many overlapping edits and asset files a merge settled by last-writer-wins (`lwwCount`, `assetConflictCount`), `assetRestoreError` if the current revision's asset files couldn't all be written (the next sync tries again), and how many of the remote's comments and suggestions were held back (`heldBackReviewCount`) until a sync can bring in its revisions. It fails if the remote can't be reached. Each document's `syncState` in `documents` is the state its last completed sync left it in, and **`documentSync(docId)`** returns that sync's outcome; a sync that fails changes neither, though it may have merged before failing. Both are null until a document is synced, and the daemon forgets them when it stops.
+- **`registerDocument(path)`** adds a document to the index, as `verso open` does. `path` MUST be absolute. Like the control routes, it accepts only the token, even with `--no-auth`.
+- **`daemonEvents`** reports documents that are added, changed or removed, including counts as they are filled in. **`documentEvents(docId)`** reports changes to one document, including uncommitted edits to its file. It fails if the document's files can't be watched. Both send a `SUBSCRIBED` event first; a client that queries after it misses no changes. After an `EVENTS_MISSED` event, the client should query again.
+
+`GET /health` returns `{"status":"ok","kind":"daemon"}`, or `{"status":"ok","kind":"serve"}` from `verso serve`.
+
+## `verso serve [<path>] [--workspace <dir>] [--port <port>] [--strict-port] [--no-open] [--auth] [--allow-origin <origin>]`
+
+Serve the document or directory at `<path>` (default: the current directory), or every document under `--workspace`, from the terminal until interrupted. It is independent of the daemon: it never writes the document index, and gives its documents local IDs of its own, which `verso open` doesn't use. When the port is taken it tries the next ten, unless `--strict-port` is given.
+
+It listens on `127.0.0.1` only, and answers `403` to:
+
+- a request whose `Host` is not `localhost:<port>` or `127.0.0.1:<port>`;
+- a request, WebSockets included, with an `Origin` other than `http://` and the host the request was made to. A page on `localhost:<port>` can't make requests to `127.0.0.1:<port>`, because `localhost` may also be another program listening on `::1`. A request without `Origin` is accepted;
+- a request other than `GET`, `HEAD` or `OPTIONS` with `Sec-Fetch-Site: cross-site`.
+
+Its responses, like the daemon's, can't be shown in a frame.
+
+`--allow-origin <origin>` (repeatable) also accepts requests from that origin, and sends it CORS headers. They don't allow credentials, so where a token is required, pages of that origin can read responses only by sending the token, not with the session cookie.
+
+No credentials are needed by default. With `--auth`, requests need them as on the daemon; the token is new on each run, and is printed at startup along with a sign-in link that works once.
+
+# 5. Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success |
+| 1 | General error |
+| 2 | Usage error (bad arguments) |
+| 4 | Network error |
+| 5 | Authentication error |
+
+# 6. Abbreviated Revision IDs
+
+- Input: minimum 8 hex characters. Ambiguous → error listing matches.
+- Output: 12 hex characters by default.
+- Same rules apply to comment and suggestion IDs.
+
+# 7. Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| `VERSO_AUTHOR_NAME` | Override contributor display name |
+| `VERSO_AUTHOR_EMAIL` | Override contributor email |
+| `VERSO_AGENT` | Name of the agent running the command for that person (Section 8). `--agent` overrides it |
+| `VERSO_SERVER` | Server for `verso share` when no flag or document remote gives one. A URL or a `[servers]` name (Section 9) |
+| `VERSO_HOME` | User state directory (Section 9). Default `~/.verso/` |
+| `VERSO_DAEMON_PORT` | Port `verso open` and `verso daemon` start the daemon on. Default 3773; any other value requires `VERSO_HOME`. A daemon that is already running is used on whatever port it has |
+| `VERSO_NO_COLOR` | Disable colored output (also respects `NO_COLOR`) |
+
+# 8. Contributor Identity Resolution
+
+A contributor's name and email are resolved from the following sources, in precedence order:
+
+1. Command-line options (if applicable)
+2. Environment variables (`VERSO_AUTHOR_NAME`, `VERSO_AUTHOR_EMAIL`)
+3. Global config (`~/.verso/config.toml`, see Section 9)
+4. Git config fallback (`user.name`, `user.email`)
+
+Implementations MAY cache the resolved identity in an `[author]` section of the document's `.verso.<stem>/config.toml`. A cached identity takes precedence over sources 2–4, so later changes to the environment or global config do not affect a document that already has one. The cache is local CLI state, not part of the document format (spec Appendix E).
+
+If a name and email cannot be resolved when a command requires a contributor identity (e.g., `verso commit`), the implementation MUST fail with an error instructing the user to configure their identity.
+
+The resolved name and email are used to compute the contributor ID and to populate the contributor record in `contributors.jsonl`.
+
+## 8.1 Agents
+
+An agent running a command for a person says so with the global option `--agent <name>` or the environment variable `VERSO_AGENT`. The option wins. If the value used is empty or only whitespace, there is no agent, so `--agent ""` overrides `VERSO_AGENT`. Implementations MUST NOT infer an agent from anything else, such as variables that agent tools set, and MUST NOT read one from a configuration file.
+
+The name is trimmed and NFC-normalized. If the result breaks the rules of spec §5.1.2, a command that records a contributor MUST fail rather than record the person.
+
+The agent is added to the name and email resolved above, whichever source they came from, including a cached `[author]` and `verso comment add --author`:
+
+- The contributor ID is computed from the email and the agent name (spec §5.1.1), even if `[author]` has a `contributor_id`. The record in `contributors.jsonl` has the `agent` field.
+- It applies to everything the command attributes: revisions, comments, replies, suggestions and `resolved_by`. Merge revisions are still by `verso-merge`.
+- The agent name and the agent's contributor ID MUST NOT be written to `config.toml`. The next command run without an agent is recorded as the person.
+
+`verso serve` and the daemon MUST ignore `--agent` and `VERSO_AGENT` when attributing writes made over HTTP: an edit made in the browser is the person's, whoever started the server. An HTTP request names its own agent, and that agent is added to the person the server attributes the write to, by the rules above. A write with no email stays `anonymous`, with or without an agent.
+
+# 9. Global Configuration
+
+The global user configuration file lives at `config.toml` inside the user's verso state directory (`$VERSO_HOME` when set and non-empty; otherwise `~/.verso/`, where `~` is `$HOME` or `%USERPROFILE%` on Windows when `HOME` is unset). The same directory holds the document index, `state.db` (below), and the local daemon's files: `daemon.lock`, `daemon.json` (PID, port, version), `daemon.token` (readable only by the user), and `daemon.log`. Per-store operations coordinate through an advisory lock file at `.verso.<stem>/lock`, which is local runtime state outside the document format and is not packed into `.verso` bundles.
+
+**The document index.** `state.db` is a SQLite database whose `documents` table has a row for each document verso has used on this machine: its `path` (unique), `slug`, `local_id` (the ID in the daemon's `/d/<local_id>` URLs, which stays the same when the document changes), `doc_id` and `remote_url` if it is shared, `last_seen`, and the flags `pinned`, `excluded` and `archived`, which nothing sets yet. Commands that create a document, or change its text, history, comments, suggestions or remotes, record it there once they succeed, which is also how a running daemon learns of the change. Recording a document again keeps its `local_id` and flags, and its `doc_id` and `remote_url` unless the command has new ones. Rows of documents no longer on disk are kept. If the index can't be written, those commands print a warning and still succeed. Commands that only read the index don't create the state directory.
+
+- The path's directory is resolved but the file name is not, so a symlinked `.md` file, which has a store of its own, is a document of its own.
+- The database uses write-ahead logging, so `state.db-wal` and `state.db-shm` can appear beside it. Where that isn't possible, as on some network file systems, it uses a rollback journal instead, with a warning when the database is created or converted. On Unix, implementations create `state.db` readable only by the user (`0600`), and the state directory too if they create it (`0700`).
+- `PRAGMA user_version` holds the schema version, currently 1. An implementation MUST NOT change a database whose version is newer than it supports, and reports an error instead.
+- Earlier versions kept the index in `index.jsonl`. When `state.db` is first created, that file is imported, keeping each document's `local_id`, and then renamed to `index.jsonl.migrated` (or, if there already is one, `index.jsonl.migrated.1` and so on). It is not imported again.
+
+`config.toml` holds settings shared by every document on the machine:
+
+```toml
+# Server `verso share` uses when nothing more specific is given (Section 10).
+# A URL, or a name from [servers].
+default_server = "https://vso.pub"
+
+# Named servers, usable wherever a server is accepted (`--server local`).
+[servers]
+local = "http://localhost:3894"
+staging = "https://staging.example"
+
+# Default contributor identity (Section 8).
+[author]
+name = "Alice Author"
+email = "alice@example.com"
+```
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `default_server` | string | Server for `verso share` when no flag, document remote, or `VERSO_SERVER` gives one. A URL or a `[servers]` name. Replaces the built-in default. |
+| `[servers]` `<name>` | string | A server base URL (`https://`, or `http://` for a server such as a local development one; see below). |
+| `[author]` `name`, `email` | string | Contributor identity, used when both are non-empty. |
+| `[defaults]` `home` | string | Directory where documents fetched by URL are stored (default `~/verso`). |
+
+Server values (`--server`, the positional server argument of `verso share`, `VERSO_SERVER`, `default_server`) are resolved the same way:
+
+1. A value containing `://` is a URL. It MUST start with `http://` or `https://`, and it MUST NOT contain a query string (`?`) or fragment (`#`); implementations MUST reject any other URL with an error rather than repair it. For the positional argument only, implementations MAY use just the scheme, host and port of an otherwise valid URL, so a document URL such as `https://example.com/d/DOC_ID/slug` names its server.
+2. Otherwise it is a name, and implementations MUST look it up in `[servers]`.
+3. A name not in `[servers]` MUST be an error. Implementations MUST NOT fall back to another source, so a mistyped name never publishes to a different server.
+
+Every server value above, including a `[servers]` entry and `default_server`, counts as a URL the user gave explicitly for the transport rule in protocol §3.3, so implementations MAY accept `http://` there. The built-in default server MUST use HTTPS.
+
+A missing file is equivalent to an empty one. A file that exists but cannot be read or parsed MUST be an error for any command that consults it, rather than being treated as empty. `verso share` consults the file only when it needs a value from it: to resolve a name, or when no flag, document remote, or `VERSO_SERVER` gives a server. Unknown keys MUST be ignored.
+
+Document remotes (`[remotes]` in `.verso.<stem>/config.toml`) stay per-document, because each one carries the `doc_id` for that document. A user config server is only an address; it has no `doc_id`.
+
+The file itself is outside the document format: it is never stored in `.verso.<stem>/`, and no part of the format (revision hashing, merge, bundles) reads it. Values resolved from it still reach a document the same way as values from any other source. An identity from `[author]` becomes the contributor of the revisions, comments and suggestions it creates, so its contributor ID is part of their ID preimages (spec §4.1.1 and §4.4), and it is registered in `contributors.jsonl` and may be cached in the document config (Section 8). A server resolved from it is recorded in the document's remote after `verso share`. The rules above apply to CLI implementations that read the file.
+
+# 10. Configuration Precedence
+
+For contributor identity (name and email):
+
+1. Command-line options (if applicable)
+2. Environment variables (`VERSO_AUTHOR_NAME`, `VERSO_AUTHOR_EMAIL`)
+3. Global config (`~/.verso/config.toml`)
+4. Git config fallback
+
+An identity cached in the document config takes precedence over 2–4 (Section 8).
+
+For the agent name: `--agent`, then `VERSO_AGENT` (Section 8.1). No configuration file sets it.
+
+For the server used by `verso share`, the first source that gives a value wins:
+
+1. Command-line options (`--server`, or the positional server argument)
+2. The document's remote (`[remotes]` entry named by `--remote`, default `origin`, in `.verso.<stem>/config.toml`)
+3. Environment variable `VERSO_SERVER`
+4. Global config `default_server` (`~/.verso/config.toml`)
+5. The implementation's built-in default
+
+Empty `VERSO_SERVER` and `default_server` values are skipped. Values from sources 1, 3 and 4 may be `[servers]` names and are resolved as described in Section 9; an unknown name is an error, not a reason to move to the next source. The document remote outranks `VERSO_SERVER` because its URL and `doc_id` belong together.
+
+For other settings:
+
+1. Command-line options
+2. Document config (`.verso.<stem>/config.toml`)
+
+# 11. Output Conventions
+
+- Errors to stderr, prefixed with `error: `
+- Warnings to stderr, prefixed with `warning: `
+- Normal output to stdout
+- An agent's contributor is shown with the person it acts for: `claude for Alice <alice@example.com>`
+- `--quiet` suppresses stdout except for output-primary commands (`read`, `show`, `diff`, `log`, etc.)
+- `--verbose` adds `debug: ` prefixed diagnostics to stderr
+
+---
+
+# 12. Packed-Mode Operation
+
+The CLI MAY operate directly on a `.verso` bundle without unpacking to disk. When a `.verso` file is given as the target of any command, implementations SHOULD transparently unpack to a temporary directory, execute the operation, and repack atomically. The user need not manage the unpacked form.
+
+This enables workflows where the bundle is the primary working artifact — for example, LLM-assisted editing or programmatic document manipulation via CLI.
+
+---
+
+# 13. Workflow Summary
+
+Typical author workflow:
+
+```
+edit locally
+  ↓
+verso commit <stem>.md -m "draft"
+  ↓
+verso share <stem>.md
+  ↓
+reviewers comment on web
+  ↓
+verso pull <stem>.md
+  ↓
+revise locally
+  ↓
+verso commit <stem>.md -m "address feedback"
+  ↓
+verso push <stem>.md
+```
+
+No copy/paste between systems required. Comments and suggestions travel with the document.
+
+# 14. Bundle Commands
+
+## 14.1 `verso pack`
+
+`verso pack <stem>.md` creates `<stem>.verso` as spec §22.5 describes. Before spec §22.5 step 1:
+
+1. Compare the working copy against the HEAD content blob. If they differ, warn: _"uncommitted changes — commit first or use --force"_ and abort unless `--force` is given.
+2. Determine the asset transfer scope from `--assets <mode>` (default `all`). The modes are the transfer scopes of spec §23.5, applied to the local blob cache rather than to a receiver: `all` (default) includes every locally cached blob, `recent:<N>` includes blobs referenced by the N revisions nearest HEAD (with the same lexicographic-`rev_id` tiebreak defined in spec §23.5), and `head` includes only blobs referenced by the head revision (spec §23.6).
+
+`verso pack` is non-destructive: it does not remove the store or working copy.
+
+## 14.2 `verso unpack`
+
+`verso unpack <stem>.verso` restores the document as spec §22.6 describes. If `.verso.<stem>/` already exists, `verso unpack` MUST abort unless `--force` is given, in which case the existing store is replaced entirely. If `<stem>.md` already exists and differs from the HEAD blob, `verso unpack` warns but does not overwrite it. This applies even under `--force`; `--force` replaces the store only, not the working copy.
+
+# 15. Asset Handling
+
+Asset handling in the document format (the asset list, scanning, and transfer scopes) is defined in spec §23. This section covers what the CLI does with it.
+
+## 15.1 Commit and Status Reporting
+
+**Untracked image references.** A reference outside every configured `assets_dirs` produces no asset entry and no signal from the scan in spec §23.3. To surface this, `verso commit` SHOULD additionally scan the canonicalized content for **image** references — `![...](...)` and `<img ... src="...">` only, not the link form — whose target is a relative local path, independent of `assets_dirs`. For each such path that is not already recorded by the scan in spec §23.3, has at least one directory component, is not an absolute URL or data URI (anything with a URI scheme, e.g. `https:`, `mailto:`, `data:`), is not fragment-only (`#heading`), passes the path constraints of spec §23.9, and exists as a file on disk, implementations SHOULD warn, e.g.:
+
+```
+warning: image 'images/screenshot.png' is not in a tracked assets directory
+  add "images" to [document] assets_dirs to track it
+```
+
+This warning MUST NOT fail the commit, consistent with the missing-asset warning in spec §23.3. It MUST NOT be produced for a path that also triggers the missing-asset warning (nonexistent files are that warning's concern, not this one) — the two are mutually exclusive per path. It applies only to images: a plain link (`[...](...)`) to a path outside `assets_dirs` is a deliberate cross-reference in a format built for doc-to-doc links (spec Appendix F.9) and MUST NOT produce this warning. A path with no directory component (an image referenced alongside the document itself, e.g. `![x](screenshot.png)`) MUST NOT produce this warning either — there is no directory to name in the suggested fix, so "not in a tracked assets directory" would misdescribe the situation.
+
+**De-referenced assets.** `verso commit` MUST NOT report that a commit de-referenced an asset (spec §23.3); `verso status` reports it instead (Section 15.3).
+
+## 15.2 Log and Diff
+
+`verso log` SHOULD display asset changes inline with revision history when assets have changed, using `+` (added), `-` (removed), and `~` (modified — same path, different hash) indicators. `verso diff rev1 rev2` SHOULD report asset differences alongside text diffs using the same indicators.
+
+## 15.3 Status
+
+`verso status` MUST report asset state in the categories defined in spec §23.7 (**new**, **modified**, **de-referenced**, **missing**), each defined against the head revision's own asset list, never against a directory listing of `assets_dirs`.
+
+## 15.4 Garbage Collection
+
+`verso gc` SHOULD support pruning old asset blobs to reclaim disk space (spec §23.8):
+
+- `verso gc --assets` — remove all blobs not referenced by HEAD. This makes historical asset recovery impossible.
+- `verso gc --assets --keep-recent <N>` — retain blobs referenced by the N revisions nearest HEAD, selected as defined for `recent:<N>` in spec §23.5 (breadth-first distance from HEAD, lexicographic `rev_id` tiebreak).
+
+Implementations MUST warn the user before deleting blobs and report the space reclaimed. Garbage collection is always opt-in; blobs are never pruned automatically.
+
+---
+
+# Appendix A: Section Map
+
+Sections in this document and where they were in the v1.0 specification before the split:
+
+| Old (verso-spec.md) | New (this document) |
+|---|---|
+| §25.1 Invocation | Section 2 |
+| §25.2 Global Options | Section 3 |
+| §25.3 Commands | Section 4 |
+| §6.4, file-extension rule for `verso new` | Section 4, `verso new` |
+| §8.3.6, `--no-auto-resolve` requirement | Section 4, `verso merge` |
+| §25.4 Exit Codes | Section 5 |
+| §25.5 Abbreviated Revision IDs | Section 6 |
+| §25.6 Environment Variables | Section 7 |
+| §5.2 Contributor Identity Resolution | Section 8 |
+| §5.3 Global Configuration | Section 9 |
+| §25.7 Configuration Precedence | Section 10 |
+| §25.8 Output Conventions | Section 11 |
+| §22.7 Packed-Mode Operation | Section 12 |
+| §26 Workflow Summary | Section 13 |
+| §16.2, the rule that applying a suggestion needs a separate `verso commit` | Section 4, `verso apply-suggestion` |
+| §22.5, `verso pack`: uncommitted-changes check, `--force`, `--assets` mode | Section 14.1 |
+| §22.6, `verso unpack`: `--force` | Section 14.2 |
+| §23.1, `verso migrate` refusing to run on both keys | Section 4, `verso migrate` |
+| §23.3, untracked-image warning; `verso commit` not reporting de-references | Section 15.1 |
+| §23.4, `verso log` / `verso diff` asset indicators | Section 15.2 |
+| §23.6, `verso pack --assets` modes | Section 14.1 |
+| §23.7, `verso status` MUST report the asset categories | Section 15.3 |
+| §23.8, `verso gc` | Section 15.4 |

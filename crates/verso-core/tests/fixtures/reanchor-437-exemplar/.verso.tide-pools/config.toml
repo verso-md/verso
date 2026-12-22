@@ -1,0 +1,12 @@
+spec_version = "1.0"
+
+[document]
+assets_dir = "assets"
+
+[author]
+name = "Sam Rivers"
+email = "sam@example.com"
+contributor_id = "cd25a6171969f2a3"
+
+[merge]
+auto_resolve = true

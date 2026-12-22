@@ -1,0 +1,84 @@
+[package]
+name = "verso-cli"
+description = "CLI for the verso document format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# `ui-dist/` is a gitignored copy of the built SPA, made by `just stage-cli-ui`
+# before packaging, because `cargo package` only ships this directory and
+# src/serve.rs embeds the UI at compile time. See build.rs.
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/build.rs",
+    "/src/**",
+    "/tests/**",
+    "/ui-dist/**",
+]
+
+[[bin]]
+name = "verso"
+path = "src/main.rs"
+
+[dependencies]
+verso-core = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+sha2 = "0.11"
+hex = "0.4"
+unicode-normalization = "0.1"
+# Same version as verso-core: finds code fence lines for `suggest create`.
+pulldown-cmark = { version = "0.13", default-features = false }
+# Held at 2 to match verso-core (similar 3 changes merge output).
+similar = "2"
+# reqwest 0.13 is TLS via rustls only, with rustls-platform-verifier (OS
+# trust store; 0.12 here also used OS roots, through native-tls). Its default
+# `rustls` feature uses the aws-lc-rs crypto provider, which adds a C library
+# build to `cargo install`, so verso-cli uses `ring` instead: reqwest gets
+# rustls without a provider and `http_client()` in cli.rs installs ring.
+# Installing it explicitly also keeps the client working in a build where another
+# dependency enables both providers, which leaves rustls no implicit default. The `rustls` major below must match
+# the one reqwest links (test_http_client_builds_with_ring_provider checks it).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "charset", "http2", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "fs"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.7", features = ["cors", "set-header"] }
+# The daemon's /graphql. Defaults off: they add GraphiQL, dynamic schemas and
+# an email validator. async-graphql-axum isn't needed: axum's `Json` takes the
+# requests, with its body limit, and `http::WebSocket` here does the protocol.
+async-graphql = { version = "7", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+notify = "8"
+include_dir = "0.7"
+open = "5"
+tar = "0.4"
+zstd = "0.14"
+strsim = "0.11"
+tempfile = "3"
+toml = "1"
+base64 = "0.23"
+# The `verso search` index. Defaults off: they add stemmers and stop word lists
+# (search matches words as written) and zstd for columns this index doesn't use.
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
+percent-encoding = "2"
+# The document index, `state.db`. `bundled` compiles SQLite in, so the musl
+# builds stay static and no system library is needed. Defaults off: they add a
+# statement cache and a WebAssembly backend.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+# The version axum's `ws` uses, as a client for the daemon's WebSockets.
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

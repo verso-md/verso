@@ -1,0 +1,594 @@
+//! Integration tests for how `verso share` picks its server.
+//! `HOME` is a temp dir, so the user config (`~/.verso/config.toml`)
+//! is whatever a test writes there, never the real one.
+//!
+//! These run the real binary against an in-process mock GraphQL server that
+//! counts requests. Proxy env vars point at a closed port so any request that
+//! escapes to a non-local host (e.g. the public default) fails instead of
+//! publishing.
+
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    work: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let env = Env {
+            _tmp: tmp,
+            home,
+            work,
+        };
+        env.run_ok(&["new", "doc.md"]);
+        std::fs::write(env.work.join("doc.md"), "# Doc\n\nHello.\n").unwrap();
+        env.run_ok(&["commit", "doc.md", "-m", "init"]);
+        env
+    }
+
+    /// `verso` in the work dir with stdin closed (not a terminal), no
+    /// VERSO_SERVER, and outbound proxies pointed at a dead port.
+    fn verso(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_verso"));
+        cmd.args(args)
+            .current_dir(&self.work)
+            .stdin(Stdio::null())
+            .env("HOME", &self.home)
+            .env_remove("VERSO_HOME")
+            .env("VERSO_AUTHOR_NAME", "Test")
+            .env_remove("VERSO_AGENT")
+            .env("VERSO_AUTHOR_EMAIL", "test@example.com")
+            .env_remove("VERSO_SERVER")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("https_proxy")
+            .env_remove("http_proxy")
+            .env_remove("all_proxy")
+            .env_remove("no_proxy");
+        cmd
+    }
+
+    /// Write the user config (`$HOME/.verso/config.toml`).
+    fn user_config(&self, toml: &str) {
+        let dir = self.home.join(".verso");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), toml).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.verso(args).output().unwrap()
+    }
+
+    fn run_ok(&self, args: &[&str]) -> Output {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "verso {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn remote_configured(&self) -> bool {
+        let config =
+            std::fs::read_to_string(self.work.join(".verso.doc/config.toml")).unwrap_or_default();
+        config.contains("[remotes")
+    }
+}
+
+/// Mock `createDocument` server on an ephemeral port, run on its own thread
+/// so the blocking `Command::output()` calls don't stall it.
+struct MockServer {
+    url: String,
+    hits: Arc<AtomicUsize>,
+}
+
+impl MockServer {
+    fn start() -> Self {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let app = axum::Router::new().route(
+                    "/graphql",
+                    axum::routing::post(move || {
+                        let counter = counter.clone();
+                        async move {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(serde_json::json!({
+                                "data": { "createDocument": { "id": "mockdoc12345", "head": "x" } }
+                            }))
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        let addr = rx.recv().unwrap();
+        MockServer {
+            url: format!("http://{}", addr),
+            hits,
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn remote_given_a_url_is_rejected() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let out = env.run(&["share", "doc.md", "--remote", &server.url]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("invalid remote name"), "{}", err);
+    assert!(err.contains("--server <url>"), "{}", err);
+    assert_eq!(server.hits(), 0);
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn remote_add_rejects_a_url_as_name() {
+    let env = Env::new();
+    let out = env.run(&[
+        "remote",
+        "doc.md",
+        "add",
+        "http://localhost:1234",
+        "http://x",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("verso remote add <name> <url>"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn remote_infers_the_file_in_a_single_document_directory() {
+    let env = Env::new();
+    env.run_ok(&["remote", "add", "origin", "http://localhost:1234"]);
+    assert!(env.remote_configured());
+    let out = env.run_ok(&["remote", "list"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("http://localhost:1234"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    env.run_ok(&["remote", "remove", "origin"]);
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn remote_with_several_documents_asks_for_the_file() {
+    let env = Env::new();
+    env.run_ok(&["new", "other.md"]);
+    let out = env.run(&["remote", "list"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("verso remote doc.md list"),
+        "{}",
+        stderr(&out)
+    );
+    let out = env.run(&["remote", "add", "origin", "http://localhost:1234"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("verso remote doc.md add <name> <url>"),
+        "{}",
+        stderr(&out)
+    );
+    env.run_ok(&["remote", "doc.md", "list"]);
+}
+
+#[test]
+fn default_server_without_tty_or_yes_fails() {
+    let env = Env::new();
+    let out = env.run(&["share", "doc.md"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("https://vso.pub"), "{}", err);
+    assert!(err.contains("--yes"), "{}", err);
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn server_flag_publishes_without_prompt() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let out = env.run_ok(&["share", "doc.md", "--server", &server.url]);
+    assert_eq!(server.hits(), 1);
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("Server: {} (from --server)", server.url)),
+        "{}",
+        err
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("/d/mockdoc12345/doc"));
+}
+
+#[test]
+fn positional_url_publishes_without_prompt() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let out = env.run_ok(&["share", "doc.md", &server.url]);
+    assert_eq!(server.hits(), 1);
+    assert!(stderr(&out).contains("(from the URL argument)"));
+}
+
+#[test]
+fn configured_remote_publishes_without_prompt() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.run_ok(&["remote", "doc.md", "add", "origin", &server.url]);
+    let out = env.run_ok(&["share", "doc.md"]);
+    assert_eq!(server.hits(), 1);
+    assert!(stderr(&out).contains("(from remote 'origin')"));
+}
+
+#[test]
+fn verso_server_env_publishes_without_prompt() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let out = env
+        .verso(&["share", "doc.md"])
+        .env("VERSO_SERVER", &server.url)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(server.hits(), 1);
+    assert!(stderr(&out).contains("(from VERSO_SERVER)"));
+}
+
+#[test]
+fn quiet_suppresses_server_line() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let out = env.run_ok(&["--quiet", "share", "doc.md", "--server", &server.url]);
+    assert_eq!(server.hits(), 1);
+    assert!(!stderr(&out).contains("Server:"), "{}", stderr(&out));
+}
+
+#[test]
+fn explicit_server_conflicting_with_shared_remote_fails() {
+    let env = Env::new();
+    let first = MockServer::start();
+    env.run_ok(&["share", "doc.md", "--server", &first.url]);
+    let other = MockServer::start();
+    let out = env.run(&["share", "doc.md", "--server", &other.url]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("already shared on"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(other.hits(), 0);
+}
+
+#[test]
+fn equivalent_server_spelling_on_shared_remote_pushes() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.run_ok(&["share", "doc.md", "--server", &server.url]);
+    // Same endpoint, different spelling: not a conflict. (The follow-up push
+    // may fail against the mock; only the conflict check matters here.)
+    let respelled = format!("{}/", server.url.replace("http://", "HTTP://"));
+    let out = env.run(&["share", "doc.md", "--server", &respelled]);
+    assert!(
+        !stderr(&out).contains("already shared on"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn server_flag_resolves_a_named_server() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.user_config(&format!("[servers]\nlocal = \"{}\"\n", server.url));
+    let out = env.run_ok(&["share", "doc.md", "--server", "local"]);
+    assert_eq!(server.hits(), 1);
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "Server: {} (from --server, server 'local')",
+            server.url
+        )),
+        "{}",
+        err
+    );
+    let config = std::fs::read_to_string(env.work.join(".verso.doc/config.toml")).unwrap();
+    assert!(config.contains(&server.url), "{}", config);
+}
+
+#[test]
+fn positional_name_resolves_a_named_server() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.user_config(&format!("[servers]\nlocal = \"{}\"\n", server.url));
+    let out = env.run_ok(&["share", "doc.md", "local"]);
+    assert_eq!(server.hits(), 1);
+    assert!(stderr(&out).contains("(from the URL argument, server 'local')"));
+}
+
+#[test]
+fn unknown_server_name_is_an_error() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.user_config(&format!(
+        "default_server = \"{}\"\n[servers]\nlocal = \"{}\"\n",
+        server.url, server.url
+    ));
+    for args in [
+        &["share", "doc.md", "--server", "staging", "--yes"][..],
+        &["share", "doc.md", "staging", "--yes"][..],
+    ] {
+        let out = env.run(args);
+        assert!(!out.status.success(), "{:?}", args);
+        let err = stderr(&out);
+        assert!(err.contains("unknown server 'staging'"), "{}", err);
+        assert!(err.contains("local"), "{}", err);
+    }
+    assert_eq!(server.hits(), 0);
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn unknown_name_without_user_config_is_an_error() {
+    let env = Env::new();
+    let out = env.run(&["share", "doc.md", "--server", "local", "--yes"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no servers are defined"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn default_server_overrides_builtin_and_still_needs_confirmation() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.user_config(&format!(
+        "default_server = \"local\"\n[servers]\nlocal = \"{}\"\n",
+        server.url
+    ));
+    let out = env.run(&["share", "doc.md"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains(&server.url), "{}", err);
+    assert!(!err.contains("vso.pub"), "{}", err);
+    assert!(err.contains("--yes"), "{}", err);
+    assert_eq!(server.hits(), 0);
+
+    let out = env.run_ok(&["share", "doc.md", "--yes"]);
+    assert_eq!(server.hits(), 1);
+    assert!(
+        stderr(&out).contains("(default_server in ~/.verso/config.toml, server 'local')"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn verso_server_env_beats_default_server() {
+    let env = Env::new();
+    let default = MockServer::start();
+    let from_env = MockServer::start();
+    env.user_config(&format!(
+        "default_server = \"{}\"\n[servers]\nenvsrv = \"{}\"\n",
+        default.url, from_env.url
+    ));
+    let out = env
+        .verso(&["share", "doc.md"])
+        .env("VERSO_SERVER", "envsrv")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(from_env.hits(), 1);
+    assert_eq!(default.hits(), 0);
+    assert!(stderr(&out).contains("(from VERSO_SERVER, server 'envsrv')"));
+}
+
+#[test]
+fn remote_beats_verso_server_and_default_server() {
+    let env = Env::new();
+    let remote = MockServer::start();
+    let other = MockServer::start();
+    env.user_config(&format!("default_server = \"{}\"\n", other.url));
+    env.run_ok(&["remote", "doc.md", "add", "origin", &remote.url]);
+    let out = env
+        .verso(&["share", "doc.md"])
+        .env("VERSO_SERVER", &other.url)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(remote.hits(), 1);
+    assert_eq!(other.hits(), 0);
+}
+
+#[test]
+fn server_flag_beats_default_server() {
+    let env = Env::new();
+    let flag = MockServer::start();
+    let default = MockServer::start();
+    env.user_config(&format!("default_server = \"{}\"\n", default.url));
+    let out = env
+        .verso(&["share", "doc.md", "--server", &flag.url])
+        .env("VERSO_SERVER", &default.url)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(flag.hits(), 1);
+    assert_eq!(default.hits(), 0);
+}
+
+#[test]
+fn malformed_user_config_is_an_error() {
+    let env = Env::new();
+    env.user_config("default_server = \n");
+    let out = env.run(&["share", "doc.md", "--yes"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("invalid user config"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn unknown_verso_server_name_is_an_error() {
+    let env = Env::new();
+    let out = env
+        .verso(&["share", "doc.md", "--yes"])
+        .env("VERSO_SERVER", "staging")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("VERSO_SERVER: unknown server 'staging'"),
+        "{}",
+        err
+    );
+    assert!(!env.remote_configured());
+}
+
+#[test]
+fn positional_share_url_is_normalized_and_non_http_rejected() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let share_url = format!("{}/d/abc123/doc", server.url);
+    let out = env.run_ok(&["share", "doc.md", &share_url]);
+    assert_eq!(server.hits(), 1);
+    assert!(
+        stderr(&out).contains(&format!("Server: {} (from the URL argument)", server.url)),
+        "{}",
+        stderr(&out)
+    );
+
+    let env = Env::new();
+    let out = env.run(&["share", "doc.md", "ftp://example.com"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("http:// or https://"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn malformed_user_config_is_not_read_when_not_needed() {
+    // An explicit URL or a configured remote never consults the user config.
+    let env = Env::new();
+    env.user_config("default_server = \n");
+    let server = MockServer::start();
+    env.run_ok(&["share", "doc.md", "--server", &server.url]);
+    assert_eq!(server.hits(), 1);
+
+    let env = Env::new();
+    env.user_config("default_server = \n");
+    let server = MockServer::start();
+    env.run_ok(&["remote", "doc.md", "add", "origin", &server.url]);
+    env.run_ok(&["share", "doc.md"]);
+    assert_eq!(server.hits(), 1);
+
+    // A name does need it.
+    let out = env.run(&["share", "doc.md", "--server", "local", "--remote", "other"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("invalid user config"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// A remote with no doc_id names the remote and prints a command that
+/// runs as written (here, against the mock server, it publishes).
+#[test]
+fn push_without_doc_id_names_the_remote_and_a_runnable_share() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.run_ok(&["remote", "doc.md", "add", "work", &server.url]);
+
+    let out = env.run(&["push", "doc.md", "work"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("remote 'work' has no doc_id"), "{}", err);
+    let hint = format!(
+        "run `verso share doc.md --remote=work` to create the document on {}",
+        server.url
+    );
+    assert!(err.contains(&hint), "{}", err);
+    assert_eq!(server.hits(), 0);
+
+    env.run_ok(&["share", "doc.md", "--remote=work"]);
+    assert_eq!(server.hits(), 1);
+    let config = std::fs::read_to_string(env.work.join(".verso.doc/config.toml")).unwrap();
+    assert!(config.contains("mockdoc12345"), "{}", config);
+}
+
+/// Pasting a document link into `remote add` records the server and
+/// the doc_id separately.
+#[test]
+fn remote_add_accepts_a_document_url() {
+    let env = Env::new();
+    let out = env.run_ok(&[
+        "remote",
+        "doc.md",
+        "add",
+        "origin",
+        "https://host/d/abc123/doc",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("https://host (doc: abc123)"),
+        "{:?}",
+        out
+    );
+    let config = std::fs::read_to_string(env.work.join(".verso.doc/config.toml")).unwrap();
+    assert!(config.contains("url = \"https://host\""), "{}", config);
+    assert!(config.contains("doc_id = \"abc123\""), "{}", config);
+
+    let out = env.run(&[
+        "remote",
+        "doc.md",
+        "add",
+        "other",
+        "https://host/d/abc123",
+        "--doc-id",
+        "zzz",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("does not match"), "{}", stderr(&out));
+    let config = std::fs::read_to_string(env.work.join(".verso.doc/config.toml")).unwrap();
+    assert!(!config.contains("other"), "{}", config);
+}

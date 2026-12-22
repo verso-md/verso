@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in verso doesn't work the way you expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. For security issues, don't use this form: follow [SECURITY.md](https://github.com/verso-md/verso/blob/main/SECURITY.md) instead.
+  - type: input
+    id: version
+    attributes:
+      label: verso version
+      description: Output of `verso --version`, or the commit SHA if you built from source.
+      placeholder: verso 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.1, Ubuntu 24.04, Windows 11, ...
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands you ran
+      description: The `verso` commands (or browser steps) that led to the problem.
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: Include the full error output if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: Ideally a small `.md` file plus the sequence of `verso` commands that shows the bug.
+    validations:
+      required: false

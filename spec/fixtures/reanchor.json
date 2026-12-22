@@ -1,0 +1,580 @@
+{
+  "specVersion": "1.0",
+  "fixtureSetVersion": 1,
+  "cases": [
+    {
+      "id": "empty-both/nearest-occurrence",
+      "section": "14.3",
+      "description": "no stored context: attaches to the occurrence closest to the old start",
+      "anchor": {
+        "rev": "rev1",
+        "start": 20,
+        "end": 24,
+        "exact": "TODO",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "- TODO\n- one\n- two\n- three\n- TODO\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 29,
+        "end": 33,
+        "prefix": "- TODO\n- one\n- two\n- three\n- ",
+        "suffix": "\n"
+      }
+    },
+    {
+      "id": "empty-both/equidistant-prefers-earlier",
+      "section": "14.3",
+      "description": "no stored context, two equally close occurrences: the earlier one",
+      "anchor": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 11,
+        "exact": "TODO",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "ab TODO cd TODO ef\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 3,
+        "end": 7,
+        "prefix": "ab ",
+        "suffix": " cd TODO ef\n"
+      }
+    },
+    {
+      "id": "empty-both/shrunken-document",
+      "section": "14.3",
+      "description": "position_proximity is 0 for every occurrence: Section 14.6 still picks the closest",
+      "anchor": {
+        "rev": "rev1",
+        "start": 100,
+        "end": 104,
+        "exact": "TODO",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "- TODO\n- TODO\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 9,
+        "end": 13,
+        "prefix": "- TODO\n- ",
+        "suffix": "\n"
+      }
+    },
+    {
+      "id": "empty-prefix/mismatched-suffix-orphans",
+      "section": "14.3",
+      "description": "an empty prefix is not evidence: suffix similarity 3/7 is not enough",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 8,
+        "exact": "TODO",
+        "prefix": "",
+        "suffix": " review"
+      },
+      "content": "aa TODO reqqqqqq\nbb TODO zzzzzzzz\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "empty-prefix/suffix-decides",
+      "section": "14.3",
+      "description": "the matching suffix wins over the closer occurrence",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 8,
+        "exact": "TODO",
+        "prefix": "",
+        "suffix": " review it"
+      },
+      "content": "aa TODO later on\nbb TODO review it\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 20,
+        "end": 24,
+        "prefix": "aa TODO later on\nbb ",
+        "suffix": " review it\n"
+      }
+    },
+    {
+      "id": "empty-suffix/prefix-decides",
+      "section": "14.3",
+      "description": "the matching prefix wins over the closer occurrence",
+      "anchor": {
+        "rev": "rev1",
+        "start": 60,
+        "end": 64,
+        "exact": "TODO",
+        "prefix": "Alice: ",
+        "suffix": ""
+      },
+      "content": "Alice: TODO\nUnrelated filler text goes here to pad the document out. \nBob: TODO\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 7,
+        "end": 11,
+        "prefix": "Alice: ",
+        "suffix": "\nUnrelated filler text goes here to pad the document out. \nBob: "
+      }
+    },
+    {
+      "id": "empty-suffix/mismatched-prefix-orphans",
+      "section": "14.3",
+      "description": "an empty suffix is not evidence: neither prefix matches",
+      "anchor": {
+        "rev": "rev1",
+        "start": 5,
+        "end": 9,
+        "exact": "TODO",
+        "prefix": "Alice: ",
+        "suffix": ""
+      },
+      "content": "xx: TODO\nyy: TODO\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "truncated-prefix/15-usvs-from-start",
+      "section": "14.3",
+      "description": "a 64-USV prefix against 15 matching USVs is a full match (capped at 0.694 if penalized for length)",
+      "anchor": {
+        "rev": "rev1",
+        "start": 64,
+        "end": 69,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "e new roadmap: draft is due on Friday, and the finance team reviews it before launch\nUnrelated filler text goes here to pad the document out. draft\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 15,
+        "end": 20,
+        "prefix": "e new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      }
+    },
+    {
+      "id": "truncated-prefix/mismatch-orphans",
+      "section": "14.3",
+      "description": "the USVs that do overlap still have to match: a truncated side is compared, not dropped",
+      "anchor": {
+        "rev": "rev1",
+        "start": 64,
+        "end": 69,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews ################"
+      },
+      "content": "zzzzzzzzzzzzzzzdraft is due on Friday, and the finance team reviews it before launch\nUnrelated filler text goes here to pad the document out. draft\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "truncated-suffix/15-usvs-from-end",
+      "section": "14.3",
+      "description": "a 64-USV suffix against 15 matching USVs is a full match",
+      "anchor": {
+        "rev": "rev1",
+        "start": 70,
+        "end": 75,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "draft\nUnrelated filler text goes here to pad the document out. he quarterly report covers revenue, hiring and the new roadmap: draft is due on Frid",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 127,
+        "end": 132,
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Frid"
+      }
+    },
+    {
+      "id": "zero-overlap/document-start",
+      "section": "14.3",
+      "description": "no room for a stored prefix: that side scores 0 and keeps its weight, so a matching suffix is not enough",
+      "anchor": {
+        "rev": "rev1",
+        "start": 64,
+        "end": 69,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "draft is due on Friday, and the finance team reviews it before launch\nUnrelated filler text goes here to pad the document out. draft\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "zero-overlap/document-end",
+      "section": "14.3",
+      "description": "no room for a stored suffix: that side scores 0 and keeps its weight, so a matching prefix is not enough",
+      "anchor": {
+        "rev": "rev1",
+        "start": 70,
+        "end": 75,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "draft\nUnrelated filler text goes here to pad the document out. he quarterly report covers revenue, hiring and the new roadmap: draft",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "no-comparable-context/loses-to-matching-context",
+      "section": "14.3",
+      "description": "the occurrence at 0 has nothing to compare with the stored prefix, so it cannot win on position",
+      "anchor": {
+        "rev": "rev1",
+        "start": 1,
+        "end": 5,
+        "exact": "TODO",
+        "prefix": "Alice: ",
+        "suffix": ""
+      },
+      "content": "TODO\nAlice: TODO\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 12,
+        "end": 16,
+        "prefix": "TODO\nAlice: ",
+        "suffix": "\n"
+      }
+    },
+    {
+      "id": "no-comparable-context/orphans",
+      "section": "14.3",
+      "description": "stored context exists but almost nothing matches it: position alone never attaches",
+      "anchor": {
+        "rev": "rev1",
+        "start": 1,
+        "end": 5,
+        "exact": "TODO",
+        "prefix": "Alice: ",
+        "suffix": ""
+      },
+      "content": "TODO\nqqqqqqqqqq TODO\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "usv/truncated-prefix-counts-usvs",
+      "section": "14.3",
+      "description": "the overlap is counted in USVs, not bytes or UTF-16 units",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 34,
+        "exact": "TODO",
+        "prefix": "Notes, etc: \ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80",
+        "suffix": " now?!"
+      },
+      "content": "\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80TODO now\nUnrelated filler text goes here to pad the document out. \nBob: TODO\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 12,
+        "prefix": "\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80",
+        "suffix": " now\nUnrelated filler text goes here to pad the document out. \nB"
+      }
+    },
+    {
+      "id": "sampling/short-context-not-extended",
+      "section": "14.3",
+      "description": "windows have the length of the stored context, not 64 USVs",
+      "anchor": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 11,
+        "exact": "TODO",
+        "prefix": " bb ",
+        "suffix": " cc"
+      },
+      "content": "aa bb TODO cc\nzz bb TODO dd\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 6,
+        "end": 10,
+        "prefix": "aa bb ",
+        "suffix": " cc\nzz bb TODO dd\n"
+      }
+    },
+    {
+      "id": "zero-overlap/mismatched-suffix-orphans",
+      "section": "14.3",
+      "description": "no room for a stored prefix is not evidence: suffix similarity 0.5 is not enough",
+      "anchor": {
+        "rev": "rev1",
+        "start": 64,
+        "end": 69,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finan################################"
+      },
+      "content": "draft is due on Friday, and the finance team reviews it before launch\nUnrelated filler text goes here to pad the document out. draft\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "sampling/windows-cross-block-boundaries",
+      "section": "14.3",
+      "description": "candidate windows do not stop at line or block boundaries",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 13,
+        "exact": "TODO",
+        "prefix": "Intro\n\n",
+        "suffix": "\n\nOutro"
+      },
+      "content": "Intro\n\nTODO\n\nOutro\n\nOther text\n\nTODO\n\nMore\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 7,
+        "end": 11,
+        "prefix": "Intro\n\n",
+        "suffix": "\n\nOutro\n\nOther text\n\nTODO\n\nMore\n"
+      }
+    },
+    {
+      "id": "position/clamped-at-zero",
+      "section": "14.3",
+      "description": "the old start is far past the end of a shrunken document: matching context alone attaches",
+      "anchor": {
+        "rev": "rev1",
+        "start": 1000,
+        "end": 1005,
+        "exact": "world",
+        "prefix": "Hello, ",
+        "suffix": "!\n"
+      },
+      "content": "Hello, world!\n\nGoodbye world.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 7,
+        "end": 12,
+        "prefix": "Hello, ",
+        "suffix": "!\n\nGoodbye world.\n"
+      }
+    },
+    {
+      "id": "truncated-prefix/short-overlap-is-not-a-full-match",
+      "section": "14.3",
+      "description": "two matching USVs at the document start do not beat a full match of the stored prefix",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 8,
+        "exact": "TODO",
+        "prefix": "Please ask Alice: **",
+        "suffix": ""
+      },
+      "content": "**TODO** other\nffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\nPlease ask Alice: **TODO**\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 96,
+        "end": 100,
+        "prefix": "fffffffffffffffffffffffffffffffffffffffffff\nPlease ask Alice: **",
+        "suffix": "**\n"
+      }
+    },
+    {
+      "id": "truncated-prefix/short-overlap-after-target-deleted",
+      "section": "14.3",
+      "description": "the anchored occurrence was deleted: two matching USVs at the document start are not enough to attach there",
+      "anchor": {
+        "rev": "rev1",
+        "start": 73,
+        "end": 77,
+        "exact": "TODO",
+        "prefix": "Please ask Alice: **",
+        "suffix": "**"
+      },
+      "content": "**TODO** list\n\nMarketing prepares the announcement.\n\nLater, **TODO** again.\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "truncated-prefix/compares-adjacent-usvs-only",
+      "section": "14.3",
+      "description": "the short window is compared with the adjacent end of the stored prefix, not aligned anywhere within it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 46,
+        "end": 50,
+        "exact": "TODO",
+        "prefix": "# Tasks\n\n- Budget review: TODO\n- Hiring plan: ",
+        "suffix": "\n- Press release: TODO\n- Launch party: TODO\n"
+      },
+      "content": "# Tasks\n\n- Budget review: TODO\n- Press release: TODO\n- Launch party: TODO\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "minimum-overlap/7-usvs-from-start",
+      "section": "14.3",
+      "description": "shorter than the 8-USV minimum: compared with the whole stored context",
+      "anchor": {
+        "rev": "rev1",
+        "start": 64,
+        "end": 69,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "admap: draft is due on Friday, and the finance team reviews it before launch\nUnrelated filler text goes here to pad the document out. draft\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "minimum-overlap/7-usvs-from-end",
+      "section": "14.3",
+      "description": "shorter than the 8-USV minimum: compared with the whole stored context",
+      "anchor": {
+        "rev": "rev1",
+        "start": 70,
+        "end": 75,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "draft\nUnrelated filler text goes here to pad the document out. he quarterly report covers revenue, hiring and the new roadmap: draft is due",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "minimum-overlap/8-usvs-from-start",
+      "section": "14.3",
+      "description": "the shortest window compared on the common overlap",
+      "anchor": {
+        "rev": "rev1",
+        "start": 64,
+        "end": 69,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "oadmap: draft is due on Friday, and the finance team reviews it before launch\nUnrelated filler text goes here to pad the document out. draft\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 13,
+        "prefix": "oadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      }
+    },
+    {
+      "id": "minimum-overlap/8-usvs-from-end",
+      "section": "14.3",
+      "description": "the shortest window compared on the common overlap",
+      "anchor": {
+        "rev": "rev1",
+        "start": 70,
+        "end": 75,
+        "exact": "draft",
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due on Friday, and the finance team reviews it before launch"
+      },
+      "content": "draft\nUnrelated filler text goes here to pad the document out. he quarterly report covers revenue, hiring and the new roadmap: draft is due ",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 127,
+        "end": 132,
+        "prefix": "he quarterly report covers revenue, hiring and the new roadmap: ",
+        "suffix": " is due "
+      }
+    },
+    {
+      "id": "usv/minimum-overlap-counts-usvs",
+      "section": "14.3",
+      "description": "4 USVs are below the minimum, though they are 8 UTF-16 units and 16 bytes",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 34,
+        "exact": "TODO",
+        "prefix": "Notes, etc: \ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80",
+        "suffix": " now"
+      },
+      "content": "\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80TODO now\nUnrelated filler text goes here to pad the document out. \nBob: TODO\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "minimum-overlap/other-side-stored-empty",
+      "section": "14.3",
+      "description": "a short window on the only stored side, which carries both weights: a correct match is orphaned",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 16,
+        "exact": "TODO",
+        "prefix": "Alice: now: ",
+        "suffix": ""
+      },
+      "content": "now: TODO\nBob: TODO\nUnrelated filler text goes here to pad the document out. \n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "minimum-overlap/short-side-keeps-its-weight",
+      "section": "14.3",
+      "description": "a short window is not an empty side: the two-USV suffix cannot decide alone",
+      "anchor": {
+        "rev": "rev1",
+        "start": 27,
+        "end": 31,
+        "exact": "TODO",
+        "prefix": "Please ask Alice: **",
+        "suffix": "**"
+      },
+      "content": "**TODO** list\n\nLater, **TODO** again.\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "minimum-overlap/untruncated-short-context",
+      "section": "14.3",
+      "description": "a stored context shorter than 8 USVs that fits in full is a normal match",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 13,
+        "exact": "TODO",
+        "prefix": "Hi: ",
+        "suffix": " now"
+      },
+      "content": "Hi: TODO now\nBob: TODO\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 4,
+        "end": 8,
+        "prefix": "Hi: ",
+        "suffix": " now\nBob: TODO\n"
+      }
+    }
+  ]
+}
