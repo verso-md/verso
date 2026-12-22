@@ -88,6 +88,16 @@ impl Drop for FileLockGuard {
     }
 }
 
+/// Count one more use of a lock this thread holds. Returns whether it does.
+#[cfg(not(target_arch = "wasm32"))]
+fn reenter(key: &Path) -> bool {
+    LOCK_DEPTH.with(|depths| {
+        let mut map = depths.borrow_mut();
+        let held = map.get_mut(key);
+        held.map(|(depth, _)| *depth += 1).is_some()
+    })
+}
+
 /// Acquire an exclusive advisory lock on `path` using the default timeout
 /// (30s, or `VERSO_LOCK_TIMEOUT` seconds).
 pub fn lock_file(path: &Path) -> Result<FileLockGuard> {
@@ -118,16 +128,7 @@ pub fn lock_file_with_timeout(path: &Path, timeout: Duration) -> Result<FileLock
         let key = canonical_lock_key(path);
 
         // Same-thread re-entrancy: bump depth without re-opening or blocking.
-        let reentered = LOCK_DEPTH.with(|depths| {
-            let mut map = depths.borrow_mut();
-            if let Some((depth, _)) = map.get_mut(&key) {
-                *depth += 1;
-                true
-            } else {
-                false
-            }
-        });
-        if reentered {
+        if reenter(&key) {
             return Ok(FileLockGuard {
                 key,
                 _not_send: PhantomData,
@@ -142,7 +143,7 @@ pub fn lock_file_with_timeout(path: &Path, timeout: Duration) -> Result<FileLock
             .open(path)
             .with_context(|| format!("failed to open lock file {}", path.display()))?;
 
-        acquire_lock_on_open_file(file, path, key, timeout)
+        acquire_lock_on_open_file(file, path, timeout)
     }
 }
 
@@ -161,16 +162,7 @@ pub fn lock_file_for_read(path: &Path) -> Result<Option<FileLockGuard>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let key = canonical_lock_key(path);
-        let reentered = LOCK_DEPTH.with(|depths| {
-            let mut map = depths.borrow_mut();
-            if let Some((depth, _)) = map.get_mut(&key) {
-                *depth += 1;
-                true
-            } else {
-                false
-            }
-        });
-        if reentered {
+        if reenter(&key) {
             return Ok(Some(FileLockGuard {
                 key,
                 _not_send: PhantomData,
@@ -185,7 +177,7 @@ pub fn lock_file_for_read(path: &Path) -> Result<Option<FileLockGuard>> {
             .truncate(false)
             .open(path)
         {
-            Ok(file) => Ok(Some(acquire_lock_on_open_file(file, path, key, timeout)?)),
+            Ok(file) => Ok(Some(acquire_lock_on_open_file(file, path, timeout)?)),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -193,7 +185,7 @@ pub fn lock_file_for_read(path: &Path) -> Result<Option<FileLockGuard>> {
                 ) =>
             {
                 match fs::OpenOptions::new().read(true).open(path) {
-                    Ok(file) => Ok(Some(acquire_lock_on_open_file(file, path, key, timeout)?)),
+                    Ok(file) => Ok(Some(acquire_lock_on_open_file(file, path, timeout)?)),
                     Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(e2) => Err(e2)
                         .with_context(|| format!("failed to open lock file {}", path.display())),
@@ -210,11 +202,22 @@ pub fn lock_file_for_read(path: &Path) -> Result<Option<FileLockGuard>> {
 fn acquire_lock_on_open_file(
     file: fs::File,
     path: &Path,
-    key: PathBuf,
     timeout: Duration,
 ) -> Result<FileLockGuard> {
     use std::fs::TryLockError;
     use std::time::Instant;
+
+    // Resolved only now that the file is open, so its directory exists. The
+    // callers' own key may not be, if another process was just replacing the
+    // directory. A nested acquisition wouldn't find that one, and would wait
+    // for this thread's own lock.
+    let key = canonical_lock_key(path);
+    if reenter(&key) {
+        return Ok(FileLockGuard {
+            key,
+            _not_send: PhantomData,
+        });
+    }
 
     let deadline = Instant::now().checked_add(timeout);
     let mut backoff = Duration::from_millis(5);
@@ -485,8 +488,32 @@ pub struct Config {
     pub author: Option<AuthorConfig>,
     #[serde(default)]
     pub merge: MergeConfig,
+    #[serde(default, skip_serializing_if = "SyncConfig::is_default")]
+    pub sync: SyncConfig,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub remotes: HashMap<String, RemoteConfig>,
+}
+
+impl Config {
+    /// Whether background sync may push to the remote named `remote`: its own
+    /// `auto_push`, or without one, the document's in `[sync]`. On by default.
+    pub fn auto_push(&self, remote: &str) -> bool {
+        let own = self.remotes.get(remote).and_then(|r| r.auto_push);
+        own.or(self.sync.auto_push).unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConfig {
+    /// `false` keeps background sync from pushing (see [`Config::auto_push`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_push: Option<bool>,
+}
+
+impl SyncConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,11 +603,15 @@ pub struct AuthorConfig {
     pub contributor_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteConfig {
     pub url: String,
     #[serde(default)]
     pub doc_id: String,
+    /// Overrides `[sync] auto_push` for this remote (see
+    /// [`Config::auto_push`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_push: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -719,6 +750,7 @@ impl Store {
             document: DocumentConfig::default(),
             author: None,
             merge: MergeConfig::default(),
+            sync: SyncConfig::default(),
             remotes: HashMap::new(),
         };
         let config_str =
@@ -1610,6 +1642,26 @@ mod tests {
         let store = Store::init(&dir, "document").unwrap();
         store.overwrite_working_copy("# Hello\n").unwrap();
         assert_eq!(store.read_working_copy().unwrap(), "# Hello\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_auto_push_is_kept_and_a_remotes_own_wins() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "doc").unwrap();
+        let path = store.verso_dir().join("config.toml");
+        assert!(store.read_config().unwrap().auto_push("origin"));
+        assert!(!fs::read_to_string(&path).unwrap().contains("sync"));
+
+        let text = "spec_version = \"1.0\"\n[sync]\nauto_push = false\n[remotes]\n\
+                    a = { url = \"https://a\" }\nb = { url = \"https://b\", auto_push = true }\n";
+        fs::write(&path, text).unwrap();
+        // Rewriting the file for another reason must not turn it back on.
+        store.write_config(&store.read_config().unwrap()).unwrap();
+        let config = store.read_config().unwrap();
+        assert!(!config.auto_push("a"));
+        assert!(config.auto_push("b"));
+        assert!(!config.auto_push("unknown"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

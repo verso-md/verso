@@ -1,0 +1,206 @@
+//! Whether the daemon may sync with a remote by itself: the `remotes`
+//! table of `state.db`. What the user decides is about a document on a server
+//! (its URL and `doc_id`), not a path, so it holds for every copy of the
+//! document on this machine.
+//!
+//! - A remote that was never used from this machine, such as one that came
+//!   with a `git clone` or a bundle, isn't even contacted.
+//! - Nothing is uploaded before the user allowed that: by sharing the document,
+//!   with `verso daemon allow`, or by answering `verso daemon start`.
+//!   Nothing else counts: not `verso push`, nor being up to date.
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::{home, index, state};
+
+/// What the user has decided about a remote. The default is for one that
+/// nothing is known about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Consent {
+    /// The remote was set up or used by a command on this machine.
+    pub(crate) is_set_up: bool,
+    /// Whether to upload to it. `None` if that waits for the user.
+    pub(crate) upload: Option<bool>,
+}
+
+impl Consent {
+    pub(crate) fn may_upload(self) -> bool {
+        self.upload == Some(true)
+    }
+
+    /// Whether to talk to the server at all.
+    pub(crate) fn may_contact(self) -> bool {
+        self.is_set_up || self.may_upload()
+    }
+}
+
+/// All that is known, for the daemon.
+#[derive(Debug, Default)]
+pub(crate) struct Consents {
+    remotes: HashMap<(String, String), Consent>,
+}
+
+impl Consents {
+    pub(crate) fn read(conn: &Connection) -> Result<Self> {
+        let mut query = conn.prepare("SELECT url, doc_id, is_set_up, may_upload FROM remotes")?;
+        let rows = query.query_map([], |row| {
+            let consent = Consent {
+                is_set_up: row.get(2)?,
+                upload: row.get(3)?,
+            };
+            Ok(((row.get(0)?, row.get(1)?), consent))
+        })?;
+        let remotes = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(Consents { remotes })
+    }
+
+    /// The user agreed to all of `remotes`, each a URL and `doc_id`.
+    #[cfg(test)]
+    pub(crate) fn allowing(remotes: &[(&str, &str)]) -> Self {
+        let consent = Consent {
+            is_set_up: true,
+            upload: Some(true),
+        };
+        let key = |(url, id): &(&str, &str)| (key_url(url).to_string(), id.to_string());
+        Consents {
+            remotes: remotes.iter().map(|r| (key(r), consent)).collect(),
+        }
+    }
+
+    /// What the daemon may do with the document `doc_id` on the server `url`.
+    pub(crate) fn get(&self, url: &str, doc_id: &str) -> Consent {
+        let key = (key_url(url).to_string(), doc_id.to_string());
+        self.remotes.get(&key).copied().unwrap_or_default()
+    }
+}
+
+/// A server's URL as the table has it.
+fn key_url(url: &str) -> &str {
+    url.trim_end_matches('/')
+}
+
+/// What the database says now about the document `doc_id` on the server `url`.
+pub(crate) fn of(url: &str, doc_id: &str) -> Result<Consent> {
+    let Some(dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
+        return Ok(Consent::default());
+    };
+    let conn = state::open_to_read(&dir)?;
+    let sql = "SELECT is_set_up, may_upload FROM remotes WHERE url = ?1 AND doc_id = ?2";
+    let consent = conn.query_row(sql, (key_url(url), doc_id), |row| {
+        Ok(Consent {
+            is_set_up: row.get(0)?,
+            upload: row.get(1)?,
+        })
+    });
+    Ok(consent.optional()?.unwrap_or_default())
+}
+
+/// Record that a command on this machine set up or used this remote. That
+/// decides nothing about uploading.
+pub(crate) fn note_set_up(tx: &Transaction, url: &str, doc_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO remotes (url, doc_id, is_set_up) VALUES (?1, ?2, 1)
+         ON CONFLICT (url, doc_id) DO UPDATE SET is_set_up = 1",
+        (key_url(url), doc_id),
+    )?;
+    Ok(())
+}
+
+/// [`note_set_up`], for a command that doesn't record the remote in the index.
+pub(crate) fn set_up(url: &str, doc_id: &str) -> Result<()> {
+    index::write_home(|tx| Ok(note_set_up(tx, url, doc_id)?))
+}
+
+/// Record the user's decision about these remotes, each a URL and `doc_id`.
+pub(crate) fn decide(remotes: &[(&str, &str)], may_upload: bool) -> Result<()> {
+    index::write_home(|tx| {
+        for (url, doc_id) in remotes {
+            tx.execute(
+                "INSERT INTO remotes (url, doc_id, may_upload) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (url, doc_id) DO UPDATE SET may_upload = excluded.may_upload",
+                (key_url(url), doc_id, may_upload),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Record that the user shared a document, so uploads are wanted, unless they
+/// decided against ones by the daemon.
+pub(crate) fn note_shared(url: &str, doc_id: &str) -> Result<()> {
+    index::write_home(|tx| {
+        note_set_up(tx, url, doc_id)?;
+        tx.execute(
+            "UPDATE remotes SET may_upload = 1
+             WHERE url = ?1 AND doc_id = ?2 AND may_upload IS NULL",
+            (key_url(url), doc_id),
+        )?;
+        Ok(())
+    })
+}
+
+/// As if this machine had never seen the remote.
+#[cfg(test)]
+pub(crate) fn forget(url: &str, doc_id: &str) {
+    index::write_home(|tx| {
+        let sql = "DELETE FROM remotes WHERE url = ?1 AND doc_id = ?2";
+        Ok(tx.execute(sql, (key_url(url), doc_id))?)
+    })
+    .unwrap();
+}
+
+/// Every document in the index that waits for a decision, with its remote,
+/// except missing and excluded ones. Works without the daemon.
+pub(crate) fn undecided() -> Result<Vec<(String, crate::sync::SyncTarget)>> {
+    let Some(dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
+        return Ok(Vec::new());
+    };
+    let consents = Consents::read(&state::open_to_read(&dir)?)?;
+    let mut found = Vec::new();
+    let is_there = |e: &index::IndexEntry| !e.excluded && Path::new(&e.path).exists();
+    for entry in index::read_index()?.into_iter().filter(is_there) {
+        let Some(target) = crate::sync::SyncTarget::at(Path::new(&entry.path)) else {
+            continue;
+        };
+        let consent = consents.get(&target.url, &target.doc_id);
+        if consent.upload.is_none() && (target.auto_push || !consent.is_set_up) {
+            found.push((entry.path, target));
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_the_user_decides_about_uploads() {
+        const URL: &str = "https://consent.example";
+        let at = |doc: &str| of("https://consent.example/", doc).unwrap();
+        assert_eq!(at("a"), Consent::default());
+        assert!(!at("a").may_contact(), "never used from here");
+
+        set_up(URL, "a").unwrap();
+        assert!(at("a").may_contact() && at("a").upload.is_none());
+        assert_eq!(at("b"), Consent::default(), "another remote");
+
+        decide(&[("https://consent.example/", "a")], false).unwrap();
+        set_up(URL, "a").unwrap();
+        note_shared(URL, "a").unwrap();
+        assert_eq!(at("a").upload, Some(false), "kept as the user wants it");
+        decide(&[(URL, "a")], true).unwrap();
+        assert!(at("a").may_upload());
+        note_shared(URL, "d").unwrap();
+        assert!(at("d").may_upload() && at("d").is_set_up);
+
+        let conn = state::open(&home::verso_home_dir().unwrap()).unwrap();
+        let all = Consents::read(&conn).unwrap();
+        for doc in ["a", "b", "d"] {
+            assert_eq!(all.get(URL, doc), at(doc));
+        }
+    }
+}

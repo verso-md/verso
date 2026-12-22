@@ -52,7 +52,7 @@ similar = "2"
 # the one reqwest links (test_http_client_builds_with_ring_provider checks it).
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "charset", "http2", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "fs", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7", features = ["cors", "set-header"] }
 # The daemon's /graphql. Defaults off: they add GraphiQL, dynamic schemas and
@@ -73,6 +73,10 @@ base64 = "0.23"
 # (search matches words as written) and zstd for columns this index doesn't use.
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 percent-encoding = "2"
+# The daemon's sockets to remotes. The version axum's `ws` uses; without
+# `connect` or TLS, as reqwest makes the connection, with its proxy and
+# certificate handling.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 # The document index, `state.db`. `bundled` compiles SQLite in, so the musl
 # builds stay static and no system library is needed. Defaults off: they add a
 # statement cache and a WebAssembly backend.

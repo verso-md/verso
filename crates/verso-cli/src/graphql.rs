@@ -24,9 +24,11 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::catalog::{
     ActivityItem, Catalog, DaemonEvent, DaemonEventType, DocumentSummary, MAX_ACTIVITY,
 };
+use crate::coordinator::Coordinator;
 use crate::guard::Sessions;
-use crate::serve::{run_blocking_store, spawn_blocking, DocMessage, DocMessages, DocRegistry};
-use crate::sync::{HeadChange, LastSync, SyncState, Syncer};
+use crate::index;
+use crate::serve::{spawn_blocking, DocMessage, DocMessages, DocRegistry};
+use crate::sync::{HeadChange, LastSync, SyncState};
 
 const PROTOCOL: &str = "graphql-transport-ws";
 
@@ -53,13 +55,13 @@ pub(crate) fn router(
     sessions: Arc<Sessions>,
     registry: Arc<DocRegistry>,
     catalog: Arc<Catalog>,
-    syncer: Arc<Syncer>,
+    coordinator: Arc<Coordinator>,
 ) -> Router {
     let schema = Schema::build(Query, Mutation, Subscriptions)
         .data(process)
         .data(registry)
         .data(catalog)
-        .data(syncer)
+        .data(coordinator)
         .finish();
     Router::new()
         // `GET` is for WebSockets only, so a link can't run a mutation.
@@ -143,6 +145,12 @@ struct DocumentSyncResult {
     remote_head: Option<String>,
     /// Whether anything was sent to the remote.
     pushed: bool,
+    /// Whether there is something to send that wasn't, because the document
+    /// or its remote has `auto_push = false`. Send it with `verso push`.
+    unpushed: bool,
+    /// Whether there is something to send that wasn't, because the user hasn't
+    /// allowed it (`upload` in `documents`).
+    held: bool,
     /// Overlapping edits a merge settled by last-writer-wins, keeping the
     /// newer revision's text.
     lww_count: usize,
@@ -172,6 +180,8 @@ impl DocumentSyncResult {
             head: report.head,
             remote_head: report.remote_head,
             pushed: report.pushed,
+            unpushed: report.unpushed,
+            held: report.held,
             lww_count: report.lww_count,
             asset_conflict_count: report.asset_conflict_count,
             message: report.message,
@@ -204,11 +214,11 @@ impl Query {
     async fn capabilities(&self) -> ServerCapabilities {
         ServerCapabilities {
             local_documents: true,
-            background_sync: false,
+            background_sync: true,
         }
     }
 
-    /// Every document in the index, most recently used first.
+    /// The documents in the index, most recently used first.
     async fn documents(
         &self,
         ctx: &Context<'_>,
@@ -217,9 +227,18 @@ impl Query {
             desc = "Include documents that are Cold or Missing, not only the Active ones."
         )]
         include_cold: bool,
+        #[graphql(default = false, desc = "Include documents that are Excluded.")]
+        include_excluded: bool,
     ) -> async_graphql::Result<Vec<DocumentSummary>> {
         let mut documents = refreshed(ctx).await?.summaries();
-        documents.retain(|d| include_cold || d.is_active());
+        documents.retain(|d| {
+            let is_wanted = if d.is_excluded() {
+                include_excluded
+            } else {
+                include_cold
+            };
+            d.is_active() || is_wanted
+        });
         Ok(documents)
     }
 
@@ -243,8 +262,8 @@ impl Query {
 
     /// The last sync of a document since the daemon started, if any.
     async fn document_sync(&self, ctx: &Context<'_>, doc_id: ID) -> Option<DocumentSyncResult> {
-        let syncer: &Arc<Syncer> = ctx.data_unchecked();
-        let last = syncer.last(&doc_id)?;
+        let coordinator: &Arc<Coordinator> = ctx.data_unchecked();
+        let last = coordinator.last(&doc_id)?;
         Some(DocumentSyncResult::new(&doc_id, last))
     }
 
@@ -309,30 +328,41 @@ impl Mutation {
     /// Sync a document with its remote now: bring in the remote's changes
     /// where that is safe, and send it this document's committed ones.
     /// Uncommitted edits are never sent or overwritten. Fails if the remote
-    /// can't be reached; `state` reports a sync that couldn't finish.
+    /// can't be reached, or the document is Excluded; `state` reports a sync
+    /// that couldn't finish.
     async fn sync_document(
         &self,
         ctx: &Context<'_>,
         doc_id: ID,
     ) -> async_graphql::Result<DocumentSyncResult> {
-        let registry: &Arc<DocRegistry> = ctx.data_unchecked();
-        let store = registry
-            .store_of(&doc_id)
-            .await
-            .ok_or("document not found")?;
-        let syncer: &Arc<Syncer> = ctx.data_unchecked();
-        let catalog: &Arc<Catalog> = ctx.data_unchecked();
-        let last = match syncer.sync(&doc_id, &store).await {
-            Ok(last) => last,
-            Err(e) => {
-                // A try that failed partway may still have changed the
-                // document, as a retry does after merging.
-                run_blocking_store(|| catalog.reread(&doc_id));
-                return Err(to_error(e));
-            }
-        };
-        run_blocking_store(|| catalog.synced(&doc_id, last.report.state));
+        let coordinator: &Arc<Coordinator> = ctx.data_unchecked();
+        let last = coordinator.sync_now(&doc_id).await.map_err(to_error)?;
         Ok(DocumentSyncResult::new(&doc_id, last))
+    }
+
+    /// Start syncing every Active document, and check the others that have a
+    /// remote for changes. Returns true at once; `daemonEvents` reports how
+    /// each document's `syncing`, `syncState` and `syncError` change.
+    async fn sync_all(&self, ctx: &Context<'_>) -> async_graphql::Result<bool> {
+        refreshed(ctx).await?;
+        ctx.data_unchecked::<Arc<Coordinator>>().sync_all();
+        Ok(true)
+    }
+
+    /// Exclude a document from syncing, or include it again. Kept across
+    /// restarts. A sync that is already running still finishes.
+    async fn set_document_sync_excluded(
+        &self,
+        ctx: &Context<'_>,
+        doc_id: ID,
+        excluded: bool,
+    ) -> async_graphql::Result<DocumentSummary> {
+        let id = doc_id.to_string();
+        let is_known = spawn_blocking(move || index::set_excluded(&id, excluded))
+            .await
+            .map_err(to_error)?;
+        let summary = refreshed(ctx).await?.summary(&doc_id);
+        Ok(summary.filter(|_| is_known).ok_or("document not found")?)
     }
 }
 

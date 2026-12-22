@@ -10,8 +10,8 @@
 //!
 //! - CLI commands that write a document record it in `state.db`, the one
 //!   thing watched for as long as the daemon runs.
-//! - The daemon's own routes, and the watches on documents that are open,
-//!   report theirs through [`crate::serve::Changes`].
+//! - The daemon's own routes, and the watches on documents that are open or
+//!   Active, report theirs through [`crate::serve::Changes`].
 //! - Anything else (`verso serve`, `git checkout`, edits to a `.md`) is found
 //!   by comparing the files' times and sizes, on each `documents` query and
 //!   every [`SWEEP_INTERVAL`] while someone is subscribed.
@@ -30,12 +30,14 @@ use verso_core::canon;
 use verso_core::objects::{Contributor, Revision};
 use verso_core::store::{FileLockGuard, Store};
 
+use crate::consent::{Consent, Consents};
 use crate::index::IndexEntry;
 use crate::serve::{self, DocRegistry};
 use crate::state;
-use crate::sync::SyncState;
+use crate::sync::{SyncState, SyncTarget};
 
-/// How many documents can be Active.
+/// How many documents can be Active, not counting pinned ones, unless
+/// `[daemon] max_active_sync` says otherwise.
 const MAX_ACTIVE: usize = 50;
 /// How many activity items are kept per document, which is also the most
 /// `recentActivity` returns.
@@ -58,12 +60,45 @@ const SNIPPET_CHARS: usize = 200;
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DocumentLifecycleState {
-    /// One of the 50 most recently used documents that have a remote.
+    /// One of the most recently used documents that have a remote (50, or
+    /// `[daemon] max_active_sync`), or pinned in `[daemon] pinned`. Synced as
+    /// soon as either side changes.
     Active,
-    /// Any other document.
+    /// Any other document. If it has a remote, that is checked every 12 to 15
+    /// minutes.
     Cold,
+    /// Never synced in the background (`setDocumentSyncExcluded`).
+    Excluded,
     /// The file or its `.verso.<stem>/` directory is gone.
     Missing,
+}
+
+/// Whether the daemon sends a document's commits, comments and suggestions to
+/// its remote by itself.
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadState {
+    /// The user allowed it, or shared the document.
+    Allowed,
+    /// The user hasn't decided. The remote's changes are brought in, but
+    /// nothing is sent until `verso daemon allow`.
+    Held,
+    /// As `HELD`, and the remote was never used from this machine: it came
+    /// with a copy of the document. So it isn't contacted either.
+    UnknownRemote,
+    /// The user decided against it (`verso daemon keep-local`).
+    KeptLocal,
+    /// The document or its remote has `auto_push = false`.
+    Off,
+}
+
+/// A document that waits for the user to allow uploads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HeldDocument {
+    pub(crate) path: String,
+    pub(crate) remote_url: String,
+    pub(crate) doc_id: String,
+    /// Whether the remote is brought in meanwhile.
+    pub(crate) is_known_remote: bool,
 }
 
 /// A document on this machine.
@@ -76,6 +111,12 @@ pub(crate) struct DocumentSummary {
     /// The first heading, or the file name until the document has been read.
     title: String,
     state: DocumentLifecycleState,
+    /// Whether it is excluded from syncing. `state` says so too, unless the
+    /// document is Missing.
+    excluded: bool,
+    /// Whether commits, comments and suggestions are sent to the remote as
+    /// they are made. Null without a remote.
+    upload: Option<UploadState>,
     /// The current revision's ID. Null until the document has been read.
     head: Option<String>,
     /// Whether the file has uncommitted changes. Null until the document has
@@ -96,11 +137,20 @@ pub(crate) struct DocumentSummary {
     /// How the last sync since the daemon started left the document. Null if
     /// there was none.
     sync_state: Option<SyncState>,
+    /// Whether it is being synced right now.
+    syncing: bool,
+    /// Why the remote couldn't be checked or synced with, if the last try
+    /// failed. It is tried again by itself.
+    sync_error: Option<String>,
 }
 
 impl DocumentSummary {
     pub(crate) fn is_active(&self) -> bool {
         self.state == DocumentLifecycleState::Active
+    }
+
+    pub(crate) fn is_excluded(&self) -> bool {
+        self.excluded
     }
 }
 
@@ -200,13 +250,23 @@ impl DaemonEvent {
 
 /// Modification times and sizes of the files [`Details`] come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Stamp([Option<(SystemTime, u64)>; 5]);
+pub(crate) struct Stamp([Option<(SystemTime, u64)>; 5]);
 
 /// The index of `config.toml` in a [`Stamp`].
 const CONFIG: usize = 4;
 
 impl Stamp {
-    fn of(store: &Store) -> Self {
+    /// `HEAD`'s.
+    pub(crate) fn head(&self) -> Option<(SystemTime, u64)> {
+        self.0[1]
+    }
+
+    /// That of `comments.jsonl`, which holds suggestions too.
+    pub(crate) fn review_log(&self) -> Option<(SystemTime, u64)> {
+        self.0[2]
+    }
+
+    pub(crate) fn of(store: &Store) -> Self {
         let dir = store.verso_dir();
         let stamp = |path: PathBuf| {
             let meta = std::fs::metadata(path).ok()?;
@@ -548,7 +608,9 @@ struct Listed {
     id: String,
     path: String,
     last_seen: Option<DateTime<Utc>>,
+    excluded: bool,
     remote: Remote,
+    consent: Consent,
     /// `None` if the document isn't on disk.
     stamp: Option<Stamp>,
 }
@@ -559,29 +621,41 @@ struct Remote {
     /// From the index, for documents whose own config can't be read.
     indexed: Option<String>,
     /// From the document's config. `None` if that can't be read.
-    configured: Option<Option<String>>,
+    configured: Option<Option<SyncTarget>>,
     /// The config file's state when it was read.
     stamp: Option<(SystemTime, u64)>,
 }
 
 impl Remote {
     fn url(&self) -> Option<&str> {
-        self.configured.as_ref().unwrap_or(&self.indexed).as_deref()
+        match &self.configured {
+            Some(target) => target.as_ref().map(|t| t.url.as_str()),
+            None => self.indexed.as_deref(),
+        }
+    }
+
+    fn target(&self) -> Option<&SyncTarget> {
+        self.configured.as_ref()?.as_ref()
     }
 }
 
-/// The remote in a document's config. Doesn't take the store's lock: this is
-/// read for every document at startup, and the file is replaced as a whole.
-fn configured_remote(store: &Store) -> Option<Option<String>> {
+/// The remote in a document's config, if the document is on it. Doesn't take
+/// the store's lock: this is read for every document at startup, and the file
+/// is replaced as a whole.
+fn configured_remote(store: &Store) -> Option<Option<SyncTarget>> {
     let config = std::fs::read_to_string(store.verso_dir().join("config.toml")).ok()?;
     let config = toml::from_str(&config).ok()?;
-    Some(serve::default_remote(&config).map(|(_, url, _)| url))
+    Some(SyncTarget::of(&config))
 }
 
 struct Record {
     path: String,
+    /// When it was last written by a command, or opened.
     last_seen: Option<DateTime<Utc>>,
+    excluded: bool,
     remote: Remote,
+    /// What the daemon may do with the remote in the document's config.
+    consent: Consent,
     state: DocumentLifecycleState,
     details: Option<Details>,
     /// The files' state when `details` were read.
@@ -589,11 +663,41 @@ struct Record {
     /// When `details` were read, as a [`Catalog::reads`] number.
     read: u64,
     sync_state: Option<SyncState>,
+    syncing: bool,
+    sync_error: Option<String>,
 }
 
 impl Record {
     fn is_missing(&self) -> bool {
         self.state == DocumentLifecycleState::Missing
+    }
+
+    /// Whether background sync may sync it.
+    fn is_syncable(&self) -> bool {
+        // With a config that can't be read, only for the error to be shown.
+        let may_contact = self.remote.target().is_none() || self.consent.may_contact();
+        !self.is_missing() && !self.excluded && self.remote.url().is_some() && may_contact
+    }
+
+    fn upload(&self) -> Option<UploadState> {
+        let target = self.remote.target()?;
+        Some(match self.consent.upload {
+            Some(false) => UploadState::KeptLocal,
+            None if !self.consent.is_set_up => UploadState::UnknownRemote,
+            _ if !target.auto_push => UploadState::Off,
+            None => UploadState::Held,
+            Some(true) => UploadState::Allowed,
+        })
+    }
+
+    fn syncable(&self, id: &str) -> Syncable {
+        Syncable {
+            id: id.to_string(),
+            path: self.path.clone(),
+            is_active: self.state == DocumentLifecycleState::Active,
+            may_upload: self.consent.may_upload(),
+            stamp: self.stamp.clone(),
+        }
     }
 
     /// Ignores times after `now`: something dated by a wrong clock would
@@ -619,6 +723,8 @@ impl Record {
             path: self.path.clone(),
             title: self.title(),
             state: self.state,
+            excluded: self.excluded,
+            upload: self.upload(),
             head: details.and_then(|d| d.head.clone()),
             dirty: details.and_then(|d| d.dirty),
             last_used_at: self.last_used(Utc::now()).map(format_time),
@@ -627,30 +733,82 @@ impl Record {
             pending_suggestion_count: details.and_then(|d| d.pending_suggestions),
             last_activity_at: details.and_then(|d| d.last_activity).map(format_time),
             sync_state: self.sync_state,
+            syncing: self.syncing,
+            sync_error: self.sync_error.clone(),
         }
     }
 }
 
 type Records = HashMap<String, Record>;
 
+/// `[daemon]` in the user config, as far as it decides what is Active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Limits {
+    max_active: usize,
+    /// Canonical paths, as in the index.
+    pinned: HashSet<String>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_active: MAX_ACTIVE,
+            pinned: HashSet::new(),
+        }
+    }
+}
+
+impl Limits {
+    fn new(config: &crate::cli::UserDaemonConfig) -> Self {
+        let mut pinned = HashSet::new();
+        for path in &config.pinned {
+            let home = crate::home::user_home_dir();
+            let path = match (path.strip_prefix("~/"), home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => PathBuf::from(path),
+            };
+            if path.is_absolute() {
+                pinned.insert(crate::index::canonical_entry_path(&path.to_string_lossy()));
+            } else {
+                eprintln!(
+                    "warning: ignoring {:?} in [daemon] pinned: not an absolute path",
+                    path.display()
+                );
+            }
+        }
+        Limits {
+            max_active: config.max_active_sync.unwrap_or(MAX_ACTIVE),
+            pinned,
+        }
+    }
+}
+
+/// The user config's state when [`Limits`] were read from it.
+type ConfigStamp = Option<(SystemTime, u64)>;
+
 /// Work out which documents are Active. Returns those whose state changed.
-fn update_states(records: &mut Records) -> Vec<String> {
+fn update_states(records: &mut Records, limits: &Limits) -> Vec<String> {
     let now = Utc::now();
     let mut shared: Vec<(Option<DateTime<Utc>>, &String)> = records
         .iter()
-        .filter(|(_, r)| !r.is_missing() && r.remote.url().is_some())
+        .filter(|(_, r)| r.is_syncable())
         .map(|(id, r)| (r.last_used(now), id))
         .collect();
     shared.sort_unstable_by(|a, b| b.cmp(a));
-    let active: HashSet<String> = shared
+    // Pinned ones come on top of the limit.
+    let (pinned, others): (Vec<_>, Vec<_>) = shared
         .into_iter()
-        .take(MAX_ACTIVE)
+        .partition(|(_, id)| limits.pinned.contains(&records[*id].path));
+    let active: HashSet<String> = pinned
+        .into_iter()
+        .chain(others.into_iter().take(limits.max_active))
         .map(|(_, id)| id.clone())
         .collect();
 
     let mut changed = Vec::new();
     for (id, record) in records.iter_mut().filter(|(_, r)| !r.is_missing()) {
         let state = match active.contains(id) {
+            _ if record.excluded => DocumentLifecycleState::Excluded,
             true => DocumentLifecycleState::Active,
             false => DocumentLifecycleState::Cold,
         };
@@ -671,8 +829,23 @@ pub(crate) struct Totals {
     pub(crate) unread: usize,
 }
 
+/// A document that background sync may sync.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Syncable {
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) is_active: bool,
+    /// Whether the user agreed to uploads.
+    pub(crate) may_upload: bool,
+    /// The files' state when they were last read. `None` if they haven't been.
+    pub(crate) stamp: Option<Stamp>,
+}
+
 pub(crate) struct Catalog {
     registry: Arc<DocRegistry>,
+    limits: Mutex<(ConfigStamp, Limits)>,
+    /// Signalled when [`Self::syncable`] may have changed.
+    changed: tokio::sync::Notify,
     /// Never held while reading files.
     records: Mutex<Records>,
     /// Held during [`Self::refresh`], so an older look at the index can't
@@ -692,6 +865,8 @@ impl Catalog {
     pub(crate) fn new(registry: Arc<DocRegistry>) -> Arc<Self> {
         Arc::new(Catalog {
             registry,
+            limits: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
             records: Mutex::default(),
             refreshing: Mutex::default(),
             reads: AtomicU64::new(1),
@@ -775,27 +950,100 @@ impl Catalog {
         Ok(record.summary(id))
     }
 
+    /// The documents that wait for the user to allow uploads, most recently
+    /// used first.
+    pub(crate) fn held(&self) -> Vec<HeldDocument> {
+        let records = self.records.lock().unwrap();
+        let waits = |r: &Record| {
+            let upload = r.upload();
+            let is_undecided =
+                matches!(upload, Some(UploadState::Held | UploadState::UnknownRemote));
+            is_undecided && !r.is_missing() && !r.excluded
+        };
+        let mut held: Vec<_> = records.iter().filter(|(_, r)| waits(r)).collect();
+        let now = Utc::now();
+        held.sort_by_key(|(id, r)| (Reverse(r.last_used(now)), *id));
+        held.into_iter()
+            .filter_map(|(_, r)| {
+                let target = r.remote.target()?;
+                Some(HeldDocument {
+                    path: r.path.clone(),
+                    remote_url: target.url.clone(),
+                    doc_id: target.doc_id.clone(),
+                    is_known_remote: r.consent.is_set_up,
+                })
+            })
+            .collect()
+    }
+
+    /// The documents that background sync may sync: those on disk that have
+    /// a remote it may contact, and aren't excluded.
+    pub(crate) fn syncable(&self) -> Vec<Syncable> {
+        let records = self.records.lock().unwrap();
+        let syncable = records.iter().filter(|(_, r)| r.is_syncable());
+        syncable.map(|(id, r)| r.syncable(id)).collect()
+    }
+
+    /// The document `id`, if it is one of [`Self::syncable`].
+    pub(crate) fn syncable_one(&self, id: &str) -> Option<Syncable> {
+        let records = self.records.lock().unwrap();
+        let record = records.get(id).filter(|r| r.is_syncable())?;
+        Some(record.syncable(id))
+    }
+
+    /// Wait until [`Self::syncable`] may have changed.
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    pub(crate) fn summary(&self, id: &str) -> Option<DocumentSummary> {
+        let records = self.records.lock().unwrap();
+        records.get(id).map(|r| r.summary(id))
+    }
+
+    pub(crate) fn sync_started(&self, id: &str) {
+        self.update_sync(id, |r| r.syncing = true);
+    }
+
     /// Record how a sync left the document `id`, and read it again, as the
     /// sync may have changed it.
     pub(crate) fn synced(&self, id: &str, state: SyncState) {
-        {
-            let mut records = self.records.lock().unwrap();
-            if let Some(record) = records.get_mut(id) {
-                let before = record.summary(id);
-                record.sync_state = Some(state);
-                let summary = record.summary(id);
-                if summary != before {
-                    let kind = DaemonEventType::DocumentUpdated;
-                    self.send(kind, id, Some(summary), Vec::new());
-                }
-            }
-        }
+        self.update_sync(id, |r| {
+            r.syncing = false;
+            r.sync_error = None;
+            r.sync_state = Some(state);
+        });
         self.read(id);
     }
 
-    /// Read the document `id` again, and announce what changed.
-    pub(crate) fn reread(&self, id: &str) {
+    /// Record that a sync failed. It may still have changed the document, as
+    /// a retry does after merging.
+    pub(crate) fn sync_failed(&self, id: &str, error: String) {
+        self.update_sync(id, |r| {
+            r.syncing = false;
+            r.sync_error = Some(error);
+        });
         self.read(id);
+    }
+
+    /// Record whether the document's remote could be checked.
+    pub(crate) fn remote_checked(&self, id: &str, error: Option<String>) {
+        self.update_sync(id, |r| {
+            r.sync_error = error;
+        });
+    }
+
+    fn update_sync(&self, id: &str, update: impl FnOnce(&mut Record)) {
+        let mut records = self.records.lock().unwrap();
+        if let Some(record) = records.get_mut(id) {
+            let before = record.summary(id);
+            update(record);
+            let summary = record.summary(id);
+            if summary != before {
+                let kind = DaemonEventType::DocumentUpdated;
+                self.send(kind, id, Some(summary), Vec::new());
+            }
+        }
     }
 
     /// Bring everything up to date with the index and the files, except that
@@ -803,15 +1051,37 @@ impl Catalog {
     pub(crate) fn refresh(&self) -> Result<()> {
         let _guard = self.refreshing.lock().unwrap();
         self.registry.refresh()?;
-        self.update_index(&self.registry.indexed());
+        self.read_limits();
+        self.update_index(&self.registry.indexed(), &self.registry.consents());
         Ok(())
     }
 
-    fn update_index(&self, entries: &[IndexEntry]) {
+    #[cfg(test)]
+    pub(crate) fn set_max_active(&self, max_active: usize) {
+        self.limits.lock().unwrap().1.max_active = max_active;
+    }
+
+    /// Read `[daemon]` in the user config again if the file changed.
+    fn read_limits(&self) {
+        let stamp = crate::home::config_path()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let mut limits = self.limits.lock().unwrap();
+        if limits.0 == stamp {
+            return;
+        }
+        limits.0 = stamp;
+        match crate::cli::load_daemon_config() {
+            Ok(config) => limits.1 = Limits::new(&config),
+            Err(e) => eprintln!("warning: {e:#}; keeping the [daemon] settings from before"),
+        }
+    }
+
+    fn update_index(&self, entries: &[IndexEntry], consents: &Consents) {
         // For all documents together, so many held locks don't add up. Those
         // are read again in the background.
         let mut budget = LOCK_TIMEOUT;
-        for id in self.apply_index(self.look_up(entries)) {
+        for id in self.apply_index(self.look_up(entries, consents)) {
             self.read_within(&id, &mut budget);
         }
         // Reading a document can change when it was last used, and so which
@@ -825,12 +1095,13 @@ impl Catalog {
             self.read_within(&id, &mut budget);
         }
         self.unread.notify_one();
+        self.changed.notify_one();
     }
 
     /// Look up each entry's document on disk, and make sure the registry has
     /// those that are there: it looks for missing ones only now and then, and
     /// a listed document has to open.
-    fn look_up(&self, entries: &[IndexEntry]) -> Vec<Listed> {
+    fn look_up(&self, entries: &[IndexEntry], consents: &Consents) -> Vec<Listed> {
         let mut listed = list(entries);
         for doc in listed.iter_mut().filter(|d| d.stamp.is_some()) {
             let Ok(store) = Store::open_for_file(Path::new(&doc.path)) else {
@@ -846,6 +1117,9 @@ impl Catalog {
             };
             doc.remote.configured = known.unwrap_or_else(|| configured_remote(&store));
             doc.remote.stamp = stamp;
+            if let Some(target) = doc.remote.target() {
+                doc.consent = consents.get(&target.url, &target.doc_id);
+            }
             self.registry.add_indexed(&doc.id, &doc.path, store);
         }
         listed
@@ -884,12 +1158,16 @@ impl Catalog {
                     Record {
                         path: doc.path,
                         last_seen: doc.last_seen,
+                        excluded: doc.excluded,
                         remote: doc.remote,
+                        consent: doc.consent,
                         state,
                         details: None,
                         stamp: None,
                         read: 0,
                         sync_state: None,
+                        syncing: false,
+                        sync_error: None,
                     },
                 );
                 continue;
@@ -898,13 +1176,17 @@ impl Catalog {
             if moved
                 || missing != record.is_missing()
                 || record.remote != doc.remote
+                || record.consent != doc.consent
+                || record.excluded != doc.excluded
                 || record.last_seen != doc.last_seen
             {
                 before.insert(doc.id.clone(), record.summary(&doc.id));
             }
             record.path = doc.path;
             record.last_seen = doc.last_seen;
+            record.excluded = doc.excluded;
             record.remote = doc.remote;
+            record.consent = doc.consent;
             if moved || missing {
                 record.details = None;
                 record.stamp = None;
@@ -921,7 +1203,12 @@ impl Catalog {
             }
         }
 
-        let restated = update_states(&mut records);
+        for (id, record) in records.iter() {
+            if let Some(doc) = self.registry.get(id) {
+                doc.set_background_synced(record.is_syncable());
+            }
+        }
+        let restated = update_states(&mut records, &self.limits.lock().unwrap().1);
         for id in &added {
             let summary = records[id].summary(id);
             self.send(DaemonEventType::DocumentAdded, id, Some(summary), vec![]);
@@ -961,7 +1248,11 @@ impl Catalog {
         };
         // Taken before reading: a write during the read counts as a change.
         let stamp = Stamp::of(&store);
-        match Details::read(&store, budget) {
+        // One bad document must not stop the daemon from following the others.
+        let details = std::panic::AssertUnwindSafe(|| Details::read(&store, budget));
+        let details = std::panic::catch_unwind(details)
+            .unwrap_or_else(|_| anyhow::bail!("reading it panicked"));
+        match details {
             Ok(details) => {
                 self.locked.lock().unwrap().remove(id);
                 self.set_details(id, read, stamp, details);
@@ -994,7 +1285,7 @@ impl Catalog {
         record.stamp = Some(stamp);
         record.read = read;
 
-        let restated = update_states(&mut records);
+        let restated = update_states(&mut records, &self.limits.lock().unwrap().1);
         let record = &records[id];
         let summary = record.summary(id);
         let activity = old.map_or_else(Vec::new, |old| {
@@ -1008,6 +1299,7 @@ impl Catalog {
             let kind = DaemonEventType::DocumentUpdated;
             self.send(kind, id, Some(summary), activity);
         }
+        self.changed.notify_one();
         for other in restated.iter().filter(|other| *other != id) {
             let summary = records[other].summary(other);
             self.send(
@@ -1147,11 +1439,14 @@ fn list(entries: &[IndexEntry]) -> Vec<Listed> {
             Listed {
                 id: entry.local_id.clone(),
                 path: entry.path.clone(),
-                last_seen: parse_time(&entry.last_seen),
+                last_seen: parse_time(&entry.last_seen)
+                    .max(entry.last_opened.as_deref().and_then(parse_time)),
+                excluded: entry.excluded,
                 remote: Remote {
                     indexed: entry.remote_url.clone(),
                     ..Remote::default()
                 },
+                consent: Consent::default(),
                 stamp: store.as_ref().map(Stamp::of),
             }
         })
@@ -1221,6 +1516,7 @@ mod tests {
                 let origin = verso_core::store::RemoteConfig {
                     url: url.clone(),
                     doc_id: "abcdefghijkl".into(),
+                    ..Default::default()
                 };
                 config.remotes.insert("origin".into(), origin);
                 store.write_config(&config).unwrap();
@@ -1232,11 +1528,14 @@ mod tests {
                 local_id: id.to_string(),
                 doc_id: None,
                 remote_url: remote.then_some(url),
+                last_opened: None,
+                excluded: false,
             }
         }
 
         fn load(&self, entries: &[IndexEntry]) {
-            self.catalog.update_index(entries);
+            let consents = Consents::allowing(&[("https://me:secret@vso.example", "abcdefghijkl")]);
+            self.catalog.update_index(entries, &consents);
         }
 
         fn get(&self, id: &str) -> DocumentSummary {
@@ -1359,6 +1658,69 @@ mod tests {
         assert_eq!(states.len(), 2, "{states:?}");
         assert_eq!(states["doc0"], DocumentLifecycleState::Active);
         assert_eq!(states["doc1"], DocumentLifecycleState::Cold);
+    }
+
+    #[test]
+    fn test_pinned_documents_come_on_top_of_the_limit_and_excluded_ones_never_count() {
+        let docs = Docs::new();
+        let mut entries: Vec<IndexEntry> = ["old", "older", "new", "newest"]
+            .iter()
+            .zip([2, 1, 3, 4])
+            .map(|(id, day)| docs.entry(id, day, true))
+            .collect();
+        entries[3].excluded = true;
+        // As the index has it.
+        entries[1].path = crate::index::canonical_entry_path(&entries[1].path);
+        let config = crate::cli::UserDaemonConfig {
+            max_active_sync: Some(1),
+            pinned: vec![entries[1].path.clone(), "relative.md".into()],
+        };
+        docs.catalog.limits.lock().unwrap().1 = Limits::new(&config);
+        docs.load(&entries);
+        let state = |id: &str| docs.get(id).state;
+        assert_eq!(state("newest"), DocumentLifecycleState::Excluded);
+        assert_eq!(state("new"), DocumentLifecycleState::Active);
+        assert_eq!(state("older"), DocumentLifecycleState::Active);
+        assert_eq!(state("old"), DocumentLifecycleState::Cold);
+        let mut syncable: Vec<String> = docs.catalog.syncable().into_iter().map(|d| d.id).collect();
+        syncable.sort();
+        assert_eq!(syncable, ["new", "old", "older"]);
+
+        // Opening one counts as using it. Including one again brings it back.
+        entries[0].last_opened = Some(at_day(5));
+        docs.load(&entries);
+        assert_eq!(docs.get("old").state, DocumentLifecycleState::Active);
+        entries[3].excluded = false;
+        entries[3].last_seen = at_day(6);
+        docs.load(&entries);
+        assert_eq!(docs.get("newest").state, DocumentLifecycleState::Active);
+    }
+
+    #[test]
+    fn test_only_documents_whose_remote_may_be_contacted_are_synced() {
+        let docs = Docs::new();
+        let mut entry = docs.entry("doc", 1, true);
+        let entries = std::slice::from_ref(&entry);
+        docs.catalog.update_index(entries, &Consents::default());
+        let doc = docs.get("doc");
+        assert_eq!(doc.upload, Some(UploadState::UnknownRemote));
+        assert_eq!(doc.state, DocumentLifecycleState::Cold);
+        assert!(docs.catalog.syncable().is_empty());
+        let held = docs.catalog.held();
+        assert!(!held[0].is_known_remote);
+
+        docs.load(entries);
+        assert_eq!(docs.get("doc").upload, Some(UploadState::Allowed));
+        assert_eq!(docs.catalog.syncable().len(), 1);
+        assert!(docs.catalog.held().is_empty());
+
+        // A missing document is still an excluded one.
+        std::fs::remove_file(&entry.path).unwrap();
+        entry.excluded = true;
+        docs.load(&[entry]);
+        let doc = docs.get("doc");
+        assert_eq!(doc.state, DocumentLifecycleState::Missing);
+        assert!(doc.is_excluded());
     }
 
     #[test]

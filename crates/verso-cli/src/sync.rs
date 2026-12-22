@@ -19,6 +19,8 @@
 //!   unrelated ones, and, with `[merge] auto_resolve = false`, ones whose
 //!   edits overlap. Those stop at [`SyncState::Conflict`]. Conflict markers
 //!   are never written.
+//! - Nothing is pushed with `auto_push = false`; that is left to `verso push`.
+//! - The daemon pushes only where the user agreed to it ([`crate::consent`]).
 //! - Only committed state is pushed. A push the server refuses as not a
 //!   fast-forward starts the sync again, a few times at most.
 
@@ -32,6 +34,7 @@ use verso_core::canon;
 use verso_core::store::Store;
 
 use crate::cli::{self, AssetsMode};
+use crate::consent::{self, Consent};
 use crate::ops;
 use crate::serve::{self, PreparedMerge};
 
@@ -60,7 +63,7 @@ pub(crate) enum HeadChange {
     Merge,
 }
 
-/// The outcome of [`sync_document`].
+/// The outcome of [`sync_document_with`].
 #[derive(Debug, Clone)]
 pub(crate) struct SyncReport {
     pub(crate) state: SyncState,
@@ -71,6 +74,14 @@ pub(crate) struct SyncReport {
     /// `None` for a remote document with no revisions yet.
     pub(crate) remote_head: Option<String>,
     pub(crate) pushed: bool,
+    /// There is something to push, but `auto_push` is off.
+    pub(crate) unpushed: bool,
+    /// There is something to push, but the user hasn't agreed to uploads from
+    /// the daemon. Not set along with `unpushed`.
+    pub(crate) held: bool,
+    /// The digest of the local comments and suggestions, once the remote's
+    /// were brought in.
+    pub(crate) comments_digest: String,
     /// Overlapping edits a merge settled by last-writer-wins.
     pub(crate) lww_count: usize,
     /// Asset files both sides changed, which a merge settled by
@@ -84,7 +95,8 @@ pub(crate) struct SyncReport {
     /// Set along with `asset_restore_error`.
     pub(crate) asset_retry: Option<AssetRetry>,
     /// The name and email of `[author]` in this replica's config, which its
-    /// contributor record holds too, if it has one.
+    /// contributor record holds too, if it has one. `None` if a push was
+    /// withheld, which may have been to bring the remote this name.
     pub(crate) author: Option<(String, String)>,
     /// For `RemoteAhead` and `Conflict`: the remote's comments and
     /// suggestions that are new or newer than the local ones, not written.
@@ -139,12 +151,14 @@ pub(crate) struct SyncOptions<'a> {
     /// network requests, so that what `on_applied` announces is in order
     /// with what other holders of the lock do.
     pub(crate) write_lock: Option<&'a tokio::sync::Mutex<()>>,
+    /// The document's ID in the index, for the daemon: it only contacts and
+    /// pushes to remotes it may ([`Consent`]), and once the document is
+    /// excluded, pushes nothing more.
+    pub(crate) local_id: Option<&'a str>,
 }
 
-/// Sync the document in `store` with the remote named `remote_name`. The
-/// remote's config is read once, so every fetch and push of the sync goes to
-/// the same server and document. With `asset_retry`, asset files that a
-/// previous sync couldn't write are written even when `HEAD` doesn't move.
+/// [`sync_document_with`], as a sync the user asked for.
+#[cfg(test)]
 pub(crate) async fn sync_document(
     store: &Store,
     remote_name: &str,
@@ -157,16 +171,38 @@ pub(crate) async fn sync_document(
     sync_document_with(store, remote_name, options, |_| {}).await
 }
 
-/// [`sync_document`], with `options`. Calls `on_applied` each time a fetch
-/// has been applied, before any push, with that fetch's own report: `HEAD`
-/// may have moved, whether or not the rest of the sync succeeds.
+/// Sync the document in `store` with the remote named `remote_name`. The
+/// remote's config is read once, so every fetch and push of the sync goes to
+/// the same server and document. If it has changed by the time of a push, or
+/// pushing was turned off, the sync fails instead ([`ensure_may_push`]). With
+/// an `asset_retry`, asset files that a previous sync couldn't write are
+/// written even when `HEAD` doesn't move.
+///
+/// Calls `on_applied` each time a fetch has been applied, before any push,
+/// with that fetch's own report: `HEAD` may have moved, whether or not the
+/// rest of the sync succeeds.
 pub(crate) async fn sync_document_with(
     store: &Store,
     remote_name: &str,
     mut options: SyncOptions<'_>,
     mut on_applied: impl FnMut(&SyncReport),
 ) -> Result<SyncReport> {
-    let remote = cli::run_blocking_sync(|| cli::read_remote(store, remote_name))?;
+    let (remote, auto_push) = cli::run_blocking_sync(|| -> Result<_> {
+        let remote = cli::read_remote(store, remote_name)?;
+        if options.local_id.is_some() {
+            let consent = consent::of(&remote.url, &remote.doc_id)?;
+            // Without a `doc_id` there is no document to sync with, which the
+            // fetch reports.
+            anyhow::ensure!(
+                consent.may_contact() || remote.doc_id.is_empty(),
+                "this machine hasn't used the document's remote ({}) before, so background sync \
+                 leaves it alone\n  hint: to allow it, run `{}`",
+                serve::redact_url_userinfo(&remote.url),
+                allow_command(store)
+            );
+        }
+        Ok((remote, store.read_config()?.auto_push(remote_name)))
+    })?;
     let mut earlier: Option<SyncReport> = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let pulled = cli::fetch_pull(store, remote_name, Some(&remote), &AssetsMode::All).await?;
@@ -178,7 +214,12 @@ pub(crate) async fn sync_document_with(
             mut report,
             push,
             contributors_only,
-        } = cli::run_blocking_sync(|| apply(store, &pulled, options.asset_retry.as_ref()))?;
+        } = cli::run_blocking_sync(|| {
+            // `unpack --force` may have put another store in this one's place.
+            let _guard = store.lock()?;
+            ensure_same_remote(&store.read_config()?, remote_name, &remote)?;
+            apply(store, &pulled, options.asset_retry.as_ref())
+        })?;
         on_applied(&report);
         drop(guard);
         options.asset_retry = report.asset_retry.clone();
@@ -190,12 +231,26 @@ pub(crate) async fn sync_document_with(
             report.lww_count += earlier.lww_count;
             report.asset_conflict_count += earlier.asset_conflict_count;
         }
+        let may_upload = match options.local_id {
+            None => true,
+            Some(_) => {
+                cli::run_blocking_sync(|| consent::of(&remote.url, &remote.doc_id))?.may_upload()
+            }
+        };
         let already_pushed = report.author.is_some() && report.author == options.pushed_author;
         if !push || (contributors_only && already_pushed) {
             return Ok(report);
         }
+        if !auto_push || !may_upload {
+            // Contributors' names alone aren't worth telling the user about.
+            report.unpushed = !auto_push && !contributors_only;
+            report.held = auto_push && !contributors_only;
+            report.author = None;
+            return Ok(report);
+        }
         let server_head = report.remote_head.clone();
-        match cli::push_from_server_head(store, &remote, server_head, true).await {
+        let may_push = || ensure_may_push(store, remote_name, &remote, options.local_id);
+        match cli::push_from_server_head(store, &remote, server_head, true, may_push).await {
             Ok(pushed) => {
                 report.pushed = !pushed.already_up_to_date;
                 report.remote_head = Some(pushed.server_head);
@@ -208,6 +263,54 @@ pub(crate) async fn sync_document_with(
         }
     }
     unreachable!("the last attempt returns")
+}
+
+/// The command that allows background sync of the document in `store`.
+pub(crate) fn allow_command(store: &Store) -> String {
+    let file = store.working_copy_path();
+    let file = file.to_string_lossy();
+    cli::verso_command(&["daemon", "allow"], &[&file], cfg!(windows))
+}
+
+fn ensure_same_remote(
+    config: &verso_core::store::Config,
+    remote_name: &str,
+    remote: &verso_core::store::RemoteConfig,
+) -> Result<()> {
+    let now = config.remotes.get(remote_name);
+    anyhow::ensure!(
+        now.is_some_and(|now| (&now.url, &now.doc_id) == (&remote.url, &remote.doc_id)),
+        "the remote was changed during the sync"
+    );
+    Ok(())
+}
+
+/// Fail if the user has changed their mind since the sync began. Called under
+/// the lock that what is pushed is read under, so a commit made after opting
+/// out is never sent.
+pub(crate) fn ensure_may_push(
+    store: &Store,
+    remote_name: &str,
+    remote: &verso_core::store::RemoteConfig,
+    local_id: Option<&str>,
+) -> Result<()> {
+    let config = store.read_config()?;
+    ensure_same_remote(&config, remote_name, remote)?;
+    anyhow::ensure!(
+        config.auto_push(remote_name),
+        "auto_push was turned off during the sync"
+    );
+    if let Some(id) = local_id {
+        anyhow::ensure!(
+            !crate::index::is_excluded(id)?,
+            "the document was excluded from syncing during the sync"
+        );
+        anyhow::ensure!(
+            consent::of(&remote.url, &remote.doc_id)?.may_upload(),
+            "uploading was turned off during the sync"
+        );
+    }
+    Ok(())
 }
 
 /// Whether the server refused a push because it has revisions this one
@@ -226,6 +329,16 @@ pub(crate) fn apply(
     asset_retry: Option<&AssetRetry>,
 ) -> Result<Applied> {
     let _guard = store.lock()?;
+    let mut applied = apply_locked(store, pulled, asset_retry)?;
+    applied.report.comments_digest = compute_comments_digest(&store.read_comments()?);
+    Ok(applied)
+}
+
+fn apply_locked(
+    store: &Store,
+    pulled: &Value,
+    asset_retry: Option<&AssetRetry>,
+) -> Result<Applied> {
     let remote_head = pulled
         .get("head")
         .and_then(Value::as_str)
@@ -265,6 +378,9 @@ pub(crate) fn apply(
         head: head.clone(),
         remote_head: remote_head.clone(),
         pushed: false,
+        unpushed: false,
+        held: false,
+        comments_digest: String::new(),
         lww_count: 0,
         asset_conflict_count: 0,
         message: None,
@@ -282,10 +398,9 @@ pub(crate) fn apply(
     // A remote document with no revisions yet has nothing to bring in.
     let Some(remote_head) = remote_head else {
         cli::append_merged_annotations(store, &annotations)?;
-        let push = head.is_some();
         return Ok(Applied {
             report,
-            push,
+            push: head.is_some(),
             contributors_only: false,
         });
     };
@@ -548,11 +663,175 @@ fn merge_command(store: &Store, subcommand: &[&str], remote_head: &str) -> Strin
 // In the daemon
 // ---------------------------------------------------------------------------
 
+/// Everything local that decides whether a document needs a sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalState {
+    pub(crate) head: Option<String>,
+    pub(crate) comments_digest: String,
+    pub(crate) target: SyncTarget,
+    /// Whether the file has no uncommitted edits. Asset files aren't looked
+    /// at.
+    is_clean: bool,
+    auto_resolve: bool,
+    /// The name and email of `[author]` in the config.
+    author: Option<(String, String)>,
+    /// What the daemon may do with `target`.
+    pub(crate) consent: Consent,
+}
+
+/// The remote a document syncs with, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncTarget {
+    pub(crate) name: String,
+    pub(crate) url: String,
+    pub(crate) doc_id: String,
+    pub(crate) auto_push: bool,
+}
+
+impl SyncTarget {
+    /// [`Self::of`], for the document at `path`.
+    pub(crate) fn at(path: &std::path::Path) -> Option<Self> {
+        Self::of(&Store::open_for_file(path).ok()?.read_config().ok()?)
+    }
+
+    /// From a document's config. `None` without a remote that has a document.
+    pub(crate) fn of(config: &verso_core::store::Config) -> Option<Self> {
+        let (name, url, doc_id) = serve::default_remote(config)?;
+        let auto_push = config.auto_push(&name);
+        Some(SyncTarget {
+            name,
+            url,
+            doc_id,
+            auto_push,
+        })
+        .filter(|t| !t.doc_id.is_empty())
+    }
+}
+
+impl LocalState {
+    /// [`Self::read`], but giving up soon when another process holds the
+    /// store's lock ([`crate::catalog::is_held`]).
+    pub(crate) fn read_briefly(store: &Store) -> Result<Option<Self>> {
+        let _guard = crate::catalog::lock_briefly(store)?;
+        Self::read(store)
+    }
+
+    /// Read it from `store`. `None` if there is nothing to sync with.
+    pub(crate) fn read(store: &Store) -> Result<Option<Self>> {
+        let _guard = store.read_lock()?;
+        let config = store.read_config()?;
+        let Some(target) = SyncTarget::of(&config) else {
+            return Ok(None);
+        };
+        let head = store.read_head()?;
+        let text = store.read_working_copy_if_exists()?;
+        let is_clean = match (&head, text) {
+            (_, None) => false,
+            (None, Some(text)) => text.is_empty(),
+            (Some(head), Some(text)) => {
+                canon::content_hash(&canon::canonicalize(&text))
+                    == store.read_revision(head)?.content_hash
+            }
+        };
+        Ok(Some(LocalState {
+            head,
+            comments_digest: compute_comments_digest(&store.read_comments()?),
+            consent: consent::of(&target.url, &target.doc_id)?,
+            target,
+            is_clean,
+            auto_resolve: config.merge.auto_resolve,
+            author: config.author.map(|a| (a.name, a.email)),
+        }))
+    }
+
+    /// Whether what gets pushed, and where to, is the same as in `other`.
+    pub(crate) fn has_same_commits(&self, other: &Self) -> bool {
+        (
+            &self.head,
+            &self.comments_digest,
+            &self.target,
+            &self.author,
+        ) == (
+            &other.head,
+            &other.comments_digest,
+            &other.target,
+            &other.author,
+        )
+    }
+}
+
+/// What `documentSyncStates` says about a document (protocol §4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteState {
+    pub(crate) head: Option<String>,
+    pub(crate) comments_digest: String,
+}
+
 /// The last sync of a document, as the daemon remembers it.
 #[derive(Debug, Clone)]
 pub(crate) struct LastSync {
     pub(crate) report: SyncReport,
     pub(crate) at: String,
+    /// The document as the sync left it. A commit made during the sync isn't
+    /// in it.
+    local: LocalState,
+    /// The remote as it was just before, if it was asked.
+    remote: Option<RemoteState>,
+}
+
+impl RemoteState {
+    /// Whether the remote has the same revision, comments and suggestions.
+    pub(crate) fn matches(&self, local: &LocalState) -> bool {
+        self.head == local.head && self.comments_digest == local.comments_digest
+    }
+}
+
+impl LastSync {
+    /// Whether the document changed in a way that calls for another sync.
+    pub(crate) fn is_outdated(&self, local: &LocalState) -> bool {
+        // A sync that was held back may work once the file is clean, or the
+        // config lets it merge.
+        !self.local.has_same_commits(local)
+            || (self.is_held_back() && self.local != *local)
+            || (self.report.held && local.consent.may_upload())
+    }
+
+    /// Whether the remote has something that couldn't be brought in.
+    pub(crate) fn is_held_back(&self) -> bool {
+        self.report.state != SyncState::Synced
+    }
+}
+
+/// Whether a document needs a sync, given what its remote has.
+pub(crate) fn needs_sync(
+    local: &LocalState,
+    remote: &RemoteState,
+    last: Option<&LastSync>,
+) -> bool {
+    if last.is_some_and(|l| l.report.asset_retry.is_some()) {
+        return true;
+    }
+    if remote.matches(local) {
+        // A new name of the author's is pushed too, but the digest doesn't
+        // cover it.
+        return last.is_some_and(|l| l.local.author != local.author);
+    }
+    // They can stay different: uncommitted edits, a conflict, or
+    // `auto_push = false`. Trying again only helps once something changes.
+    !last.is_some_and(|l| l.remote.as_ref() == Some(remote) && !l.is_outdated(local))
+}
+
+/// How the daemon runs one sync.
+#[derive(Default)]
+pub(crate) struct SyncRequest<'a> {
+    /// See [`SyncOptions::write_lock`].
+    pub(crate) write_lock: Option<&'a tokio::sync::Mutex<()>>,
+    /// See [`sync_document_with`].
+    pub(crate) on_applied: Option<&'a (dyn Fn(&SyncReport) + Sync)>,
+    /// Nobody asked for it (see [`SyncOptions::pushed_author`]).
+    pub(crate) is_background: bool,
+    /// The remote's state that made it necessary, if known.
+    pub(crate) remote: Option<RemoteState>,
 }
 
 /// The daemon's syncs: one at a time per document, and the last outcome of
@@ -570,26 +849,57 @@ impl Syncer {
         self.last.lock().unwrap().get(id).cloned()
     }
 
+    /// Wait for the document `id`'s turn. Hold the result during
+    /// [`Self::sync`].
+    pub(crate) async fn turn(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let slot = {
+            let mut running = self.running.lock().unwrap();
+            running.entry(id.to_string()).or_default().clone()
+        };
+        slot.lock_owned().await
+    }
+
     /// Sync the document `id`, whose store is `store`, with its default
     /// remote (see [`serve::default_remote`]).
-    pub(crate) async fn sync(&self, id: &str, store: &Store) -> Result<LastSync> {
-        let slot = self
-            .running
-            .lock()
-            .unwrap()
-            .entry(id.to_string())
-            .or_default()
-            .clone();
-        let _running = slot.lock().await;
+    pub(crate) async fn sync(
+        &self,
+        id: &str,
+        store: &Store,
+        request: SyncRequest<'_>,
+    ) -> Result<LastSync> {
         let config = cli::run_blocking_sync(|| store.read_config())?;
-        let (remote, _, _) = serve::default_remote(&config).context(
+        let (name, _, _) = serve::default_remote(&config).context(
             "the document has no remote (run `verso share` or `verso remote add` first)",
         )?;
-        let asset_retry = self.last(id).and_then(|l| l.report.asset_retry);
-        let report = sync_document(store, &remote, asset_retry).await?;
+        let last = self.last(id);
+        let is_pushed = |l: &LastSync| l.report.state == SyncState::Synced;
+        let options = SyncOptions {
+            asset_retry: last.as_ref().and_then(|l| l.report.asset_retry.clone()),
+            pushed_author: last
+                .filter(|l| request.is_background && is_pushed(l))
+                .and_then(|l| l.report.author),
+            write_lock: request.write_lock,
+            local_id: Some(id),
+        };
+        // Before the sync, so a change during it counts as one after it.
+        // `None` without a document ID, which the sync itself reports.
+        let before = cli::run_blocking_sync(|| LocalState::read(store))?;
+        let report = sync_document_with(store, &name, options, |report| {
+            if let Some(on_applied) = request.on_applied {
+                on_applied(report);
+            }
+        })
+        .await?;
+        let before = before.context("the remote was changed during the sync")?;
         let synced = LastSync {
-            report,
+            local: LocalState {
+                head: report.head.clone(),
+                comments_digest: report.comments_digest.clone(),
+                ..before
+            },
+            remote: request.remote,
             at: crate::time::now_iso8601(),
+            report,
         };
         self.last
             .lock()
