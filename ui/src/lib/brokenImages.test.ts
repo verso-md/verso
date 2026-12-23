@@ -13,6 +13,7 @@ describe('missingImageLabel', () => {
 
   it('says when it is a revision that lacks the image', () => {
     expect(missingImageLabel('/d/x/a%20b.png?v=2&rev=0123abcd')).toBe('image not stored with this revision: a b.png');
+    expect(missingImageLabel('https://cdn.example/a.png?rev=12')).toBe('image not found: a.png');
   });
 
   it('keeps a name that is not valid percent-encoding', () => {

@@ -1,6 +1,7 @@
 // A quiet "image not found" note in place of the browser's broken-image icon
 //, for images whose file isn't served (outside the assets directory,
 // misspelled, or never uploaded).
+import { isRemote } from './markdown';
 
 /**
  * The note shown for a missing image: its file name, decoded, e.g.
@@ -18,7 +19,7 @@ export function missingImageLabel(src: string): string {
   } catch {
     // Not valid percent-encoding: show it as written.
   }
-  const note = /[?&]rev=/.test(src) ? 'image not stored with this revision' : 'image not found';
+  const note = /[?&]rev=/.test(src) && !isRemote(src) ? 'image not stored with this revision' : 'image not found';
   return decoded ? `${note}: ${decoded}` : note;
 }
 
