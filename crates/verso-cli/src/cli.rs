@@ -4220,6 +4220,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         );
     }
 
+    #[cfg(test)]
+    tests::at_unpack_step(tests::UnpackStep::Checked);
     // With --force, move the existing store away, so that no stale files remain
     // from it. It is put back if anything below fails.
     // Windows can't move a directory with an open file in it.
@@ -4229,7 +4231,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // write to the new store just before that is deleted.
     #[cfg(not(windows))]
     let _lock_until_restored;
-    let mut replaced = if force && verso_dir_path.exists() {
+    // Only if its settings were read above: any other was just created.
+    let mut replaced = if force && old_store.is_some() && verso_dir_path.exists() {
         Some(ReplacedStore::move_away(&verso_dir_path)?)
     } else {
         None
@@ -11399,6 +11402,8 @@ mod tests {
     pub(super) enum UnpackStep {
         /// The new store is complete, but not in place.
         Staged,
+        /// There was no store in the way, or only the one to be replaced.
+        Checked,
         /// It is about to be moved there, and the old one is gone.
         Moving,
     }
@@ -11439,6 +11444,8 @@ mod tests {
         for (force, step) in [
             (false, UnpackStep::Staged),
             (true, UnpackStep::Staged),
+            (false, UnpackStep::Checked),
+            (true, UnpackStep::Checked),
             (false, UnpackStep::Moving),
             (true, UnpackStep::Moving),
         ] {
@@ -11458,7 +11465,7 @@ mod tests {
             let error = unpack_while_a_store_appears(&bundle, force, step);
             let expected = match step {
                 UnpackStep::Staged => "just created by another command",
-                UnpackStep::Moving => "failed to create",
+                UnpackStep::Checked | UnpackStep::Moving => "failed to create",
             };
             assert!(error.contains(expected), "{error}");
             assert_eq!(store.read_head().unwrap(), None);
