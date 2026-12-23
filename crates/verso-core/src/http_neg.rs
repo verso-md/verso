@@ -104,10 +104,38 @@ pub fn build_api_hint_comment(doc_base: &str, head: Option<&str>) -> String {
     s
 }
 
+/// Build the comment prepended to Markdown responses in place of
+/// [`build_api_hint_comment`]'s when the address names a revision (`?rev=`).
+///
+/// It names that revision, and leaves out how to comment and push: those are
+/// about the latest revision, which may be another one. `rev_id` is the full ID.
+pub fn build_revision_hint_comment(doc_base: &str, rev_id: &str) -> String {
+    format!(
+        "<!-- This is a verso document. verso-api-version: 1\n\
+         \x20 If you don't know verso, fetch: https://vso.pub/agents/v1.md\n\
+         \x20 This is the text of one revision, which may not be the latest: {doc_base}/api/revisions/{rev_id}\n\
+         \x20 To comment, suggest or edit, get the latest text first: GET {doc_base}\n\
+         -->"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use http::HeaderValue;
+
+    #[test]
+    fn revision_hint_names_only_the_revision() {
+        assert_eq!(
+            build_revision_hint_comment("http://vso.pub/d/mydoc", "abc123"),
+            "<!-- This is a verso document. verso-api-version: 1\n  \
+             If you don't know verso, fetch: https://vso.pub/agents/v1.md\n  \
+             This is the text of one revision, which may not be the latest: \
+             http://vso.pub/d/mydoc/api/revisions/abc123\n  \
+             To comment, suggest or edit, get the latest text first: GET http://vso.pub/d/mydoc\n\
+             -->"
+        );
+    }
 
     #[test]
     fn accept_has_matches_exact_base_types() {
