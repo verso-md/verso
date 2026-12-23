@@ -1737,6 +1737,8 @@ fn an_unpacked_documents_remote_is_not_synced_with_until_allowed() {
     // Nor does it know that the document is excluded.
     other.ok(&["daemon", "exclude", &unpacked]);
     unpack(&["--force"]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("excluded = true"), "{text}");
     let err = other.fails(&["daemon", "sync", &unpacked]);
     assert!(err.contains("excluded"), "{err}");
     let left: Vec<_> = std::fs::read_dir(there.join("b"))
@@ -1997,9 +1999,7 @@ fn a_moved_document_stays_excluded_whatever_its_remote_was_then() {
         let moved = dir.join("moved/plan.md");
         std::fs::write(&moved, "# Moved\n").unwrap();
         let moved = moved.to_str().unwrap();
-        let out = env.run(&["commit", "-m", "moved", moved]);
-        let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.contains("excluded from background sync"), "{err}");
+        env.ok(&["commit", "-m", "moved", moved]);
         // Were it not for that, this would upload it.
         env.ok(&["daemon", "allow", moved]);
         wait_a_while();
@@ -2050,6 +2050,95 @@ fn a_failed_forced_unpack_changes_nothing() {
     std::fs::write(&bundle, good).unwrap();
     env.ok(&["unpack", "--force", bundle_arg]);
     assert_eq!(env.ok(&["daemon", "sync", &file]), "Already up to date.\n");
+}
+
+/// The exclusion is in the document's own config, so it doesn't matter how the
+/// document got where it is, or what the index has for that path.
+#[test]
+fn an_exclusion_belongs_to_the_document_not_to_its_path() {
+    // What happens to a document that is at `a`, and where it ends up.
+    type Steps = fn(&Env, &Path, &str);
+    let cases: [(&str, &str, Steps); 4] = [
+        ("excluded without its remote", "a", |env, dir, url| {
+            std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
+            let moved = dir.join("b/plan.md");
+            let moved = moved.to_str().unwrap();
+            env.ok(&["remote", moved, "remove", "origin"]);
+            env.ok(&["daemon", "exclude", moved]);
+            set_undecided_origin(env, moved, url);
+            std::fs::rename(dir.join("b"), dir.join("a")).unwrap();
+        }),
+        ("a copy in place of the original", "a", |env, dir, _| {
+            copy_dir(&dir.join("a"), &dir.join("b"));
+            let copy = dir.join("b/plan.md");
+            env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
+            std::fs::remove_dir_all(dir.join("a")).unwrap();
+            std::fs::rename(dir.join("b"), dir.join("a")).unwrap();
+        }),
+        ("copied back", "a", |env, dir, _| {
+            std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
+            let moved = dir.join("b/plan.md");
+            env.ok(&["daemon", "exclude", moved.to_str().unwrap()]);
+            copy_dir(&dir.join("b"), &dir.join("a"));
+        }),
+        // One path or two, depending on the file system.
+        ("another case", "A", |env, dir, _| {
+            std::fs::rename(dir.join("a"), dir.join("A")).unwrap();
+            let moved = dir.join("A/plan.md");
+            env.ok(&["daemon", "exclude", moved.to_str().unwrap()]);
+        }),
+    ];
+    for (case, end, steps) in cases {
+        let env = Env::new();
+        let (file, url, pushes) = ahead_of_remote(&env, "a");
+        // Uploads are allowed, so only the exclusion is in the way.
+        set_origin(&env, &file, &url);
+        let dir = env.tmp.path();
+        steps(&env, dir, &url);
+        // No command records that the document is back.
+        env.ok(&["daemon", "start"]);
+        wait_a_while();
+        assert_eq!(pushes(), 0, "{case}");
+        let now = dir.join(end).join("plan.md");
+        let now = now.to_str().unwrap();
+        let err = env.fails(&["daemon", "sync", now]);
+        assert!(err.contains("excluded"), "{case}: {err}");
+        env.ok(&["daemon", "include", now]);
+        wait_for(case, || pushes() > 0);
+    }
+}
+
+/// Excluding a copy, and deleting it, says nothing about the original.
+#[test]
+fn only_the_excluded_copy_is_excluded() {
+    let env = Env::new();
+    let (file, url, pushes) = ahead_of_remote(&env, "a");
+    set_origin(&env, &file, &url);
+    let dir = env.tmp.path();
+    copy_dir(&dir.join("a"), &dir.join("b"));
+    let copy = dir.join("b/plan.md");
+    env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
+    std::fs::remove_dir_all(dir.join("b")).unwrap();
+    env.ok(&["daemon", "start"]);
+    wait_for("the push", || pushes() > 0);
+}
+
+/// An older verso kept the exclusion only in the index.
+#[test]
+fn an_exclusion_in_the_index_still_counts_until_the_document_is_included() {
+    let env = Env::new();
+    let (file, url, pushes) = ahead_of_remote(&env, "a");
+    set_origin(&env, &file, &url);
+    let db = rusqlite::Connection::open(env.home().join("state.db")).unwrap();
+    db.execute("UPDATE documents SET excluded = 1", ()).unwrap();
+    drop(db);
+    env.ok(&["daemon", "start"]);
+    let err = env.fails(&["daemon", "sync", &file]);
+    assert!(err.contains("excluded"), "{err}");
+    wait_a_while();
+    assert_eq!(pushes(), 0);
+    env.ok(&["daemon", "include", &file]);
+    wait_for("the push", || pushes() > 0);
 }
 
 /// Excluded where it was moved to, a document must not be uploaded again once
@@ -2165,11 +2254,7 @@ fn a_moved_document_stays_excluded() {
     };
 
     let moved = mv("a", "b");
-    let err = commit(&moved, "Private");
-    assert!(
-        err.contains("excluded") && !err.contains("syncing"),
-        "{err}"
-    );
+    assert_eq!(commit(&moved, "Private"), "");
     let err = env.fails(&["daemon", "sync", &moved]);
     assert!(err.contains("excluded"), "{err}");
     // With nothing new to push, as this remote doesn't take that.
@@ -2180,7 +2265,7 @@ fn a_moved_document_stays_excluded() {
 
     // Including it there is what counts at the next move.
     let again = mv("b", "c");
-    assert!(!commit(&again, "Still private").contains("syncing"));
+    assert_eq!(commit(&again, "Still private"), "");
     env.ok(&["daemon", "include", &again]);
     let last = mv("c", "d");
     assert_eq!(commit(&last, "Shared"), "syncing to origin\n");

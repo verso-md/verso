@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 use verso_core::canon;
 use verso_core::objects::{Contributor, Revision};
-use verso_core::store::{FileLockGuard, Store};
+use verso_core::store::{Config, FileLockGuard, Store};
 
 use crate::consent::{Consent, Consents};
 use crate::index::IndexEntry;
@@ -622,6 +622,8 @@ struct Remote {
     indexed: Option<String>,
     /// From the document's config. `None` if that can't be read.
     configured: Option<Option<SyncTarget>>,
+    /// Whether that config says that the document is excluded from syncing.
+    excluded: Option<bool>,
     /// The config file's state when it was read.
     stamp: Option<(SystemTime, u64)>,
 }
@@ -639,13 +641,11 @@ impl Remote {
     }
 }
 
-/// The remote in a document's config, if the document is on it. Doesn't take
-/// the store's lock: this is read for every document at startup, and the file
-/// is replaced as a whole.
-fn configured_remote(store: &Store) -> Option<Option<SyncTarget>> {
+/// A document's config, if it can be read. Doesn't take the store's lock: this
+/// is read for every document at startup, and the file is replaced as a whole.
+pub(crate) fn read_config_now(store: &Store) -> Option<Config> {
     let config = std::fs::read_to_string(store.verso_dir().join("config.toml")).ok()?;
-    let config = toml::from_str(&config).ok()?;
-    Some(SyncTarget::of(&config))
+    toml::from_str(&config).ok()
 }
 
 struct Record {
@@ -1113,10 +1113,16 @@ impl Catalog {
                 let record = records.get(&doc.id);
                 record
                     .filter(|r| r.path == doc.path && stamp.is_some() && r.remote.stamp == stamp)
-                    .map(|r| r.remote.configured.clone())
+                    .map(|r| (r.remote.configured.clone(), r.remote.excluded))
             };
-            doc.remote.configured = known.unwrap_or_else(|| configured_remote(&store));
+            (doc.remote.configured, doc.remote.excluded) = known.unwrap_or_else(|| {
+                let config = read_config_now(&store);
+                let excluded = config.as_ref().and_then(|c| c.sync.excluded);
+                (config.as_ref().map(SyncTarget::of), excluded)
+            });
             doc.remote.stamp = stamp;
+            // Rather than what the index says, which is about the path.
+            doc.excluded = doc.remote.excluded.unwrap_or(doc.excluded);
             if let Some(target) = doc.remote.target() {
                 doc.consent = consents.get(&target.url, &target.doc_id);
             }

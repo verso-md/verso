@@ -13,7 +13,7 @@ use crate::home;
 use crate::state;
 use crate::sync::SyncTarget;
 use crate::time::now_iso8601;
-use verso_core::store::Store;
+use verso_core::store::{Config, Store};
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const LOCAL_ID_LEN: usize = 12;
@@ -221,9 +221,15 @@ pub fn find_local_copy(url: &str, doc_id: &str) -> Result<Option<IndexEntry>> {
 }
 
 fn find_local_copy_in(home_dir: &Path, url: &str, doc_id: &str) -> Result<Option<IndexEntry>> {
-    // Most recent first.
-    let mut copies = read_index_in(home_dir)?;
-    copies.retain(|e| e.doc_id.as_deref() == Some(doc_id) && Path::new(&e.path).exists());
+    if !state::exists(home_dir) {
+        return Ok(None);
+    }
+    let conn = state::open_to_read(home_dir)?;
+    let sql = format!("SELECT {COLUMNS} FROM documents WHERE doc_id = ?1 ORDER BY last_seen DESC");
+    let mut query = conn.prepare(&sql)?;
+    let copies = query.query_map([doc_id], IndexEntry::from_row)?;
+    let mut copies = copies.collect::<rusqlite::Result<Vec<_>>>()?;
+    copies.retain(|e| Path::new(&e.path).exists());
     let same_server = copies.iter().position(|e| is_for(e, url, doc_id));
     Ok(copies.into_iter().nth(same_server.unwrap_or(0)))
 }
@@ -255,9 +261,9 @@ pub(crate) fn try_upsert(
         return Ok(());
     };
     let path = canonicalize_index_path(file_path)?;
-    let remotes = Remotes::at(&path)?;
+    let target = target_at(&path);
     write_with(&mut state::open_with(&dir, warnings)?, &dir, |tx| {
-        record(tx, &path, slug, doc_id, remote_url, &remotes, warnings).map(|_| ())
+        record(tx, &path, slug, doc_id, remote_url, target.as_ref()).map(|_| ())
     })
 }
 
@@ -270,17 +276,9 @@ fn upsert_in(
     remote_url: Option<&str>,
 ) -> Result<IndexEntry> {
     let path = canonicalize_index_path(file_path)?;
-    let remotes = Remotes::at(&path)?;
+    let target = target_at(&path);
     write(home_dir, |tx| {
-        record(
-            tx,
-            &path,
-            slug,
-            doc_id,
-            remote_url,
-            &remotes,
-            &mut Vec::new(),
-        )
+        record(tx, &path, slug, doc_id, remote_url, target.as_ref())
     })
 }
 
@@ -291,28 +289,18 @@ pub(crate) fn register(docs: &[(PathBuf, String)]) -> Result<Vec<IndexEntry>> {
 }
 
 fn register_in(home_dir: &Path, docs: &[(PathBuf, String)]) -> Result<Vec<IndexEntry>> {
-    let is_known =
-        |path: &str| -> Result<bool> { Ok(find(&state::open(home_dir)?, "path", path)?.is_some()) };
     let docs = docs
         .iter()
         .map(|(path, slug)| {
             let path = canonicalize_index_path(path)?;
-            let remotes = match Remotes::at_briefly(&path) {
-                // Worth a wait only to see whether it is one that was excluded
-                // elsewhere. A known one keeps the remote it has.
-                Err(e) if crate::catalog::is_held(&e) && !is_known(&path)? => Remotes::at(&path),
-                remotes => remotes,
-            };
-            // It can be opened whatever its config is like.
-            Ok((path, slug, remotes.unwrap_or_default()))
+            let target = target_at(&path);
+            Ok((path, slug, target))
         })
         .collect::<Result<Vec<_>>>()?;
-    state::print_warnings(|warnings| {
-        write(home_dir, |tx| {
-            docs.iter()
-                .map(|(path, slug, remotes)| record(tx, path, slug, None, None, remotes, warnings))
-                .collect()
-        })
+    write(home_dir, |tx| {
+        docs.iter()
+            .map(|(path, slug, target)| record(tx, path, slug, None, None, target.as_ref()))
+            .collect()
     })
 }
 
@@ -340,76 +328,35 @@ fn write_with<T>(
     Ok(result)
 }
 
-/// [`upsert_row`], and if the path is new, exclude the document if it was
-/// excluded where it was before ([`was_excluded_elsewhere`]). `warnings` then
-/// says so. The document's remote, one of `remotes`, is noted each time, to
-/// recognize the entry by once the document has moved.
+/// The remote the document at `path` syncs with, if that can be read. Doesn't
+/// wait for the store's lock.
+fn target_at(path: &str) -> Option<SyncTarget> {
+    let store = Store::open_for_file(Path::new(path)).ok()?;
+    SyncTarget::of(&crate::catalog::read_config_now(&store)?)
+}
+
+/// [`upsert_row`], noting `target`, the remote in the document's config, if no
+/// other one is.
 fn record(
     tx: &Transaction,
     path: &str,
     slug: &str,
     doc_id: Option<&str>,
     remote_url: Option<&str>,
-    remotes: &Remotes,
-    warnings: &mut Vec<String>,
+    target: Option<&SyncTarget>,
 ) -> Result<IndexEntry> {
-    let is_new = find(tx, "path", path)?.is_none();
     let entry = upsert_row(tx, path, slug, doc_id, remote_url)?;
     if let (Some(doc_id), Some(url)) = (doc_id.filter(|id| !id.is_empty()), remote_url) {
         consent::note_set_up(tx, url, doc_id)?;
     }
-    if is_new && was_excluded_elsewhere(tx, path, remotes)? {
-        warnings.push(format!(
-            "{path} is excluded from background sync, as it was at another path\n  \
-             hint: to allow it, run `verso daemon include` on it"
-        ));
-        set_excluded_row(tx, &entry, remotes, true)?;
-    } else if entry.excluded || !remotes.has_remote_of(&entry) {
-        // Otherwise it may be one that a command was just given.
-        note_remote(tx, &entry, remotes)?;
-    }
+    let (None, Some(target)) = (&entry.doc_id, target) else {
+        return Ok(entry);
+    };
+    tx.execute(
+        "UPDATE documents SET doc_id = ?2, remote_url = ?3 WHERE local_id = ?1",
+        (&entry.local_id, &target.doc_id, &target.url),
+    )?;
     Ok(find(tx, "local_id", &entry.local_id)?.unwrap_or(entry))
-}
-
-/// The remotes in a document's config that have a document, and the one it
-/// syncs with. Read before the database is locked, as reading may have to wait
-/// for the store's lock.
-#[derive(Default)]
-struct Remotes {
-    all: Vec<verso_core::store::RemoteConfig>,
-    target: Option<SyncTarget>,
-}
-
-impl Remotes {
-    /// Those of the document at `path`. None if it is gone or has no store.
-    fn at(path: &str) -> Result<Self> {
-        match Store::open_for_file(Path::new(path)) {
-            Ok(store) => Ok(Self::of(store.read_config()?)),
-            Err(_) => Ok(Self::default()),
-        }
-    }
-
-    /// [`Self::at`], but giving up soon when another process holds the store's
-    /// lock ([`crate::catalog::is_held`]).
-    fn at_briefly(path: &str) -> Result<Self> {
-        let Ok(store) = Store::open_for_file(Path::new(path)) else {
-            return Ok(Self::default());
-        };
-        let _guard = crate::catalog::lock_briefly(&store)?;
-        Ok(Self::of(store.read_config()?))
-    }
-
-    fn of(config: verso_core::store::Config) -> Self {
-        let target = SyncTarget::of(&config);
-        let has_document = |r: &verso_core::store::RemoteConfig| !r.doc_id.is_empty();
-        let all = config.remotes.into_values().filter(has_document).collect();
-        Remotes { all, target }
-    }
-
-    fn has_remote_of(&self, entry: &IndexEntry) -> bool {
-        let is_noted = |r: &verso_core::store::RemoteConfig| is_for(entry, &r.url, &r.doc_id);
-        self.all.iter().any(is_noted)
-    }
 }
 
 /// Whether `entry` is noted as being for the document `doc_id` on the server
@@ -418,83 +365,6 @@ fn is_for(entry: &IndexEntry, url: &str, doc_id: &str) -> bool {
     let noted = entry.remote_url.as_deref().unwrap_or_default();
     entry.doc_id.as_deref() == Some(doc_id)
         && noted.trim_end_matches('/') == url.trim_end_matches('/')
-}
-
-/// Whether the document at `path`, which has no entry of its own yet, was
-/// moved or copied from where it is excluded. It is taken for the same one if
-/// it has the same remote document. Of the entries for that, the ones whose
-/// file is gone say where it was moved from, and the last used of them
-/// decides. Without any, it is a copy, and one excluded entry is enough.
-fn was_excluded_elsewhere(tx: &Transaction, path: &str, remotes: &Remotes) -> Result<bool> {
-    let mut gone: Option<IndexEntry> = None;
-    let mut is_any_excluded = false;
-    for remote in &remotes.all {
-        for entry in entries_elsewhere(tx, path, &remote.url, &remote.doc_id)? {
-            is_any_excluded |= entry.excluded;
-            let is_later = gone.as_ref().is_none_or(|g| g.last_seen < entry.last_seen);
-            if is_later && !Path::new(&entry.path).exists() {
-                gone = Some(entry);
-            }
-        }
-    }
-    Ok(gone.map_or(is_any_excluded, |g| g.excluded))
-}
-
-/// The entries at paths other than `path` for the document `doc_id` on the
-/// server `url`.
-fn entries_elsewhere(
-    tx: &Transaction,
-    path: &str,
-    url: &str,
-    doc_id: &str,
-) -> Result<Vec<IndexEntry>> {
-    let sql = format!("SELECT {COLUMNS} FROM documents WHERE doc_id = ?1 AND path <> ?2");
-    let mut query = tx.prepare(&sql)?;
-    let entries = query.query_map((doc_id, path), IndexEntry::from_row)?;
-    let mut entries = entries.collect::<rusqlite::Result<Vec<_>>>()?;
-    entries.retain(|e| is_for(e, url, doc_id));
-    Ok(entries)
-}
-
-/// Put the remote in the document's config, which may have been edited, in its
-/// row.
-fn note_remote(tx: &Transaction, entry: &IndexEntry, remotes: &Remotes) -> Result<()> {
-    if let Some(target) = &remotes.target {
-        tx.execute(
-            "UPDATE documents SET doc_id = ?2, remote_url = ?3 WHERE local_id = ?1",
-            (&entry.local_id, &target.doc_id, &target.url),
-        )?;
-    }
-    Ok(())
-}
-
-/// Set the flag, and note the document's remote, so that it can be recognized
-/// at another path.
-///
-/// Excluding it also excludes its entries whose file is gone, or it would sync
-/// again once it is moved back. Including it leaves them alone: one of them may
-/// be a copy the user excluded, on a disk that isn't there now.
-fn set_excluded_row(
-    tx: &Transaction,
-    entry: &IndexEntry,
-    remotes: &Remotes,
-    excluded: bool,
-) -> Result<()> {
-    if excluded {
-        // The noted one counts too: the file may be elsewhere by now.
-        let noted = entry.remote_url.as_deref().zip(entry.doc_id.as_deref());
-        let configured = remotes.all.iter().map(|r| (&*r.url, &*r.doc_id));
-        for (url, doc_id) in configured.chain(noted) {
-            for other in entries_elsewhere(tx, &entry.path, url, doc_id)? {
-                if !Path::new(&other.path).exists() {
-                    set_flag(tx, &other.local_id, "excluded", true)?;
-                }
-            }
-        }
-    }
-    note_remote(tx, entry, remotes)?;
-    set_flag(tx, &entry.local_id, "excluded", excluded)?;
-    Ok(())
 }
 
 fn upsert_row(
@@ -534,55 +404,56 @@ fn find(conn: &Connection, column: &str, value: &str) -> rusqlite::Result<Option
         .optional()
 }
 
-/// Record the document at `file_path`, and whether background sync leaves it
-/// alone. For `verso daemon exclude` and `include`, which work whether or not
-/// the daemon runs.
-pub(crate) fn exclude(file_path: &Path, slug: &str, excluded: bool) -> Result<()> {
-    exclude_in(&require_home()?, file_path, slug, excluded)
+/// Set whether background sync leaves the document in `store` alone, and
+/// record it, which is how a running daemon learns of the change. For `verso
+/// daemon exclude` and `include`, which work whether or not the daemon runs.
+///
+/// The document's config is what counts, as it moves with the document. The
+/// flag in the index is for a document whose config doesn't say, such as one
+/// that an older verso excluded, or that isn't there now.
+pub(crate) fn exclude(store: &Store, excluded: bool) -> Result<()> {
+    exclude_in(&require_home()?, store, excluded)
 }
 
-fn exclude_in(home_dir: &Path, file_path: &Path, slug: &str, excluded: bool) -> Result<()> {
-    let path = canonicalize_index_path(file_path)?;
-    let remotes = Remotes::at(&path)?;
+fn exclude_in(home_dir: &Path, store: &Store, excluded: bool) -> Result<()> {
+    store.set_excluded(excluded)?;
+    let path = canonicalize_index_path(&store.working_copy_path())?;
     write(home_dir, |tx| {
-        let entry = upsert_row(tx, &path, slug, None, None)?;
-        set_excluded_row(tx, &entry, &remotes, excluded)
+        let entry = upsert_row(tx, &path, &store.stem, None, None)?;
+        set_flag(tx, &entry.local_id, "excluded", excluded)?;
+        Ok(())
     })
 }
 
-/// Exclude or include the document `local_id`. Returns whether there is one.
+/// [`exclude`], for the document `local_id`. Returns whether there is one.
 pub(crate) fn set_excluded(local_id: &str, excluded: bool) -> Result<bool> {
     let home_dir = require_home()?;
     let Some(known) = find(&state::open(&home_dir)?, "local_id", local_id)? else {
         return Ok(false);
     };
-    let remotes = Remotes::at(&known.path)?;
-    write(&home_dir, |tx| {
-        let Some(entry) = find(tx, "local_id", local_id)? else {
-            return Ok(false);
-        };
-        set_excluded_row(tx, &entry, &remotes, excluded)?;
-        Ok(true)
-    })
+    Store::open_for_file(Path::new(&known.path))?.set_excluded(excluded)?;
+    set_flag_in(&home_dir, local_id, "excluded", excluded)
 }
 
-/// Whether the document `local_id` is excluded, as the database has it now.
-pub(crate) fn is_excluded(local_id: &str) -> Result<bool> {
-    is_excluded_in(&require_home()?, "local_id", local_id)
-}
-
-/// [`is_excluded`], for the document at `file_path`.
-pub(crate) fn is_path_excluded(file_path: &Path) -> Result<bool> {
-    let path = canonicalize_index_path(file_path)?;
-    is_excluded_in(&require_home()?, "path", &path)
-}
-
-fn is_excluded_in(home_dir: &Path, column: &str, value: &str) -> Result<bool> {
-    if !state::exists(home_dir) {
+/// Whether background sync leaves the document in `store`, with this `config`,
+/// alone. `None` for a config that can't be read.
+pub(crate) fn is_excluded(store: &Store, config: Option<&Config>) -> Result<bool> {
+    if let Some(excluded) = config.and_then(|c| c.sync.excluded) {
+        return Ok(excluded);
+    }
+    let home_dir = require_home()?;
+    if !state::exists(&home_dir) {
         return Ok(false);
     }
-    let entry = find(&state::open_to_read(home_dir)?, column, value)?;
+    let path = canonicalize_index_path(&store.working_copy_path())?;
+    let entry = find(&state::open_to_read(&home_dir)?, "path", &path)?;
     Ok(entry.is_some_and(|e| e.excluded))
+}
+
+/// [`is_excluded`], for the document at `file_path`, as it is now.
+pub(crate) fn is_path_excluded(file_path: &Path) -> Result<bool> {
+    let store = Store::open_for_file(file_path)?;
+    is_excluded(&store, Some(&store.read_config()?))
 }
 
 /// Record that the document `local_id` was just opened in the viewer.
@@ -832,7 +703,10 @@ mod tests {
         const URL: &str = "https://a.example";
         let find = |doc_id: &str| {
             let found = find_local_copy_in(&env.home(), URL, doc_id).unwrap();
-            found.map(|e| e.path.rsplit('/').next().unwrap().to_string())
+            found.map(|e| {
+                let name = Path::new(&e.path).file_name().unwrap();
+                name.to_str().unwrap().to_string()
+            })
         };
         add("elsewhere.md", "https://b.example", "2026-03-01");
         assert_eq!(find("d").as_deref(), Some("elsewhere.md"), "the only one");
@@ -868,21 +742,21 @@ mod tests {
     }
 
     #[test]
-    fn test_excluding_a_document_records_it_and_is_seen_at_once() {
+    fn test_excluding_a_document_records_it() {
         let env = Env::new();
         let doc = env.doc("a.md");
-        let path = canonicalize_index_path(&doc).unwrap();
-        let is_excluded = || is_excluded_in(&env.home(), "path", &path).unwrap();
-        assert!(!is_excluded(), "no index yet");
-        exclude_in(&env.home(), &doc, "a", true).unwrap();
-        assert!(is_excluded());
+        let store = Store::init(doc.parent().unwrap(), "a").unwrap();
+        let configured = || store.read_config().unwrap().sync.excluded;
+        exclude_in(&env.home(), &store, true).unwrap();
+        assert_eq!(configured(), Some(true));
         // Writing to it later doesn't include it again.
         let entry = env.add(&doc);
         assert!(entry.excluded && entry.last_opened.is_none());
         mark_opened_in(&env.home(), &entry.local_id).unwrap();
         assert!(read_index_in(&env.home()).unwrap()[0].last_opened.is_some());
-        exclude_in(&env.home(), &doc, "a", false).unwrap();
-        assert!(!is_excluded());
+        exclude_in(&env.home(), &store, false).unwrap();
+        assert_eq!(configured(), Some(false));
+        assert!(!env.flags(&entry.local_id).1);
     }
 
     #[test]

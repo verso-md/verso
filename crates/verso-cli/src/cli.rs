@@ -3750,10 +3750,19 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
     }
 
-    // The user's own `auto_push = false` outlives the store it was set in.
-    let old_config = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md")))
-        .and_then(|store| store.read_config())
-        .ok();
+    // The user's own `auto_push = false` and exclusion from background sync
+    // outlive the store they were set in.
+    let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
+    let old_config = old_store.as_ref().and_then(|s| s.read_config().ok());
+    let was_excluded = (old_store.as_ref())
+        .is_some_and(|s| index::is_excluded(s, old_config.as_ref()).unwrap_or(false));
+    if was_excluded {
+        for (path, data) in &mut entries_data {
+            if is_store_file(path, "config.toml") {
+                *data = with_exclusion(data).context("the bundle's config.toml can't be read")?;
+            }
+        }
+    }
     if let Some(old) = old_config {
         for (path, data) in &mut entries_data {
             if is_store_file(path, "config.toml") {
@@ -3941,6 +3950,17 @@ fn keep_auto_push_off(old: &verso_core::store::Config, new: &[u8]) -> Option<Vec
         .as_table_mut()?
         .insert("auto_push".into(), false.into());
     toml::to_string_pretty(&config).ok().map(String::into_bytes)
+}
+
+/// `config`, the text of a config, with `[sync] excluded = true`.
+fn with_exclusion(config: &[u8]) -> Result<Vec<u8>> {
+    let mut config: toml::Table = toml::from_str(std::str::from_utf8(config)?)?;
+    let sync = config
+        .entry("sync")
+        .or_insert_with(|| toml::Table::new().into());
+    let sync = sync.as_table_mut().context("[sync] is not a table")?;
+    sync.insert("excluded".into(), true.into());
+    Ok(toml::to_string_pretty(&config)?.into_bytes())
 }
 
 /// Check that no record in a bundle's `comments.jsonl` has a key that could make

@@ -1243,8 +1243,7 @@ pub async fn sync(file: PathBuf, quiet: bool) -> Result<()> {
 /// the change in the index; without one it applies when it starts.
 pub fn set_excluded(file: PathBuf, excluded: bool, quiet: bool) -> Result<()> {
     let store = Store::open_for_file(&file)?;
-    index::exclude(&store.working_copy_path(), &store.stem, excluded)
-        .context("failed to update the document index")?;
+    index::exclude(&store, excluded)?;
     if !quiet {
         let file = file.display();
         match excluded {

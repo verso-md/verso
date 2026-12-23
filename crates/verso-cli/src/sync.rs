@@ -300,9 +300,9 @@ pub(crate) fn ensure_may_push(
         config.auto_push(remote_name),
         "auto_push was turned off during the sync"
     );
-    if let Some(id) = local_id {
+    if local_id.is_some() {
         anyhow::ensure!(
-            !crate::index::is_excluded(id)?,
+            !crate::index::is_excluded(store, Some(&config))?,
             "the document was excluded from syncing during the sync"
         );
         anyhow::ensure!(

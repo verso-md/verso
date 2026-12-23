@@ -508,6 +508,9 @@ pub struct SyncConfig {
     /// `false` keeps background sync from pushing (see [`Config::auto_push`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_push: Option<bool>,
+    /// `true` keeps the local daemon from syncing the document at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<bool>,
 }
 
 impl SyncConfig {
@@ -1213,6 +1216,17 @@ impl Store {
         write_atomic(&self.config_path(), content.as_bytes()).context("failed to write config.toml")
     }
 
+    /// Set `[sync] excluded` in `.verso.<stem>/config.toml`.
+    pub fn set_excluded(&self, excluded: bool) -> Result<()> {
+        let _guard = self.lock()?;
+        let mut config = self.read_config()?;
+        if config.sync.excluded != Some(excluded) {
+            config.sync.excluded = Some(excluded);
+            self.write_config(&config)?;
+        }
+        Ok(())
+    }
+
     // -- Revisions ----------------------------------------------------------
 
     /// Read and parse a revision object from the object store.
@@ -1662,6 +1676,20 @@ mod tests {
         assert!(!config.auto_push("a"));
         assert!(config.auto_push("b"));
         assert!(!config.auto_push("unknown"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_the_exclusion_is_kept_when_the_config_is_rewritten() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "doc").unwrap();
+        assert_eq!(store.read_config().unwrap().sync.excluded, None);
+        for excluded in [true, false] {
+            store.set_excluded(excluded).unwrap();
+            store.write_config(&store.read_config().unwrap()).unwrap();
+            let sync = store.read_config().unwrap().sync;
+            assert_eq!((sync.excluded, sync.auto_push), (Some(excluded), None));
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
