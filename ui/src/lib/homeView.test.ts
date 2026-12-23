@@ -5,6 +5,7 @@ import type { DaemonDocument, OpenItem } from './daemonApi';
 
 const followed = vi.hoisted(() => ({
   onChange: (_: DaemonDocument[]) => {}, onIncompatible: () => {}, onProblem: () => {}, onOpenItems: (_: OpenItem[]) => {},
+  onOpenItemsProblem: () => {},
 }));
 const daemon = vi.hoisted(() => ({
   capabilities: { localDocuments: true, backgroundSync: true, documentControls: true },
@@ -14,8 +15,8 @@ const daemon = vi.hoisted(() => ({
 vi.mock('./daemonApi', () => ({ MAX_OPEN_ITEMS: 50, getCapabilities: async () => daemon.capabilities, ...daemon }));
 vi.mock('./liveDocuments', async original => ({
   ...await original<object>(),
-  followDocuments: (onChange: typeof followed.onChange, onIncompatible: () => void, onProblem: () => void, onOpenItems: typeof followed.onOpenItems) => {
-    Object.assign(followed, { onChange, onIncompatible, onProblem, onOpenItems });
+  followDocuments: (onChange: typeof followed.onChange, onIncompatible: () => void, onProblem: () => void, onOpenItems: typeof followed.onOpenItems, onOpenItemsProblem: () => void) => {
+    Object.assign(followed, { onChange, onIncompatible, onProblem, onOpenItems, onOpenItemsProblem });
     return () => {};
   },
 }));
@@ -95,6 +96,7 @@ it.each([
 ] as const)('stays when the only document is %s', (_, over, count) => {
   followed.onChange([docOf('only', over)]);
   expect(text()).toContain(count);
+  expect(text()).not.toContain('No documents yet');
 });
 
 it('offers what makes sense for a document', async () => {
@@ -166,6 +168,24 @@ it('lists what is open, linked to its place', async () => {
   expect(links[1].textContent).toContain('(delete text)');
   followed.onOpenItems([]);
   expect(text()).toContain('No unresolved comments');
+});
+
+it('says so while the review list cannot be fetched, but keeps one it has', async () => {
+  await go('review');
+  followed.onChange([docOf('a')]);
+  expect(text()).toContain('Loading…');
+  followed.onOpenItemsProblem();
+  expect(text()).toContain("Can't load the comments");
+  followed.onOpenItems([]);
+  expect(text()).toContain('No unresolved comments');
+  followed.onOpenItemsProblem();
+  expect(text()).toContain('No unresolved comments');
+  expect(text()).not.toContain("Can't load");
+});
+
+it('says where the documents are when all are in other lists', () => {
+  followed.onChange([docOf('put-away', { state: 'ARCHIVED', archived: true })]);
+  expect(text()).toContain('All your documents are archived or not found');
 });
 
 it('has no controls where the server does not support them', async () => {

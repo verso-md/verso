@@ -229,6 +229,27 @@ describe('followDocuments', () => {
     expect(onOpenItems).toHaveBeenCalledTimes(2);
   });
 
+  it('reports that the open items cannot be fetched, and tries again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let isDown = true;
+    vi.stubGlobal('fetch', vi.fn(async (_: string, init: RequestInit) => {
+      if (!(init.body as string).includes('recentActivity')) return reply({ data: { documents: [docOf()] } });
+      if (isDown) throw new TypeError('Failed to fetch');
+      return reply({ data: { recentActivity: [] } });
+    }));
+    const [onOpenItems, onOpenItemsProblem] = [vi.fn(), vi.fn()];
+    const stop = followDocuments(() => {}, () => {}, () => {}, onOpenItems, onOpenItemsProblem);
+    FakeSocket.last.subscribe();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(onOpenItemsProblem).toHaveBeenCalledTimes(1);
+    expect(onOpenItems).not.toHaveBeenCalled();
+    isDown = false;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(onOpenItems.mock.calls).toEqual([[[]]]);
+    expect(onOpenItemsProblem).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
   it("doesn't lose an event that arrives while the list is fetched", async () => {
     let answer!: (r: Response) => void;
     const f = follow(() => new Promise(resolve => { answer = resolve; }));

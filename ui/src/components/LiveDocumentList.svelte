@@ -6,9 +6,11 @@
 
   // `docs`: those of `list`. `showSync`: whether the server syncs documents, so
   // has a status to show. `showControls`: whether it can change its list.
-  let { docs, list, showSync, showControls }: {
+  // `hasOthers`: when `docs` is empty, whether another list has documents.
+  let { docs, list, hasOthers, showSync, showControls }: {
     docs: DaemonDocument[];
     list: DocList;
+    hasOthers: boolean;
     showSync: boolean;
     showControls: boolean;
   } = $props();
@@ -73,6 +75,7 @@
   <p class="empty-state">
     {#if list === 'archived'}No archived documents.
     {:else if list === 'missing'}Every document is where it was last seen.
+    {:else if hasOthers}All your documents are archived or not found.
     {:else}No documents yet. Open one with <code>verso open &lt;file.md&gt;</code>.{/if}
   </p>
 {:else}

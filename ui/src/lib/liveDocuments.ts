@@ -52,7 +52,8 @@ export function asWorkspaceDoc(d: DaemonDocument): WorkspaceDoc {
  * is from another version, and no more changes will arrive. `onProblem`: the
  * list can't be fetched just now; it is tried again. `onOpenItems`: the
  * unresolved comments and pending suggestions in them, now and when they may
- * have changed.
+ * have changed. `onOpenItemsProblem`: those can't be fetched just now; they are
+ * tried again.
  * Returns a function that stops it.
  */
 export function followDocuments(
@@ -60,6 +61,7 @@ export function followDocuments(
   onIncompatible: () => void,
   onProblem?: () => void,
   onOpenItems?: (items: OpenItem[]) => void,
+  onOpenItemsProblem?: () => void,
 ): () => void {
   let stopped = false;
   let docs = new Map<string, DaemonDocument>();
@@ -126,7 +128,11 @@ export function followDocuments(
   }, {
     maxErrorRetries: Infinity,
     retryDelayMs: 2000,
-    onError: e => { if (!stopped) console.error('Failed to fetch the open comments:', e); },
+    onError: e => {
+      if (stopped) return;
+      console.error('Failed to fetch the open comments:', e);
+      onOpenItemsProblem?.();
+    },
   });
   let itemsTimer: ReturnType<typeof setTimeout> | null = null;
   /** Fetch the items soon, once for a burst of events. */

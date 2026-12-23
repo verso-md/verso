@@ -1136,8 +1136,24 @@ pub fn set_upload(files: Vec<PathBuf>, all: bool, may_upload: bool, quiet: bool)
                  hint: to allow it, run `verso daemon include` on it"
             );
         }
+        if may_upload {
+            note_if_archived(Path::new(path));
+        }
     }
     Ok(())
+}
+
+/// Say on stderr if the document at `path` is archived, for commands after
+/// which the user may expect it to be synced.
+pub(crate) fn note_if_archived(path: &Path) {
+    let is_archived = Store::open_for_file(path).and_then(|s| index::is_archived(&s));
+    if is_archived.unwrap_or(false) {
+        eprintln!(
+            "note: {} is archived, so background sync leaves it alone\n  \
+             hint: unarchive it on verso's home page (run `verso open` without a file)",
+            path.display()
+        );
+    }
 }
 
 /// Whether the document at `path` is excluded from syncing, without waiting
@@ -1261,6 +1277,9 @@ pub fn set_excluded(file: PathBuf, excluded: bool, quiet: bool) -> Result<()> {
             true => println!("{file} is excluded from background sync"),
             false => println!("{file} is included in background sync"),
         }
+    }
+    if !excluded && !quiet {
+        note_if_archived(&file);
     }
     Ok(())
 }

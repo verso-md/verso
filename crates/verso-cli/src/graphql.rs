@@ -432,7 +432,8 @@ impl Mutation {
     // A browser session is enough, unlike for `registerDocument`, as Home has
     // nothing else. So another local server that is sent the session cookie can
     // use this, but only on a document that is Missing, and to reach one other
-    // verso document whose path it knows.
+    // verso document whose path it knows. Until that succeeds it can also try
+    // any number of paths, and tell from the errors which are verso documents.
     async fn relocate_document(
         &self,
         ctx: &Context<'_>,

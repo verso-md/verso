@@ -989,6 +989,7 @@ fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             )
         );
     }
+    crate::daemon::note_if_archived(&file);
     let consent = consent::of(&target.url, &target.doc_id).unwrap_or_default();
     if consent == consent::Consent::default() {
         eprintln!(
@@ -5656,6 +5657,9 @@ async fn cmd_share(
                 cfg!(windows)
             )
         );
+    }
+    if !quiet {
+        crate::daemon::note_if_archived(&file);
     }
     Ok(())
 }

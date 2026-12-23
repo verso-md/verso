@@ -25,6 +25,7 @@
   let showControls = $state(false);
   // Null until fetched.
   let openItems = $state.raw<OpenItem[] | null>(null);
+  let openItemsFailed = $state(false);
 
   // Which list is shown is in the URL, so that Back from a document leads to it.
   type View = DocList | 'review';
@@ -85,7 +86,7 @@
           }, () => { localState = 'unreadable'; }, () => {
             // A list on view stays; the top bar says that it isn't live.
             if (liveDocs === null) localState = 'error';
-          }, items => { openItems = items; });
+          }, items => { openItems = items; }, () => { openItemsFailed = true; });
           return;
         }
         const docs = await getWorkspaceDocs();
@@ -152,9 +153,16 @@
           {/each}
         </nav>
         {#if view === 'review'}
-          {#if openItems}<OpenItemList items={openItems} />{/if}
+          {#if openItems}
+            <OpenItemList items={openItems} />
+          {:else}
+            <!-- Once there is a list, it stays when fetching it again fails. -->
+            <p class="empty-state" role="status">
+              {#if openItemsFailed}Can't load the comments and suggestions. Still trying.{:else}Loading…{/if}
+            </p>
+          {/if}
         {:else}
-          <LiveDocumentList docs={lists[view]} list={view} {showSync} {showControls} />
+          <LiveDocumentList docs={lists[view]} list={view} hasOthers={liveDocs.length > 0} {showSync} {showControls} />
         {/if}
       {:else if localState === 'ready'}
         <ul class="doc-list">

@@ -2458,6 +2458,45 @@ fn an_exclusion_set_by_hand_is_noticed_at_once() {
     assert!(edited.elapsed() < Duration::from_secs(10));
 }
 
+/// Commands after which one may expect background sync say that an archived
+/// document isn't synced.
+#[test]
+fn commands_note_that_a_document_is_archived() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    let dir = env.tmp.path();
+    copy_dir(&dir.join("a"), &dir.join("r"));
+    let (url, _) = store_remote(dir.join("r/plan.md").to_str().unwrap());
+    let archive = |on: bool| {
+        let db = rusqlite::Connection::open(env.home().join("state.db")).unwrap();
+        let changed = db.execute("UPDATE documents SET archived = ?1", [on]);
+        assert_eq!(changed.unwrap(), 1);
+    };
+    let notes = |args: &[&str]| {
+        let out = env.run(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        err.contains("is archived") && err.contains("unarchive it")
+    };
+    archive(true);
+    assert!(notes(&["share", &file, "--server", &url]));
+    env.ok(&["pack", &file]);
+    let bundle = Path::new(&file).with_extension("verso");
+    let unpack = ["unpack", "--force", bundle.to_str().unwrap()];
+    let allow = ["daemon", "allow", &file];
+    let include = ["daemon", "include", &file];
+    for args in [&unpack[..], &allow, &include] {
+        assert!(notes(args), "{args:?}");
+    }
+    assert!(!notes(&["daemon", "exclude", &file]));
+    assert!(!notes(&["daemon", "keep-local", &file]));
+    archive(false);
+    for args in [&unpack[..], &allow, &include] {
+        assert!(!notes(args), "{args:?}");
+    }
+}
+
 /// An older verso kept the exclusion only in the index.
 #[test]
 fn an_exclusion_in_the_index_still_counts_until_the_document_is_included() {
