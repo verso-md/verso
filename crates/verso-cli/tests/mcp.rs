@@ -1022,6 +1022,7 @@ fn share_urls_find_documents_on_this_machine_only() {
         format!("{link}?rev="),
         format!("{link}?rev=latest"),
         format!("{link}?rev={}", &short[..7]),
+        format!("{link}?rev=ABCDEF0123"),
         format!("{link}?rev={}0", head.as_str().unwrap()),
         format!("{link}?rev={short}&rev={short}"),
         format!("{link}/doc/more"),

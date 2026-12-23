@@ -31,6 +31,8 @@ impl Env {
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .current_dir(self.tmp.path())
+            // `verso pull <url>` downloads to `~/verso`.
+            .env("HOME", self.tmp.path())
             .env("VERSO_HOME", self.home())
             .env("VERSO_DAEMON_PORT", "0")
             .env("VERSO_AUTHOR_NAME", "Test")
@@ -2293,15 +2295,10 @@ fn pull_and_push_ignore_the_revision_in_a_link() {
     let link = format!("{url}/d/abcdefghijkl/plan?rev={first}");
 
     let env = Env::new();
-    // Downloads go to `~/verso` otherwise.
-    let downloads = env.tmp.path().join("downloads");
-    let config = format!("[defaults]\nhome = {downloads:?}\n");
-    std::fs::create_dir_all(env.home()).unwrap();
-    std::fs::write(env.home().join("config.toml"), config).unwrap();
     let out = env.ok(&["pull", &link]);
     let copy = out.lines().find_map(|l| l.strip_prefix("Downloaded to "));
     let copy = copy.unwrap_or_else(|| panic!("{out}"));
-    assert!(Path::new(copy).starts_with(&downloads), "{out}");
+    assert!(Path::new(copy).starts_with(env.tmp.path()), "{out}");
     assert_eq!(head(copy), latest);
     // Now that there is a copy, too.
     assert_eq!(env.ok(&["pull", &link]), "Already up to date.\n");

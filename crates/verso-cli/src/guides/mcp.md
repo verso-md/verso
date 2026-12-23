@@ -96,7 +96,9 @@ are any, with their tokens.
   own `edits` has each of those, with its `index` (from 0), `code`, `message` and
   `candidates`. `overlap` means that two replace some of the same text.
 - `head_moved`: there is a newer revision than `base`, or than the one the share
-  URL names. Read again, without the revision in the URL.
+  URL names. Read again, without the revision in the URL. If the one in the URL
+  isn't in `log`, it may be newer than this copy: the user can run
+  `verso pull doc.md`.
 - `dirty_working_copy`: there are uncommitted changes, so comments can't be
   anchored and nothing can be committed. The user has to run
   `verso commit doc.md`, or undo them.

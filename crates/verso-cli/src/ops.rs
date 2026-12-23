@@ -472,15 +472,17 @@ fn url_revision(url: &str) -> Result<Option<String>> {
     if revisions.next().is_some() {
         fail!(InvalidInput, "the URL has more than one `rev`");
     }
-    let revision = revision.to_ascii_lowercase();
-    if !(8..=64).contains(&revision.len()) || !revision.chars().all(|c| c.is_ascii_hexdigit()) {
+    let is_hex = revision
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !(8..=64).contains(&revision.len()) || !is_hex {
         fail!(
             InvalidInput,
             "the URL has an invalid revision {revision:?}: \
              give an ID, or at least its first 8 characters"
         );
     }
-    Ok(Some(revision))
+    Ok(Some(revision.into_owned()))
 }
 
 /// Whether the store has a revision other than `rev_id` whose ID starts with `prefix`.
