@@ -1,7 +1,7 @@
 use crate::canon::canonicalize;
 use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
-use crate::tables::{TableContext, Tables};
+use crate::tables::{is_evidence, TableContext, Tables};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::cell::OnceCell;
 use unicode_normalization::UnicodeNormalization;
@@ -423,6 +423,17 @@ impl StoredContext {
                 };
             }
         }
+        let (before, after) = self.fits_in_block(new_chars, start, end);
+        Fit {
+            cut,
+            before,
+            after,
+            is_elsewhere: !(before || after),
+        }
+    }
+
+    /// Whether the prefix and the suffix fit, by the rule for text that isn't in a table.
+    fn fits_in_block(&self, new_chars: &[char], start: usize, end: usize) -> (bool, bool) {
         let before = if self.before.is_empty() {
             begins_block(new_chars, start, end)
         } else {
@@ -433,12 +444,21 @@ impl StoredContext {
         } else {
             begins_with_ignoring_ws(new_chars[end..].iter(), self.after.iter())
         };
-        Fit {
-            cut,
-            before,
-            after,
-            is_elsewhere: !(before || after),
-        }
+        (before, after)
+    }
+
+    /// Whether `exact` is also outside of the tables, with some of its text around it.
+    fn is_outside_tables(&self, new: &NewText, exact: &str) -> bool {
+        let len = exact.chars().count();
+        let has_evidence = |context: &[char]| context.iter().any(|&c| is_evidence(c));
+        let has_evidence = (has_evidence(&self.before), has_evidence(&self.after));
+        occurrences(new.text, exact).any(|(_, start)| {
+            let end = start + len;
+            let (before, after) = self.fits_in_block(&new.chars, start, end);
+            ((before && has_evidence.0) || (after && has_evidence.1))
+                && !self.is_cut(&new.chars, start, end)
+                && new.tables().locate(&new.chars, start..end).is_none()
+        })
     }
 }
 
@@ -839,7 +859,10 @@ fn reanchor_to(anchor: &Anchor, new: &NewText, new_rev: &str) -> ReanchorResult 
     if let Some(stored) = &context.in_table {
         let is_cut = |start, end| context.is_cut(new_chars, start, end);
         let found = new.tables().find(stored, anchor.start, new_chars, is_cut);
-        if let Some((at, is_unsure)) = found {
+        // What is stored may be other text with a `|`, and that is still there.
+        let is_other_text =
+            || !stored.has_row_of_dashes && context.is_outside_tables(new, &anchor.exact);
+        if let Some((at, is_unsure)) = found.filter(|_| !is_other_text()) {
             return place_as(at.start, at.end, is_unsure);
         }
     }

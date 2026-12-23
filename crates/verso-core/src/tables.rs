@@ -8,15 +8,17 @@
 
 use crate::edit::occurrences;
 use crate::reanchor::{block_start, is_blank, is_closed, line_end, quote_markers};
+use std::iter::from_fn;
 use std::ops::Range;
 
 /// How many USVs of context an anchor has on each side at most (Section 13.2). If it has
 /// that many, there can have been more.
 const MAX_CONTEXT: usize = 64;
 
-/// A cell of dashes in the normal form: a `-` that isn't the same as one in other text.
-/// There, U+0020 is the only other whitespace within a line.
-const DASHES: char = '\t';
+/// A cell of the delimiter row in the normal form. It is the same as every cell of dashes
+/// that is stored, as only the width of its column says how many it has. No other text has
+/// this character: there, U+0020 is the only whitespace within a line.
+const DELIMITERS: char = '\t';
 
 /// The tables of a text, in normal form.
 pub(crate) struct Tables {
@@ -25,8 +27,8 @@ pub(crate) struct Tables {
     chars: Vec<char>,
     /// Where in the source each of `chars` is from.
     source: Vec<Range<usize>>,
-    /// For each place in `chars`, where the text that [`trim_dashes`] keeps goes on from
-    /// there, and where it ends before there.
+    /// For each place in `chars`, where the text without dashes and whitespace at its ends
+    /// begins if it is cut there, and where it ends.
     kept: Vec<(usize, usize)>,
     rows: Vec<Row>,
 }
@@ -68,24 +70,13 @@ impl Tables {
         tables
     }
 
-    /// The part `at` of the normal form, like [`trim_dashes`] but in constant time: there
-    /// can be many matches, with many rows of nothing but dashes next to them.
-    fn trimmed(&self, at: Range<usize>) -> &[char] {
-        let (start, end) = (self.kept[at.start].0, self.kept[at.end].1);
-        if start < end {
-            &self.chars[start..end]
-        } else {
-            &[]
-        }
-    }
-
     fn push(&mut self, text: &[char], lines: &[Range<usize>]) {
         let first_row = self.rows.len();
         let start = self.chars.len();
-        for line in lines {
+        for (i, line) in lines.iter().enumerate() {
             let row_start = self.chars.len();
             let content = line.start + markers(&text[line.clone()])..line.end;
-            normalize(text, content, (true, true), |c, source| {
+            normalize(text, content, i == 1, |c, source| {
                 self.chars.push(c);
                 self.source.push(source);
             });
@@ -133,15 +124,17 @@ impl Tables {
         let row = |at: usize| self.rows.partition_point(|row| row.at.start <= at) - 1;
         let (index, last) = (row(at.start), &self.rows[row(at.end)]);
         let first = &self.rows[index];
+        // The rest of a cell of dashes says nothing. These are looked up, as there can be
+        // many matches in a long cell.
+        let before = first.at.start..self.kept[at.start].1.max(first.at.start);
+        let after = self.kept[at.end].0.min(last.at.end)..last.at.end;
+        let rows_above = first.table.start..first.at.start.max(first.table.start + 1) - 1;
         let rows_below = (last.at.end + 1).min(last.table.end)..last.table.end;
 
-        let before = stored
-            .before
-            .compare(self.trimmed(first.at.start..at.start));
-        let after = stored.after.compare(self.trimmed(at.end..last.at.end));
-        let rows_above = first.table.start..first.at.start;
-        let above = stored.above.compare(self.trimmed(rows_above), before);
-        let below = stored.below.compare(self.trimmed(rows_below), after);
+        let before = stored.before.compare(&self.chars[before]);
+        let after = stored.after.compare(&self.chars[after]);
+        let above = stored.above.compare(&self.chars[rows_above], before);
+        let below = stored.below.compare(&self.chars[rows_below], after);
 
         let parts = [above, before, after, below];
         let count = |wanted: Part| parts.iter().filter(|&&part| part == wanted).count();
@@ -180,10 +173,12 @@ impl Tables {
         is_in_new_word: impl Fn(usize, usize) -> bool,
     ) -> Option<(Range<usize>, bool)> {
         let (leading, trailing) = (&stored.leading[..], &stored.trailing[..]);
-        let len = stored.exact.chars().count();
-        let mut matches: Vec<_> = occurrences(&self.text, &stored.exact)
-            .filter_map(|(_, at)| {
-                let at = at..at + len;
+        let mut matches: Vec<_> = (stored.exact.iter())
+            .flat_map(|exact| {
+                let len = exact.chars().count();
+                occurrences(&self.text, exact).map(move |(_, at)| at..at + len)
+            })
+            .filter_map(|at| {
                 let changes = self.compare(stored, &at);
                 if changes.is_doubtful {
                     return None;
@@ -251,9 +246,12 @@ pub(crate) struct TableContext {
     below: Rows,
     /// The anchored text is all the text of its row, or rows.
     is_whole_row: bool,
-    /// The normal form of the anchored text, and what it had at its ends besides that:
-    /// whitespace and markers.
-    exact: String,
+    /// One of the stored rows has only dashes. If not, it may be other text with a `|`.
+    pub(crate) has_row_of_dashes: bool,
+    /// The normal form of the anchored text, also with a row of dashes in it as the
+    /// delimiter row.
+    exact: Vec<String>,
+    /// What it had at its ends besides that: whitespace and markers.
     leading: Vec<char>,
     trailing: Vec<char>,
 }
@@ -268,13 +266,17 @@ struct Stored {
 
 impl Stored {
     /// `is_cut` is whether more can have followed at the end that is farther from the
-    /// anchored text.
-    fn new(old: &[char], at: Range<usize>, is_before: bool, is_cut: bool) -> Self {
+    /// anchored text, and `is_in_cell` whether the other one can be within a cell.
+    fn new(
+        old: &[char],
+        at: Range<usize>,
+        is_before: bool,
+        is_cut: bool,
+        is_in_cell: bool,
+    ) -> Self {
         let part = &old[at.clone()];
-        // What is before the anchored text begins at the start of a line.
-        let start = if is_before { quote_markers(part) } else { 0 };
         let (last, beyond) = if is_before {
-            (part.get(start), part[..start].last())
+            (part.first(), old[..at.start].last())
         } else {
             // The last line may have been cut in its markers, which don't count.
             let line_break = part.iter().rposition(|&c| c == '\n');
@@ -284,24 +286,56 @@ impl Stored {
         };
         // Next to a border or in dashes, whitespace says nothing.
         let is_in_word = last.is_some_and(|c| !matches!(c, '|' | '-' | ':'));
+        let mut text = Vec::with_capacity(part.len());
+        normalize(old, at, false, |c, _| text.push(c));
+        // A part of a cell of dashes can't be told from other text.
+        let is_cut_in_cell = if is_before {
+            (is_cut, is_in_cell)
+        } else {
+            (is_in_cell, is_cut)
+        };
         Stored {
-            text: normal_part(old, at.start + start..at.end),
+            text: trim_dashes(&text, is_cut_in_cell).to_vec(),
             is_before,
-            ends_with_word: is_in_word && beyond.map_or(!is_cut, |c| c.is_whitespace()),
+            ends_with_word: is_in_word && (!is_cut || beyond.is_some_and(|c| c.is_whitespace())),
         }
     }
 
-    /// Whether `new` has this next to the match, if it is what is on that side of it.
-    fn fits(&self, new: &[char]) -> bool {
+    /// Whether `new`, what is on that side of a match, is the same, or goes on after this
+    /// if `is_cut`.
+    fn fits(&self, new: &[char], is_cut: bool) -> bool {
         let next = if self.is_before {
-            new.strip_suffix(&self.text[..]).map(<[char]>::last)
+            beyond_same(self.text.iter().rev(), new.iter().rev())
         } else {
-            new.strip_prefix(&self.text[..]).map(<[char]>::first)
+            beyond_same(self.text.iter(), new.iter())
         };
-        next.is_some_and(|next| {
-            !self.ends_with_word || next.is_none_or(|c| matches!(c, ' ' | '|' | '\n'))
+        next.is_some_and(|next| match next {
+            None => true,
+            Some(c) => is_cut && (!self.ends_with_word || matches!(c, ' ' | '|' | '\n')),
         })
     }
+}
+
+/// `None` if `new` doesn't begin with `stored`, and otherwise the character after that.
+fn beyond_same<'a>(
+    stored: impl Iterator<Item = &'a char>,
+    mut new: impl Iterator<Item = &'a char>,
+) -> Option<Option<&'a char>> {
+    let mut stored = stored.peekable();
+    while stored.peek().is_some() {
+        let c = new.next()?;
+        if *c == DELIMITERS {
+            let cell: Vec<char> = from_fn(|| stored.next_if(|c| matches!(c, '-' | ':')))
+                .copied()
+                .collect();
+            if !is_dashes(&cell) {
+                return None;
+            }
+        } else if stored.next() != Some(c) {
+            return None;
+        }
+    }
+    Some(new.next())
 }
 
 /// The stored cells on one side of the anchored text.
@@ -314,23 +348,17 @@ struct Cells {
 impl Cells {
     fn new(old: &[char], at: Range<usize>, is_before: bool, is_cut: bool) -> Self {
         Cells {
-            stored: Stored::new(old, at, is_before, is_cut),
+            stored: Stored::new(old, at, is_before, is_cut, true),
             is_cut,
         }
     }
 
     fn has_text(&self) -> bool {
-        let is_syntax = |c: &char| matches!(c, '|' | '-') || c.is_whitespace();
-        !self.stored.text.iter().all(is_syntax)
+        self.stored.text.iter().any(|&c| is_evidence(c))
     }
 
     fn compare(&self, new: &[char]) -> Part {
-        let is_same = if self.is_cut {
-            self.stored.fits(new)
-        } else {
-            new == self.stored.text
-        };
-        match is_same {
+        match self.stored.fits(new, self.is_cut) {
             false => Part::Changed,
             true if self.has_text() => Part::Fits,
             true => Part::Neither,
@@ -350,7 +378,7 @@ enum Rows {
 impl Rows {
     /// `at` is `None` if there is no line break on this side.
     fn new(old: &[char], at: Option<Range<usize>>, is_before: bool, is_cut: bool) -> Self {
-        let stored = at.map(|at| Stored::new(old, at, is_before, is_cut));
+        let stored = at.map(|at| Stored::new(old, at, is_before, is_cut, false));
         // A `|` alone may be all that is stored of a row.
         let is_nothing = |c: &char| is_cut && matches!(c, '|' | '\n');
         match stored.filter(|stored| !stored.text.iter().all(is_nothing)) {
@@ -364,7 +392,8 @@ impl Rows {
     fn compare(&self, new: &[char], cells: Part) -> Part {
         let fits = match self {
             Rows::None => new.is_empty(),
-            Rows::Stored(stored) => stored.fits(new),
+            // A row that is new at the other end of the table doesn't matter.
+            Rows::Stored(stored) => stored.fits(new, true),
             // All that is stored is in the row. If that fits, it is as good as more rows.
             Rows::Unknown if cells == Part::Fits => true,
             Rows::Unknown => return Part::Neither,
@@ -395,10 +424,8 @@ impl TableContext {
         let begin = |row: usize| {
             let line = &old[lines[row].clone()];
             lines[row].start
-                + if row > 0 {
+                + if row > 0 || is_cut.0 {
                     quote_markers(line)
-                } else if is_cut.0 {
-                    0
                 } else {
                     markers(line)
                 }
@@ -434,26 +461,49 @@ impl TableContext {
             .all(|cells| !cells.is_cut && !cells.has_text());
         // Whether its first and last cell are whole. More whitespace than is stored can only
         // be padding.
-        let row_start = &old[begin(first)..at.start];
-        let row_start = trim(&row_start[quote_markers(row_start)..]);
-        let row_end = trim(&old[at.end..lines[last].end]);
+        let row_start = trim_span(old, begin(first)..at.start);
+        let row_end = trim_span(old, at.end..lines[last].end);
         let is_whole = (
-            row_start.is_empty() || is_border(row_start, row_start.len() - 1),
-            row_end.is_empty() || is_border(row_end, 0),
+            row_start.is_empty() || is_border(old, row_start.end - 1) || is_border(old, at.start),
+            row_end.is_empty() || is_border(old, row_end.start) || is_border(old, at.end - 1),
         );
-        let mut exact = String::new();
-        normalize(old, at.clone(), is_whole, |c, _| exact.push(c));
+        let mut exact = Vec::new();
+        normalize(old, at.clone(), false, |c, _| exact.push(c));
+        let has_row_of_dashes = (0..lines.len()).any(|row| {
+            let row = &old[begin(row)..lines[row].end];
+            has_border(row) && is_row_of_dashes(row)
+        });
         Some(TableContext {
             above,
             before,
             after,
             below,
             is_whole_row,
-            exact,
+            has_row_of_dashes,
+            exact: with_delimiter_row(&exact, is_whole),
             leading: old[anchored.start..at.start].to_vec(),
             trailing: old[at.end..anchored.end].to_vec(),
         })
     }
+}
+
+/// `exact`, anchored text in normal form, and the same with a row of dashes as the delimiter
+/// row. As that is the second row of a table, it can only be one of the first two lines.
+/// `is_whole` is whether the first and the last cell are whole.
+fn with_delimiter_row(exact: &[char], is_whole: (bool, bool)) -> Vec<String> {
+    let lines = lines(exact);
+    let mut all = vec![exact.iter().collect()];
+    for (i, line) in lines.iter().enumerate().take(2) {
+        let is_cut = (i == 0 && !is_whole.0) || (i + 1 == lines.len() && !is_whole.1);
+        if is_cut || !is_row_of_dashes(&exact[line.clone()]) {
+            continue;
+        }
+        let mut row = Vec::new();
+        normalize(exact, line.clone(), true, |c, _| row.push(c));
+        let (before, after) = (&exact[..line.start], &exact[line.end..]);
+        all.push(before.iter().chain(&row).chain(after).collect());
+    }
+    all
 }
 
 /// The table in the old text that the anchored text is from, as far as it is stored.
@@ -578,6 +628,11 @@ fn has_border(text: &[char]) -> bool {
     (0..text.len()).any(|at| is_border(text, at))
 }
 
+/// Whether `row`, a line without its markers, has nothing but cells of dashes.
+fn is_row_of_dashes(row: &[char]) -> bool {
+    cells(row).iter().all(|cell| is_dashes(cell))
+}
+
 /// Whether `cell` can be in a delimiter row.
 fn is_dashes(cell: &[char]) -> bool {
     cell.contains(&'-') && cell.iter().all(|c| matches!(c, '-' | ':'))
@@ -593,39 +648,27 @@ fn quote_depth(line: &[char]) -> usize {
     line[..markers(line)].iter().filter(|&&c| c == '>').count()
 }
 
-/// The normal form of a part of the context, `at` in `old`.
-fn normal_part(old: &[char], at: Range<usize>) -> Vec<char> {
-    let mut normal = Vec::with_capacity(at.len());
-    normalize(old, at, (false, false), |c, _| normal.push(c));
-    trim_dashes(&normal).to_vec()
-}
-
 /// Call `push` for each character of the normal form of `text[part]`, with the range of
-/// `text` that it stands for. `is_whole` is whether the first and the last cell of `part`
-/// are whole cells.
+/// `text` that it stands for. `is_delimiters` is whether `part` is a delimiter row.
 fn normalize(
     text: &[char],
     part: Range<usize>,
-    is_whole: (bool, bool),
+    is_delimiters: bool,
     mut push: impl FnMut(char, Range<usize>),
 ) {
     let mut begin = part.start;
     loop {
         let end = begin + line_end(&text[begin..part.end], 0);
-        let is_first_line = begin == part.start;
-        if !is_first_line {
+        if begin > part.start {
             begin += quote_markers(&text[begin..end]);
         }
         let mut cell = begin;
         while let Some(border) = (cell..end).find(|&at| is_border(text, at)) {
-            let is_whole_cell = is_whole.0 || !is_first_line || cell > begin;
-            normalize_cell(text, cell..border, is_whole_cell, &mut push);
+            normalize_cell(text, cell..border, is_delimiters, &mut push);
             push('|', border..border + 1);
             cell = border + 1;
         }
-        let is_whole_cell =
-            (is_whole.0 || !is_first_line || cell > begin) && (is_whole.1 || end < part.end);
-        normalize_cell(text, cell..end, is_whole_cell, &mut push);
+        normalize_cell(text, cell..end, is_delimiters, &mut push);
         if end == part.end {
             return;
         }
@@ -637,12 +680,12 @@ fn normalize(
 fn normalize_cell(
     text: &[char],
     cell: Range<usize>,
-    is_whole: bool,
+    is_delimiters: bool,
     push: &mut impl FnMut(char, Range<usize>),
 ) {
     let cell = trim_span(text, cell);
-    if is_whole && is_dashes(&text[cell.clone()]) {
-        push(DASHES, cell);
+    if is_delimiters && !cell.is_empty() {
+        push(DELIMITERS, cell);
         return;
     }
     let mut at = cell.start;
@@ -658,17 +701,28 @@ fn normalize_cell(
     }
 }
 
-/// `text` without whitespace, `-` and `:` at its ends. At the end of what is stored, the
-/// rest of a delimiter cell can't be told from other text.
-fn trim_dashes(text: &[char]) -> &[char] {
-    trim_matches(text, is_dash_or_space)
+/// Whether `c` says something about a place in a table, and isn't only its syntax.
+pub(crate) fn is_evidence(c: char) -> bool {
+    c != '|' && !is_dash_or_space(c)
 }
 
 fn is_dash_or_space(c: char) -> bool {
     matches!(c, '-' | ':') || c.is_whitespace()
 }
 
-/// What [`Tables::trimmed`] needs, for each place in `text` and its end.
+/// `text` without whitespace at its ends, and without `-` and `:` at the start and the end
+/// if that `is_cut`.
+fn trim_dashes(text: &[char], is_cut: (bool, bool)) -> &[char] {
+    let is_trimmed = |c: char, is_cut: bool| c.is_whitespace() || (is_cut && is_dash_or_space(c));
+    let Some(start) = text.iter().position(|&c| !is_trimmed(c, is_cut.0)) else {
+        return &[];
+    };
+    let end = text.iter().rposition(|&c| !is_trimmed(c, is_cut.1));
+    &text[start..end.map_or(start, |end| end + 1)]
+}
+
+/// For each place in `text` and its end, where the first character that isn't a dash or
+/// whitespace is from there on, and where the last one before there ends.
 fn kept(text: &[char]) -> Vec<(usize, usize)> {
     let mut kept = vec![(text.len(), 0); text.len() + 1];
     for (at, &c) in text.iter().enumerate() {
@@ -689,15 +743,7 @@ fn kept(text: &[char]) -> Vec<(usize, usize)> {
 }
 
 fn trim(text: &[char]) -> &[char] {
-    trim_matches(text, char::is_whitespace)
-}
-
-fn trim_matches(text: &[char], is_trimmed: impl Fn(char) -> bool) -> &[char] {
-    let Some(start) = text.iter().position(|&c| !is_trimmed(c)) else {
-        return &[];
-    };
-    let end = text.iter().rposition(|&c| !is_trimmed(c)).unwrap_or(start);
-    &text[start..=end]
+    &text[trim_span(text, 0..text.len())]
 }
 
 /// The span `at` of `text` without whitespace at its ends. It is empty if there is
@@ -794,32 +840,70 @@ mod tests {
     }
 
     fn readable(normal: &[char]) -> String {
-        normal.iter().collect::<String>().replace(DASHES, "-")
-    }
-
-    fn normal(text: &str) -> String {
-        let chars: Vec<char> = text.chars().collect();
-        readable(&normal_part(&chars, 0..chars.len()))
+        normal.iter().collect::<String>().replace(DELIMITERS, "-")
     }
 
     #[test]
     fn the_normal_form_has_no_padding() {
         for (text, expected) in [
-            ("| a | b |\n| --- | :-: |\n| c  d |", "|a|b|\n|-|-|\n|c d|"),
-            ("|a|b|\n|-|-|\n|c d|", "|a|b|\n|-|-|\n|c d|"),
+            ("| a | b |\n| c  d |", "|a|b|\n|c d|"),
+            ("|a|b|\n|c d|", "|a|b|\n|c d|"),
             ("> | a |\n> | b |", ">|a|\n|b|"),
             // An empty cell isn't the end of a row.
             ("| a | | b |", "|a||b|"),
             ("| a |\n| b |", "|a|\n|b|"),
-            // Only cells of nothing but dashes are the same as others.
-            ("| -- | a-- | -:b |", "|-|a--|-:b|"),
             ("| a \\| b |", "|a \\| b|"),
-            // At the ends, there may be only a part of a cell.
-            ("-- | a | --", "|a|"),
-            (" a:", "a"),
-            ("--- ", ""),
+            // Dashes are text like any other.
+            ("| -- | a - |\n| - |", "|--|a -|\n|-|"),
         ] {
-            assert_eq!(normal(text), expected, "{text:?}");
+            let chars: Vec<char> = text.chars().collect();
+            let mut normal = String::new();
+            normalize(&chars, 0..chars.len(), false, |c, _| normal.push(c));
+            assert_eq!(normal, expected, "{text:?}");
+        }
+    }
+
+    /// Only in the delimiter row, the number of dashes and the colons don't count.
+    #[test]
+    fn the_delimiter_row_fits_every_row_of_dashes() {
+        let text = |text: &str| -> Vec<char> { text.chars().collect() };
+        let tables = Tables::new(&text("| a | b |\n| --- | :-: |\n| -- | c |\n"));
+        assert_eq!(tables.text, "|a|b|\n|\t|\t|\n|--|c|\n\n");
+        for (stored, new, next) in [
+            ("|-|:--:|", "|\t|\t|", Some(None)),
+            ("|-|:--", "|\t|\t|", Some(Some('|'))),
+            ("|-|", "|\t|\t|", Some(Some('\t'))),
+            ("|-|:|", "|\t|\t|", None),
+            ("|-|a|", "|\t|\t|", None),
+            ("|-|--a|", "|\t|\t|", None),
+            ("|-||", "|\t|\t|", None),
+            ("|-|-|", "|-|-|", Some(None)),
+            ("|-|-|", "|-|--|", None),
+            ("|a|", "|a", None),
+        ] {
+            let found = beyond_same(text(stored).iter(), text(new).iter()).map(|c| c.copied());
+            assert_eq!(found, next, "{stored:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn dashes_are_trimmed_where_a_cell_can_be_cut() {
+        let trimmed = |text: &str, is_cut| -> String {
+            let chars: Vec<char> = text.chars().collect();
+            trim_dashes(&chars, is_cut).iter().collect()
+        };
+        for text in [" -a:-", ":-", " ", ""] {
+            let dashes = |c| matches!(c, '-' | ':' | ' ');
+            assert_eq!(trimmed(text, (false, false)), text.trim());
+            assert_eq!(trimmed(text, (true, true)), text.trim_matches(dashes));
+            assert_eq!(
+                trimmed(text, (true, false)),
+                text.trim_start_matches(dashes)
+            );
+            assert_eq!(
+                trimmed(text, (false, true)),
+                text.trim_end_matches(dashes).trim()
+            );
         }
     }
 

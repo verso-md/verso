@@ -1695,18 +1695,18 @@
       "description": "one cell has changed, and the other one is only dashes, which are not evidence",
       "anchor": {
         "rev": "rev1",
-        "start": 49,
-        "end": 52,
+        "start": 50,
+        "end": 53,
         "exact": "Yes",
-        "prefix": "| Task | Done | Note |\n| --- | --- | --- |\n| - | ",
+        "prefix": "| Task | Done | Note |\n| --- | --- | --- |\n| :- | ",
         "suffix": " | x |"
       },
-      "content": "| Task | Done | Note |\n| --- | --- | --- |\n| --- | Yes | y |\n",
+      "content": "| Task | Done | Note |\n| --- | --- | --- |\n| :- | Yes | y |\n",
       "expected": {
         "state": "STALE",
-        "start": 51,
-        "end": 54,
-        "prefix": "| Task | Done | Note |\n| --- | --- | --- |\n| --- | ",
+        "start": 50,
+        "end": 53,
+        "prefix": "| Task | Done | Note |\n| --- | --- | --- |\n| :- | ",
         "suffix": " | y |\n"
       }
     },
@@ -1722,12 +1722,12 @@
         "prefix": "| Task | Done |\n| --- | --- |\n| - | ",
         "suffix": " |\n| a | No |"
       },
-      "content": "| Task | Done |\n| --- | --- |\n| --- | Yes |\n| b | No |\n",
+      "content": "New.\n\n| Task | Done |\n| --- | --- |\n| - | Yes |\n| b | No |\n",
       "expected": {
         "state": "ATTACHED",
-        "start": 38,
-        "end": 41,
-        "prefix": "| Task | Done |\n| --- | --- |\n| --- | ",
+        "start": 42,
+        "end": 45,
+        "prefix": "New.\n\n| Task | Done |\n| --- | --- |\n| - | ",
         "suffix": " |\n| b | No |\n"
       }
     },
@@ -2175,7 +2175,7 @@
     {
       "id": "table/cell-of-dashes",
       "section": "14.8",
-      "description": "a cell of nothing but dashes, whose number doesn't count",
+      "description": "a cell of dashes keeps their number, unlike the ones in the delimiter row",
       "anchor": {
         "rev": "rev1",
         "start": 46,
@@ -2196,7 +2196,7 @@
     {
       "id": "table/cell-of-dashes-replaced",
       "section": "14.8",
-      "description": "a cell of dashes is not the same as the `-` of `-1`, which is newly there",
+      "description": "the `-` of `-1` is not the same as the `--` that was there",
       "anchor": {
         "rev": "rev1",
         "start": 46,
@@ -2228,24 +2228,129 @@
       }
     },
     {
-      "id": "table/cell-of-dashes-after-a-quote-marker",
+      "id": "table/rows-that-differ-in-dashes",
       "section": "14.8",
-      "description": "all that is stored before the cell is a `>` and padding, so it is a whole cell",
+      "description": "in other rows than the delimiter row, the number of dashes counts: this is the row that wasn't removed",
       "anchor": {
         "rev": "rev1",
-        "start": 94,
-        "end": 98,
-        "exact": "--|1",
-        "prefix": ">                                                               ",
-        "suffix": " | 5\n> 2 | 3 | 5"
+        "start": 71,
+        "end": 74,
+        "exact": "Yes",
+        "prefix": "| Done | Note |\n| --- | --- | --- |\n| a | - | Yes |\n| a | --- | ",
+        "suffix": " |\n| b | c | No |"
       },
-      "content": "> a | b | c\n> --- | --- | ---\n>                                                               -- | 1 | 5\n> 2 | 3 | 5\n",
+      "content": "| Task | Done | Note |\n| --- | --- | --- |\n| a | - | Yes |\n| b | c | No |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 53,
+        "end": 56,
+        "prefix": "| Task | Done | Note |\n| --- | --- | --- |\n| a | - | ",
+        "suffix": " |\n| b | c | No |\n"
+      }
+    },
+    {
+      "id": "table/rows-that-differ-in-dashes-at-the-edge",
+      "section": "14.8",
+      "description": "the same in the first cell of a row that has no border before it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 58,
+        "end": 61,
+        "exact": "Yes",
+        "prefix": "Task | Done | Note\n--- | --- | ---\n-- | a | Yes\n--- | a | ",
+        "suffix": "\nb | c | No"
+      },
+      "content": "Task | Done | Note\n--- | --- | ---\n-- | a | Yes\nb | c | No\n",
+      "expected": {
+        "state": "STALE",
+        "start": 44,
+        "end": 47,
+        "prefix": "Task | Done | Note\n--- | --- | ---\n-- | a | ",
+        "suffix": "\nb | c | No\n"
+      }
+    },
+    {
+      "id": "table/cell-of-the-delimiter-row",
+      "section": "14.8",
+      "description": "a cell of the delimiter row, when the width of its column changes",
+      "anchor": {
+        "rev": "rev1",
+        "start": 31,
+        "end": 36,
+        "exact": "--- |",
+        "prefix": "| Task | Done | Note |\n| --- | ",
+        "suffix": " --- |\n| a | Yes | x |"
+      },
+      "content": "| Task     | Done | Note |\n| -------- | :--- | ---- |\n| a        | Yes  | x    |\n",
       "expected": {
         "state": "ATTACHED",
-        "start": 94,
-        "end": 100,
-        "prefix": ">                                                               ",
-        "suffix": " | 5\n> 2 | 3 | 5\n"
+        "start": 40,
+        "end": 46,
+        "prefix": "| Task     | Done | Note |\n| -------- | ",
+        "suffix": " ---- |\n| a        | Yes  | x    |\n"
+      }
+    },
+    {
+      "id": "table/other-text-with-the-same-row",
+      "section": "14.8",
+      "description": "nothing shows that the old text was a table, and it is still there, outside of one",
+      "anchor": {
+        "rev": "rev1",
+        "start": 89,
+        "end": 92,
+        "exact": "Yes",
+        "prefix": "ore than sixty-four characters, so it is not stored whole | a | ",
+        "suffix": " | b | a note that goes on for more than sixty-four characters, "
+      },
+      "content": "New.\n\na note that goes on for more than sixty-four characters, so it is not stored whole | a | Yes | b | a note that goes on for more than sixty-four characters, so it is not stored whole\n\n| A | B | C | D | E |\n| - | - | - | - | - |\n| a note that goes on for more than sixty-four characters, so it is not stored whole | a | Yes | b | a note that goes on for more than sixty-four characters, so it is not stored whole |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 95,
+        "end": 98,
+        "prefix": "ore than sixty-four characters, so it is not stored whole | a | ",
+        "suffix": " | b | a note that goes on for more than sixty-four characters, "
+      }
+    },
+    {
+      "id": "table/other-text-with-the-same-row-edited",
+      "section": "14.8",
+      "description": "the same if only the text before it is as it was",
+      "anchor": {
+        "rev": "rev1",
+        "start": 89,
+        "end": 92,
+        "exact": "Yes",
+        "prefix": "ore than sixty-four characters, so it is not stored whole | a | ",
+        "suffix": " | b | a note that goes on for more than sixty-four characters, "
+      },
+      "content": "New.\n\na note that goes on for more than sixty-four characters, so it is not stored whole | a | Yes | new | a note that goes on for more than sixty-four characters, so it is not stored whole\n\n| A | B | C | D | E |\n| - | - | - | - | - |\n| a note that goes on for more than sixty-four characters, so it is not stored whole | a   | Yes | b | a note that goes on for more than sixty-four characters, so it is not stored whole |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 95,
+        "end": 98,
+        "prefix": "ore than sixty-four characters, so it is not stored whole | a | ",
+        "suffix": " | new | a note that goes on for more than sixty-four characters"
+      }
+    },
+    {
+      "id": "table/cut-in-a-quote-marker-after-a-number",
+      "section": "14.8",
+      "description": "the stored suffix ends in the `>` after `10`, so `100` is not the same",
+      "anchor": {
+        "rev": "rev1",
+        "start": 40,
+        "end": 41,
+        "exact": "5",
+        "prefix": "Item | Size\n> --- | ---\n> a | 1\n> b | ",
+        "suffix": "\n> cccccccccccccccccccccccccccccccccccccccccccccccccccccc | 10\n>"
+      },
+      "content": "> Item | Size\n> --- | ---\n> new | 1\n> b | 5\n> cccccccccccccccccccccccccccccccccccccccccccccccccccccc | 100\n> d | 7\n",
+      "expected": {
+        "state": "STALE",
+        "start": 42,
+        "end": 43,
+        "prefix": "> Item | Size\n> --- | ---\n> new | 1\n> b | ",
+        "suffix": "\n> cccccccccccccccccccccccccccccccccccccccccccccccccccccc | 100\n"
       }
     },
     {
@@ -2268,7 +2373,7 @@
     {
       "id": "table/dashes-in-text",
       "section": "14.8",
-      "description": "the dashes are only a part of the cell, so their number counts",
+      "description": "dashes that are only a part of a cell, in two rows",
       "anchor": {
         "rev": "rev1",
         "start": 54,

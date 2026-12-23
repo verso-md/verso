@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use verso_core::anchor::build_anchor;
 use verso_core::canon::canonicalize;
 use verso_core::objects::Anchor;
-use verso_core::reanchor::{anchor_holds_exact, reanchor_all_comments};
+use verso_core::reanchor::{anchor_holds_exact, reanchor, reanchor_all_comments, AnchorState};
 
 // ---------------------------------------------------------------------------
 // Tables whose rows and columns can be followed through an edit
@@ -1061,6 +1061,54 @@ fn cells_of_dashes_at_the_edge_of_what_is_stored() {
     check_marked(&table(0), &format!("New.\n\n{}", table(40)), "attached");
 }
 
+/// Only in the delimiter row, the number of dashes doesn't count. In other rows, cells with
+/// more of them are other cells.
+#[test]
+fn rows_that_differ_in_the_number_of_dashes() {
+    let piped = ("| K | V | Done |\n| - | - | - |\n", "| B | 1 | No |\n");
+    let plain = ("K | V | Done\n--- | --- | ---\n", "B | 1 | No\n");
+    for ((start, end), first, second) in [
+        (piped, "| A | - | Yes |\n", "| A | --- | Yes |\n"),
+        (piped, "| - | A | Yes |\n", "| --- | A | Yes |\n"),
+        (piped, "| A | :-- | Yes |\n", "| A | --: | Yes |\n"),
+        (plain, "A | - | Yes\n", "A | --- | Yes\n"),
+        (plain, "-- | A | Yes\n", "--- | A | Yes\n"),
+    ] {
+        for (kept, removed) in [(first, second), (second, first)] {
+            let mark = |row: &str| row.replace("Yes", "[[Yes]]");
+            let old = format!("{start}{kept}{}{end}", mark(removed));
+            check_marked(&old, &format!("{start}{}{end}", mark(kept)), "stale");
+        }
+    }
+}
+
+/// Cells of the delimiter row are followed when the columns get wider, also with the borders
+/// next to them. A part of such a cell stays a part.
+#[test]
+fn cells_of_the_delimiter_row() {
+    let old = "| Task | Done | Note |\n| --- | --- | :-: |\n| a | Yes | x |\n";
+    let new = "| Task  | Done  | Note  |\n| ----- | ----- | :---: |\n| a     | Yes   | x     |\n";
+    for (old_row, new_row) in [
+        ("| --- | [[---]] | :-: |", "| ----- | [[-----]] | :---: |"),
+        ("| --- [[| ---]] | :-: |", "| ----- [[| -----]] | :---: |"),
+        ("| --- | [[--- |]] :-: |", "| ----- | [[----- |]] :---: |"),
+        ("[[| --- | --- | :-: |]]", "[[| ----- | ----- | :---: |]]"),
+        ("| -[[-- | ---]] | :-: |", "| ---[[-- | ---]]-- | :---: |"),
+        ("| [[--- | --]]- | :-: |", "| --[[--- | --]]--- | :---: |"),
+    ] {
+        let old = old.replace("| --- | --- | :-: |", old_row);
+        let new = new.replace("| ----- | ----- | :---: |", new_row);
+        let ((old, from), (new, to)) = (marked(&old), marked(&new));
+        let result = reanchor(
+            &build_anchor(&old, "rev1", from.start, from.end),
+            &new,
+            "rev2",
+        );
+        assert_eq!(result.state, AnchorState::Attached, "{old_row}");
+        assert_eq!(result.anchor.start..result.anchor.end, to, "{old_row}");
+    }
+}
+
 /// A row of nothing but dashes looks like the delimiter row, which is where it was if it is
 /// removed and was the first one.
 #[test]
@@ -1399,6 +1447,95 @@ fn text_with_pipes_that_is_not_a_table() {
     let table = "| a | Yes |\n| --- | --- |\n| b | Yes |\n";
     let old = format!("a | [[Yes]] | c\n\n{table}");
     check_marked(&old, &format!("{table}\na | [[Yes]] | c\n"), "attached");
+}
+
+/// If no row of dashes is stored, the anchored text can be from a paragraph with a `|`, not
+/// from a table. As long as that is still there with some of the text around it, a table with
+/// the same text isn't taken for it.
+#[test]
+fn text_with_pipes_when_a_table_has_the_same_row() {
+    let (p, q) = ("p".repeat(70), "q".repeat(70));
+    let text = format!("{p} | a | [[Yes]] | b | {q}");
+    let plain = format!("{p} | a | Yes | b | {q}");
+    let table = format!("\n| A | B | C | D | E |\n| - | - | - | - | - |\n| {plain} |\n");
+    let padded = table
+        .replace("| a |", "| a   |")
+        .replace("| b |", "| b   |");
+    for table in [&table, &padded] {
+        let old = format!("{text}\n{table}");
+        for new in [
+            text.clone(),
+            text.replace("| qqq", "| new qqq"),
+            text.replace("ppp |", "ppp new |"),
+        ] {
+            check_marked(&old, &format!("New.\n\n{new}\n{table}"), "attached");
+            let long = "A long paragraph. ".repeat(30) + "End.";
+            check_marked(&old, &format!("{long}\n\n{new}\n{table}"), "attached");
+        }
+    }
+}
+
+/// The same if what is stored begins with a thematic break, which isn't a row of dashes.
+#[test]
+fn text_with_pipes_after_a_thematic_break() {
+    let text = |yes: &str| format!("{} | a | {yes} | b\nc | d | No | e", "p".repeat(53));
+    let table = format!("A | B | C | D\n--- | --- | --- | ---\n{}\n", text("Yes"));
+    let (old, at) = marked(&format!("---\n{}\n\n{table}", text("[[Yes]]")));
+    let anchor = build_anchor(&old, "rev1", at.start, at.end);
+    let comment = json!({ "id": "x", "type": "comment", "status": "active", "anchor": anchor });
+    // When it moves, 64 characters are stored, also those of other blocks.
+    let comment = commit(&comment, &format!("New.\n\n{old}"), "rev2");
+    let anchor = anchor_of(&comment);
+    assert!(anchor.prefix.starts_with("---\n"), "{anchor:?}");
+    let after = anchor_of(&commit(&comment, &format!("Newer.\n\n{old}"), "rev3"));
+    assert_eq!(after.start..after.end, at.start + 8..at.end + 8);
+}
+
+/// Text outside of the tables isn't taken for the anchored one if it is in another word, if
+/// only the `|` next to it is the same, or if the anchored one is known to be in a table.
+#[test]
+fn text_in_a_table_when_there_is_similar_text_with_pipes() {
+    let table = |a: usize, b: &str| {
+        let row = format!("| {:a$} | [[{b} | Yes]] | x |\n", "a");
+        format!("| K | V | N | O |\n| - | - | - | - |\n{row}")
+    };
+    let new = format!("Say a | b | Yes or no\n\n{}", table(90, "b  "));
+    check_marked(&table(70, "b"), &new, "attached");
+
+    let old = "| K | V | N |\n| - | - | - |\n| a | [[Yes]] | x |\n";
+    let new = "| K   | V   | N   |\n| --- | --- | --- |\n| a   | [[Yes]] | x   |\n";
+    check_marked(old, &format!("One: Yes | x |\n\n{new}"), "attached");
+
+    let table = |b: &str, v: &str| {
+        let rows = format!("| {} | 7 | x |\n", "c".repeat(60));
+        format!("| K | V | N |\n| - | - | - |\n{rows}| [[{b} | {v}]] | x |\n")
+    };
+    let new = format!("One: b | 210 | x |\n\n{}", table("b  ", "10"));
+    check_marked(&table("b", "10"), &new, "attached");
+    let new = format!("One: ab | 10 | x |\n\n{}", table("b  ", "10"));
+    check_marked(&table("b", "10"), &new, "attached");
+}
+
+/// What is stored can begin within a cell, with text that would be a list marker on a line of
+/// its own.
+#[test]
+fn context_begins_with_a_number_in_a_cell() {
+    let table = |n: u32, k: &str| {
+        let steps = "s".repeat(64 - "1.  |\n| k | ".len());
+        let rows = format!("| Step {n}. {steps} |\n| {k} | [[Yes]] |\n| z | No |\n");
+        format!("| Steps | V |\n| --- | --- |\n{rows}")
+    };
+    let new = |n, k| format!("New.\n\n{}", table(n, k));
+    check_marked(&table(1, "k"), &new(1, "l"), "attached");
+    check_marked(&table(1, "k"), &new(2, "l"), "stale");
+}
+
+/// The first cell of a table without outer pipes can become longer at its start.
+#[test]
+fn first_cell_of_the_table_is_another_word() {
+    let old = "Task | Done\n--- | ---\nx | [[Yes]]\nb | No\n";
+    let new = "MyTask | Done\n--- | ---\ny | [[Yes]]\nb | No\n";
+    check_marked(old, new, "stale");
 }
 
 /// A comment on several rows, or on all of a table, follows them whatever the width of the
