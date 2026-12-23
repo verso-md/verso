@@ -1542,6 +1542,23 @@ fn the_daemon_sends_the_image_that_a_revision_was_committed_with() {
     }
     assert_eq!(image(""), (200, "on disk".to_string()));
     assert_eq!(image("?rev=ffffffff").0, 404);
+
+    // The daemon has no document at `/assets/`, so there is no revision of one.
+    let rev_id = revisions[0]["rev_id"].as_str().unwrap();
+    for accept in ["image/*", "text/html"] {
+        let headers = format!("{auth}Accept: {accept}\r\n");
+        let status = |query| {
+            http(
+                port,
+                "GET",
+                &format!("/assets/%C3%A9.svg?{query}"),
+                &headers,
+            )
+            .0
+        };
+        assert_eq!(status(format!("rev={rev_id}")), 404, "{accept}");
+        assert_eq!(status("rev=nope".to_string()), 400, "{accept}");
+    }
 }
 
 /// The list is where an archived or missing document can be brought back.

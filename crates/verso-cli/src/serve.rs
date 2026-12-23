@@ -4681,7 +4681,16 @@ async fn serve_asset(
     // app's script and have it run as the app. The app never asks with `rev`.
     let doc = registry.default_doc();
     let path_in_doc = format!("assets/{path}");
-    if let Some(asset) = doc.and_then(|doc| revision_asset(&doc.store, &uri, &path_in_doc)) {
+    let asset = match doc {
+        Some(doc) => revision_asset(&doc.store, &uri, &path_in_doc),
+        // No document's assets are here, so no revision's are.
+        None => named_revision(&uri).transpose().map(|rev| {
+            let rev = rev?;
+            let message = format!("revision {rev}: no document has its files at this address");
+            Err(NotFoundError(message).into())
+        }),
+    };
+    if let Some(asset) = asset {
         return asset.unwrap_or_else(|e| AppError(e).into_response());
     }
     let embedded = UI_DIST.get_file(format!("assets/{path}")).is_some();

@@ -122,10 +122,14 @@ function withParameter(src: string, parameter: string): string {
 }
 
 /**
- * Rehype plugin, run after `rewriteRelativeUrls`: add `parameter()` (see `imageParameter`),
+ * Rehype plugin, run before `rewriteRelativeUrls`: add `parameter()` (see `imageParameter`),
  * if it isn't empty, to the addresses of the images on this server. With `rev=<rev_id>`, an
  * image that the revision didn't record fails to load, rather than showing the file as it
  * is now (protocol §5.6).
+ *
+ * `verso commit` records `/assets/a.png` as `assets/a.png`. A revision's own is therefore
+ * asked for relative to the document: at the server's root, it would be another document's,
+ * the default one, which doesn't have this revision.
  */
 export function addImageParameter(parameter: () => string) {
   return () => (tree: any) => {
@@ -135,7 +139,9 @@ export function addImageParameter(parameter: () => string) {
     function visit(node: any) {
       const src = node.properties?.src;
       if (node.tagName === 'img' && typeof src === 'string' && !isRemote(src)) {
-        node.properties.src = withParameter(src, added);
+        const named = withParameter(src, added);
+        // `./` and not nothing, so that what follows can't become a scheme or a host.
+        node.properties.src = ofRevision && named !== src ? named.replace(/^\/(?!d\/)/, './') : named;
       }
       // A <picture>'s alternatives (srcset) aren't recorded in revisions: show its <img>.
       if (ofRevision && node.children) node.children = node.children.filter((c: any) => c.tagName !== 'source');

@@ -61,14 +61,25 @@ def ok(what):
 
 PORT = free_port()
 LOCAL = f"http://127.0.0.1:{PORT}"
+servers = []
 
 
-def api(path):
-    with urllib.request.urlopen(f"{LOCAL}/api/{path}") as r:
+def api(path, base=LOCAL):
+    with urllib.request.urlopen(f"{base}/api/{path}") as r:
         return json.load(r)
 
 
-serve = None
+def start(path, port):
+    servers.append(subprocess.Popen([BIN, "serve", path, "--no-open", "--port", str(port), "--strict-port"], env=ENV,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    for _ in range(100):
+        try:
+            return api("doc", f"http://127.0.0.1:{port}")
+        except OSError:
+            time.sleep(0.1)
+    sys.exit("verso serve didn't start")
+
+
 try:
     verso("new", DOC)
     os.makedirs(os.path.join(HOME, "assets"))
@@ -83,16 +94,22 @@ try:
     commit(["chart", "after", "lost"], "latest")
     os.remove(os.path.join(HOME, ".verso.plan", "asset-blobs", hashlib.sha256(svg(170).encode()).hexdigest()))
     image("chart", 310)  # Not committed.
-    serve = subprocess.Popen([BIN, "serve", DOC, "--no-open", "--port", str(PORT), "--strict-port"], env=ENV,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        try:
-            api("doc")
-            break
-        except OSError:
-            time.sleep(0.1)
+    page_path = f"/d/{start(DOC, PORT)['local_id']}"
     revs = {r["message"]: r["rev_id"] for r in api("revisions")}
-    page_path = f"/d/{api('doc')['local_id']}"
+    # Two documents that share an assets directory. `/assets/` is alpha's, the default one.
+    pair = os.path.join(HOME, "pair")
+    os.makedirs(os.path.join(pair, "assets"))
+    for stem in ["alpha", "beta"]:
+        verso("new", os.path.join(pair, f"{stem}.md"))
+    with open(os.path.join(pair, "beta.md"), "w") as f:
+        f.write("# Beta\n\n![shared](/assets/shared.svg)\n")
+    for width in [410, 430]:
+        with open(os.path.join(pair, "assets", "shared.svg"), "w") as f:
+            f.write(svg(width))
+        verso("commit", os.path.join(pair, "beta.md"), "-m", f"{width} wide")
+    pair_port = free_port()
+    PAIR = f"http://127.0.0.1:{pair_port}"
+    assert start(pair, pair_port)["filename"] == "alpha.md"
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -108,7 +125,7 @@ try:
                 os.makedirs(SHOTS, exist_ok=True)
                 page.screenshot(path=os.path.join(SHOTS, f"{name}.png"))
 
-        def images(expected, note="image not stored with this revision"):
+        def images(expected, note="image not available for this revision"):
             """Wait for exactly these images: name -> width, or None for the placeholder."""
             now = """() => Object.fromEntries([...document.querySelectorAll('article.prose img')].map(i =>
                 [i.alt, i.dataset.missing !== undefined ? null : i.complete ? i.naturalWidth : 'loading']))"""
@@ -157,6 +174,18 @@ try:
             images({"chart": 330, "after": 150, "lost": 270})
             ok(f"{base}: a link to HEAD shows the images as committed")
 
+        # ---- Local, a document that isn't the default one ----
+        beta = next(d for d in api("workspace", PAIR) if d["path"] == "beta")
+        page.goto(f"{PAIR}/d/{beta['local_id']}")
+        images({"shared": 430})
+        if not page.locator(".revision-item").count():
+            history.click()
+        pick("410 wide")
+        images({"shared": 410})
+        back.click()
+        images({"shared": 430})
+        ok("an image written as /assets/… is the revision's own, also if another document is the default one")
+
         # ---- Hosted ----
         with urllib.request.urlopen(urllib.request.Request(LOCAL, headers={"Accept": "text/html"})) as r:
             html = r.read().decode().replace(
@@ -196,8 +225,8 @@ try:
         ok("hosted, without: the current images, with the notice")
         browser.close()
 finally:
-    if serve:
-        serve.terminate()
-        serve.wait()
+    for server in servers:
+        server.terminate()
+        server.wait()
     shutil.rmtree(HOME, ignore_errors=True)
 print("all checks passed")

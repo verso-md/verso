@@ -334,16 +334,28 @@ describe('rewriteRelativeUrls', () => {
 describe('addImageParameter', () => {
   const render = (html: string, base: LinkBase, parameter: string) =>
     String(unified().use(remarkParse).use(remarkRehype, { allowDangerousHtml: true }).use(rehypeRaw)
-      .use(rewriteRelativeUrls(base)).use(addImageParameter(() => parameter)).use(rehypeStringify).processSync(html));
+      .use(addImageParameter(() => parameter)).use(rewriteRelativeUrls(base)).use(rehypeStringify).processSync(html));
   const src = (url: string, base: LinkBase = '') => /src="([^"]*)"/.exec(render(`<img src="${url}">`, base, 'rev=r1'))![1];
 
   it('names the revision at the address of each image on this server', () => {
     expect(src('assets/a.png')).toBe('assets/a.png?rev=r1');
-    expect(src('/assets/a.png')).toBe('/assets/a.png?rev=r1');
     expect(src('./assets/a.png', '/d/abc')).toBe('/d/abc/assets/a.png?rev=r1');
     expect(src('../assets/a.png', { prefix: '/d/id', path: 'x/spec' })).toBe('/d/assets/a.png?rev=r1');
     expect(src('a.svg?v=2#part')).toBe('a.svg?v=2&#x26;rev=r1#part');
     expect(src('a.svg#part')).toBe('a.svg?rev=r1#part');
+  });
+
+  it('asks for /assets/… below the document’s own address, as another one has the root', () => {
+    // `verso commit` records it as assets/a.png, of this document.
+    expect(src('/assets/a.png', '/d/abc')).toBe('/d/abc/assets/a.png?rev=r1');
+    expect(src('/assets/a.png?v=2', { prefix: '/d/id', path: 'x/spec' })).toBe('/d/id/assets/a.png?v=2&#x26;rev=r1');
+    expect(src('/assets/a.png')).toBe('./assets/a.png?rev=r1');
+    expect(src('/http://x.example/a.png', '/d/abc')).toBe('/d/abc/http://x.example/a.png?rev=r1');
+    // Already an address of a document, or of a revision.
+    expect(src('/d/xyz/assets/a.png', '/d/abc')).toBe('/d/xyz/assets/a.png?rev=r1');
+    expect(src('/assets/a.png?rev=r0', '/d/abc')).toBe('/assets/a.png?rev=r0');
+    // The latest text's images stay where they are.
+    expect(render('<img src="/assets/a.png">', '/d/abc', 'reload=1')).toContain('src="/assets/a.png?reload=1"');
   });
 
   it('leaves other images, and one that names a revision itself', () => {

@@ -753,8 +753,8 @@
     .use(addSourcePositions)
     .use(rehypeSlug)
     .use(rehypeAutolinkHeadings, headingAnchorOptions)
-    .use(rewriteRelativeUrls(() => linkBase(get(currentDocId), get(doc))))
     .use(addImageParameter(imageParameter))
+    .use(rewriteRelativeUrls(() => linkBase(get(currentDocId), get(doc))))
     .use(rehypeSanitize, sanitizeSchema)
     .use(headingAnchorsOutOfTabOrder)
     // After sanitizing, so direction follows only the content that is rendered.

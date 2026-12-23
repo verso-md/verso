@@ -19,7 +19,7 @@ export function missingImageLabel(src: string): string {
   } catch {
     // Not valid percent-encoding: show it as written.
   }
-  const note = /[?&]rev=/.test(src) && !isRemote(src) ? 'image not stored with this revision' : 'image not found';
+  const note = /[?&]rev=/.test(src) && !isRemote(src) ? 'image not available for this revision' : 'image not found';
   return decoded ? `${note}: ${decoded}` : note;
 }
 
