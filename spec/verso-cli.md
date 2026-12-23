@@ -239,6 +239,43 @@ The anchor's `exact` MUST be the document's own text, not `<text>`. If the targe
 
 Suggest replacing the target (see **Targets** above) with `<replacement>`, or deleting it. Exactly one of `--line`, `--anchor` and `--quote` is required (exit 2). Changes to the working copy are ignored, so a token for a block with uncommitted changes is an error. A target that includes an opening or closing line of a fenced code block is refused, as those lines render as nothing.
 
+## `verso apply [<stem>.md] <edits.json> [-m <message>] [--base <rev>] [--dry-run] [--json]`
+
+Apply a batch of edits to the document and commit the result as one revision, or change nothing. `<edits.json>` is a file, or `-` for stdin, with a JSON array of at most 100 edits (implementations MUST refuse more). Each edit is an object with these fields, and no others:
+
+| Field | Value |
+|-------|-------|
+| `anchor` | The token of the block to replace, as for `--anchor` |
+| `exact` | The text to replace, as for `--quote` |
+| `occurrence` | With `exact`, which match is meant (1-based), as for `--occurrence` |
+| `replacement` | Required. The new text, or an empty string to delete the text |
+
+Exactly one of `anchor` and `exact` is required. They are found in the HEAD revision by the rules for **Targets** above, all of them before any edit is made, so no edit can match the text of another. Unlike a suggestion, an edit may include the opening or closing line of a fenced code block.
+
+If any edit can't be applied, or replaces some of the same text as another one, implementations MUST NOT change the document, its history or its comments. The error (exit 1) lists every such edit by its index in the array, from 0, as `edits[<index>]`, with the reason and what the target rules list to correct it. Implementations MAY leave out the closest blocks for some edits if finding them for all takes too long. Edits that touch but don't overlap are applied.
+
+A deletion that leaves nothing or only whitespace on its line removes the line too, also if it takes several deletions of the batch. Deletions with only whitespace between them on a line take that too, and a deletion at the end of a line takes the spaces and tabs before it. The text of a block doesn't include its list marker, checkbox, quote marker or code fences, so deleting it by `anchor` leaves those; `exact` can include them. The result is canonicalized, and comments and suggestions are re-anchored, as in `verso commit`. If the edits leave the text as it was, there is no new revision.
+
+The command also fails, changing nothing (exit 1), if:
+
+- the working copy, or an asset it refers to, has uncommitted changes, as the revision would include them;
+- `--base <rev>` is given and HEAD is another revision;
+- the document's comments can't be read;
+- another program changes the file while the edits are applied. Its change is kept.
+
+With `--dry-run`, the same checks are made, and the diff that would be committed is printed instead.
+
+**Output:** as for `verso commit`. With `--json`, an object, also with `--quiet`:
+
+| Field | Value |
+|-------|-------|
+| `committed` | Whether there is a new revision |
+| `rev_id` | The HEAD revision ID afterwards |
+| `edits` | For each edit, in the order given, `start_line` and `end_line` (1-based and inclusive) of its replacement in the new text. For a deletion, both are the line that is now where the text was |
+| `diff` | With `--dry-run` only, the diff |
+
+Errors are printed to stderr as text with `--json` too.
+
 ## `verso suggest [<stem>.md] reject <suggestion_id> [--reason <text>]`
 
 Reject a pending suggestion. The document is not changed. Records the current author as `rejected_by` and, with `--reason`, the text as `rejection_reason` (spec §16.1). A blank reason counts as none. Fails when no author can be resolved (Section 8).
@@ -628,7 +665,7 @@ For other settings:
 - Warnings to stderr, prefixed with `warning: `
 - Normal output to stdout
 - An agent's contributor is shown with the person it acts for: `claude for Alice <alice@example.com>`
-- `--quiet` suppresses stdout except for output-primary commands (`read`, `show`, `diff`, `log`, etc.)
+- `--quiet` suppresses stdout except for output-primary commands (`read`, `show`, `diff`, `log`, `apply --dry-run`, etc.)
 - `--verbose` adds `debug: ` prefixed diagnostics to stderr
 
 ---

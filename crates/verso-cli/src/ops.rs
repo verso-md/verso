@@ -1,5 +1,5 @@
-//! What the read, comment, suggest, commit, status and log commands do, as functions
-//! that return data. Nothing here prints or exits: results, and anything the
+//! What the read, comment, suggest, apply, commit, status and log commands do, as
+//! functions that return data. Nothing here prints or exits: results, and anything the
 //! user should be told along the way ([`Notice`]), go back to the caller. That
 //! lets callers without a terminal use them, such as an MCP server, whose
 //! stdout carries its protocol.
@@ -12,7 +12,8 @@
 //! that write must hold it.
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
@@ -26,7 +27,7 @@ use crate::time::now_iso8601;
 use verso_core::annotations::{parse_instant, to_storage_json};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
-use verso_core::edit::moved_span;
+use verso_core::edit::{accept_span, moved_span, MAX_EDITS};
 use verso_core::objects::{
     self, compute_agent_contributor_id, compute_contributor_id, compute_suggestion_id, Anchor,
     Comment, Contributor, Revision, Suggestion,
@@ -92,6 +93,9 @@ pub(crate) struct Error {
     /// Where a comment or suggestion could go instead, if its target wasn't
     /// found or is ambiguous. The message lists these too.
     pub(crate) candidates: Vec<Candidate>,
+    /// The edits that [`apply_edits`] couldn't apply. The message lists these too.
+    #[allow(dead_code)]
+    pub(crate) failed_edits: Vec<FailedEdit>,
     /// The message and its causes.
     pub(crate) cause: anyhow::Error,
 }
@@ -151,6 +155,12 @@ pub(crate) enum ErrorKind {
     OrphanedAnchor,
     /// No author identity is configured.
     NoAuthor,
+    /// HEAD is no longer the revision the caller expected.
+    HeadMoved,
+    /// Some edits of a batch can't be applied, so none were.
+    EditsFailed,
+    /// The edit replaces some of the same text as another one in its batch.
+    Overlap,
     /// An argument is malformed or out of range.
     InvalidInput,
     /// Anything else, such as an I/O error.
@@ -163,16 +173,17 @@ struct Failure {
     kind: ErrorKind,
     message: String,
     candidates: Vec<Candidate>,
+    edits: Vec<FailedEdit>,
 }
 
 impl Failure {
     fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         let message = message.into();
-        let candidates = Vec::new();
         Failure {
             kind,
             message,
-            candidates,
+            candidates: Vec::new(),
+            edits: Vec::new(),
         }
     }
 
@@ -187,9 +198,24 @@ impl Failure {
             message.push_str(&format!("\n  [{token}] line {line}: {text}"));
         }
         Failure {
-            kind,
-            message,
             candidates,
+            ..Failure::new(kind, message)
+        }
+    }
+
+    /// A batch of `total` edits, of which `edits` can't be applied.
+    fn with_edits(edits: Vec<FailedEdit>, total: usize) -> Self {
+        let mut message = format!(
+            "{} of {total} edits can't be applied, so nothing was changed:",
+            edits.len()
+        );
+        for edit in &edits {
+            let reason = edit.message.replace('\n', "\n  ");
+            message.push_str(&format!("\n  edits[{}]: {reason}", edit.index));
+        }
+        Failure {
+            edits,
+            ..Failure::new(ErrorKind::EditsFailed, message)
         }
     }
 }
@@ -215,19 +241,21 @@ fn run<T>(op: impl FnOnce(&mut Vec<Notice>) -> Result<T>) -> OpResult<T> {
     match op(&mut notices) {
         Ok(value) => Ok(Outcome { value, notices }),
         Err(cause) => {
-            let kind = match cause.downcast_ref::<Failure>() {
+            let failure = cause.downcast_ref::<Failure>();
+            let kind = match failure {
                 Some(failure) => failure.kind,
                 None if cause.is::<WorkingCopyChanged>() => ErrorKind::WorkingCopyChanged,
                 None if is_timeout(&cause) => ErrorKind::Busy,
                 None => ErrorKind::Other,
             };
-            let candidates = cause
-                .downcast_ref::<Failure>()
-                .map_or_else(Vec::new, |failure| failure.candidates.clone());
+            let (candidates, failed_edits) = failure
+                .map(|failure| (failure.candidates.clone(), failure.edits.clone()))
+                .unwrap_or_default();
             Err(Error {
                 kind,
                 notices,
                 candidates,
+                failed_edits,
                 cause,
             })
         }
@@ -300,6 +328,7 @@ pub(crate) fn open(file: &Path) -> std::result::Result<Store, Error> {
         kind: ErrorKind::NotADocument,
         notices: Vec::new(),
         candidates: Vec::new(),
+        failed_edits: Vec::new(),
         cause,
     })
 }
@@ -1398,8 +1427,7 @@ pub(crate) fn apply_suggestion(
                 }
             };
             // A deletion that empties its line removes the line too.
-            let (start, end) =
-                verso_core::edit::accept_span(&content, range.start, range.end, replacement);
+            let (start, end) = accept_span(&content, range.start, range.end, replacement);
             content.replace_range(start..end, replacement);
         } else {
             // Empty exact: use prefix/suffix to locate the insertion point
@@ -1584,6 +1612,361 @@ pub(crate) fn reject_suggestion(
     })
 }
 
+/// One edit of a batch for [`apply_edits`]: what to replace, given by either
+/// `anchor` or `exact`, and what with.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BatchEdit {
+    /// The token of a block, as [`read`] gives it.
+    #[serde(default)]
+    pub(crate) anchor: Option<String>,
+    /// Text of the document, matched like [`AnchorTarget::Quote`].
+    #[serde(default)]
+    pub(crate) exact: Option<String>,
+    /// Which match of `exact` is meant (1-based), if there are several.
+    #[serde(default)]
+    pub(crate) occurrence: Option<usize>,
+    /// Empty to delete the text.
+    pub(crate) replacement: String,
+}
+
+impl BatchEdit {
+    /// The bytes of the text to replace. Strict, as for comments: an error
+    /// unless the edit names exactly one place.
+    fn span(&self, search: &Search) -> Result<Range<usize>> {
+        match (&self.anchor, &self.exact) {
+            (Some(_), None) if self.occurrence.is_some() => {
+                fail!(InvalidInput, "`occurrence` can only be used with `exact`")
+            }
+            (Some(token), None) => token_span(search, token),
+            (None, Some(exact)) => quote_span(search, exact, self.occurrence),
+            _ => fail!(InvalidInput, "give either `anchor` or `exact`"),
+        }
+    }
+}
+
+/// An edit of a batch that can't be applied, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct FailedEdit {
+    /// Its position in the batch, from 0.
+    pub(crate) index: usize,
+    pub(crate) kind: ErrorKind,
+    pub(crate) message: String,
+    /// Where the edit could go instead. The message lists these too.
+    pub(crate) candidates: Vec<Candidate>,
+}
+
+/// The arguments of [`apply_edits`] besides the edits.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ApplyOptions<'a> {
+    /// Fail unless HEAD is this revision (an ID or unique prefix).
+    pub(crate) base: Option<&'a str>,
+    /// The commit message.
+    pub(crate) message: Option<&'a str>,
+    /// Change nothing, and return the diff.
+    pub(crate) dry_run: bool,
+}
+
+/// What a batch of edits did or, in a dry run, would do.
+#[derive(Debug, Serialize)]
+pub(crate) struct AppliedEdits {
+    /// False in a dry run, or if the edits left the text as it was.
+    pub(crate) committed: bool,
+    /// `HEAD` afterwards: the new revision, if `committed`.
+    pub(crate) rev_id: String,
+    /// Where each edit is in the new text, in the order they were given.
+    pub(crate) edits: Vec<EditedLines>,
+    /// The changes to the text, in a dry run only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) diff: Option<String>,
+}
+
+/// The lines of the new text (1-based, inclusive) that a replacement is on. For
+/// a deletion, the line that is now where the text was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct EditedLines {
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+}
+
+/// Apply all `edits` to the text of `HEAD` and commit the result as one
+/// revision or, if any of them can't be applied, change nothing. Fails if there
+/// are uncommitted changes, which the commit would include.
+pub(crate) fn apply_edits(
+    store: &Store,
+    edits: &[BatchEdit],
+    options: ApplyOptions,
+    agent: Agent,
+) -> OpResult<AppliedEdits> {
+    run_write(store, |notices, changed| {
+        if edits.len() > MAX_EDITS {
+            fail!(
+                InvalidInput,
+                "too many edits: {} (at most {MAX_EDITS})",
+                edits.len()
+            );
+        }
+        let head = store
+            .read_head()?
+            .context("no HEAD revision (run `verso new`)")?;
+        if let Some(base) = options.base {
+            let base = crate::cli::resolve_rev_id(store, base)
+                .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("base: {e:#}")))?;
+            if base != head {
+                fail!(
+                    HeadMoved,
+                    "HEAD is no longer {base}, but {head}; read the document again"
+                );
+            }
+        }
+
+        let working = store.read_working_copy()?;
+        let content = head_text(store)?;
+        if canon::canonicalize(&working) != content {
+            fail!(
+                DirtyWorkingCopy,
+                "working copy has uncommitted changes; commit or undo them first"
+            );
+        }
+
+        // Re-anchoring reads them only once HEAD has moved.
+        store.read_comments()?;
+
+        let spans = resolve_edits(&content, edits)?;
+        let (edited, places) = splice_edits(&content, &spans);
+        let text = canon::canonicalize(&edited);
+        let lines = canonical_lines(&edited, &places);
+
+        // An asset that was changed or added would be committed too. Checked as
+        // late as possible, as the commit reads them again.
+        let head_assets = store.read_revision(&head)?.assets;
+        let unchanged = {
+            let (assets, _) = collect_commit_assets(store, &content, &head_assets)?;
+            assets.iter().map(|asset| &asset.entry).eq(&head_assets)
+        };
+        if !unchanged {
+            fail!(
+                DirtyWorkingCopy,
+                "assets have uncommitted changes (see `verso status`); commit or undo them first"
+            );
+        }
+
+        if options.dry_run {
+            if text != content {
+                // What the commit would fail on or warn about.
+                agent.name()?;
+                resolve_author_identity(store)?;
+                let (_, warnings) = collect_commit_assets(store, &text, &head_assets)?;
+                let warnings = warnings.into_iter();
+                notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
+            }
+            let label = format!("revision/{}", crate::cli::abbreviate(&head));
+            return Ok(AppliedEdits {
+                committed: false,
+                diff: Some(unified_diff(&content, &text, &label, "edited")),
+                rev_id: head,
+                edits: lines,
+            });
+        }
+
+        // Unlike a commit of what is in the file, this fails if another program
+        // changes it meanwhile: the edits weren't made to that text.
+        let wrote = Cell::new(false);
+        let write = || {
+            wrote.set(replace_working_copy_if_different(store, &working, &text)?);
+            Ok(true)
+        };
+        let message = options.message;
+        let commit = commit_text(store, &text, write, message, agent, notices, changed);
+        let commit = commit.map_err(|e| {
+            if !wrote.get() || !store.read_head().is_ok_and(|now| now == Some(head)) {
+                return e;
+            }
+            // Take the edits back out of the file. If another program changed it
+            // since, they may be part of its text.
+            match replace_working_copy(store, Some(&text), &working) {
+                Ok(()) => e,
+                Err(_) => e.context("the edits may still be in the file, uncommitted"),
+            }
+        })?;
+        Ok(AppliedEdits {
+            committed: commit.committed,
+            rev_id: commit.rev_id,
+            edits: lines,
+            diff: None,
+        })
+    })
+}
+
+/// The span of `content` that each edit replaces, and its replacement. If some
+/// have none, or overlap, the error lists all of those.
+fn resolve_edits(content: &str, edits: &[BatchEdit]) -> Result<Vec<(Range<usize>, String)>> {
+    let search = Search {
+        occurrence_arg: "`occurrence`",
+        ..Search::new(content)
+    };
+    let spans: Vec<Result<Range<usize>>> = edits.iter().map(|edit| edit.span(&search)).collect();
+    let mut failed = Vec::new();
+    for (index, span) in spans.iter().enumerate() {
+        let (kind, message, candidates) = match span {
+            Err(e) => match e.downcast_ref::<Failure>() {
+                Some(f) => (f.kind, f.message.clone(), f.candidates.clone()),
+                None => (ErrorKind::Other, format!("{e:#}"), Vec::new()),
+            },
+            Ok(span) => {
+                let other = (0..).zip(&spans).position(|(i, other)| {
+                    i != index
+                        && other
+                            .as_ref()
+                            .is_ok_and(|other| span.start < other.end && other.start < span.end)
+                });
+                let Some(other) = other else { continue };
+                let message = format!("overlaps edits[{other}]");
+                (ErrorKind::Overlap, message, Vec::new())
+            }
+        };
+        failed.push(FailedEdit {
+            index,
+            kind,
+            message,
+            candidates,
+        });
+    }
+    if !failed.is_empty() {
+        return Err(Failure::with_edits(failed, edits.len()).into());
+    }
+    let spans = spans.into_iter().zip(edits);
+    spans
+        .map(|(span, edit)| Ok((span?, edit.replacement.clone())))
+        .collect()
+}
+
+/// Make all `edits`, which don't overlap, to `content`. Returns the new text,
+/// not canonicalized but with only LF line breaks, and where in it each replacement is.
+///
+/// Deletions with only whitespace between them on a line count as one, which
+/// includes that whitespace: enough of them would make what follows a code block. One that leaves
+/// its line empty takes the line with it, as in [`accept_span`], and one at the
+/// end of a line takes the spaces before it.
+fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec<Range<usize>>) {
+    let mut order: Vec<usize> = (0..edits.len()).collect();
+    order.sort_by_key(|&i| edits[i].0.start);
+    let mut spans: Vec<Range<usize>> = order.iter().map(|&i| edits[i].0.clone()).collect();
+    let deletes = |k: usize| edits[order[k]].1.is_empty();
+
+    let mut first = 0;
+    while first < spans.len() {
+        let mut last = first;
+        if deletes(first) {
+            // Deletions with at most whitespace between them, on one line.
+            while last + 1 < spans.len()
+                && deletes(last + 1)
+                && content[spans[last].end..spans[last + 1].start]
+                    .chars()
+                    .all(|c| c.is_whitespace() && c != '\n')
+            {
+                last += 1;
+            }
+            let (from, to) = (spans[first].start, spans[last].end);
+            let (mut start, mut end) = accept_span(content, from, to, "");
+            // Not the whole line if another edit is on what is left of it.
+            let previous = first.checked_sub(1).map_or(0, |k| spans[k].end);
+            if start < previous || spans.get(last + 1).is_some_and(|next| next.start < end) {
+                (start, end) = (from, to);
+            }
+            if (start, end) == (from, to) && content[to..].starts_with('\n') {
+                // Don't leave spaces at the end of the line: two are a line break.
+                let before = content[..from].trim_end_matches([' ', '\t']).len();
+                start = before.max(previous);
+            }
+            spans[first].start = start;
+            for k in first..last {
+                spans[k].end = spans[k + 1].start;
+            }
+            spans[last].end = end;
+        }
+        first = last + 1;
+    }
+
+    let mut text = String::with_capacity(content.len());
+    // Append with LF line breaks, also if a CR and its LF are in two parts.
+    let mut after_cr = false;
+    let mut push = |text: &mut String, part: &str| {
+        let rest = part.strip_prefix('\n').filter(|_| after_cr);
+        text.push_str(
+            &rest
+                .unwrap_or(part)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n"),
+        );
+        if !part.is_empty() {
+            after_cr = part.ends_with('\r');
+        }
+    };
+    let mut places = vec![0..0; edits.len()];
+    let mut copied = 0;
+    for (span, &i) in spans.iter().zip(&order) {
+        push(&mut text, &content[copied..span.start]);
+        let start = text.len();
+        push(&mut text, &edits[i].1);
+        places[i] = start..text.len();
+        copied = span.end;
+    }
+    push(&mut text, &content[copied..]);
+    (text, places)
+}
+
+/// The lines that `places` in `text`, which has only LF line breaks, are on
+/// once it is canonicalized. That removes blank lines after the second in a row.
+fn canonical_lines(text: &str, places: &[Range<usize>]) -> Vec<EditedLines> {
+    // For each line of `text`, where it starts, and its number afterwards.
+    let mut starts = Vec::new();
+    let mut numbers = Vec::new();
+    let mut removed = Vec::new();
+    let (mut start, mut number, mut breaks) = (0, 1, 0);
+    let mut last_number = 1;
+    for line in text.split('\n') {
+        // Two spaces are a hard line break, which is kept.
+        if !line.trim_end().is_empty() || line.ends_with("  ") {
+            breaks = 0;
+            last_number = number;
+        }
+        starts.push(start);
+        numbers.push(number);
+        removed.push(breaks >= 3);
+        start += line.len() + 1;
+        breaks += 1;
+        if breaks <= 3 {
+            number += 1;
+        }
+    }
+    let line_of = |byte: usize| starts.partition_point(|&start| start <= byte) - 1;
+    places
+        .iter()
+        .map(|place| {
+            // `last_number`, as blank lines at the end are removed.
+            let start_line = numbers[line_of(place.start)].min(last_number);
+            // A removed line has the number of the one after it, which isn't
+            // part of a replacement that ends there.
+            let last = line_of(place.start.max(place.end.saturating_sub(1)));
+            let end_line = numbers[last] - usize::from(removed[last] && !place.is_empty());
+            EditedLines {
+                start_line,
+                end_line: end_line.min(last_number).max(start_line),
+            }
+        })
+        .collect()
+}
+
+/// A unified diff of two texts. Empty if they are the same.
+pub(crate) fn unified_diff(old: &str, new: &str, old_label: &str, new_label: &str) -> String {
+    similar::TextDiff::from_lines(old, new)
+        .unified_diff()
+        .context_radius(3)
+        .header(old_label, new_label)
+        .to_string()
+}
+
 /// What a commit did.
 #[derive(Debug, Serialize)]
 pub(crate) struct Commit {
@@ -1614,7 +1997,23 @@ fn commit_locked(
 ) -> Result<Commit> {
     let content = store.read_working_copy()?;
     let canonical = canon::canonicalize(&content);
-    let content_hash = canon::content_hash(&canonical);
+    let write = || canonicalize_working_copy(store, &content, &canonical);
+    commit_text(store, &canonical, write, message, agent, notices, changed)
+}
+
+/// Commit `canonical`, within [`run_write`]. `write` puts it in the working
+/// copy, before anything is stored. It returns false if it left the file alone because
+/// another program changed it; if it fails, HEAD stays where it is.
+fn commit_text(
+    store: &Store,
+    canonical: &str,
+    write: impl FnOnce() -> Result<bool>,
+    message: Option<&str>,
+    agent: Agent,
+    notices: &mut Vec<Notice>,
+    changed: &mut bool,
+) -> Result<Commit> {
+    let content_hash = canon::content_hash(canonical);
 
     let head = store
         .read_head()?
@@ -1622,7 +2021,7 @@ fn commit_locked(
     let head_rev = store.read_revision(&head)?;
 
     let (pending_assets, asset_warnings) =
-        collect_commit_assets(store, &canonical, &head_rev.assets)?;
+        collect_commit_assets(store, canonical, &head_rev.assets)?;
     let assets: Vec<objects::AssetEntry> = pending_assets.iter().map(|p| p.entry.clone()).collect();
     notices.extend(
         asset_warnings
@@ -1639,9 +2038,13 @@ fn commit_locked(
         });
     }
 
-    write_commit_asset_blobs(store, &pending_assets)?;
-
     let (contributor_id, _, _) = ensure_contributor(store, agent, notices)?;
+
+    // Before anything is stored, so that if this fails no revision is left behind.
+    let undisturbed = write()?;
+    *changed = true;
+
+    write_commit_asset_blobs(store, &pending_assets)?;
     store.store_object(&content_hash, canonical.as_bytes())?;
 
     let rev_id = Revision::compute_id(
@@ -1663,12 +2066,10 @@ fn commit_locked(
     };
 
     store.store_revision(&rev)?;
-    let undisturbed = canonicalize_working_copy(store, &content, &canonical)?;
-    *changed = true;
     store.write_head(&rev_id)?;
 
     // Re-anchor comments and suggestions to the new revision
-    reanchor(store, &canonical, &rev_id, notices).with_context(|| {
+    reanchor(store, canonical, &rev_id, notices).with_context(|| {
         format!("committed as {rev_id}, but could not re-anchor comments and suggestions")
     })?;
 
@@ -2279,6 +2680,16 @@ pub(crate) fn replace_working_copy(store: &Store, seen: Option<&str>, content: &
     store.replace_working_copy(seen, content)
 }
 
+/// [`replace_working_copy`], returning false if the file already held `content`
+/// because another program had just written the same.
+fn replace_working_copy_if_different(store: &Store, seen: &str, content: &str) -> Result<bool> {
+    #[cfg(test)]
+    outside_edit::run(store);
+    let held = fs::read(store.working_copy_path()).ok();
+    store.replace_working_copy(Some(seen), content)?;
+    Ok(held.as_deref() != Some(content.as_bytes()))
+}
+
 /// Whether `e` says another program changed the working copy meanwhile.
 pub(crate) fn is_working_copy_changed(e: &anyhow::Error) -> bool {
     e.is::<verso_core::store::WorkingCopyChanged>()
@@ -2479,7 +2890,7 @@ fn suggestion_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
                     return Err(not_found(
                         ErrorKind::DirtyWorkingCopy,
                         message,
-                        &content,
+                        &Search::new(&content),
                         block.text(&working),
                     ));
                 }
@@ -2509,8 +2920,10 @@ fn suggestion_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
 fn resolve_target(rev: String, content: &str, target: &AnchorTarget) -> Result<Anchor> {
     let bytes = match target {
         AnchorTarget::Line(line) => line_span(content, *line)?,
-        AnchorTarget::Token(token) => token_span(content, token)?,
-        AnchorTarget::Quote { text, occurrence } => quote_span(content, text, *occurrence)?,
+        AnchorTarget::Token(token) => token_span(&Search::new(content), token)?,
+        AnchorTarget::Quote { text, occurrence } => {
+            quote_span(&Search::new(content), text, *occurrence)?
+        }
     };
     let start = content[..bytes.start].chars().count();
     let end = start + content[bytes].chars().count();
@@ -2544,10 +2957,22 @@ fn line_span(content: &str, line: usize) -> Result<Range<usize>> {
     Ok(start..start + text.len())
 }
 
-fn token_span(content: &str, token: &str) -> Result<Range<usize>> {
-    let error = match blocks::resolve(content, token) {
-        Ok(block) => return Ok(block.bytes),
-        Err(error) => error,
+fn token_span(search: &Search, token: &str) -> Result<Range<usize>> {
+    let content = search.content;
+    // `resolve` splits the text again, so only use it for a token that isn't a
+    // block's present one, but may be from before other blocks changed.
+    if let Some(block) = search.blocks().iter().find(|block| block.token == token) {
+        return Ok(block.bytes.clone());
+    }
+    let hash = token.split('.').next().unwrap_or_default();
+    let error = if search.hashes().iter().any(|h| h.starts_with(hash)) {
+        match blocks::resolve(content, token) {
+            Ok(block) => return Ok(block.bytes),
+            Err(error) => error,
+        }
+    } else {
+        let token = token.to_string();
+        TokenError::NoSuchBlock { token }
     };
     let retry = "run `verso read --anchors` for current tokens";
     Err(match error {
@@ -2555,12 +2980,13 @@ fn token_span(content: &str, token: &str) -> Result<Range<usize>> {
             Failure::new(ErrorKind::NoMatch, format!("{error} in HEAD; {retry}"))
         }
         TokenError::CountChanged { .. } => {
-            let hash = token.split('.').next().unwrap_or_default();
-            let identical = blocks::split(content)
-                .into_iter()
-                .filter(|block| canon::content_hash(block.text(content)).starts_with(hash))
+            let identical = search
+                .blocks()
+                .iter()
+                .zip(search.hashes())
+                .filter(|(_, h)| h.starts_with(hash))
                 .take(MAX_MATCHES)
-                .map(|block| Candidate::block(&block, content))
+                .map(|(block, _)| Candidate::block(block, content))
                 .collect();
             let message = format!("{error} in HEAD; {retry}:");
             Failure::with_blocks(ErrorKind::Ambiguous, message, identical)
@@ -2676,7 +3102,45 @@ fn describe_quote_match(content: &str, bytes: Range<usize>) -> String {
     )
 }
 
-fn validate_quote(quote: &str, occurrence: Option<usize>) -> Result<()> {
+/// The text of `HEAD` that the targets of one operation are looked for in, and
+/// what looking for several of them shares.
+struct Search<'a> {
+    content: &'a str,
+    /// The blocks of `content`, once they are needed.
+    blocks: OnceCell<Vec<Block>>,
+    /// The hash of each block's text, which tokens start with.
+    hashes: OnceCell<Vec<String>>,
+    /// How messages name the argument that picks an occurrence.
+    occurrence_arg: &'a str,
+    /// How much more work [`closest_blocks`] may do, in steps. It bounds how
+    /// long a batch of quotes that aren't there takes, under the store lock.
+    steps: Cell<usize>,
+}
+
+impl<'a> Search<'a> {
+    fn new(content: &'a str) -> Self {
+        Search {
+            content,
+            blocks: OnceCell::new(),
+            hashes: OnceCell::new(),
+            occurrence_arg: "--occurrence",
+            steps: Cell::new(300_000_000),
+        }
+    }
+
+    fn blocks(&self) -> &[Block] {
+        self.blocks.get_or_init(|| blocks::split(self.content))
+    }
+
+    fn hashes(&self) -> &[String] {
+        self.hashes.get_or_init(|| {
+            let hash = |block: &Block| canon::content_hash(block.text(self.content));
+            self.blocks().iter().map(hash).collect()
+        })
+    }
+}
+
+fn validate_quote(quote: &str, occurrence: Option<usize>, occurrence_arg: &str) -> Result<()> {
     if quote.trim().is_empty() {
         fail!(InvalidInput, "quoted text is empty");
     }
@@ -2687,7 +3151,7 @@ fn validate_quote(quote: &str, occurrence: Option<usize>) -> Result<()> {
         );
     }
     if occurrence == Some(0) {
-        fail!(InvalidInput, "--occurrence is 1-based; 0 is not valid");
+        fail!(InvalidInput, "{occurrence_arg} is 1-based; 0 is not valid");
     }
     Ok(())
 }
@@ -2695,10 +3159,15 @@ fn validate_quote(quote: &str, occurrence: Option<usize>) -> Result<()> {
 /// The most matches of an ambiguous target to list.
 const MAX_MATCHES: usize = 20;
 
-/// The span of `content` matching `quote` after canonicalization or, if there
+/// The span of the text matching `quote` after canonicalization or, if there
 /// is none, differing from it only in whitespace. `occurrence` (1-based) picks
 /// one match when there are several; without it, the match must be unique.
-fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<Range<usize>> {
+fn quote_span(search: &Search, quote: &str, occurrence: Option<usize>) -> Result<Range<usize>> {
+    let Search {
+        content,
+        occurrence_arg,
+        ..
+    } = *search;
     // Leading U+FEFF in a quote is a copied document BOM (§3.1 strips it),
     // unless HEAD really contains it as interior content: prefer the exact
     // text and fall back to the BOM-stripped quote only when it is absent.
@@ -2708,7 +3177,7 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
     } else {
         canonicalize_quote(quote)
     };
-    validate_quote(&quote, occurrence)?;
+    validate_quote(&quote, occurrence, occurrence_arg)?;
 
     // Count every occurrence, including overlapping ones, so an ambiguous
     // quote is never silently resolved to the first match.
@@ -2741,13 +3210,15 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
     match (matches.as_slice(), occurrence) {
         ([], _) => {
             let message = format!("quoted text {shown} not found in HEAD");
-            Err(not_found(ErrorKind::NoMatch, message, content, &quote))
+            let kind = ErrorKind::NoMatch;
+            Err(not_found(kind, message, search, &quote))
         }
         ([only], None) => Ok(only.clone()),
         (_, Some(n)) if n <= matches.len() => Ok(matches[n - 1].clone()),
         (_, Some(n)) => fail!(
             InvalidInput,
-            "--occurrence {} is out of range: quoted text {} matches {} {} in HEAD{}",
+            "{} {} is out of range: quoted text {} matches {} {} in HEAD{}",
+            occurrence_arg,
             n,
             shown,
             matches.len(),
@@ -2759,7 +3230,7 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
             how
         ),
         (_, None) => {
-            let blocks = blocks::split(content);
+            let blocks = search.blocks();
             let candidates: Vec<Candidate> = matches
                 .iter()
                 .take(MAX_MATCHES)
@@ -2775,11 +3246,12 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
                 })
                 .collect();
             let mut message = format!(
-                "quoted text {} matches {} places in HEAD{}; pass --occurrence N to pick one, \
+                "quoted text {} matches {} places in HEAD{}; pass {} N to pick one, \
                  or use a longer quote:",
                 shown,
                 matches.len(),
-                how
+                how,
+                occurrence_arg
             );
             for (i, Candidate { line, text, .. }) in candidates.iter().enumerate() {
                 message.push_str(&format!("\n  {}. line {line}: {text}", i + 1));
@@ -2791,27 +3263,27 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
                 ));
             }
             Err(Failure {
-                kind: ErrorKind::Ambiguous,
-                message,
                 candidates,
+                ..Failure::new(ErrorKind::Ambiguous, message)
             }
             .into())
         }
     }
 }
 
-/// The error `message`, with the blocks of `content` closest to `text`.
-fn not_found(kind: ErrorKind, mut message: String, content: &str, text: &str) -> anyhow::Error {
-    let closest = closest_blocks(content, text);
+/// The error `message`, with the blocks closest to `text`.
+fn not_found(kind: ErrorKind, mut message: String, search: &Search, text: &str) -> anyhow::Error {
+    let closest = closest_blocks(search, text);
     if !closest.is_empty() {
         message.push_str("; the closest text is:");
     }
     Failure::with_blocks(kind, message, closest).into()
 }
 
-/// Up to 5 blocks of `content` that `text`, which isn't in it, may be about,
+/// Up to 5 blocks of the text searched that `text`, which isn't in it, may be about,
 /// closest first. They are only for an error to show, never to anchor to.
-fn closest_blocks(content: &str, text: &str) -> Vec<Candidate> {
+/// Takes the work it does from `search.steps`, and finds none once that is used up.
+fn closest_blocks(search: &Search, text: &str) -> Vec<Candidate> {
     const MAX_CLOSEST: usize = 5;
     // How much of `text` to compare, in characters. That takes time proportional
     // to it and to the length of `content`, so it is less for a long document.
@@ -2821,12 +3293,20 @@ fn closest_blocks(content: &str, text: &str) -> Vec<Candidate> {
     const MAX_PIECE: usize = 200;
     // How much of `text` to look at in the first place.
     const MAX_TEXT: usize = 20_000;
+    // Roughly what preparing the text for comparing takes, per byte.
+    const SETUP_STEPS: usize = 20;
+    let Search { content, steps, .. } = search;
+    if steps.get() == 0 {
+        return Vec::new();
+    }
+    let take = |n: usize| steps.set(steps.get().saturating_sub(n * content.len()));
+    take(SETUP_STEPS);
     let text = match text.char_indices().nth(MAX_TEXT) {
         Some((end, _)) => &text[..end],
         None => text,
     };
 
-    let blocks = blocks::split(content);
+    let blocks = search.blocks();
     let folded: Vec<Vec<char>> = blocks
         .iter()
         .map(|block| fold_for_search(block.text(content)).chars().collect())
@@ -2874,6 +3354,7 @@ fn closest_blocks(content: &str, text: &str) -> Vec<Candidate> {
             .take(MAX_PIECE.min(left))
             .collect();
         left -= piece.len();
+        take(piece.len());
         if piece.is_empty() {
             break;
         }
@@ -3728,6 +4209,537 @@ mod tests {
         }
         let places = error.candidates.into_iter().map(|c| (c.line, c.text));
         (format!("{:#}", error.cause), places.collect())
+    }
+
+    fn edits(json: serde_json::Value) -> Vec<BatchEdit> {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn apply(store: &Store, json: serde_json::Value) -> OpResult<AppliedEdits> {
+        apply_edits(store, &edits(json), ApplyOptions::default(), AGENT)
+    }
+
+    /// The file, `HEAD` and `comments.jsonl`.
+    fn state(store: &Store) -> (String, Option<String>, Vec<serde_json::Value>) {
+        (
+            store.read_working_copy().unwrap(),
+            store.read_head().unwrap(),
+            store.read_comments().unwrap(),
+        )
+    }
+
+    /// The text after applying the batch to `text`, and each edit's lines.
+    #[track_caller]
+    fn applied(text: &str, json: serde_json::Value) -> (String, Vec<(usize, usize)>) {
+        let (_dir, store) = doc(text);
+        let before = store.read_head().unwrap().unwrap();
+        let result = apply(&store, json).unwrap().value;
+        assert!(result.committed);
+        let head = store.read_head().unwrap().unwrap();
+        assert_eq!(result.rev_id, head);
+        assert_eq!(store.read_revision(&head).unwrap().parents, [before]);
+        let text = store.read_working_copy().unwrap();
+        assert_eq!(text, head_text(&store).unwrap());
+        let lines = result.edits.iter().map(|e| (e.start_line, e.end_line));
+        (text, lines.collect())
+    }
+
+    #[test]
+    fn a_batch_is_one_revision_and_reanchors() {
+        let (_dir, store) = doc("# T\n\nold one\n\ntwo\n\nthree\n");
+        comment(&store, quoting("two")).unwrap();
+        let AnchorTarget::Token(three) = token(&store, 3) else {
+            unreachable!()
+        };
+        let before = store.read_head().unwrap().unwrap();
+        let batch = edits(json!([
+            { "anchor": three, "replacement": "3" },
+            { "exact": "old one", "replacement": "a new\r\none" },
+        ]));
+        let options = ApplyOptions {
+            base: Some(&before[..8]),
+            message: Some("Edit"),
+            dry_run: false,
+        };
+        let result = apply_edits(&store, &batch, options, AGENT).unwrap().value;
+        let rev = store.read_revision(&result.rev_id).unwrap();
+        assert_eq!(rev.parents, [before]);
+        assert_eq!(rev.message.as_deref(), Some("Edit"));
+        let (text, head, comments) = state(&store);
+        assert_eq!(text, "# T\n\na new\none\n\ntwo\n\n3\n");
+        assert_eq!(head.as_ref(), Some(&result.rev_id));
+        assert_eq!(comments[0]["anchor"]["rev"], json!(result.rev_id));
+        assert_eq!(comments[0]["anchor"]["start"], 16);
+        let lines = |start_line, end_line| EditedLines {
+            start_line,
+            end_line,
+        };
+        assert_eq!(result.edits, [lines(8, 8), lines(3, 4)]);
+    }
+
+    #[test]
+    fn one_bad_edit_of_six_changes_nothing() {
+        let (_dir, store) = doc("a\n\nb\n\nc\n\nd\n\nsome longer text\n\nsame same\n");
+        comment(&store, quoting("b")).unwrap();
+        let before = state(&store);
+        let log = || fs::read(store.verso_dir().join("comments.jsonl")).unwrap();
+        let log_before = log();
+        let mut batch = json!([
+            { "exact": "a", "occurrence": 1, "replacement": "1" },
+            { "exact": "b", "replacement": "2" },
+            { "exact": "c", "replacement": "3" },
+            { "exact": "some longer test", "replacement": "4" },
+            { "exact": "d", "replacement": "5" },
+            { "exact": "longer", "replacement": "6" },
+        ]);
+        let error = apply(&store, batch.clone()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::EditsFailed);
+        assert_eq!(error.failed_edits.len(), 1);
+        let failed = &error.failed_edits[0];
+        assert_eq!((failed.index, failed.kind), (3, ErrorKind::NoMatch));
+        assert_eq!(failed.candidates[0].text, "some longer text");
+        let message = format!("{:#}", error.cause);
+        assert!(
+            message.starts_with(
+                "1 of 6 edits can't be applied, so nothing was changed:\n  edits[3]: "
+            ) && message.contains("line 9: some longer text"),
+            "{message}"
+        );
+        assert_eq!(state(&store), before);
+        assert_eq!(log(), log_before);
+
+        batch[3]["exact"] = json!("some");
+        apply(&store, batch).unwrap();
+    }
+
+    #[test]
+    fn every_failed_edit_is_listed() {
+        let (_dir, store) = doc("one two three\n\nsame same\n");
+        let before = state(&store);
+        let batch = json!([
+            { "exact": "one two", "replacement": "x" },
+            { "exact": "same", "replacement": "x" },
+            { "exact": "two three", "replacement": "" },
+            { "exact": "same", "occurrence": 3, "replacement": "x" },
+            { "replacement": "x" },
+            { "anchor": "00000000", "exact": "one", "replacement": "x" },
+            { "anchor": "00000000", "occurrence": 1, "replacement": "x" },
+            { "anchor": "00000000", "replacement": "x" },
+            { "exact": "", "replacement": "x" },
+            { "exact": "same", "occurrence": 2, "replacement": "x" },
+        ]);
+        let error = apply(&store, batch).unwrap_err();
+        let kinds: Vec<_> = error
+            .failed_edits
+            .iter()
+            .map(|e| (e.index, e.kind))
+            .collect();
+        use ErrorKind::*;
+        let expected = [
+            (0, Overlap),
+            (1, Ambiguous),
+            (2, Overlap),
+            (3, InvalidInput),
+            (4, InvalidInput),
+            (5, InvalidInput),
+            (6, InvalidInput),
+            (7, NoMatch),
+            (8, InvalidInput),
+        ];
+        assert_eq!(kinds, expected);
+        let message = |i: usize| error.failed_edits[i].message.as_str();
+        assert_eq!(message(0), "overlaps edits[2]");
+        assert_eq!(message(2), "overlaps edits[0]");
+        assert!(message(1).contains("pass `occurrence` N"), "{}", message(1));
+        assert!(message(3).starts_with("`occurrence` 3 is out of range"));
+        assert_eq!(error.failed_edits[1].candidates.len(), 2);
+        assert_eq!(state(&store), before);
+
+        let many = vec![json!({ "exact": "one", "replacement": "x" }); MAX_EDITS + 1];
+        assert_fails(apply(&store, json!(many)), InvalidInput);
+    }
+
+    #[test]
+    fn the_closest_blocks_are_only_looked_for_while_there_are_steps_left() {
+        let search = Search {
+            steps: Cell::new(250),
+            ..Search::new("some text\n")
+        };
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            found.push(closest_blocks(&search, "same").len());
+        }
+        // Each takes 240 steps, and one that was started is finished.
+        assert_eq!(found, [1, 1, 0]);
+    }
+
+    #[test]
+    fn adjacent_edits_and_deletions() {
+        let edit =
+            |exact: &str, replacement: &str| json!({ "exact": exact, "replacement": replacement });
+        let list = "- a\n- b\n- c\n";
+        let cases = [
+            (
+                "ab cd\n",
+                json!([edit("b", "2"), edit("a", "1")]),
+                "12 cd\n",
+                vec![(1, 1), (1, 1)],
+            ),
+            // An emptied line goes, next to other edits too.
+            (
+                list,
+                json!([edit("- b", ""), edit("- c", "- C")]),
+                "- a\n- C\n",
+                vec![(2, 2), (2, 2)],
+            ),
+            (
+                list,
+                json!([edit("- b", ""), edit("- c", "")]),
+                "- a\n",
+                vec![(1, 1), (1, 1)],
+            ),
+            // Also if it takes several deletions.
+            (
+                "a\nb c d\ne\n",
+                json!([edit("d", ""), edit("b", ""), edit("c", "")]),
+                "a\ne\n",
+                vec![(2, 2); 3],
+            ),
+            // Something else is left on the line.
+            (
+                "a\nb c d\ne\n",
+                json!([edit("d", "D"), edit("b", ""), edit("c", "")]),
+                "a\n D\ne\n",
+                vec![(2, 2); 3],
+            ),
+            (
+                "a\nb  \nc\n",
+                json!([edit("b", ""), edit("  \nc", "x")]),
+                "a\nx\n",
+                vec![(2, 2); 2],
+            ),
+            // Not a line break of two spaces, but one that was there stays.
+            (
+                "a b c\nd\n",
+                json!([edit("b", ""), edit("c", "")]),
+                "a\nd\n",
+                vec![(1, 1); 2],
+            ),
+            (
+                "a b  \nd\n",
+                json!([edit(" b", "")]),
+                "a  \nd\n",
+                vec![(1, 1)],
+            ),
+            (
+                "ab  c\nd\n",
+                json!([edit("b", ""), edit("c", "")]),
+                "a\nd\n",
+                vec![(1, 1); 2],
+            ),
+            // Other whitespace between deletions goes too.
+            (
+                "a\nX\u{a0}Y\nb\n",
+                json!([edit("X", ""), edit("Y", "")]),
+                "a\nb\n",
+                vec![(2, 2); 2],
+            ),
+            // A CR and the LF after it are one line break.
+            (
+                "one\nnext\n",
+                json!([edit("one", "two\r")]),
+                "two\nnext\n",
+                vec![(1, 1)],
+            ),
+            // Blank lines at the end of a replacement that are removed.
+            (
+                "Xy\n",
+                json!([edit("X", "A\n\n\n\n")]),
+                "A\n\n\ny\n",
+                vec![(1, 3)],
+            ),
+            (
+                "a\n\nX\n",
+                json!([edit("X", "A\nB\n\n\n\n\n")]),
+                "a\n\nA\nB\n",
+                vec![(3, 4)],
+            ),
+            // Canonicalization removes blank lines before the last edit.
+            (
+                "a\n\nb\n\né\n",
+                json!([edit("b", "\n\n\n\nB\nB"), edit("é", "e\u{301}")]),
+                "a\n\n\nB\nB\n\né\n",
+                vec![(3, 5), (7, 7)],
+            ),
+        ];
+        for (text, batch, expected, lines) in cases {
+            assert_eq!(applied(text, batch), (expected.to_string(), lines));
+        }
+    }
+
+    #[test]
+    fn deletions_next_to_each_other_do_not_leave_an_indent() {
+        for (before, after) in [("", " F\n"), ("- ", "-  F\n"), ("x ", "x  F\n")] {
+            let batch = ["a", "b", "c", "d", "e"].map(|w| json!({ "exact": w, "replacement": "" }));
+            let (text, _) = applied(&format!("{before}a b c d e F\n"), json!(batch));
+            assert_eq!(text, after);
+        }
+    }
+
+    #[test]
+    fn deleting_a_block_keeps_its_marker() {
+        let (_dir, store) = doc("- a\n- b\n");
+        let AnchorTarget::Token(b) = token(&store, 1) else {
+            unreachable!()
+        };
+        apply(&store, json!([{ "anchor": b, "replacement": "" }])).unwrap();
+        assert_eq!(state(&store).0, "- a\n-\n");
+    }
+
+    #[test]
+    fn a_full_batch_reanchors_a_suggestion() {
+        let words: Vec<String> = (0..MAX_EDITS).map(|i| format!("w{i:03}")).collect();
+        let (_dir, store) = doc(&format!("{}\n\nlast\n", words.join("\n\n")));
+        suggest(&store, &quote("last", None), "end").unwrap();
+        let batch = words
+            .iter()
+            .map(|word| json!({ "exact": word, "replacement": "longer" }));
+        let rev = apply(&store, batch.collect()).unwrap().value.rev_id;
+        let suggestion = &state(&store).2[0];
+        assert_eq!(suggestion["anchor"]["rev"], json!(rev));
+        assert_eq!(suggestion["status"], "pending");
+        let id = suggestion["id"].as_str().unwrap();
+        apply_suggestion(&store, id, true, AGENT).unwrap();
+        assert!(state(&store).0.ends_with("longer\n\nend\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_that_cannot_be_committed_is_taken_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Whether another program changes the file before it is put back.
+        for meddle in [false, true] {
+            let (_dir, store) = doc("one\n");
+            let before = state(&store);
+            let set_mode = |store: &Store, mode| {
+                fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let mut writes = 0;
+            let edit = outside_edit::before_each_write(move |store| {
+                writes += 1;
+                // From when the file is written, HEAD can't be.
+                set_mode(store, 0o500);
+                if writes == 2 && meddle {
+                    fs::write(store.working_copy_path(), "1\n\nmine\n").unwrap();
+                }
+            });
+            let result = apply(&store, json!([{ "exact": "one", "replacement": "1" }]));
+            set_mode(&store, 0o700);
+            drop(edit);
+            let message = format!("{:#}", result.unwrap_err().cause);
+            assert_eq!(
+                message.contains("may still be in the file"),
+                meddle,
+                "{message}"
+            );
+            let after = state(&store);
+            assert_eq!((after.1, after.2), (before.1, before.2));
+            assert_eq!(after.0, if meddle { "1\n\nmine\n" } else { "one\n" });
+        }
+    }
+
+    #[test]
+    fn a_dry_run_shows_what_the_real_run_commits() {
+        let (_dir, store) = doc("a\n\nb\n\nc\n");
+        comment(&store, quoting("b")).unwrap();
+        let before = state(&store);
+        let old = head_text(&store).unwrap();
+        let batch = edits(json!([
+            { "exact": "b", "replacement": "" },
+            { "exact": "c", "replacement": "C  \n\n\n\n\nd\t" },
+        ]));
+        let options = ApplyOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let dry = apply_edits(&store, &batch, options, AGENT).unwrap().value;
+        assert!(!dry.committed);
+        let bad_agent = Agent(Some(OsStr::new("a\nb")));
+        let refused = apply_edits(&store, &batch, options, bad_agent);
+        assert_fails(refused, ErrorKind::InvalidInput);
+        assert_eq!(Some(&dry.rev_id), before.1.as_ref());
+        assert_eq!(state(&store), before);
+
+        let real = apply_edits(&store, &batch, ApplyOptions::default(), AGENT);
+        let real = real.unwrap().value;
+        assert_eq!((real.diff, &real.edits), (None, &dry.edits));
+        let label = format!("revision/{}", &dry.rev_id[..12]);
+        let diff = unified_diff(&old, &head_text(&store).unwrap(), &label, "edited");
+        assert!(diff.contains("-b\n"));
+        assert_eq!(dry.diff, Some(diff));
+    }
+
+    #[test]
+    fn a_batch_is_refused_if_the_document_is_not_as_expected() {
+        let (_dir, store) = doc("one\n");
+        let old = store.read_head().unwrap().unwrap();
+        commit_text(&store, "one\n\ntwo\n");
+        let batch = || json!([{ "exact": "one", "replacement": "1" }]);
+
+        // HEAD moved.
+        let unknown = "0".repeat(64);
+        let before = state(&store);
+        let with_base = |base| {
+            let options = ApplyOptions {
+                base: Some(base),
+                ..Default::default()
+            };
+            apply_edits(&store, &edits(batch()), options, AGENT)
+        };
+        assert_fails(with_base(&old), ErrorKind::HeadMoved);
+        assert_fails(with_base(&unknown), ErrorKind::InvalidInput);
+        assert_fails(with_base("abc"), ErrorKind::InvalidInput);
+        assert_eq!(state(&store), before);
+
+        // The file changes while it is written.
+        let edit = outside_edit::before_next_write("one\n\nmine\n");
+        let message = assert_fails(apply(&store, batch()), ErrorKind::WorkingCopyChanged);
+        assert!(!message.contains("may still be in the file"), "{message}");
+        drop(edit);
+        let mine = ("one\n\nmine\n".to_string(), before.1, before.2);
+        assert_eq!(state(&store), mine);
+
+        // And now has uncommitted changes.
+        assert_fails(apply(&store, batch()), ErrorKind::DirtyWorkingCopy);
+        assert_eq!(state(&store), mine);
+
+        // Differences that a commit would ignore are none.
+        fs::write(store.working_copy_path(), "one\r\n\r\ntwo").unwrap();
+        apply(&store, batch()).unwrap();
+        assert_eq!(state(&store).0, "1\n\ntwo\n");
+    }
+
+    #[test]
+    fn a_refused_batch_stores_no_revision() {
+        let (_dir, store) = doc("one\n");
+        let stored = || {
+            fs::read_dir(store.verso_dir().join("objects"))
+                .unwrap()
+                .count()
+        };
+        let before = stored();
+        let batch = || json!([{ "exact": "one", "replacement": "1" }]);
+        let edit = outside_edit::before_next_write("mine\n");
+        assert_fails(apply(&store, batch()), ErrorKind::WorkingCopyChanged);
+        drop(edit);
+        assert_eq!(stored(), before);
+    }
+
+    #[test]
+    fn a_batch_is_refused_if_the_comments_cannot_be_read() {
+        let (_dir, store) = doc("one\n");
+        fs::write(store.verso_dir().join("comments.jsonl"), "{\n").unwrap();
+        let head = store.read_head().unwrap();
+        let batch = json!([{ "exact": "one", "replacement": "1" }]);
+        let message = assert_fails(apply(&store, batch), ErrorKind::Other);
+        assert!(message.contains("comments.jsonl"), "{message}");
+        assert_eq!(store.read_working_copy().unwrap(), "one\n");
+        assert_eq!(store.read_head().unwrap(), head);
+    }
+
+    /// As when saving the new anchors failed after a commit.
+    #[test]
+    fn the_next_commit_reanchors_what_an_earlier_one_did_not() {
+        let (_dir, store) = doc("one\n\ntwo\n\nthree\n");
+        comment(&store, quoting("two")).unwrap();
+        comment(&store, quoting("three")).unwrap();
+        let path = store.verso_dir().join("comments.jsonl");
+        let before = fs::read_to_string(&path).unwrap();
+        let start = |text: &str| {
+            let comments = store.read_comments().unwrap();
+            let anchor = |c: &serde_json::Value| c["anchor"].clone();
+            let found = comments.iter().map(anchor).find(|a| a["exact"] == text);
+            let anchor = found.unwrap();
+            (anchor["start"].clone(), anchor["rev"].clone())
+        };
+
+        let batch = json!([{ "exact": "one", "replacement": "longer" }]);
+        apply(&store, batch).unwrap();
+        // Only the first of the two new records was saved.
+        let after = fs::read_to_string(&path).unwrap();
+        let saved = after.strip_prefix(&before).unwrap();
+        assert_eq!(saved.lines().count(), 2);
+        let first = saved.lines().next().unwrap();
+        fs::write(&path, format!("{before}{first}\n")).unwrap();
+        assert_eq!((start("two").0, start("three").0), (json!(8), json!(10)));
+
+        let batch = json!([{ "exact": "longer", "replacement": "longest" }]);
+        let rev = apply(&store, batch).unwrap().value.rev_id;
+        assert_eq!(start("two"), (json!(9), json!(rev)));
+        assert_eq!(start("three"), (json!(14), json!(rev)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_batch_takes_back_only_what_it_wrote() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let batch = || edits(json!([{ "exact": "one", "replacement": "1" }]));
+        let options = ApplyOptions::default();
+        let set_mode = |store: &Store, mode| {
+            fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // Another program writes the same text first, and HEAD can't be written.
+        let (_dir, store) = doc("one\n");
+        let edit = outside_edit::before_each_write(move |store| {
+            fs::write(store.working_copy_path(), "1\n").unwrap();
+            set_mode(store, 0o500);
+        });
+        let result = apply_edits(&store, &batch(), options, AGENT);
+        drop(edit);
+        set_mode(&store, 0o700);
+        result.unwrap_err();
+        assert_eq!(store.read_working_copy().unwrap(), "1\n");
+
+        // It fails before it writes, so it doesn't touch the file at all.
+        let (_dir, store) = doc("one\n");
+        let _edit = outside_edit::before_each_write(|_| panic!("wrote the file"));
+        let bad_agent = Agent(Some(OsStr::new("a\nb")));
+        let refused = apply_edits(&store, &batch(), options, bad_agent);
+        assert_fails(refused, ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_batch_does_not_commit_changed_assets() {
+        let (dir, store) = doc("a\n");
+        let asset = dir.path().join("assets/x.png");
+        fs::create_dir(dir.path().join("assets")).unwrap();
+        fs::write(&asset, "1").unwrap();
+        commit_text(&store, "a\n\n![](assets/x.png)\n");
+        let batch = || json!([{ "exact": "a", "occurrence": 1, "replacement": "b" }]);
+
+        fs::write(&asset, "2").unwrap();
+        let before = state(&store);
+        assert_fails(apply(&store, batch()), ErrorKind::DirtyWorkingCopy);
+        assert_eq!(state(&store), before);
+
+        // One that is missing stays recorded, as in a commit.
+        fs::remove_file(&asset).unwrap();
+        let rev = apply(&store, batch()).unwrap().value.rev_id;
+        assert_eq!(store.read_revision(&rev).unwrap().assets.len(), 1);
+    }
+
+    #[test]
+    fn a_batch_that_changes_nothing_makes_no_revision() {
+        let (_dir, store) = doc("one\n");
+        let before = state(&store);
+        for batch in [
+            json!([]),
+            json!([{ "exact": "one", "replacement": "one  \t" }]),
+        ] {
+            assert!(!apply(&store, batch).unwrap().value.committed);
+            assert_eq!(state(&store), before);
+        }
     }
 
     #[test]
