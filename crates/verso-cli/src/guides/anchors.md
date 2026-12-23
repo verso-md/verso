@@ -94,7 +94,11 @@ verso comment doc.md list
 ```
 
 A change on one side of the text, or to other paragraphs, doesn't normally make
-an annotation stale. Moving the paragraph it is in doesn't either.
+an annotation stale. Moving the paragraph it is in doesn't either. Formatting
+the text does, as in `**10**`, because that changes both sides.
+
+A stale comment moves to the text that was found, so it can lose its `[STALE]`
+tag on the next commit. Check for the tag after each commit.
 
 A stale or orphaned suggestion stays pending. Restoring the original text
 and committing can re-attach it; otherwise reject it and make a new one.

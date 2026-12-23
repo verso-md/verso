@@ -1058,9 +1058,9 @@ pub(crate) fn apply_suggestion(
 
         // Spec §16.2: only apply an ATTACHED suggestion. A STALE one's anchored text
         // has changed or may be other text, and an ORPHANED one's can't be located,
-        // so the replacement would land on a different span than it was written for. Re-anchoring moves
-        // pending suggestions to the new rev even when only fuzzy-matched, so the rev
-        // check below doesn't catch these.
+        // so the replacement would land on a different span than it was written for.
+        // Such an anchor can still name HEAD, so the rev check below doesn't catch
+        // them all.
         match AnchorState::stored(&obj) {
             AnchorState::Stale => fail!(StaleAnchor,
                 "cannot apply suggestion {}: its anchor is stale (the text it replaces, or the text around it, has changed since it was made)",

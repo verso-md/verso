@@ -389,7 +389,7 @@ impl StoredContext {
         text.extend(anchor.suffix.chars());
         StoredContext {
             before: own_before(&text, start, end).to_vec(),
-            after: own_after(&text, start, end).to_vec(),
+            after: own_after(&text, end).to_vec(),
             in_word: (is_in_word(&text, start), is_in_word(&text, end)),
         }
     }
@@ -406,7 +406,7 @@ impl StoredContext {
             begins_with_ignoring_ws(new_chars[..start].iter().rev(), self.before.iter().rev())
         };
         let after = if self.after.is_empty() {
-            own_after(near, near_start, near_end).is_empty()
+            own_after(near, near_end).is_empty()
         } else {
             begins_with_ignoring_ws(new_chars[end..].iter(), self.after.iter())
         };
@@ -471,9 +471,9 @@ fn own_before(text: &[char], start: usize, end: usize) -> &[char] {
     &own[quote_markers(own)..]
 }
 
-/// The text after `start..end` in `text` that is in the same block: up to the next
+/// The text after `end`, where a match ends, in `text` that is in the same block: up to the next
 /// line that is blank or starts a block (Section 14.7).
-fn own_after(text: &[char], start: usize, end: usize) -> &[char] {
+fn own_after(text: &[char], end: usize) -> &[char] {
     let line_end = |at: usize| {
         text[at..]
             .iter()
@@ -484,7 +484,6 @@ fn own_after(text: &[char], start: usize, end: usize) -> &[char] {
         .iter()
         .rposition(|&c| c == '\n')
         .map_or(0, |i| i + 1);
-    debug_assert!(start <= end);
     let mut own_end = line_end(end);
     if !is_one_line_block(&text[begin..own_end]) {
         while own_end < text.len() {
@@ -4435,6 +4434,8 @@ mod tests {
                 "20",
                 "Total:\n20 units.\n\nCost:\n30 dollars.\n",
             ),
+            // Formatting around it changes both sides.
+            ("Buy 10 now.\n", "10", "Buy **10** now.\n"),
             // Edited where it was, though the same text is elsewhere too.
             ("- 10\n- 7\n", "10", "- 100\n- 10\n"),
             // Nothing around it is the same, and other places have the text.
@@ -4512,6 +4513,37 @@ mod tests {
             let got = states(text, exact, edits);
             let attached = vec![AnchorState::Attached; edits.len()];
             assert_eq!(got, attached, "{exact:?} in {text:?}");
+        }
+    }
+
+    /// Limits that the rationale of Section 14.7 names: a sign, unit or group of
+    /// digits next to a number isn't part of it, and the other side still fits.
+    #[test]
+    fn a_sign_unit_or_digit_group_does_not_make_a_match_stale() {
+        for (text, edited) in [
+            ("Delta: 10\n", "Delta: -10\n"),
+            ("Delta: 10\n", "Delta: 10%\n"),
+            ("Delta: 10 units\n", "Delta: 10 000 units\n"),
+        ] {
+            assert_eq!(states(text, "10", &[edited]), [AnchorState::Attached]);
+        }
+    }
+
+    /// Unlike a suggestion, a stale comment moves to its match, so the next commit
+    /// compares it with the text there.
+    #[test]
+    fn a_stale_comment_is_attached_again_after_another_commit() {
+        let text = "Cost: $10\n";
+        let mut record = active_comment("10", 7);
+        record["anchor"] =
+            serde_json::to_value(crate::anchor::build_anchor(text, "rev1", 7, 9)).unwrap();
+        for (text, rev, state) in [
+            ("Cost: $100\n", "rev2", "stale"),
+            ("Cost: $100\n\nMore.\n", "rev3", "attached"),
+        ] {
+            let (new, _) = reanchor_all_comments(&[record], text, rev).pop().unwrap();
+            assert_eq!(new["anchor_state"], state);
+            record = new;
         }
     }
 
