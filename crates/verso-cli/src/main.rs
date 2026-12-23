@@ -3,6 +3,7 @@ mod cli;
 mod consent;
 mod coordinator;
 mod daemon;
+mod error_code;
 mod graphql;
 mod guard;
 mod guide;

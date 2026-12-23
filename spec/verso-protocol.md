@@ -12,7 +12,6 @@ This draft is enough to build a server for the `verso` CLI only together with th
 - **Change notifications.** The daemon opens a WebSocket at `{url}/d/{doc_id}/api/ws` for each recently used document. It takes any text message to mean that the document may have changed, and ignores the content. It reconnects after 100 seconds without any message, so a server should send pings more often than that. The endpoint is optional and not otherwise specified: without it, the daemon asks for changes about once a minute.
 - **Contributors.** The rules for merging contributor records on a server are not specified. The CLI expects the incoming record to replace a stored one with the same ID, except that a stored `agent` is kept when the incoming record has none.
 - **Rejected pushes.** The CLI recognizes a push that is not a fast-forward by an error message that starts with `not a fast-forward: `. An error code will replace this.
-- **Limits.** The CLI shows the server's message unchanged when `extensions.code` is `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`. When a server should send each is not specified.
 - **Share links.** The CLI prints and accepts links of the form `{url}/d/{doc_id}`, optionally followed by `/` and the document's name. Serving a page there is optional.
 - **Sign-in.** Section 6 is not implemented. The CLI sends no `Authorization` header, so a server for it has to accept requests without one.
 - **Comment IDs.** Whether a server should recompute the IDs of comments and suggestions is not specified. Re-anchoring changes an anchor but not the ID made from the original, so an ID can't always be recomputed.
@@ -332,8 +331,39 @@ The `have` array SHOULD contain all known revision IDs. The server returns all r
 4. A server MUST NOT compress a response unless the request's `Accept-Encoding` allows it. A client MUST NOT compress a request unless it knows the server accepts that. The CLI uses no compression.
 5. Implementations SHOULD set timeouts. The CLI gives up after 15 seconds without a connection, or 120 seconds without receiving any data.
 6. Clients MAY retry transient failures (5xx, timeouts), but not `createDocument`, which could create the document twice. The CLI does not retry them.
-7. GraphQL errors (non-2xx status or `errors` array in response) MUST be surfaced to the user, except a `PULL_TOO_LARGE` error that the client recovers from by pulling in batches (Section 5.2). For push rejections, the error message indicates whether the failure is due to a non-fast-forward or other validation error. A server SHOULD return errors that carry a code, and push rejections, with HTTP 200: for any other status the CLI shows the status and raw body, and acts on neither the code nor the message.
+7. GraphQL errors (non-2xx status or `errors` array in response) MUST be surfaced to the user, except a `PULL_TOO_LARGE` error that the client recovers from by pulling in batches (Section 5.2). For push rejections, the error message indicates whether the failure is due to a non-fast-forward or other validation error. A server SHOULD return errors that carry a code (Section 3.4), and push rejections, with HTTP 200: for any other status the CLI shows the status and raw body, and acts on neither the code nor the message.
 8. A server SHOULD NOT redirect requests to `/graphql`.
+
+## 3.4 Error Codes
+
+A GraphQL error can carry a code in `extensions.code`, so that a client can act on it without parsing the message. This table lists every code in the protocol. An extra field is next to the code, in `extensions`.
+
+| Code | Meaning | Extra field | Retry? |
+|---|---|---|---|
+| `DOCUMENT_FULL` | The write would take this document past a limit | | No |
+| `STORAGE_FULL` | The server is out of storage and accepts no writes | | Not automatically |
+| `RATE_LIMITED` | Too many requests | `retryAfter`, in whole seconds | After `retryAfter` |
+| `PULL_TOO_LARGE` | The asset blobs a pull selects exceed the server's cap (Section 5.2) | `limit`, in bytes | In batches |
+| `TOO_MANY_IDS` | The request has too many `documentSyncStates` IDs (Section 3.2) | `limit`, a number of IDs | With fewer IDs |
+
+```json
+{
+  "data": null,
+  "errors": [{
+    "message": "Too many requests from your address. Try again in 20 minutes.",
+    "extensions": { "code": "RATE_LIMITED", "retryAfter": 1200 }
+  }]
+}
+```
+
+1. Limits are optional. A server that enforces one of these SHOULD use its code. For `PULL_TOO_LARGE` and `TOO_MANY_IDS`, Sections 5.2 and 3.2 require it. A `RATE_LIMITED` error SHOULD carry `retryAfter`; without it, the client chooses how long to wait.
+2. When a server rejects a write with `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`, it MUST store nothing from the request.
+3. The message of a `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED` error SHOULD tell the user what to do next, since `verso push`, `verso pull` and `verso share` show it unchanged. It SHOULD be short: the daemon shows errors on one line, cut to 500 characters, and puts `push failed: ` before the message when a push fails.
+4. The message of an error with a code from this table SHOULD NOT contain `documentSyncStates`. The daemon takes any error that names it to mean that the server doesn't have the query (see "What a server needs" in Known gaps), and then asks for each recently used document in full.
+5. Errors with a code SHOULD be returned as HTTP 200 with an `errors` array. The CLI reads codes only from successful responses (Section 3.3).
+6. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
+
+The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`. The daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
 
 ---
 
