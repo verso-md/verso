@@ -374,7 +374,7 @@ pub(crate) async fn sync_document_with(
                 report.remote_head = Some(pushed.server_head);
                 return Ok(report);
             }
-            Err(e) if is_not_fast_forward(&e) && attempt < MAX_ATTEMPTS => {
+            Err(e) if e.is::<cli::NotFastForward>() && attempt < MAX_ATTEMPTS => {
                 earlier = Some(report);
             }
             Err(e) => return Err(e.context(PushFailed)),
@@ -434,12 +434,6 @@ pub(crate) fn ensure_may_push(
         );
     }
     Ok(())
-}
-
-/// Whether the server refused a push because it has revisions this one
-/// lacks. Matches the hosted server's message.
-fn is_not_fast_forward(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("not a fast-forward")
 }
 
 /// Save a fetched `pull` result into `store` and bring the document up to
