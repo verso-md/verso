@@ -110,8 +110,9 @@ impl Tables {
     /// How the text around `at`, a place in the normal form, compares with what the
     /// anchored text had around it.
     pub(crate) fn compare(&self, stored: &TableContext, at: &Range<usize>) -> Changes {
-        let row = |at: usize| &self.rows[self.rows.partition_point(|row| row.at.start <= at) - 1];
-        let (first, last) = (row(at.start), row(at.end));
+        let row = |at: usize| self.rows.partition_point(|row| row.at.start <= at) - 1;
+        let (index, last) = (row(at.start), &self.rows[row(at.end)]);
+        let first = &self.rows[index];
         let part = |at: Range<usize>| trim_dashes(&self.chars[at]);
         let rows_below = (last.at.end + 1).min(last.table.end)..last.table.end;
 
@@ -126,9 +127,12 @@ impl Tables {
         let changed = count(Part::Changed);
         // The anchored text says itself which row it is, if it is all the text of one.
         let is_whole_row = stored.is_whole_row && before != Part::Changed && after != Part::Changed;
-        // Many tables have the same header, so that and the end of the table aren't much.
-        let is_only_row = stored.is_only_row && above == Part::Fits && below == Part::Fits;
-        let fitting = count(Part::Fits) + usize::from(is_whole_row) - usize::from(is_only_row);
+        // Many tables have the same header, so if there are no other rows, that and the end
+        // of the table aren't much.
+        let is_third = index >= 2 && self.rows[index - 2].at.start == first.table.start;
+        let is_only_row = is_third && last.at.end == last.table.end;
+        let is_only_header = is_only_row && above == Part::Fits && below == Part::Fits;
+        let fitting = count(Part::Fits) + usize::from(is_whole_row) - usize::from(is_only_header);
         // A table has only one header row, and a new column changes all rows below it.
         let is_header = matches!(stored.above, Rows::None) && above == Part::Fits;
         let excused = usize::from(is_header && below == Part::Changed);
@@ -223,8 +227,6 @@ pub(crate) struct TableContext {
     below: Rows,
     /// The anchored text is all the text of its row, or rows.
     is_whole_row: bool,
-    /// Nothing is around its row but the header row and the delimiter row.
-    is_only_row: bool,
     /// The normal form of the anchored text, and what it had at its ends besides that:
     /// whitespace and markers.
     exact: String,
@@ -403,17 +405,9 @@ impl TableContext {
         let is_whole_row = [&before, &after]
             .iter()
             .all(|cells| !cells.is_cut && !cells.has_text());
-        // Further down, a row of dashes isn't the delimiter row.
-        let is_below_delimiters = (1..=2).contains(&first) && {
-            let line = &old[lines[first - 1].clone()];
-            cells(&line[markers(line)..])
-                .iter()
-                .all(|cell| is_dashes(cell))
-        };
         let mut exact = String::new();
         normalize(old, at.clone(), false, |c, _| exact.push(c));
         Some(TableContext {
-            is_only_row: is_below_delimiters && matches!(below, Rows::None),
             above,
             before,
             after,
