@@ -4190,8 +4190,9 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // from `Store::init` (`Store::store_asset_blob` also creates it lazily).
     fs::create_dir_all(staged_path.join("asset-blobs")).context("failed to create asset-blobs/")?;
 
-    // Another command may have created one since this was first checked. After
-    // this, the move into place fails if there is one.
+    // Another command may have created one since this was first checked. If it
+    // does after this, the move into place fails, except on Unix while the new
+    // directory is still empty, as `Store::init` has it for a moment.
     if verso_dir_path.exists() && !force {
         bail!(
             "{} was just created by another command — use --force to overwrite",
@@ -4221,7 +4222,14 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     drop(old_lock);
     #[cfg(not(windows))]
     {
-        _lock_until_restored = staged_lock.moved_to(&verso_dir_path.join("lock"))?;
+        _lock_until_restored = staged_lock
+            .moved_to(&verso_dir_path.join("lock"))
+            .inspect_err(|_| {
+                // Otherwise `replaced` does it.
+                if replaced.is_none() {
+                    let _ = fs::remove_dir_all(&verso_dir_path);
+                }
+            })?;
     }
     // On Windows, it wasn't locked just before the move.
     if let Some(replaced) = replaced.as_ref().filter(|_| cfg!(windows)) {
