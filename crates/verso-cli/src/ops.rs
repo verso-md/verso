@@ -1301,6 +1301,20 @@ enum AfterApplied {
     MadeLater,
 }
 
+/// The suggestions in `records` that were applied to revision `rev` but, by their
+/// records, not committed.
+fn applied_since<'a>(
+    records: &'a [serde_json::Value],
+    rev: &'a serde_json::Value,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    records.iter().filter(move |record| {
+        record["type"] == "suggestion"
+            && record["status"] == "accepted"
+            && record["applied_in_rev"].is_null()
+            && record["anchor"]["rev"] == *rev
+    })
+}
+
 /// Where the anchored text of `suggestion` is in `text`, if that is exactly
 /// `committed`, the text of `HEAD`, with the suggestions in `records` that were
 /// applied to it but not committed. `None` if it isn't: a record doesn't say that
@@ -1322,15 +1336,7 @@ fn span_after_applied(
     suggestion: &serde_json::Value,
     text: &str,
 ) -> Option<AfterApplied> {
-    let mut applied: Vec<&serde_json::Value> = records
-        .iter()
-        .filter(|record| {
-            record["type"] == "suggestion"
-                && record["status"] == "accepted"
-                && record["applied_in_rev"].is_null()
-                && record["anchor"]["rev"] == suggestion["anchor"]["rev"]
-        })
-        .collect();
+    let mut applied: Vec<_> = applied_since(records, &suggestion["anchor"]["rev"]).collect();
     // Each one takes time proportional to the length of the text.
     const MAX_STEPS: usize = 100_000_000;
     if applied
@@ -1341,9 +1347,10 @@ fn span_after_applied(
         return None;
     }
     // The order matters for deletions: the one that empties a line removes it.
-    applied.sort_by_key(|record| record["applied_at"].as_str());
-
-    let first_applied = applied.first()?["applied_at"].as_str()?;
+    let instant = |record: &serde_json::Value, field: &str| parse_instant(record[field].as_str()?);
+    applied.sort_by_cached_key(|record| instant(record, "applied_at"));
+    // A time that can't be read sorts first.
+    let first_applied = instant(applied.first()?, "applied_at")?;
 
     // The spans still to be replaced, and last the suggestion's own.
     let mut spans = Vec::new();
@@ -1351,7 +1358,7 @@ fn span_after_applied(
     let mut in_context = String::new();
     let mut prefix_len = 0;
     for record in applied.iter().copied().chain([suggestion]) {
-        made_later |= record["created_at"].as_str()? >= first_applied;
+        made_later |= instant(record, "created_at")? >= first_applied;
         let anchor: Anchor = serde_json::from_value(record["anchor"].clone()).ok()?;
         let (start, end) = usv_range_to_bytes(committed, anchor.start, anchor.end)?;
         in_context = [&*anchor.prefix, &*anchor.exact, &*anchor.suffix].concat();
@@ -1582,10 +1589,16 @@ pub(crate) fn apply_suggestion(
                 Err(UnsureAnchor::Edited) => fail!(
                     StaleAnchor,
                     "cannot apply suggestion {}: uncommitted changes affect its anchored text \"{}\", \
-                     and the match in the working copy may be other text; undo them, \
+                     and the match in the working copy may be other text; {}undo them, \
                      or reject it and suggest again",
                     id,
-                    exact
+                    exact,
+                    // Not if there are other edits: it could then end up on other text.
+                    if applied_since(&all_comments, &anchor["rev"]).next().is_some() {
+                        "if they are all from applied suggestions, commit first; otherwise "
+                    } else {
+                        ""
+                    }
                 ),
             };
             // Keep the rest of the file as it is, such as its line endings.
@@ -5390,6 +5403,46 @@ mod tests {
         }
     }
 
+    const ONLY_IF_APPLIED: &str = "if they are all from applied suggestions, commit first; \
+                                   otherwise undo them";
+
+    #[test]
+    fn after_undoing_one_applied_suggestion_others_need_a_commit() {
+        let text = "Intro.\n\nCost is 20.\n";
+        let (_dir, store) = doc(text);
+        let [undone, first, second] = [("Intro", "Start"), ("is", "was"), ("20", "30")]
+            .map(|(old, new)| suggest(&store, &quote(old, None), new).unwrap().value.id);
+        apply_suggestion(&store, &undone, false, AGENT).unwrap();
+        fs::write(store.working_copy_path(), text).unwrap();
+        apply_suggestion(&store, &first, false, AGENT).unwrap();
+        let result = apply_suggestion(&store, &second, false, AGENT);
+        let message = assert_fails(result, ErrorKind::StaleAnchor);
+        assert!(message.contains(ONLY_IF_APPLIED), "{message}");
+        assert_eq!(store_text(&store), "Intro.\n\nCost was 20.\n");
+
+        commit(&store, None, AGENT).unwrap();
+        apply_suggestion(&store, &second, false, AGENT).unwrap();
+        assert_eq!(store_text(&store), "Intro.\n\nCost was 30.\n");
+    }
+
+    #[test]
+    fn times_are_compared_as_instants() {
+        let text = "a\n\nb\n";
+        let mut records = records_on(text, &["a", "b"]);
+        let target = records.pop().unwrap();
+        // It was made at midnight UTC. As strings, these compare the other way.
+        let mut find = |applied_at: &str| {
+            records[0]["created_at"] = json!("2025-01-01T00:00:00Z");
+            records[0]["applied_at"] = json!(applied_at);
+            span_after_applied(text, &records, &target, "x\n\nb\n")
+        };
+        let after = find("2025-12-31T22:00:01-02:00");
+        assert!(matches!(after, Some(AfterApplied::At(at)) if at == (3..4)));
+        let before = find("2026-01-01T01:00:00+02:00");
+        assert!(matches!(before, Some(AfterApplied::MadeLater)));
+        assert!(find("yesterday").is_none());
+    }
+
     #[test]
     fn a_suggestion_made_after_another_was_applied_needs_a_commit() {
         let (_dir, store) = doc("Cost was 30.\n");
@@ -5406,7 +5459,7 @@ mod tests {
         fs::write(store.working_copy_path(), "Cost had 30.\n").unwrap();
         let result = apply_suggestion(&store, &second.id, false, AGENT);
         let message = assert_fails(result, ErrorKind::StaleAnchor);
-        assert!(!message.contains("commit first"), "{message}");
+        assert!(message.contains(ONLY_IF_APPLIED), "{message}");
 
         commit_text(&store, "Cost is 30.\n");
         apply_suggestion(&store, &second.id, false, AGENT).unwrap();
