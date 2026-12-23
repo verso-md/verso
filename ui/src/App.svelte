@@ -47,7 +47,6 @@
   }
 
   let cleanup: (() => void) | null = null;
-  let listenersRegistered = false;
 
   // Reactive breakpoint flags — kept in sync via matchMedia listeners so that
   // resizing or rotating into a narrow viewport enforces drawer exclusivity even
@@ -343,6 +342,7 @@
         editMode.set(false);
         openingRevision = true;
         doc.set(null);
+        clearRevisionSelection();
         revisions.set([]);
         comments.set([]);
         suggestions.set([]);
@@ -793,8 +793,7 @@
   let connectedDocId: string | null | undefined;
 
   /**
-   * Connect the WebSocket and register navigation listeners after a successful load.
-   * Safe to call more than once — guards against double-registration.
+   * Connect the WebSocket after a successful load. Safe to call more than once.
    */
   function connectAndListen() {
     // Also fetched on mount; again here so a Retry after a failed startup
@@ -823,12 +822,6 @@
     // Sync state is per document too.
     stopSyncPolling();
     startSyncPolling();
-
-    if (!listenersRegistered) {
-      window.addEventListener('popstate', handlePopState);
-      window.addEventListener('verso:navigate', handleNavigateEvent as EventListener);
-      listenersRegistered = true;
-    }
   }
 
   // This $effect reads no reactive signals so it runs exactly once on mount
@@ -843,6 +836,10 @@
     // The document list (and the Home button that leads to it) doesn't
     // depend on this document loading.
     refreshWorkspaceDocs();
+
+    // Before anything has loaded: Back must work from a link that can't be shown.
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('verso:navigate', handleNavigateEvent as EventListener);
 
     // Await loadDocument before opening the WS so that doc is non-null when
     // the first WS 'doc' event arrives — the update handler silently drops
@@ -877,7 +874,6 @@
       cancelled = true;
       cleanup?.();
       stopSyncPolling();
-      listenersRegistered = false;
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('verso:navigate', handleNavigateEvent as EventListener);
     };
@@ -975,6 +971,9 @@
               {$loadError.reason ?? ''}
             </p>
             <p class="error-doc-id">{revisionQuery(window.location.search).slice(0, 80)}</p>
+            {#if $loadError.problem === 'failed'}
+              <button type="button" class="retry-button" onclick={() => openDocument($currentDocId)}>Retry</button>
+            {/if}
             <button type="button" class="retry-button" onclick={openLatestInstead}>Open the latest revision</button>
           </div>
         {:else if openingRevision}

@@ -308,7 +308,8 @@
         enteringEdit = false;
       }
       // Meanwhile the reader may have gone elsewhere, or editing become impossible.
-      if ($currentDocId !== docId || $viewMode !== 'doc' || ($doc?.read_only ?? false)) return;
+      // No document: a linked revision is loading.
+      if ($doc === null || $currentDocId !== docId || $viewMode !== 'doc' || ($doc.read_only ?? false)) return;
       if ($editMode || editBlockReason !== null) return;
       // Cancel a history click still loading, so its old content can't land
       // under the editor after it mounts.

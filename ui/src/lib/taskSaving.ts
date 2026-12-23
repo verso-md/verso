@@ -31,8 +31,8 @@ async function showLatest(result: DocEditsResult | null) {
     const committed = result?.rev_id && result.content !== null ? { rev_id: result.rev_id, content: result.content } : null;
     const loaded = await loadCommittedHead(committed);
     if (!loaded) return null;
-    // Not on screen: the editor holds unsaved text, or one revision is shown.
-    if (get(selectedRevision) !== null || (get(editMode) && get(isDirty))) return loaded;
+    // Not on screen: the editor holds unsaved text, or one revision is shown or loading.
+    if (get(doc) === null || get(selectedRevision) !== null || (get(editMode) && get(isDirty))) return loaded;
   }
   // App keeps the newest it knows of, which may be newer than what was loaded.
   const d = latestDocument();

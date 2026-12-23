@@ -1522,12 +1522,15 @@ fn the_daemons_root_is_the_list_unless_there_is_one_document_to_show() {
     let (port, page) = split_url(&env.ok(&["open", "--no-open", &doc]));
     let auth = env.bearer();
     let id = page.strip_prefix("/d/").unwrap();
-    let root = || {
-        let (_, head, _) = http_full(port, "GET", "/", &auth);
+    let redirect = |path: &str| {
+        let (_, head, _) = http_full(port, "GET", path, &auth);
         let location = head.lines().find_map(|l| l.strip_prefix("location: "));
         location.unwrap_or_default().to_string()
     };
+    let root = || redirect("/");
     assert_eq!(root(), page);
+    // A link to one revision stays one.
+    assert_eq!(redirect("/?rev=0123abcd"), format!("{page}?rev=0123abcd"));
     let archive = |on: bool| {
         let query =
             format!("mutation {{ setDocumentArchived(docId: \"{id}\", archived: {on}) {{ id }} }}");
