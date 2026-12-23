@@ -20,14 +20,14 @@ use std::fmt;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{char::decompose_canonical, UnicodeNormalization};
 
 use crate::index;
 use crate::time::now_iso8601;
 use verso_core::annotations::{parse_instant, to_storage_json};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
-use verso_core::edit::{accept_span, moved_span, MAX_EDITS};
+use verso_core::edit::{accept_span, moved_span, usv_range_to_bytes, MAX_EDITS};
 use verso_core::objects::{
     self, compute_agent_contributor_id, compute_contributor_id, compute_suggestion_id, Anchor,
     Comment, Contributor, Revision, Suggestion,
@@ -1292,6 +1292,166 @@ pub(crate) struct AppliedSuggestion {
     pub(crate) not_applicable: Vec<String>,
 }
 
+/// What [`span_after_applied`] found in a file that is exactly `HEAD` with
+/// suggestions applied to it.
+enum AfterApplied {
+    At(Range<usize>),
+    /// A suggestion was made after another was applied, so it isn't certain which
+    /// text it was made on.
+    MadeLater,
+}
+
+/// The suggestions in `records` that were applied to revision `rev` but, by their
+/// records, not committed.
+fn applied_since<'a>(
+    records: &'a [serde_json::Value],
+    rev: &'a serde_json::Value,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    records.iter().filter(move |record| {
+        record["type"] == "suggestion"
+            && record["status"] == "accepted"
+            && record["applied_in_rev"].is_null()
+            && record["anchor"]["rev"] == *rev
+    })
+}
+
+/// Where the anchored text of `suggestion` is in `text`, if that is exactly
+/// `committed`, the text of `HEAD`, with the suggestions in `records` that were
+/// applied to it but not committed. `None` if it isn't: a record doesn't say that
+/// the change is still in the file, or, if it was synced, that it ever was.
+///
+/// [`AfterApplied::MadeLater`] if any of them was made after the first was applied.
+/// The editor makes anchors on the working copy but names `HEAD`, so its offsets may
+/// be for either, and could fit another copy of the text in `HEAD`. This compares
+/// times that synced records may have from other machines, so it assumes that their
+/// clocks agree.
+///
+/// Neither the times nor the offsets are relied on to tell copies apart, though:
+/// `None` if the text of any of them, with its context, occurs more than once in
+/// `HEAD`, or if that of `suggestion` is now anywhere else in `text`. Also `None` if
+/// there is too much to replay, as this runs while the store is locked.
+fn span_after_applied(
+    committed: &str,
+    records: &[serde_json::Value],
+    suggestion: &serde_json::Value,
+    text: &str,
+) -> Option<AfterApplied> {
+    let mut applied: Vec<_> = applied_since(records, &suggestion["anchor"]["rev"]).collect();
+    // Each one takes time proportional to the length of the text.
+    const MAX_STEPS: usize = 100_000_000;
+    if applied
+        .len()
+        .saturating_mul(committed.len().max(applied.len()))
+        > MAX_STEPS
+    {
+        return None;
+    }
+    // The order matters for deletions: the one that empties a line removes it.
+    let instant = |record: &serde_json::Value, field: &str| parse_instant(record[field].as_str()?);
+    applied.sort_by_cached_key(|record| instant(record, "applied_at"));
+    // A time that can't be read sorts first.
+    let first_applied = instant(applied.first()?, "applied_at")?;
+
+    // The spans still to be replaced, and last the suggestion's own.
+    let mut spans = Vec::new();
+    let mut made_later = false;
+    let mut in_context = String::new();
+    let mut prefix_len = 0;
+    for record in applied.iter().copied().chain([suggestion]) {
+        made_later |= instant(record, "created_at")? >= first_applied;
+        let anchor: Anchor = serde_json::from_value(record["anchor"].clone()).ok()?;
+        let (start, end) = usv_range_to_bytes(committed, anchor.start, anchor.end)?;
+        in_context = [&*anchor.prefix, &*anchor.exact, &*anchor.suffix].concat();
+        prefix_len = anchor.prefix.len();
+        let only = Some(start.checked_sub(prefix_len)?);
+        if committed[start..end] != anchor.exact
+            || committed.find(&in_context) != only
+            || committed.rfind(&in_context) != only
+        {
+            return None;
+        }
+        spans.push(start..end);
+    }
+
+    let mut replayed = committed.to_string();
+    for (i, record) in applied.iter().enumerate() {
+        let replacement = record["replacement"].as_str()?;
+        let span = spans[i].clone();
+        let (start, end) = accept_span(&replayed, span.start, span.end, replacement);
+        replayed.replace_range(start..end, replacement);
+        for later in &mut spans[i + 1..] {
+            if later.start >= end {
+                let shift = |at: usize| at - end + start + replacement.len();
+                *later = shift(later.start)..shift(later.end);
+            } else if later.end > start {
+                return None;
+            }
+        }
+    }
+    if canon::canonicalize(&replayed) != text {
+        return None;
+    }
+    if made_later {
+        return Some(AfterApplied::MadeLater);
+    }
+    let at = span_in_same_text(&replayed, text, spans.pop()?)?;
+    let here = at.start.checked_sub(prefix_len);
+    let elsewhere = |found: Option<usize>| found.is_some() && found != here;
+    if elsewhere(text.find(&in_context)) || elsewhere(text.rfind(&in_context)) {
+        return None;
+    }
+    Some(AfterApplied::At(at))
+}
+
+/// [`moved_span`] for two forms of the same text, which can differ in whitespace,
+/// line endings and Unicode form. `None` if it finds another copy, as when lines
+/// differ because of a lone `\r`, which only ends a line in canonical text, or if
+/// some of the whitespace in `span` isn't there.
+fn span_in_same_text(from: &str, to: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let words = |text: &str| -> String { text.nfc().filter(|c| !c.is_whitespace()).collect() };
+    let at = moved_span(from, to, span.clone())?;
+    let same = words(&from[..span.start]) == words(&to[..at.start])
+        && reanchor::normalize_ws(&from[span])
+            .nfc()
+            .eq(reanchor::normalize_ws(&to[at.clone()]).nfc());
+    same.then_some(at)
+}
+
+/// Where the text at the byte range `span` of `canonical` is in `raw`, the file it
+/// is the canonical form of. `None` if `raw` has no such range, as when `span`
+/// splits a character that is a single one there.
+fn span_in_file(canonical: &str, raw: &str, span: Range<usize>) -> Option<Range<usize>> {
+    // Without what would make the words differ, only whitespace does.
+    let body = raw.trim_start_matches('\u{FEFF}');
+    let bom = raw.len() - body.len();
+    let composed: String = body.nfc().collect();
+    let at = span_in_same_text(canonical, &composed, span)?;
+    if composed == body {
+        return Some(at.start + bom..at.end + bom);
+    }
+    // Both decompose to equally many characters, up to any place in the text.
+    let decomposed_len = |c: char| {
+        let mut len = 0;
+        decompose_canonical(c, |_| len += 1);
+        len
+    };
+    let in_body = |at: usize| {
+        let mut left: usize = composed[..at].chars().map(decomposed_len).sum();
+        for (i, c) in body.char_indices() {
+            if left == 0 {
+                return Some(i);
+            }
+            left = left.checked_sub(decomposed_len(c))?;
+        }
+        (left == 0).then_some(body.len())
+    };
+    let (start, end) = (in_body(at.start)?, in_body(at.end)?);
+    // Marks on one letter can be in another order.
+    let same = body[..start].nfc().eq(composed[..at.start].chars())
+        && body[start..end].nfc().eq(composed[at].chars());
+    same.then_some(start + bom..end + bom)
+}
+
 /// Apply the suggestion with this ID prefix to the working copy, and commit
 /// the working copy if `and_commit`.
 pub(crate) fn apply_suggestion(
@@ -1381,6 +1541,16 @@ pub(crate) fn apply_suggestion(
             let committed = head_text(store)?;
             let found =
                 reanchor::locate_anchored_text(&canonical, &working, Some(&committed), &typed);
+            // Suggestions applied since the commit aren't edits that leave it unclear.
+            let mut made_later = false;
+            let found = found.or_else(|unsure| {
+                match span_after_applied(&committed, &all_comments, &obj, &canonical) {
+                    Some(AfterApplied::At(range)) => return Ok(Some(range)),
+                    Some(AfterApplied::MadeLater) => made_later = true,
+                    None => {}
+                }
+                Err(unsure)
+            });
             let range = match found {
                 Ok(Some(range)) => range,
                 Ok(None) => fail!(
@@ -1408,26 +1578,43 @@ pub(crate) fn apply_suggestion(
                     id,
                     exact
                 ),
-                Err(UnsureAnchor::Edited) => fail!(
+                Err(UnsureAnchor::Edited) if made_later => fail!(
                     StaleAnchor,
-                    "cannot apply suggestion {}: uncommitted changes affect its anchored text \"{}\", \
-                     and the match in the working copy may be other text; undo them, \
-                     or reject it and suggest again",
+                    "cannot apply suggestion {}: suggestions were made after others were applied, \
+                     without a commit in between, so the match for its anchored text \"{}\" may be \
+                     other text; commit first, and check which text the suggestion is on",
                     id,
                     exact
                 ),
+                Err(UnsureAnchor::Edited) => fail!(
+                    StaleAnchor,
+                    "cannot apply suggestion {}: uncommitted changes affect its anchored text \"{}\", \
+                     and the match in the working copy may be other text; {}undo them, \
+                     or reject it and suggest again",
+                    id,
+                    exact,
+                    // Not if there are other edits: it could then end up on other text.
+                    if applied_since(&all_comments, &anchor["rev"]).next().is_some() {
+                        "if they are all from applied suggestions, commit first; otherwise "
+                    } else {
+                        ""
+                    }
+                ),
             };
-            // Keep the rest of the file as it is, such as its line endings, unless
-            // canonicalization changed the text itself.
-            let range = match moved_span(&canonical, &working, range.clone()) {
+            // Keep the rest of the file as it is, such as its line endings.
+            let range = match span_in_file(&canonical, &working, range.clone()) {
                 Some(range) => range,
                 None => {
                     content = canonical;
                     range
                 }
             };
-            // A deletion that empties its line removes the line too.
-            let (start, end) = accept_span(&content, range.start, range.end, replacement);
+            // A deletion that empties its line removes the line too. A byte order mark
+            // isn't part of the line.
+            let body = content.trim_start_matches('\u{FEFF}');
+            let bom = content.len() - body.len();
+            let (start, end) = accept_span(body, range.start - bom, range.end - bom, replacement);
+            let (start, end) = (start + bom, end + bom);
             content.replace_range(start..end, replacement);
         } else {
             // Empty exact: use prefix/suffix to locate the insertion point
@@ -4913,6 +5100,462 @@ mod tests {
             result.unwrap();
             assert_eq!(after, expected);
         }
+    }
+
+    #[test]
+    fn suggestions_apply_one_after_another_without_committing() {
+        // Each suggestion is the text, which occurrence, and the replacement.
+        type Edit<'a> = (&'a str, Option<usize>, &'a str);
+        let cases: [(&str, &[Edit], &str); 7] = [
+            (
+                "Cost is 20.\n",
+                &[("is", None, "was"), ("20", None, "30")],
+                "Cost was 30.\n",
+            ),
+            (
+                "Cost is 20.\n",
+                &[
+                    ("20", None, "30"),
+                    ("is", None, "was"),
+                    ("Cost", None, "It"),
+                ],
+                "It was 30.\n",
+            ),
+            // The first one adds a copy of the second one's text.
+            (
+                "A 10, B 20.\n",
+                &[("10", None, "20"), ("20", None, "30")],
+                "A 20, B 30.\n",
+            ),
+            // There were copies already.
+            (
+                "a 5 b 5\n",
+                &[("a", None, "xyz"), ("5", Some(2), "6")],
+                "xyz 5 b 6\n",
+            ),
+            // The last deletion removes the line.
+            (
+                "x\n\na b\nc\n",
+                &[("a", None, ""), ("b", None, ""), ("c", None, "d")],
+                "x\n\nd\n",
+            ),
+            // What the first one leaves isn't canonical.
+            (
+                "a b\nc\n",
+                &[("b", None, ""), ("a", None, "x"), ("c", None, "y")],
+                "x \ny\n",
+            ),
+            (
+                "é is 20\n",
+                &[("is", None, "costs\r\n"), ("20", None, "30")],
+                "é costs\r\n 30\n",
+            ),
+        ];
+        for (text, edits, expected) in cases {
+            let (_dir, store) = doc(text);
+            let made: Vec<String> = edits
+                .iter()
+                .map(|(text, n, new)| suggest(&store, &quote(text, *n), new).unwrap().value.id)
+                .collect();
+            for id in &made {
+                apply_suggestion(&store, id, false, AGENT).unwrap();
+            }
+            assert_eq!(store_text(&store), expected);
+        }
+    }
+
+    #[test]
+    fn applied_suggestions_only_count_while_they_are_in_the_file() {
+        const TWICE: &str = "- Pay 20 now.\n- Pay 20 now.\n";
+        const COSTS: &str = "A costs 10\nB costs 20\n";
+        type Edit<'a> = (&'a str, Option<usize>, &'a str);
+        let cases: [(&str, Edit, Edit, &str, Option<&str>); 6] = [
+            // Undone.
+            (
+                "Cost is 20.\n",
+                ("is", None, "was"),
+                ("20", None, "30"),
+                "Cost is 20.\n",
+                Some("Cost is 30.\n"),
+            ),
+            // Edited after it.
+            (
+                "Cost is 20.\n",
+                ("is", None, "was"),
+                ("20", None, "30"),
+                "Cost was 25.\n\nTax was 20.\n",
+                None,
+            ),
+            (
+                TWICE,
+                ("Pay 20 now", Some(1), "Fee"),
+                ("20", Some(2), "30"),
+                "- Fee.\n- Rent is due.\n- Pay 20 now.\n",
+                None,
+            ),
+            // Undone, and then the text of the second one was removed.
+            (
+                TWICE,
+                ("Pay 20 now", Some(1), "Fee"),
+                ("20", Some(2), "30"),
+                "- Pay 20 now.\n- Rent is due.\n",
+                None,
+            ),
+            (
+                TWICE,
+                ("Pay 20 now", Some(1), "Fee"),
+                ("20", Some(2), "30"),
+                "- Pay 20 now.\n",
+                None,
+            ),
+            // What was between two texts was removed.
+            (
+                COSTS,
+                ("B", None, "A"),
+                ("20", None, "30"),
+                "A costs 20\n",
+                None,
+            ),
+        ];
+        for (text, first, second, edited, expected) in cases {
+            let (_dir, store) = doc(text);
+            let make = |(text, n, new): Edit| suggest(&store, &quote(text, n), new).unwrap().value;
+            let (first, second) = (make(first), make(second));
+            apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+            fs::write(store.working_copy_path(), edited).unwrap();
+            let result = apply_suggestion(&store, &second.id, false, AGENT);
+            assert_eq!(result.is_ok(), expected.is_some(), "{edited}");
+            assert_eq!(store_text(&store), expected.unwrap_or(edited));
+        }
+    }
+
+    /// As the editor does: with offsets in the working copy, but naming `HEAD`.
+    #[test]
+    fn suggestions_made_on_uncommitted_text_are_not_taken_for_ones_on_head() {
+        for (text, first, new, edited, line) in [
+            // The offsets don't fit HEAD, but it has the same text elsewhere.
+            (
+                "- Pay 20.\n- Fee.\n",
+                quote("Fee", None),
+                "Pay 20",
+                "- Pay 20.\n- Pay 20.\n",
+                2,
+            ),
+            // They fit another copy in HEAD.
+            (
+                "- Pay 20.\n- Pay 20.\n- Pay 20.\n- End.\n",
+                quote("- Pay 20.", Some(1)),
+                "",
+                "- Pay 20.\n- Pay 20.\n- End.\n",
+                2,
+            ),
+        ] {
+            let (_dir, store) = doc(text);
+            let first = suggest(&store, &first, new).unwrap().value;
+            let second = suggest(&store, &quote("20", Some(1)), "30").unwrap().value;
+            apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+            assert_eq!(store_text(&store), edited);
+
+            let line_start: usize = edited
+                .split_inclusive('\n')
+                .take(line - 1)
+                .map(str::len)
+                .sum();
+            let start = line_start + "- Pay ".len();
+            let head = store.read_head().unwrap().unwrap();
+            let anchor = verso_core::anchor::build_anchor(edited, &head, start, start + 2);
+            let mut records = store.read_comments().unwrap();
+            let made = records.iter_mut().find(|r| r["id"] == second.id.as_str());
+            let made = made.unwrap();
+            made["anchor"] = serde_json::to_value(&anchor).unwrap();
+            made["created_at"] = json!(now_iso8601());
+            made["status"] = json!("pending");
+            store.append_comment(&made.to_string()).unwrap();
+
+            let result = apply_suggestion(&store, &second.id, false, AGENT);
+            assert_fails(result, ErrorKind::Ambiguous);
+            assert_eq!(store_text(&store), edited);
+        }
+    }
+
+    /// Its offsets fit `HEAD`, but could be for a text with other line endings, and its
+    /// time could be from another clock. Only the context can tell.
+    #[test]
+    fn copies_with_the_same_context_are_not_told_apart_by_offsets() {
+        let apply_both = |text: &str, target: AnchorTarget| {
+            let (_dir, store) = doc(text);
+            let first = suggest(&store, &quote("End", None), "Done").unwrap().value;
+            let second = suggest(&store, &target, "30").unwrap().value;
+            apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+            let result = apply_suggestion(&store, &second.id, false, AGENT);
+            (result, store_text(&store))
+        };
+        let (result, after) = apply_both("Pay 20.\n\nPay 20.\n\nEnd.\n", quote("20", Some(2)));
+        let message = assert_fails(result, ErrorKind::Ambiguous);
+        assert!(message.contains("commit first"), "{message}");
+        assert_eq!(after, "Pay 20.\n\nPay 20.\n\nDone.\n");
+        let (result, after) = apply_both("Pay 20.\n\nGet 20.\n\nEnd.\n", quote("20", Some(2)));
+        result.unwrap();
+        assert_eq!(after, "Pay 20.\n\nGet 30.\n\nDone.\n");
+    }
+
+    /// Records of suggestions on `text` that replace each of `targets` with `x`.
+    fn records_on(text: &str, targets: &[&str]) -> Vec<serde_json::Value> {
+        let record = |target: &&str| {
+            let start = text.find(target).unwrap();
+            let end = start + target.len();
+            json!({
+                "type": "suggestion",
+                "status": "accepted",
+                "replacement": "x",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "applied_at": "2026-01-01T00:00:01.000Z",
+                "anchor": verso_core::anchor::build_anchor(text, "rev", start, end),
+            })
+        };
+        targets.iter().map(record).collect()
+    }
+
+    #[test]
+    fn text_with_a_copy_where_it_was_not_is_not_found() {
+        // The replacement has the same text and context as the target.
+        let text = "Fee.\n\nPay 20.\n";
+        let mut records = records_on(text, &["Fee", "20"]);
+        let target = records.pop().unwrap();
+        let find = |records: &[serde_json::Value], now: &str| match span_after_applied(
+            text, records, &target, now,
+        ) {
+            Some(AfterApplied::At(at)) => Some(at),
+            _ => None,
+        };
+        assert_eq!(find(&records, "x.\n\nPay 20.\n"), Some(8..10));
+        records[0]["replacement"] = json!("Pay 20");
+        assert_eq!(find(&records, "Pay 20.\n\nPay 20.\n"), None);
+    }
+
+    #[test]
+    fn replaying_applied_suggestions_is_bounded() {
+        // Each is `w0000`, and so on, in its own paragraph.
+        const COUNT: usize = 1_000;
+        let text_of = |word: &dyn Fn(usize) -> String, padding: usize| {
+            let words: Vec<String> = (0..COUNT).map(word).collect();
+            format!("{}\n\n{}\n", words.join("\n\n"), "z".repeat(padding))
+        };
+        let word = |n: usize| format!("w{n:04}");
+        let one = records_on("w\n", &["w"]).remove(0);
+        let records: Vec<_> = (0..COUNT)
+            .map(|n| {
+                let mut record = one.clone();
+                let anchor = Anchor {
+                    rev: "rev".to_string(),
+                    start: n * 7,
+                    end: n * 7 + 5,
+                    exact: word(n),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                };
+                record["anchor"] = serde_json::to_value(anchor).unwrap();
+                record
+            })
+            .collect();
+        let (target, applied) = records.split_first().unwrap();
+        for (padding, found) in [(1, true), (100_000, false)] {
+            let text = text_of(&word, padding);
+            let now = text_of(&|n| if n == 0 { word(0) } else { "x".into() }, padding);
+            let at = span_after_applied(&text, applied, target, &now);
+            assert_eq!(
+                matches!(at, Some(AfterApplied::At(at)) if at == (0..5)),
+                found
+            );
+        }
+    }
+
+    #[test]
+    fn selected_whitespace_that_is_gone_is_not_replaced() {
+        // Deleting `b` leaves a space that isn't there in canonical form.
+        let text = "x y\n\na b\n";
+        let mut records = records_on(text, &["b", " b"]);
+        let mut target = records.pop().unwrap();
+        records[0]["replacement"] = json!("");
+        let at = text.rfind(' ').unwrap();
+        let anchor = verso_core::anchor::build_anchor(text, "rev", at, at + 1);
+        target["anchor"] = serde_json::to_value(anchor).unwrap();
+        assert!(span_after_applied(text, &records, &target, "x y\n\na\n").is_none());
+
+        let raw = "e\u{301}   \r\n";
+        let canonical = canon::canonicalize(raw);
+        assert_eq!(canonical, "é  \n");
+        assert_eq!(span_in_file(&canonical, raw, 0..3), None);
+        assert_eq!(span_in_file(&canonical, raw, 0..2), Some(0..3));
+    }
+
+    #[test]
+    fn deleting_a_first_line_after_a_byte_order_mark_removes_the_line() {
+        for (raw, expected) in [
+            ("\u{feff}e\u{301}\r\nTwo\r\n", "\u{feff}Two\r\n"),
+            ("\u{feff}é\nTwo\n", "\u{feff}Two\n"),
+        ] {
+            let (_dir, store) = doc("é\nTwo\n");
+            let made = suggest(&store, &quote("é", None), "").unwrap().value;
+            fs::write(store.working_copy_path(), raw).unwrap();
+            apply_suggestion(&store, &made.id, false, AGENT).unwrap();
+            assert_eq!(store_text(&store), expected);
+        }
+    }
+
+    const ONLY_IF_APPLIED: &str = "if they are all from applied suggestions, commit first; \
+                                   otherwise undo them";
+
+    #[test]
+    fn after_undoing_one_applied_suggestion_others_need_a_commit() {
+        let text = "Intro.\n\nCost is 20.\n";
+        let (_dir, store) = doc(text);
+        let [undone, first, second] = [("Intro", "Start"), ("is", "was"), ("20", "30")]
+            .map(|(old, new)| suggest(&store, &quote(old, None), new).unwrap().value.id);
+        apply_suggestion(&store, &undone, false, AGENT).unwrap();
+        fs::write(store.working_copy_path(), text).unwrap();
+        apply_suggestion(&store, &first, false, AGENT).unwrap();
+        let result = apply_suggestion(&store, &second, false, AGENT);
+        let message = assert_fails(result, ErrorKind::StaleAnchor);
+        assert!(message.contains(ONLY_IF_APPLIED), "{message}");
+        assert_eq!(store_text(&store), "Intro.\n\nCost was 20.\n");
+
+        commit(&store, None, AGENT).unwrap();
+        apply_suggestion(&store, &second, false, AGENT).unwrap();
+        assert_eq!(store_text(&store), "Intro.\n\nCost was 30.\n");
+    }
+
+    #[test]
+    fn times_are_compared_as_instants() {
+        let text = "a\n\nb\n";
+        let mut records = records_on(text, &["a", "b"]);
+        let target = records.pop().unwrap();
+        // It was made at midnight UTC. As strings, these compare the other way.
+        let mut find = |applied_at: &str| {
+            records[0]["created_at"] = json!("2025-01-01T00:00:00Z");
+            records[0]["applied_at"] = json!(applied_at);
+            span_after_applied(text, &records, &target, "x\n\nb\n")
+        };
+        let after = find("2025-12-31T22:00:01-02:00");
+        assert!(matches!(after, Some(AfterApplied::At(at)) if at == (3..4)));
+        let before = find("2026-01-01T01:00:00+02:00");
+        assert!(matches!(before, Some(AfterApplied::MadeLater)));
+        assert!(find("yesterday").is_none());
+    }
+
+    #[test]
+    fn a_suggestion_made_after_another_was_applied_needs_a_commit() {
+        let (_dir, store) = doc("Cost was 30.\n");
+        let first = suggest(&store, &quote("was", None), "is").unwrap().value;
+        apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+        let second = suggest(&store, &quote("30", None), "40").unwrap().value;
+        let result = apply_suggestion(&store, &second.id, false, AGENT);
+        let message = assert_fails(result, ErrorKind::StaleAnchor);
+        assert!(message.contains("commit first"), "{message}");
+        assert!(!message.contains("suggest again"), "{message}");
+        assert_eq!(store_text(&store), "Cost is 30.\n");
+
+        // After other edits, committing could attach it to other text.
+        fs::write(store.working_copy_path(), "Cost had 30.\n").unwrap();
+        let result = apply_suggestion(&store, &second.id, false, AGENT);
+        let message = assert_fails(result, ErrorKind::StaleAnchor);
+        assert!(message.contains(ONLY_IF_APPLIED), "{message}");
+
+        commit_text(&store, "Cost is 30.\n");
+        apply_suggestion(&store, &second.id, false, AGENT).unwrap();
+        assert_eq!(store_text(&store), "Cost is 40.\n");
+    }
+
+    #[test]
+    fn a_replacement_that_is_not_canonical_does_not_lead_to_another_copy() {
+        for (text, (first, new), second, edited) in [
+            ("b\na\n", ("b", "a\r\rb"), "a", "a\r\rb\na\n"),
+            // Not by this version, but it can be synced.
+            (
+                "- Tea\n- Café\n",
+                ("Tea", "Cafe\u{301}"),
+                "Café",
+                "- Cafe\u{301}\n- Café\n",
+            ),
+        ] {
+            let (_dir, store) = doc(text);
+            let first = suggest(&store, &quote(first, None), new).unwrap().value;
+            let second = suggest(&store, &quote(second, None), "X").unwrap().value;
+            let mut made = store.read_comments().unwrap().remove(0);
+            assert_eq!(made["id"], first.id.as_str());
+            made["replacement"] = json!(new);
+            store.append_comment(&made.to_string()).unwrap();
+            apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+            assert_eq!(store_text(&store), edited);
+            apply_suggestion(&store, &second.id, false, AGENT).unwrap_err();
+            assert_eq!(store_text(&store), edited);
+        }
+    }
+
+    #[test]
+    fn a_suggestion_applied_on_another_machine_is_not_in_the_file() {
+        let (_dir, store) = doc("- Pay 20 now.\n- Pay 20 now.\n");
+        let first = suggest(&store, &quote("Pay 20 now", Some(1)), "Fee").unwrap();
+        let second = suggest(&store, &quote("20", Some(2)), "30").unwrap().value;
+        let mut synced = store.read_comments().unwrap().remove(0);
+        assert_eq!(synced["id"], first.value.id.as_str());
+        synced["status"] = json!("accepted");
+        synced["applied_at"] = json!("2026-01-01T00:00:00.000Z");
+        store.append_comment(&synced.to_string()).unwrap();
+        let edited = "- Pay 20 now.\n";
+        fs::write(store.working_copy_path(), edited).unwrap();
+        let result = apply_suggestion(&store, &second.id, false, AGENT);
+        assert_fails(result, ErrorKind::Ambiguous);
+        assert_eq!(store_text(&store), edited);
+    }
+
+    #[test]
+    fn applying_changes_only_the_replaced_text() {
+        for (raw, target, expected) in [
+            // Decomposed, next to it, elsewhere, and in it.
+            (
+                "Cafe\u{301} 20 e\u{301}.\r\n\r\nu\u{308}\r\n",
+                "20",
+                "Cafe\u{301} X e\u{301}.\r\n\r\nu\u{308}\r\n",
+            ),
+            (
+                "e\u{301} cafe\u{301} a\r\ne\u{301}\r\n",
+                "café",
+                "e\u{301} X a\r\ne\u{301}\r\n",
+            ),
+            ("e\u{301}20\r\nb\r\n", "20", "e\u{301}X\r\nb\r\n"),
+            // Hangul, and marks in another order.
+            (
+                "\u{1112}\u{1161}\u{11ab} 20 q\u{307}\u{323}\r\n",
+                "20",
+                "\u{1112}\u{1161}\u{11ab} X q\u{307}\u{323}\r\n",
+            ),
+            // A character that canonicalization splits in two.
+            ("\u{958} 20\r\n", "20", "\u{958} X\r\n"),
+            // A byte order mark, and spaces and blank lines that aren't kept.
+            (
+                "\u{feff}20 \t\r\n\r\n\r\n\r\n\r\ne\u{301}\r\n",
+                "20",
+                "\u{feff}X \t\r\n\r\n\r\n\r\n\r\ne\u{301}\r\n",
+            ),
+        ] {
+            let (_dir, store) = doc(&canon::canonicalize(raw));
+            let made = suggest(&store, &quote(target, None), "X").unwrap().value;
+            fs::write(store.working_copy_path(), raw).unwrap();
+            apply_suggestion(&store, &made.id, false, AGENT).unwrap();
+            assert_eq!(store_text(&store), expected, "{raw:?}");
+        }
+        // Lone `\r`s, where comparing lines finds the other `.`.
+        let raw = "\r \r\n a20\r2020\r\n.\r\n\r.";
+        let canonical = canon::canonicalize(raw);
+        let last = canonical.rfind('.').unwrap();
+        assert_eq!(span_in_file(&canonical, raw, last..last + 1), None);
+        // Part of a character: there is no such range in the file.
+        assert_eq!(span_in_file("\u{915}\u{93c}\n", "\u{958}\n", 0..3), None);
+        assert_eq!(
+            span_in_file("q\u{323}\u{307}\n", "q\u{307}\u{323}\n", 0..3),
+            None
+        );
     }
 
     #[test]
