@@ -54,7 +54,7 @@ impl Library {
     }
 
     fn run(&self, options: &SearchOptions) -> SearchOutcome {
-        search_in(&self.root(), options).unwrap()
+        search_in(&self.root(), options, FIRST_INDEX_WAIT, &|| ()).unwrap()
     }
 
     fn search(&self, query: &str) -> Vec<SearchResult> {
@@ -547,7 +547,12 @@ fn the_index_is_committed_when_the_manifest_cannot_be_written() {
     let set_mode =
         |mode| fs::set_permissions(library.data(), fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o500);
-    let result = search_in(&library.root(), &library.options("second"));
+    let result = search_in(
+        &library.root(),
+        &library.options("second"),
+        Duration::ZERO,
+        &|| (),
+    );
     set_mode(0o700);
     assert!(result.is_err());
     assert_eq!(library.manifest(), before);
@@ -589,21 +594,216 @@ fn a_locked_index_is_searched_as_last_committed() {
 }
 
 #[test]
-fn a_first_build_elsewhere_is_reported() {
+fn a_first_build_elsewhere_is_waited_for() {
     let library = Library::new(&[("a.md", "# A\n\ntext\n")]);
     create_private_dir(&library.root()).unwrap();
     let lock = try_lock(&library.root()).unwrap().unwrap();
-    let outcome = library.run(&library.options("text"));
-    assert_eq!(outcome.freshness, Freshness::BuildInProgress);
-    assert!(outcome.freshness.note().unwrap().contains("retry shortly"));
+    assert_still_building(&library);
 
     // The index exists by now, but nothing is committed to it.
     fs::create_dir_all(lexical_dir(&library.data())).unwrap();
     LexicalIndex::create(&lexical_dir(&library.data())).unwrap();
-    let outcome = library.run(&library.options("text"));
-    assert_eq!(outcome.freshness, Freshness::BuildInProgress);
+    assert_still_building(&library);
 
+    // With no documents to search, there is nothing to wait for.
+    let mut nothing = library.options("text");
+    nothing.paths.clear();
+    let outcome = search_in(&library.root(), &nothing, Duration::ZERO, &|| ()).unwrap();
+    assert_eq!(outcome.freshness, Freshness::Snapshot);
+
+    std::thread::scope(|scope| {
+        let search = scope.spawn(|| library.slugs("text"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!search.is_finished());
+        drop(lock);
+        assert_eq!(search.join().unwrap(), ["a"]);
+    });
+}
+
+#[test]
+fn documents_not_indexed_yet_are_waited_for() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    library.write("b.md", "# B\n\ntext\n");
+    let lock = try_lock(&library.root()).unwrap().unwrap();
+    // One of the two is better than nothing.
+    let outcome = library.run(&library.options("text"));
+    assert_eq!(outcome.freshness, Freshness::Snapshot);
+    assert_eq!(slugs(&outcome.results), ["a"]);
+    library.paths = vec![library.file("b.md")];
+    assert_still_building(&library);
     drop(lock);
+    assert_eq!(library.slugs("text"), ["b"]);
+}
+
+#[test]
+fn a_checked_index_stays_searchable_when_another_process_resets_it() {
+    let library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    let scope = [library.key("a.md")];
+    let (snapshot, _) = check_unchanged(&library.data(), &scope).unwrap().unwrap();
+    remove_index(&library.data());
+    fs::create_dir_all(lexical_dir(&library.data())).unwrap();
+    LexicalIndex::create(&lexical_dir(&library.data())).unwrap();
+    assert_eq!(snapshot.search("text", &scope, 10, 1).unwrap().len(), 1);
+    // The empty index isn't what the manifest describes.
+    assert!(check_unchanged(&library.data(), &scope).unwrap().is_none());
+}
+
+#[test]
+fn a_long_wait_is_announced_once() {
+    let library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    create_private_dir(&library.root()).unwrap();
+    let _lock = try_lock(&library.root()).unwrap().unwrap();
+    let announced = |wait| {
+        let calls = std::cell::Cell::new(0);
+        let on_wait = || calls.set(calls.get() + 1);
+        search_in(&library.root(), &library.options("text"), wait, &on_wait).unwrap_err();
+        calls.get()
+    };
+    assert_eq!(announced(Duration::ZERO), 0);
+    assert_eq!(announced(SILENT_WAIT + Duration::from_millis(100)), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_documents_are_reported_with_the_last_commit_too() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n"), ("b.md", "# B\n\ntext\n")]);
+    library.search("text");
+    library.write("a.md", "# A\n\nedited text\n");
+    set_mode(&library.file("b.md"), 0o000);
+    let _lock = try_lock(&library.root()).unwrap().unwrap();
+    let outcome = library.run(&library.options("text"));
+    assert_eq!(outcome.freshness, Freshness::Snapshot);
+    assert_eq!(outcome.unreadable, [library.key("b.md")]);
+    assert_eq!(outcome.results.len(), 2);
+}
+
+#[test]
+fn an_index_repaired_by_another_process_is_not_deleted() {
+    let library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    garble_segments(&library.data());
+    let damaged = commit_file(&library.data());
+    library.search("text");
+    let repaired = commit_file(&library.data());
+    assert_ne!(repaired, damaged);
+
+    let (options, scope) = (library.options("text"), [library.key("a.md")]);
+    let reset = |commit: &[u8]| {
+        attempt(&library.root(), &options, &scope, Some(commit), &mut None).unwrap()
+    };
+    assert!(reset(&damaged).is_none());
+    assert_eq!(commit_file(&library.data()), repaired);
+    assert_eq!(reset(&repaired).unwrap().results.len(), 1);
+    assert_ne!(commit_file(&library.data()), repaired);
+}
+
+#[test]
+fn a_lock_held_from_waiting_is_used_for_the_update() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    library.write("b.md", "# B\n\ntext\n");
+    let (options, scope) = (library.options("text"), [library.key("b.md")]);
+    // Taking it again would fail, as for another process.
+    let mut lock = try_lock(&library.root()).unwrap();
+    assert!(lock.is_some() && try_lock(&library.root()).unwrap().is_none());
+    let outcome = attempt(&library.root(), &options, &scope, None, &mut lock);
+    let outcome = outcome.unwrap().unwrap();
+    assert_eq!(outcome.freshness, Freshness::Synced);
+    assert_eq!(slugs(&outcome.results), ["b"]);
+    assert!(lock.is_none(), "released after the update");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_document_without_records_since_a_rebuild_is_waited_for() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n"), ("b.md", "# B\n\ntext\n")]);
+    library.search("text");
+    garble_segments(&library.data());
+    set_mode(&library.file("a.md"), 0o000);
+    assert_eq!(slugs(&library.run(&library.options("text")).results), ["b"]);
+    set_mode(&library.file("a.md"), 0o600);
+    assert!(library
+        .manifest()
+        .documents
+        .contains_key(&library.key("a.md")));
+
+    library.paths = vec![library.file("a.md")];
+    let lock = try_lock(&library.root()).unwrap().unwrap();
+    assert_still_building(&library);
+    drop(lock);
+    assert_eq!(library.slugs("text"), ["a"]);
+}
+
+/// Check that a search that can't wait fails, as opposed to finding nothing.
+fn assert_still_building(library: &Library) {
+    let error = search_in(
+        &library.root(),
+        &library.options("text"),
+        Duration::ZERO,
+        &|| (),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("retry shortly"), "{error:#}");
+}
+
+#[test]
+fn the_lock_is_only_taken_if_something_changed() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n"), ("b.md", "# B\n\ntext\n")]);
+    fs::create_dir_all(library.file("dir.md")).unwrap();
+    library.paths.push(library.file("dir.md"));
+    let options = library.options("text");
+    library.run(&options);
+    let freshness = |library: &Library| {
+        let _lock = try_lock(&library.root()).unwrap().unwrap();
+        let outcome = library.run(&options);
+        assert!(!outcome.results.is_empty());
+        (outcome.freshness, outcome.unreadable)
+    };
+    // One that can't be read is reported, but is no change.
+    let unreadable = vec![library.key("dir.md")];
+    assert_eq!(freshness(&library), (Freshness::Synced, unreadable));
+
+    library.write("a.md", "# A\n\nedited text\n");
+    assert_eq!(freshness(&library).0, Freshness::Snapshot);
+    library.run(&options);
+    assert_eq!(freshness(&library).0, Freshness::Synced);
+    fs::remove_file(library.file("b.md")).unwrap();
+    assert_eq!(freshness(&library).0, Freshness::Snapshot);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unchanged_document_that_became_unreadable_is_reported() {
+    let library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    set_mode(&library.file("a.md"), 0o000);
+    let outcome = library.run(&library.options("text"));
+    assert_eq!(outcome.unreadable, [library.key("a.md")]);
+    assert_eq!(slugs(&outcome.results), ["a"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn index_files_that_cannot_be_opened_are_an_error_with_a_hint() {
+    let library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    let hint = format!("you can delete {}", library.root().display());
+    for file in ["manifest.json", "lexical/meta.json"] {
+        let file = library.data().join(file);
+        set_mode(&file, 0o000);
+        let error = search_in(
+            &library.root(),
+            &library.options("text"),
+            Duration::ZERO,
+            &|| (),
+        );
+        set_mode(&file, 0o600);
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains(&hint), "{error}");
+    }
+    fs::remove_dir_all(library.root()).unwrap();
     assert_eq!(library.slugs("text"), ["a"]);
 }
 
@@ -812,9 +1012,7 @@ fn a_damaged_index_is_not_searched_while_another_process_has_the_lock() {
     library.search("text");
     garble_segments(&library.data());
     let lock = try_lock(&library.root()).unwrap().unwrap();
-    let outcome = library.run(&library.options("text"));
-    assert_eq!(outcome.freshness, Freshness::BuildInProgress);
-    assert!(outcome.results.is_empty());
+    assert_still_building(&library);
     drop(lock);
     assert_eq!(library.slugs("text"), ["a"]);
 }
@@ -971,7 +1169,9 @@ fn accents_match_however_they_are_written() {
 #[tokio::test]
 async fn searches_run_from_async_code_in_the_state_directory() {
     let library = Library::new(&[("a.md", "# A\n\nasynchronous\n")]);
-    let outcome = search(library.options("asynchronous")).await.unwrap();
+    let outcome = search(library.options("asynchronous"), || ())
+        .await
+        .unwrap();
     assert_eq!(slugs(&outcome.results), ["a"]);
     let root = home::search_dir().unwrap();
     assert!(root.join("search.lock").exists());
@@ -979,5 +1179,5 @@ async fn searches_run_from_async_code_in_the_state_directory() {
     // Without a query the index is only brought up to date.
     let mut options = library.options("");
     options.query = None;
-    assert!(search(options).await.unwrap().results.is_empty());
+    assert!(search(options, || ()).await.unwrap().results.is_empty());
 }

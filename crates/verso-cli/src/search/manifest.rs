@@ -2,7 +2,8 @@
 //! changed since the last search without reading them all.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{Error, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -23,8 +24,13 @@ pub struct FileStat {
 }
 
 impl FileStat {
+    /// Fails for anything but a regular file: opening a named pipe, for one,
+    /// could wait forever.
     pub fn read(path: &Path) -> std::io::Result<Self> {
         let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
         let (mtime_secs, mtime_nanos) = match meta.modified()?.duration_since(UNIX_EPOCH) {
             Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
             Err(e) => {
@@ -53,7 +59,8 @@ pub struct DocEntry {
 /// How a file compares with what the manifest says of it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Same modification time and length. The file wasn't read.
+    /// Same modification time and length. The file can be opened, but wasn't
+    /// read.
     None,
     /// Same content under a new modification time.
     Touched(FileStat),
@@ -118,11 +125,14 @@ impl Manifest {
         // Before reading: if the file changes in between, the stat is out of
         // date and the next check reads the file again.
         let stat = FileStat::read(file)?;
+        // Even if it is unchanged, to notice one that can't be read anymore.
+        let mut opened = File::open(file)?;
         let entry = self.documents.get(path).filter(|_| !force);
         if entry.is_some_and(|e| e.stat == stat) {
             return Ok(Change::None);
         }
-        let bytes = std::fs::read(file)?;
+        let mut bytes = Vec::new();
+        opened.read_to_end(&mut bytes)?;
         let content_hash = hex::encode(Sha256::digest(&bytes));
         if entry.is_some_and(|e| e.content_hash == content_hash) {
             return Ok(Change::Touched(stat));
@@ -132,6 +142,11 @@ impl Manifest {
             content_hash,
             content: String::from_utf8_lossy(&bytes).into_owned(),
         })
+    }
+
+    /// Whether [`Manifest::prune`] would remove something.
+    pub fn has_gone(&self) -> bool {
+        self.documents.keys().any(|path| is_gone(Path::new(path)))
     }
 
     /// Remove and return the documents that are no longer on disk. Being
@@ -151,10 +166,8 @@ impl Manifest {
 
     /// The documents that can't be read at the moment.
     pub fn unreadable(&self) -> Vec<String> {
-        // Reading is what fails for a directory; it can be opened.
-        let read = |path: &str| std::fs::File::open(path)?.read(&mut [0]);
         let paths = self.documents.keys();
-        paths.filter(|path| read(path).is_err()).cloned().collect()
+        paths.filter(|path| !is_readable(path)).cloned().collect()
     }
 
     /// Make the document's next [`Manifest::check`] find a change, whatever
@@ -171,6 +184,15 @@ impl Manifest {
         let entry = self.documents.get(path);
         entry.is_some_and(|entry| !entry.content_hash.is_empty())
     }
+}
+
+/// Whether the document can be read at the moment.
+pub fn is_readable(path: &str) -> bool {
+    let read = || {
+        FileStat::read(Path::new(path))?;
+        File::open(path)?.read(&mut [0])
+    };
+    read().is_ok()
 }
 
 /// Whether there is certainly no such file. An error such as a parent

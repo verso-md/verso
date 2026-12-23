@@ -9,8 +9,9 @@
 //!   lexical/        the Tantivy index
 //! ```
 //!
-//! Each search first brings the index up to date with the files. When another
-//! process is doing that, it searches the last committed state instead.
+//! Each search first brings the index up to date with the files, taking the lock
+//! only if something changed. When another process keeps it, the search uses the
+//! last committed state instead, or waits if that has none of the documents yet.
 
 mod chunker;
 pub mod command;
@@ -23,17 +24,31 @@ use std::fs::{File, TryLockError};
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use tantivy::TantivyError;
 
 use crate::home;
-use lexical::LexicalIndex;
+use lexical::{LexicalIndex, Snapshot};
 use manifest::{Change, DocEntry, Manifest};
 
 /// Bump when the Tantivy schema, the manifest or the way documents are split
 /// into sections changes. The index is then built again in a new directory.
 const SCHEMA_VERSION: u32 = 2;
+
+/// How long to wait for another process that updates the index before searching
+/// its last commit. Enough for the update after an edit.
+const UPDATE_WAIT: Duration = Duration::from_millis(250);
+
+/// How long to wait for another process if the index has none of the searched
+/// documents yet. Hundreds of documents take well under a second.
+const FIRST_INDEX_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a search may take before it says that it is waiting.
+const SILENT_WAIT: Duration = Duration::from_secs(1);
+
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -68,8 +83,6 @@ pub enum Freshness {
     Synced,
     /// The last committed state: another process is updating the index.
     Snapshot,
-    /// Another process is building the index and nothing is committed yet.
-    BuildInProgress,
 }
 
 impl Freshness {
@@ -80,9 +93,6 @@ impl Freshness {
             Self::Snapshot => Some(
                 "note: search index is being updated by another process; results may be out of date",
             ),
-            Self::BuildInProgress => {
-                Some("note: search index is being built by another process; retry shortly")
-            }
         }
     }
 }
@@ -119,10 +129,14 @@ pub struct SectionHit {
 }
 
 /// Search in the user's state directory. File and index access happens on
-/// the blocking thread pool.
-pub async fn search(options: SearchOptions) -> Result<SearchOutcome> {
+/// the blocking thread pool, where `on_wait` is called if the search has to wait
+/// for another process for longer than a moment.
+pub async fn search(
+    options: SearchOptions,
+    on_wait: impl Fn() + Send + 'static,
+) -> Result<SearchOutcome> {
     let root = home::search_dir().context("no home directory (set HOME or VERSO_HOME)")?;
-    tokio::task::spawn_blocking(move || search_in(&root, &options))
+    tokio::task::spawn_blocking(move || search_in(&root, &options, FIRST_INDEX_WAIT, &on_wait))
         .await
         .context("the search task failed")?
 }
@@ -132,7 +146,8 @@ fn indexed_documents() -> Result<Vec<String>> {
     let Some(root) = home::search_dir() else {
         return Ok(Vec::new());
     };
-    let manifest = Manifest::load(&root.join(format!("v{SCHEMA_VERSION}")))?;
+    let manifest =
+        Manifest::load(&root.join(format!("v{SCHEMA_VERSION}"))).with_context(|| hint(&root))?;
     let documents = manifest.unwrap_or_default().documents;
     Ok(documents.into_keys().collect())
 }
@@ -160,7 +175,9 @@ pub async fn status(paths: Vec<PathBuf>) -> Result<IndexStatus> {
 
 fn status_in(root: &Path, paths: &[PathBuf]) -> Result<IndexStatus> {
     let data_dir = root.join(format!("v{SCHEMA_VERSION}"));
-    let manifest = Manifest::load(&data_dir)?.unwrap_or_default();
+    let manifest = Manifest::load(&data_dir)
+        .with_context(|| hint(root))?
+        .unwrap_or_default();
     // An index that can't be read, or isn't the one the manifest describes,
     // is built again by the next search.
     let indexed = LexicalIndex::open(&lexical_dir(&data_dir))
@@ -197,88 +214,202 @@ fn dir_size(dir: &Path) -> u64 {
     entries.map(size).sum()
 }
 
-fn search_in(root: &Path, options: &SearchOptions) -> Result<SearchOutcome> {
+/// Search with the index in `root`. If it has none of the documents yet but
+/// another process is updating it, wait up to `wait` for that, and call `on_wait`
+/// once if it takes longer than [`SILENT_WAIT`].
+fn search_in(
+    root: &Path,
+    options: &SearchOptions,
+    wait: Duration,
+    on_wait: &dyn Fn(),
+) -> Result<SearchOutcome> {
     create_private_dir(root)?;
     let scope = manifest::normalize_paths(&options.paths);
-    // Tantivy checks its files' footers but panics on some kinds of damage to
-    // the data before them. In a search that happens on this thread; for
-    // updates see `LexicalIndex::update_writer`.
-    let first = catch_unwind(AssertUnwindSafe(|| attempt(root, options, &scope, false)));
-    match first {
-        Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(e)) if !is_corrupt(&e) => Err(e),
-        // The index is only a cache: build it again.
-        Ok(Err(_)) | Err(_) => attempt(root, options, &scope, true),
+    let start = Instant::now();
+    let deadline = start + wait;
+    let silent_until = deadline.min(start + SILENT_WAIT);
+    let mut notified = false;
+    // Kept from waiting for it until the next attempt has updated the index, or
+    // another process could take it in between.
+    let mut lock = None;
+    loop {
+        let outcome = attempt_or_repair(root, options, &scope, &mut lock);
+        if let Some(outcome) = outcome.with_context(|| hint(root))? {
+            return Ok(outcome);
+        }
+        if lock.is_some() {
+            continue;
+        }
+        // Finding nothing would look the same as no matches.
+        lock = lock_within(root, silent_until).with_context(|| hint(root))?;
+        if lock.is_none() && silent_until < deadline {
+            if !notified {
+                on_wait();
+                notified = true;
+            }
+            lock = lock_within(root, deadline).with_context(|| hint(root))?;
+        }
+        if lock.is_none() {
+            bail!("another process is still building the search index; retry shortly");
+        }
     }
 }
 
-/// Update the index and search it. With `reset`, delete it first, or don't
-/// search it if another process has the lock.
+/// What to do about an index that can't be read or written.
+fn hint(root: &Path) -> String {
+    format!(
+        "can't use the search index; it is only a cache, so you can delete {} and search again",
+        root.display()
+    )
+}
+
+/// [`attempt`], and if the index turns out to be damaged, build it again.
+fn attempt_or_repair(
+    root: &Path,
+    options: &SearchOptions,
+    scope: &[String],
+    lock: &mut Option<File>,
+) -> Result<Option<SearchOutcome>> {
+    // Tantivy checks its files' footers but panics on some kinds of damage to
+    // the data before them. In a search that happens on this thread; for
+    // updates see `LexicalIndex::update_writer`.
+    let commit = commit_file(&root.join(format!("v{SCHEMA_VERSION}")));
+    let first = catch_unwind(AssertUnwindSafe(|| {
+        attempt(root, options, scope, None, lock)
+    }));
+    match first {
+        Ok(Err(e)) if !is_corrupt(&e) => Err(e),
+        Ok(Ok(outcome)) => Ok(outcome),
+        // The index is only a cache: build it again.
+        Ok(Err(_)) | Err(_) => attempt(root, options, scope, Some(&commit), lock),
+    }
+}
+
+/// What identifies the last commit: the index's list of segments, whose IDs are
+/// random. Empty if it can't be read.
+fn commit_file(data_dir: &Path) -> Vec<u8> {
+    std::fs::read(lexical_dir(data_dir).join("meta.json")).unwrap_or_default()
+}
+
+/// Update the index if something changed, and search it. If `damaged` is its
+/// [`commit_file`], delete it first. Returns `None` to try again once no other
+/// process has the lock: there is nothing to search until then, or the damaged
+/// index was replaced already.
+///
+/// Uses `lock` if it is held already, and releases it after the update.
 fn attempt(
     root: &Path,
     options: &SearchOptions,
     scope: &[String],
-    reset: bool,
-) -> Result<SearchOutcome> {
+    damaged: Option<&[u8]>,
+    lock: &mut Option<File>,
+) -> Result<Option<SearchOutcome>> {
     let data_dir = root.join(format!("v{SCHEMA_VERSION}"));
-    let mut outcome = SearchOutcome {
-        results: Vec::new(),
-        freshness: Freshness::Snapshot,
-        unreadable: Vec::new(),
+    let reset = damaged.is_some();
+    let rebuild = options.reindex || reset;
+    let mut synced = if rebuild {
+        None
+    } else {
+        check_unchanged(&data_dir, scope)?
     };
-    // Held only for the update; searching a commit needs no lock.
-    if let Some(_lock) = try_lock(root)? {
-        remove_old_versions(root);
-        if reset {
-            remove_index(&data_dir);
+    if synced.is_none() {
+        // Held only for the update; searching a commit needs no lock. With
+        // `reset`, don't wait: by then the damaged index may have been replaced.
+        let wait = if reset { Duration::ZERO } else { UPDATE_WAIT };
+        if lock.is_none() {
+            *lock = lock_within(root, Instant::now() + wait)?;
         }
-        outcome.unreadable = sync(&data_dir, scope, options.reindex || reset)?;
-        outcome.freshness = Freshness::Synced;
-    } else if reset {
+        if lock.is_some() {
+            remove_old_versions(root);
+            if let Some(damaged) = damaged {
+                // `--reindex` replaces it anyway, and would do so again each time.
+                if !options.reindex && commit_file(&data_dir) != damaged {
+                    return Ok(None);
+                }
+                remove_index(&data_dir);
+            }
+            synced = Some(sync(&data_dir, scope, rebuild)?);
+        }
+    }
+    *lock = None;
+    let (snapshot, freshness, unreadable) = match synced {
+        Some((snapshot, unreadable)) => (snapshot, Freshness::Synced, unreadable),
+        None if scope.is_empty() => {
+            // Nothing to wait for.
+            return Ok(Some(SearchOutcome {
+                results: Vec::new(),
+                freshness: Freshness::Snapshot,
+                unreadable: Vec::new(),
+            }));
+        }
         // The index is damaged, and only the lock's holder can replace it.
-        outcome.freshness = Freshness::BuildInProgress;
-        return Ok(outcome);
-    }
-    let synced = outcome.freshness == Freshness::Synced;
-    match query(&data_dir, options, scope) {
-        Ok(Some(results)) => outcome.results = results,
-        // Nothing to search is only news if someone is about to change that.
-        Ok(None) if synced => {}
-        Ok(None) => outcome.freshness = Freshness::BuildInProgress,
-        Err(e) => return Err(e),
-    }
-    Ok(outcome)
+        None if reset => return Ok(None),
+        None => match last_commit(&data_dir, scope)? {
+            Some(snapshot) => {
+                let unreadable = scope.iter().filter(|p| !manifest::is_readable(p));
+                (snapshot, Freshness::Snapshot, unreadable.cloned().collect())
+            }
+            None => return Ok(None),
+        },
+    };
+    let results = match &options.query {
+        Some(query) => snapshot.search(query, scope, options.limit, options.fuzzy.min(2))?,
+        None => Vec::new(),
+    };
+    Ok(Some(SearchOutcome {
+        results,
+        freshness,
+        unreadable,
+    }))
 }
 
-/// Search the last commit. `None` when there is no index or it is empty.
-fn query(
-    data_dir: &Path,
-    options: &SearchOptions,
-    scope: &[String],
-) -> Result<Option<Vec<SearchResult>>> {
+/// The index and the documents in scope that couldn't be read.
+type Synced = (Snapshot, Vec<String>);
+
+/// Without the lock, check whether [`sync`] would have nothing to do. If so,
+/// returns the same as it would.
+fn check_unchanged(data_dir: &Path, scope: &[String]) -> Result<Option<Synced>> {
+    let Some(manifest) = Manifest::load(data_dir)? else {
+        return Ok(None);
+    };
+    let Some(index) = LexicalIndex::open(&lexical_dir(data_dir))? else {
+        return Ok(None);
+    };
+    // The index is also another one while a process is between saving the two.
+    let Some(snapshot) = index.snapshot_of(&manifest.fingerprint())? else {
+        return Ok(None);
+    };
+    if manifest.has_gone() {
+        return Ok(None);
+    }
+    let mut unreadable = Vec::new();
+    for path in scope {
+        match manifest.check(path, false) {
+            Ok(Change::None) => {}
+            Ok(_) => return Ok(None),
+            Err(_) => unreadable.push(path.clone()),
+        }
+    }
+    Ok(Some((snapshot, unreadable)))
+}
+
+/// The last commit, for searching it while another process updates the index.
+/// `None` if there is none yet, or none with any of the documents in `scope`.
+fn last_commit(data_dir: &Path, scope: &[String]) -> Result<Option<Snapshot>> {
     let Some(index) = LexicalIndex::open(&lexical_dir(data_dir))? else {
         return Ok(None);
     };
     let snapshot = index.snapshot()?;
-    if snapshot.is_empty() {
-        return Ok(None);
-    }
-    let Some(query) = &options.query else {
-        return Ok(Some(Vec::new()));
-    };
-    Ok(Some(snapshot.search(
-        query,
-        scope,
-        options.limit,
-        options.fuzzy.min(2),
-    )?))
+    // The manifest can list documents without records: those that couldn't be
+    // read when a damaged index was built again.
+    Ok(snapshot.has_any(scope)?.then_some(snapshot))
 }
 
 /// Bring the index up to date with the documents in `scope`, and drop those
 /// that are gone from disk. With `reindex`, index these and all documents
-/// indexed before again. Returns the ones that couldn't be read. Call with the
-/// lock held.
-fn sync(data_dir: &Path, scope: &[String], reindex: bool) -> Result<Vec<String>> {
+/// indexed before again. Returns the ones that couldn't be read, with the index as
+/// it is then: later, another process may delete it. Call with the lock held.
+fn sync(data_dir: &Path, scope: &[String], reindex: bool) -> Result<Synced> {
     let lexical_dir = lexical_dir(data_dir);
     std::fs::create_dir_all(&lexical_dir)
         .with_context(|| format!("failed to create {}", lexical_dir.display()))?;
@@ -359,7 +490,7 @@ fn sync(data_dir: &Path, scope: &[String], reindex: bool) -> Result<Vec<String>>
     if changed || touched {
         manifest.save(data_dir)?;
     }
-    Ok(unreadable)
+    Ok((index.snapshot()?, unreadable))
 }
 
 fn lexical_dir(data_dir: &Path) -> PathBuf {
@@ -407,6 +538,17 @@ fn try_lock(root: &Path) -> Result<Option<File>> {
         Err(TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("failed to lock {}", path.display()))
         }
+    }
+}
+
+/// Like [`try_lock`], but try again until `deadline`.
+fn lock_within(root: &Path, deadline: Instant) -> Result<Option<File>> {
+    loop {
+        let lock = try_lock(root)?;
+        if lock.is_some() || Instant::now() >= deadline {
+            return Ok(lock);
+        }
+        std::thread::sleep(LOCK_POLL_INTERVAL);
     }
 }
 
