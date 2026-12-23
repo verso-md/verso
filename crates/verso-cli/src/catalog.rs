@@ -1322,6 +1322,12 @@ impl Catalog {
             record.archived = doc.archived;
             record.remote = doc.remote;
             record.consent = doc.consent;
+            if moved {
+                // What was known is about the files at the old path.
+                record.sync_state = None;
+                record.sync_message = None;
+                record.sync_error = None;
+            }
             if moved || missing {
                 record.details = None;
                 record.stamp = None;

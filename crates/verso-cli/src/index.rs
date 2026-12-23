@@ -32,7 +32,8 @@ pub struct IndexEntry {
     pub excluded: bool,
     /// Always among the documents synced as soon as either side changes.
     pub pinned: bool,
-    /// Left out of lists and searches, and never synced in the background.
+    /// Left out of the daemon's list and of searches, and never synced in the
+    /// background.
     pub archived: bool,
 }
 
@@ -492,6 +493,12 @@ pub(crate) fn is_excluded(store: &Store, config: Option<&Config>) -> Result<bool
     Ok(entry.is_some_and(|e| e.excluded))
 }
 
+/// The entry of the document `local_id`, as it is now.
+pub(crate) fn by_id(local_id: &str) -> Result<Option<IndexEntry>> {
+    let conn = state::open_to_read(&require_home()?)?;
+    Ok(find(&conn, "local_id", local_id)?)
+}
+
 /// Whether the document in `store` is archived, which stops background sync
 /// too.
 pub(crate) fn is_archived(store: &Store) -> Result<bool> {
@@ -531,6 +538,22 @@ pub(crate) fn relocate(local_id: &str, file_path: &Path) -> Result<Option<IndexE
 }
 
 fn relocate_in(home_dir: &Path, local_id: &str, file_path: &Path) -> Result<Option<IndexEntry>> {
+    let find_missing = |conn: &Connection| -> Result<Option<IndexEntry>> {
+        let known = find(conn, "local_id", local_id)?;
+        if let Some(known) = &known {
+            anyhow::ensure!(
+                !is_on_disk(Path::new(&known.path)),
+                "the document is still at {}",
+                home::display_path(&known.path)
+            );
+        }
+        Ok(known)
+    };
+    // Before looking at `file_path`: whoever may only do this for a missing
+    // document must not learn about other files.
+    if find_missing(&state::open(home_dir)?)?.is_none() {
+        return Ok(None);
+    }
     let store = Store::open_for_file(file_path)?;
     // A store can outlive its working copy, which has nothing to show.
     anyhow::ensure!(
@@ -541,15 +564,12 @@ fn relocate_in(home_dir: &Path, local_id: &str, file_path: &Path) -> Result<Opti
     let path = canonicalize_index_path(&store.working_copy_path())?;
     let config = crate::catalog::read_config_now(&store);
     write(home_dir, |tx| {
-        let Some(known) = find(tx, "local_id", local_id)? else {
+        let Some(known) = find_missing(tx)? else {
             return Ok(None);
         };
-        anyhow::ensure!(
-            !is_on_disk(Path::new(&known.path)),
-            "the document is still at {}",
-            home::display_path(&known.path)
-        );
-        if let Some(other) = find(tx, "path", &path)?.filter(|e| e.local_id != local_id) {
+        let entries = read_entries(tx)?;
+        let mut others = entries.iter().filter(|e| e.local_id != local_id);
+        if let Some(other) = others.find(|e| is_same_document(&e.path, &path)) {
             anyhow::bail!(
                 "{} is already in the list, as another document\n  hint: forget that one first",
                 home::display_path(&other.path)
@@ -566,6 +586,35 @@ fn relocate_in(home_dir: &Path, local_id: &str, file_path: &Path) -> Result<Opti
         };
         note_remote(tx, moved, config.as_ref()).map(Some)
     })
+}
+
+/// Whether two canonical paths lead to the same document. On a disk that
+/// ignores case, they can differ in the case of the file name.
+fn is_same_document(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.to_lowercase() != b.to_lowercase() {
+        return false;
+    }
+    let store_dir = |path: &str| {
+        let store = Store::open_for_file(Path::new(path)).ok()?;
+        std::fs::metadata(store.verso_dir()).ok()
+    };
+    let (Some(a), Some(b)) = (store_dir(a), store_dir(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    // Elsewhere, disks that tell case apart are rare.
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// Whether the document at `path` has both its file and its store.
@@ -870,6 +919,9 @@ mod tests {
         assert_eq!(moved, Some(expected.clone()));
         assert_eq!(read_index_in(&env.home()).unwrap(), [expected]);
         assert_eq!(relocate_in(&env.home(), "unknown", &new).unwrap(), None);
+        let nowhere = Path::new("/nowhere/x.md");
+        let unknown = relocate_in(&env.home(), "unknown", nowhere).unwrap();
+        assert_eq!(unknown, None, "without telling about the path");
     }
 
     #[test]
@@ -901,6 +953,12 @@ mod tests {
         // Another spelling of its path.
         let error = refused(&new.parent().unwrap().join("./new.md"));
         assert!(error.contains("already in the list"), "{error}");
+        // On a disk that ignores case, this is the same file.
+        let other_case = new.with_file_name("NEW.md");
+        if other_case.exists() {
+            let error = refused(&other_case);
+            assert!(error.contains("already in the list"), "{error}");
+        }
         assert!(read_index_in(&env.home()).unwrap().contains(&other));
     }
 

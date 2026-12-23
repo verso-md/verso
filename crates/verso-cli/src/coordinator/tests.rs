@@ -300,6 +300,28 @@ async fn an_archived_document_stops_syncing_until_it_is_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_running_sync_stops_once_the_document_is_archived_or_forgotten() {
+    let doc = Shared::new().await;
+    let config = doc.store.read_config().unwrap();
+    let origin = &config.remotes["origin"];
+    let may_push = |id: &str| crate::sync::ensure_may_push(&doc.store, "origin", origin, Some(id));
+    may_push(&doc.id).unwrap();
+    index::set_archived(&doc.id, true).unwrap();
+    let error = may_push(&doc.id).unwrap_err().to_string();
+    assert!(error.contains("archived"), "{error}");
+    index::set_archived(&doc.id, false).unwrap();
+    may_push(&doc.id).unwrap();
+
+    index::forget(&doc.id).unwrap();
+    let error = may_push(&doc.id).unwrap_err().to_string();
+    assert!(error.contains("forgotten"), "{error}");
+    // Listed again, it is another one.
+    let new = register(&doc.store);
+    may_push(&new).unwrap();
+    assert!(may_push(&doc.id).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn auto_push_off_keeps_commits_local_but_brings_in_the_remotes() {
     let doc = Shared::new().await;
     doc.set_auto_push(false);

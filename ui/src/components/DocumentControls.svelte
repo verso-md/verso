@@ -20,6 +20,7 @@
   const isGone = $derived(d.state === 'MISSING');
   const isSynced = $derived(showSync && !isGone && !d.archived);
 
+  // The buttons aren't `disabled` meanwhile: that would drop the focus.
   async function run(action: () => Promise<void>, leaves = false) {
     if (busy) return;
     busy = true;
@@ -73,25 +74,25 @@
     <form onsubmit={submitPath}>
       <label for="path-{d.id}">New path of the .md file</label>
       <input id="path-{d.id}" type="text" bind:value={newPath} spellcheck="false" autocomplete="off" autocapitalize="off" />
-      <button type="submit" disabled={busy || !newPath.trim()}>Relocate</button>
+      <button type="submit" aria-disabled={busy} disabled={!newPath.trim()}>Relocate</button>
       <button type="button" class="cancel" onclick={cancel}>Cancel</button>
     </form>
   {:else if asking === 'forget'}
     <span class="question">Remove from this list? The file and its history stay on disk.</span>
-    <button type="button" class="danger" disabled={busy} onclick={() => run(() => forgetDocument(d.id), true)}>Forget</button>
+    <button type="button" class="danger" aria-disabled={busy} onclick={() => run(() => forgetDocument(d.id), true)}>Forget</button>
     <button type="button" class="cancel" onclick={cancel}>Cancel</button>
   {:else}
     {#if isGone}
       <button type="button" class="ask-relocate" onclick={() => ask('relocate')}>Relocate…</button>
     {/if}
     {#if isSynced && (d.remoteUrl || d.pinned)}
-      <button type="button" disabled={busy} title="Keep it synced as soon as either side changes, however long ago you used it"
+      <button type="button" aria-disabled={busy} title="Keep it synced as soon as either side changes, however long ago you used it"
         onclick={() => run(() => setDocumentPinned(d.id, !d.pinned))}>{d.pinned ? 'Unpin' : 'Pin'}</button>
     {/if}
     {#if isSynced && (d.remoteUrl || d.excluded)}
-      <button type="button" disabled={busy} onclick={() => run(() => setSyncPaused(d.id, !d.excluded))}>{d.excluded ? 'Resume sync' : 'Pause sync'}</button>
+      <button type="button" aria-disabled={busy} onclick={() => run(() => setSyncPaused(d.id, !d.excluded))}>{d.excluded ? 'Resume sync' : 'Pause sync'}</button>
     {/if}
-    <button type="button" disabled={busy} title={d.archived ? undefined : 'Hide it from this list and from search, and stop syncing it'}
+    <button type="button" aria-disabled={busy} title={d.archived ? undefined : 'Hide it from this list and from search, and stop syncing it'}
       onclick={() => run(() => setDocumentArchived(d.id, !d.archived), true)}>{d.archived ? 'Unarchive' : 'Archive'}</button>
     <button type="button" class="ask-forget" onclick={() => ask('forget')}>Forget…</button>
   {/if}
@@ -147,7 +148,8 @@
     cursor: pointer;
   }
 
-  button:disabled {
+  button:disabled,
+  button[aria-disabled='true'] {
     color: var(--ink-faint);
     cursor: default;
   }

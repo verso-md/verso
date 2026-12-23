@@ -4,7 +4,8 @@
 // documents list the server renders at /home. On vso.pub the verso mark is
 // the Home link, so there is no separate button. Locally there is no such page:
 // Home is the list of documents being served, and only shows when there is
-// more than one (a workspace, or a directory holding several documents).
+// more than one (a workspace, or a directory holding several documents), or
+// on the daemon.
 import { docBase } from './api';
 import type { WorkspaceDoc } from './types';
 
@@ -25,16 +26,24 @@ export function isLocalHome(opts: { mode: string | undefined; api: string | unde
  * What the Home button shows, or null to leave it out. Locally its label
  * counts the documents, so it doubles as the sign that there are others.
  * Where labels are hidden (narrow screens) the icon shows alone; a bare
- * number beside it read as noise. On vso.pub the verso mark links home
+ * number beside it read as noise. The daemon's Home has more than the list, so
+ * there it shows for a single document too. On vso.pub the verso mark links home
  * instead.
  */
-export function homeButton(opts: { vsoPub?: boolean; hosted: boolean; docCount: number }): { label: string; title: string } | null {
+export function homeButton(opts: { vsoPub?: boolean; hosted: boolean; daemon?: boolean; docCount: number }): { label: string; title: string } | null {
   if (opts.vsoPub) return null;
   if (opts.hosted) return { label: 'home', title: 'Home' };
   if (opts.docCount > 1) {
     return { label: `${opts.docCount} docs`, title: `All documents (${opts.docCount})` };
   }
+  if (opts.daemon) return { label: 'home', title: 'Home' };
   return null;
+}
+
+/** Whether a server that lists these documents is the daemon. All others have a
+ *  default document. */
+export function isDaemonList(docs: WorkspaceDoc[]): boolean {
+  return docs.length > 0 && !docs.some(d => d.default);
 }
 
 /** URL of a served document. Every one, the default included, is under

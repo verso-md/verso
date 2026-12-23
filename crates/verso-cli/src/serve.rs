@@ -4979,7 +4979,10 @@ async fn daemon_root(registry: Arc<DocRegistry>) -> Response {
         registry.refresh_or_warn();
         let entries = registry.indexed();
         let only = match entries.as_slice() {
-            [entry] if !entry.archived => registry.listed().pop(),
+            // As the list sees it: a file without its store is missing too.
+            [entry] if !entry.archived && index::is_on_disk(Path::new(&entry.path)) => {
+                registry.get(&entry.local_id)
+            }
             _ => None,
         };
         (entries, only)

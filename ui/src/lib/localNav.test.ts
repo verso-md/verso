@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isLocalHome, homeButton, docHref, docFilePath } from './localNav';
+import { isDaemonList, isLocalHome, homeButton, docHref, docFilePath } from './localNav';
 
 describe('isLocalHome', () => {
   it('is /home on a local server', () => {
@@ -36,6 +36,14 @@ describe('homeButton', () => {
   it('local, several documents: counts them', () => {
     expect(homeButton({ hosted: false, docCount: 3 })).toEqual({ label: '3 docs', title: 'All documents (3)' });
   });
+});
+
+it("the daemon's Home is there for a single document too", () => {
+  const doc = { local_id: 'a', path: 'a', title: 'A', filename: 'a.md', default: false };
+  expect(isDaemonList([doc])).toBe(true);
+  expect(isDaemonList([{ ...doc, default: true }])).toBe(false);
+  expect(isDaemonList([])).toBe(false);
+  expect(homeButton({ hosted: false, daemon: true, docCount: 1 })).toEqual({ label: 'home', title: 'Home' });
 });
 
 describe('docHref / docFilePath', () => {

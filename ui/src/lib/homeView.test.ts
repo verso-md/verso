@@ -77,6 +77,7 @@ const go = async (hash: string) => { window.location.hash = hash; await settle()
 
 it('has archived and missing documents in lists of their own', async () => {
   followed.onChange([docOf('a'), docOf('put-away', { state: 'ARCHIVED', archived: true }), docOf('moved', { state: 'MISSING' })]);
+  followed.onOpenItems([]);
   expect(text()).toMatch(/documents 1\s*to review 0\s*archived 1\s*not found 1/);
   expect(text()).not.toContain('~/put-away.md');
   await go('archived');
@@ -88,9 +89,12 @@ it('has archived and missing documents in lists of their own', async () => {
   expect(labels()).toEqual(['Relocate…', 'Archive', 'Forget…']);
 });
 
-it('stays when the only document is one to bring back', () => {
-  followed.onChange([docOf('put-away', { state: 'ARCHIVED', archived: true })]);
-  expect(text()).toContain('archived 1');
+it.each([
+  ['shown', {}, 'documents 1'],
+  ['one to bring back', { state: 'ARCHIVED', archived: true }, 'archived 1'],
+] as const)('stays when the only document is %s', (_, over, count) => {
+  followed.onChange([docOf('only', over)]);
+  expect(text()).toContain(count);
 });
 
 it('offers what makes sense for a document', async () => {

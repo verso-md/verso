@@ -121,6 +121,7 @@ try:
         more("Shared")
         control("Shared", "Pin").click()
         expect(item("Shared").locator(".facts")).to_contain_text("pinned", timeout=WAIT)
+        expect(control("Shared", "Unpin")).to_be_focused()
         control("Shared", "Pause sync").click()
         expect(item("Shared").locator(".sync")).to_have_text("sync paused", timeout=WAIT)
         shot("controls")
@@ -183,6 +184,20 @@ try:
         verso("comment", spare, "add", "Back again")
         expect(item("Spare")).to_have_count(1, timeout=WAIT)
         ok("it is listed again after a command writes to it")
+
+        # -- A single document
+        for title in ("Shared", "Spare"):
+            more(title)
+            control(title, "Forget…").click()
+            control(title, "Forget").click()
+            expect(item(title)).to_have_count(0, timeout=WAIT)
+        page.goto(f"http://127.0.0.1:{PORT}/")
+        expect(page.locator(".prose h1")).to_contain_text("Plan", timeout=WAIT)
+        page.get_by_title("Home").click()
+        expect(item("Plan")).to_have_count(1, timeout=WAIT)
+        ok("with one document, `/` opens it, and Home is a click away")
+        verso("open", "--no-open", DOCS)
+        expect(item("Shared")).to_have_count(1, timeout=WAIT)
 
         page.set_viewport_size({"width": 360, "height": 700})
         more("Shared")

@@ -159,7 +159,9 @@ export function followDocuments(
   return stop;
 }
 
-const ITEMS_DELAY_MS = 200;
+/** Not shorter: at startup the daemon sends events for as long as it takes to
+ *  read every document, and has to look at all of them for each answer. */
+const ITEMS_DELAY_MS = 500;
 
 export interface DocSyncStatus {
   kind: 'synced' | 'syncing' | 'offline' | 'remote-ahead' | 'conflict' | 'not-uploaded' | 'paused' | 'unknown-remote' | 'unchecked';

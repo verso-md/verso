@@ -1284,7 +1284,7 @@ fn documents_are_pinned_archived_and_forgotten_without_touching_their_files() {
             .clone()
     };
     let old = id(&env);
-    let before = files_in(&env.tmp.path().join("a"));
+    let first = files_in(&env.tmp.path().join("a"));
     let run = |query: &str| graphql(env.port(), &env.bearer(), query);
     let set = |what: &str, id: &str, arg: &str| {
         run(&format!(
@@ -1301,6 +1301,8 @@ fn documents_are_pinned_archived_and_forgotten_without_touching_their_files() {
     let archived = set("setDocumentArchived", &old, "archived: true");
     let expected = serde_json::json!({"state": "ARCHIVED", "pinned": true, "archived": true});
     assert_eq!(archived, expected);
+
+    assert_eq!(files_in(&env.tmp.path().join("a")), first);
 
     env.ok(&["daemon", "restart"]);
     let count = |args: &str| {
@@ -1319,7 +1321,7 @@ fn documents_are_pinned_archived_and_forgotten_without_touching_their_files() {
     assert_eq!(run(activity)["recentActivity"], serde_json::json!([]));
     let err = env.fails(&["daemon", "sync", &doc]);
     assert!(err.contains("archived"), "{err}");
-    // Its page still opens, and writing to it doesn't bring it back.
+    // Its page still opens.
     let page = |id: &str| {
         http(
             env.port(),
@@ -1330,10 +1332,14 @@ fn documents_are_pinned_archived_and_forgotten_without_touching_their_files() {
         .0
     };
     assert_eq!(page(&old), 200);
+    // Writing to it doesn't bring it back.
+    env.ok(&["comment", &doc, "add", "Put away"]);
+    let before = files_in(&env.tmp.path().join("a"));
+    assert_eq!(count(""), 1);
 
     set("setDocumentArchived", &old, "archived: false");
     wait_for("the comment", || {
-        run(activity)["recentActivity"].as_array().unwrap().len() == 1
+        run(activity)["recentActivity"].as_array().unwrap().len() == 2
     });
 
     let forget = format!("mutation {{ forgetDocument(docId: \"{old}\") }}");
@@ -1413,6 +1419,12 @@ fn the_daemons_root_is_the_list_unless_there_is_one_document_to_show() {
     archive(true);
     assert_eq!(root(), "/home");
     archive(false);
+    assert_eq!(root(), page);
+    // Without its store it is missing too.
+    let store = env.tmp.path().join("a/.verso.doc");
+    std::fs::rename(&store, env.tmp.path().join("kept")).unwrap();
+    assert_eq!(root(), "/home");
+    std::fs::rename(env.tmp.path().join("kept"), &store).unwrap();
     assert_eq!(root(), page);
     std::fs::remove_file(&doc).unwrap();
     assert_eq!(root(), "/home");

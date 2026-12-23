@@ -45,10 +45,10 @@
     missing: (liveDocs ?? []).filter(d => listOf(d) === 'missing'),
   });
   const views = $derived.by(() => {
-    const items = openItems?.length ?? 0;
+    const items = openItems?.length;
     const all: { name: View; label: string; count: string }[] = [
       { name: 'documents', label: 'documents', count: `${lists.documents.length}` },
-      { name: 'review', label: 'to review', count: items >= MAX_OPEN_ITEMS ? `${items}+` : `${items}` },
+      { name: 'review', label: 'to review', count: items === undefined ? '' : items >= MAX_OPEN_ITEMS ? `${items}+` : `${items}` },
       { name: 'archived', label: 'archived', count: `${lists.archived.length}` },
       { name: 'missing', label: 'not found', count: `${lists.missing.length}` },
     ];
@@ -78,11 +78,10 @@
           showSync = capabilities.backgroundSync;
           showControls = capabilities.documentControls;
           unfollow = followDocuments(docs => {
-            // Not for an empty list: `/` might send the browser back here. Nor
-            // from a document that only this page can bring back.
-            const mayLeave = liveDocs === null && docs.length === 1 && listOf(docs[0]) === 'documents';
-            const onDisk = docs.filter(d => d.state !== 'MISSING');
-            if (show(onDisk.map(asWorkspaceDoc), mayLeave)) liveDocs = docs;
+            // Also with a single document: its controls, and what there is to
+            // review in it, are here. (`/` goes to the document.)
+            show(docs.filter(d => d.state !== 'MISSING').map(asWorkspaceDoc), false);
+            liveDocs = docs;
           }, () => { localState = 'unreadable'; }, () => {
             // A list on view stays; the top bar says that it isn't live.
             if (liveDocs === null) localState = 'error';
@@ -107,15 +106,14 @@
   }
 
   /** Show `docs`, or, on arriving here (`mayLeave`), go to the only one. */
-  function show(docs: WorkspaceDoc[], mayLeave: boolean): boolean {
+  function show(docs: WorkspaceDoc[], mayLeave: boolean): void {
     // One document has nothing to list: show it.
     if (mayLeave && docs.length <= 1) {
       window.location.replace(docs.length === 1 ? docHref(docs[0]) : '/');
-      return false;
+      return;
     }
     workspaceDocs.set(docs);
     localState = 'ready';
-    return true;
   }
 
   function formatDate(iso: string): string {

@@ -330,8 +330,8 @@ pub(crate) async fn sync_document_with(
             let _guard = store.lock()?;
             let config = store.read_config()?;
             ensure_same_remote(&config, remote_name, &remote)?;
-            if options.local_id.is_some() {
-                ensure_still_synced(store, &config)?;
+            if let Some(id) = options.local_id {
+                ensure_still_synced(store, &config, id)?;
             }
             apply(store, &pulled, options.asset_retry.as_ref())
         })?;
@@ -403,14 +403,21 @@ fn ensure_same_remote(
     Ok(())
 }
 
-fn ensure_still_synced(store: &Store, config: &verso_core::store::Config) -> Result<()> {
+/// Fail if the user has excluded, archived or forgotten the document `local_id`
+/// since the sync began.
+fn ensure_still_synced(
+    store: &Store,
+    config: &verso_core::store::Config,
+    local_id: &str,
+) -> Result<()> {
     anyhow::ensure!(
         !crate::index::is_excluded(store, Some(config))?,
         "the document was excluded from syncing during the sync"
     );
+    // By ID, as a forgotten document may have been listed again.
     anyhow::ensure!(
-        !crate::index::is_archived(store)?,
-        "the document was archived during the sync"
+        crate::index::by_id(local_id)?.is_some_and(|e| !e.archived),
+        "the document was archived or forgotten during the sync"
     );
     Ok(())
 }
@@ -430,8 +437,8 @@ pub(crate) fn ensure_may_push(
         config.auto_push(remote_name),
         "auto_push was turned off during the sync"
     );
-    if local_id.is_some() {
-        ensure_still_synced(store, &config)?;
+    if let Some(id) = local_id {
+        ensure_still_synced(store, &config, id)?;
         anyhow::ensure!(
             consent::of(&remote.url, &remote.doc_id)?.may_upload(),
             "uploading was turned off during the sync"
