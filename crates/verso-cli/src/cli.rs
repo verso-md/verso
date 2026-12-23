@@ -2947,13 +2947,15 @@ fn open_other_copy(from: &Path, local: &Store) -> Result<OtherCopy> {
         if !from.is_file() {
             bail!("not a bundle or a directory: {}", from.display());
         }
-        if is_md_path(from) {
-            bail!(
-                "{} is a Markdown file\n  hint: give the directory that holds the copy, or a .verso bundle",
-                from.display()
-            );
-        }
-        let unpacked = unpack_to_temp(from)?;
+        // A bundle can have any name, so only its content tells.
+        let unpacked = unpack_to_temp(from).with_context(|| {
+            let hint = if is_md_path(from) {
+                "\n  hint: for a Markdown file, give the directory that holds the copy"
+            } else {
+                ""
+            };
+            format!("failed to read bundle {}{hint}", from.display())
+        })?;
         let store = Store::open_for_file(&unpacked.path().join("document.md"))
             .context("bundle does not contain a valid verso document")?;
         return Ok(OtherCopy {
@@ -2968,10 +2970,19 @@ fn open_other_copy(from: &Path, local: &Store) -> Result<OtherCopy> {
     if store.verso_dir().canonicalize()? == local.verso_dir().canonicalize()? {
         bail!("cannot merge a document with itself");
     }
+    // No symlinks: one could bring another document's private data in, and
+    // opening a dangling `lock` would create its target. Nor a FIFO, which
+    // would block.
+    let dir = store.verso_dir();
+    let file_type = |path: &Path| path.symlink_metadata().ok().map(|m| m.file_type());
+    for path in [dir.clone(), dir.join("objects"), dir.join("asset-blobs")] {
+        if file_type(&path).is_some_and(|t| !t.is_dir()) {
+            bail!("not a regular directory: {}", path.display());
+        }
+    }
     for name in ["lock", "HEAD", "contributors.jsonl", "comments.jsonl"] {
-        let path = store.verso_dir().join(name);
-        // A dangling symlink too: opening the lock would create its target.
-        if path.symlink_metadata().is_ok() && !path.is_file() {
+        let path = dir.join(name);
+        if file_type(&path).is_some_and(|t| !t.is_file()) {
             bail!("not a regular file: {}", path.display());
         }
     }
@@ -2984,21 +2995,22 @@ fn open_other_copy(from: &Path, local: &Store) -> Result<OtherCopy> {
 /// Extract `bundle` into a new temporary directory, as the store of a
 /// `document.md` (which isn't written).
 fn unpack_to_temp(bundle: &Path) -> Result<tempfile::TempDir> {
-    let (_, entries) = read_bundle(bundle)
-        .with_context(|| format!("failed to read bundle {}", bundle.display()))?;
     let tmp_dir = tempfile::tempdir().context("failed to create temporary directory")?;
     let verso_dir = tmp_dir.path().join(".verso.document");
     fs::create_dir_all(&verso_dir)?;
-    for (path, data) in &entries {
+    read_bundle(bundle, |path, content| {
         if path == "manifest.json" || is_store_file(path, "lock") {
-            continue;
+            return Ok(());
         }
         let dest = verso_dir.join(path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&dest, data).with_context(|| format!("failed to extract {path:?}"))?;
-    }
+        fs::File::create(&dest)
+            .and_then(|mut file| std::io::copy(content, &mut file))
+            .with_context(|| format!("failed to extract {path:?}"))?;
+        Ok(())
+    })?;
     Ok(tmp_dir)
 }
 
@@ -3255,7 +3267,12 @@ pub(crate) fn cmd_merge(
 
 /// The text that `rev` records.
 fn read_revision_text(store: &Store, rev: &Revision) -> Result<String> {
-    String::from_utf8(store.read_object(&rev.content_hash)?)
+    revision_text(rev, store.read_object(&rev.content_hash)?)
+}
+
+/// `content`, the bytes of `rev`'s content blob, as text.
+fn revision_text(rev: &Revision, content: Vec<u8>) -> Result<String> {
+    String::from_utf8(content)
         .with_context(|| format!("the text of revision {} is not valid UTF-8", rev.rev_id))
 }
 
@@ -3669,17 +3686,23 @@ fn cmd_pack(
         );
     }
 
-    let tmp_path = output_path.with_extension("verso.tmp");
+    let mut tmp_bundle = tempfile::Builder::new();
+    tmp_bundle.prefix(".verso-pack-").suffix(".tmp");
+    // Like any new file, not private to the user as temporary files are.
+    #[cfg(unix)]
+    tmp_bundle.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    // A new file under a name nobody can have prepared. Deleted on any error.
+    let output_dir = bundle_parent_dir(&output_path);
+    let tmp_file = tmp_bundle
+        .tempfile_in(output_dir)
+        .with_context(|| format!("failed to create a temp bundle in {}", output_dir.display()))?;
 
     // Write to temp file first, then rename atomically.
     // Clean up the temp file on any error so it does not accumulate.
     // Archive uses flat layout (spec §22.2): manifest.json at root, then
     // HEAD, config.toml, comments.jsonl, contributors.jsonl, objects/<hash>.
     let pack_result = (|| -> Result<()> {
-        let tmp_file = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp bundle: {}", tmp_path.display()))?;
-
-        let encoder = zstd::Encoder::new(tmp_file, 3)
+        let encoder = zstd::Encoder::new(tmp_file.as_file(), 3)
             .context("failed to create zstd encoder")?
             .auto_finish();
         let mut builder = tar::Builder::new(encoder);
@@ -3791,16 +3814,11 @@ fn cmd_pack(
         Ok(())
     })();
 
-    if let Err(e) = pack_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, &output_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e)
-            .with_context(|| format!("failed to finalize bundle: {}", output_path.display()));
-    }
+    pack_result?;
+    tmp_file
+        .into_temp_path()
+        .persist(&output_path)
+        .with_context(|| format!("failed to finalize bundle: {}", output_path.display()))?;
 
     if !quiet {
         println!(
@@ -3880,13 +3898,14 @@ impl Drop for ReplacedStore {
     }
 }
 
-/// The path and content of each file in a bundle.
-type BundleEntries = Vec<(String, Vec<u8>)>;
-
-/// Read a `.verso` bundle: its manifest, checked to be of a supported format
-/// (spec §22.6 step 1), and every entry with its path, which is relative and
-/// has no `..`. `manifest.json` is among the entries.
-fn read_bundle(bundle: &Path) -> Result<(serde_json::Value, BundleEntries)> {
+/// Read a `.verso` bundle and return its manifest, checked to be of a supported
+/// format (spec §22.6 step 1). Calls `on_entry` with the path and content of
+/// each file as it is read, `manifest.json` included, so before that check.
+/// The paths are relative and have no `..`.
+fn read_bundle(
+    bundle: &Path,
+    mut on_entry: impl FnMut(&str, &mut dyn std::io::Read) -> Result<()>,
+) -> Result<serde_json::Value> {
     // Sniff magic bytes before attempting decompression to give a useful error
     // for legacy 1.0 ZIP bundles (magic: PK\x03\x04) that slip past the
     // manifest-level format_version check (which runs after zstd decode).
@@ -3914,9 +3933,7 @@ fn read_bundle(bundle: &Path) -> Result<(serde_json::Value, BundleEntries)> {
     })?;
     let mut archive = tar::Archive::new(decoder);
 
-    // Read manifest first by extracting all entries
     let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut entries_data = BundleEntries::new();
 
     for entry in archive
         .entries()
@@ -3941,14 +3958,15 @@ fn read_bundle(bundle: &Path) -> Result<(serde_json::Value, BundleEntries)> {
                 _ => {}
             }
         }
-        let mut data = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut data)
-            .context("failed to read archive entry data")?;
-
         if path == "manifest.json" {
-            manifest_bytes = Some(data.clone());
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data)
+                .context("failed to read archive entry data")?;
+            on_entry(&path, &mut data.as_slice())?;
+            manifest_bytes = Some(data);
+        } else {
+            on_entry(&path, &mut entry)?;
         }
-        entries_data.push((path, data));
     }
 
     let manifest_bytes = manifest_bytes.context("bundle missing manifest.json")?;
@@ -4000,7 +4018,7 @@ fn read_bundle(bundle: &Path) -> Result<(serde_json::Value, BundleEntries)> {
         );
     }
 
-    Ok((manifest, entries_data))
+    Ok(manifest)
 }
 
 fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
@@ -4028,7 +4046,27 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         );
     }
 
-    let (manifest, mut entries_data) = read_bundle(&bundle)?;
+    // A bundle can have any name, so it could be where a file goes.
+    for name in [format!("{bundle_stem}.md"), "manifest.json".to_string()] {
+        let dest = bundle_dir.join(&name);
+        if dest.exists() && dest.canonicalize()? == bundle.canonicalize()? {
+            bail!(
+                "unpacking {} would write {name} over the bundle itself\n  \
+                 hint: rename the bundle to end in .verso, then unpack it",
+                bundle.display()
+            );
+        }
+    }
+
+    let mut entries_data: Vec<(String, Vec<u8>)> = Vec::new();
+    let manifest = read_bundle(&bundle, |path, content| {
+        let mut data = Vec::new();
+        content
+            .read_to_end(&mut data)
+            .context("failed to read archive entry data")?;
+        entries_data.push((path.to_string(), data));
+        Ok(())
+    })?;
 
     // Check what can be checked in memory before removing an existing store.
     for (path, data) in &entries_data {
@@ -4388,7 +4426,12 @@ fn verify_object_hashes(store: &Store, local: Option<&Store>) -> Result<()> {
                     rev.rev_id
                 );
             }
-            // Verify the referenced content blob exists
+            let holder = |name: &str| match local {
+                Some(local) if has_locally(name) => local,
+                _ => store,
+            };
+            // Verify the referenced content blob exists, and is one: another
+            // revision's ID also names an object
             if !is_present(&rev.content_hash) {
                 bail!(
                     "revision {} references missing content blob {:?}",
@@ -4396,16 +4439,19 @@ fn verify_object_hashes(store: &Store, local: Option<&Store>) -> Result<()> {
                     rev.content_hash
                 );
             }
-            // A merge may need the text of any revision it brings in.
-            if let Some(local) = local {
-                let has_blob = if has_locally(&rev.content_hash) {
-                    local
-                } else {
-                    store
-                };
-                read_revision_text(has_blob, &rev)?;
+            let content = holder(&rev.content_hash).read_object(&rev.content_hash)?;
+            if hex::encode(Sha256::digest(&content)) != rev.content_hash {
+                bail!(
+                    "revision {} has content {} that is not a content blob, or is corrupt",
+                    name,
+                    rev.content_hash
+                );
             }
-            // Verify all parent revisions exist
+            // A merge may need the text of any revision it brings in.
+            if local.is_some() {
+                revision_text(&rev, content)?;
+            }
+            // Verify all parent revisions exist, and are revisions
             for parent_id in &rev.parents {
                 if !is_present(parent_id) {
                     bail!(
@@ -4414,6 +4460,9 @@ fn verify_object_hashes(store: &Store, local: Option<&Store>) -> Result<()> {
                         parent_id
                     );
                 }
+                holder(parent_id)
+                    .read_revision(parent_id)
+                    .with_context(|| format!("revision {name} has a parent that is no revision"))?;
             }
         } else if actual_hash != name {
             // Content blob: hash must match filename

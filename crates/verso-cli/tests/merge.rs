@@ -378,20 +378,23 @@ fn pack_output_replaces_a_bundle_but_not_the_document() {
     assert_eq!(env.read(head), before);
 }
 
-/// Replace the content hash of `theirs`' HEAD revision, with a revision ID that
-/// matches, as someone crafting a bundle would.
-fn craft_content_hash(env: &Env, content_hash: &str) {
+/// Replace `old` in `theirs`' HEAD revision, with a revision ID that matches, as
+/// someone crafting a bundle would.
+fn craft_revision(env: &Env, old: &str, new: &str) {
     use sha2::{Digest, Sha256};
     let rev = env.read(&format!("theirs/.verso.doc/objects/{}", env.head("theirs")));
-    let old = rev
-        .lines()
-        .find_map(|l| l.strip_prefix("content-hash:"))
-        .unwrap();
-    let rev = rev.replace(old, content_hash);
+    let rev = rev.replace(old, new);
     let (preimage, _) = rev.split_once("created-at:").unwrap();
     let id = hex::encode(Sha256::digest(preimage));
     env.write(&format!("theirs/.verso.doc/objects/{id}"), &rev);
     env.write("theirs/.verso.doc/HEAD", &format!("{id}\n"));
+}
+
+fn craft_content_hash(env: &Env, content_hash: &str) {
+    let rev = env.read(&format!("theirs/.verso.doc/objects/{}", env.head("theirs")));
+    let mut lines = rev.lines();
+    let old = lines.find_map(|l| l.strip_prefix("content-hash:")).unwrap();
+    craft_revision(env, old, content_hash);
 }
 
 /// Write `theirs` to `theirs.verso` as it is, which `verso pack` might refuse.
@@ -437,7 +440,7 @@ fn a_crafted_content_hash_reads_no_other_file() {
 #[test]
 fn a_damaged_copy_is_refused_before_the_import() {
     type Damage = fn(&Env, &str);
-    let cases: [(&str, Damage); 7] = [
+    let cases: [(&str, Damage); 9] = [
         ("no content blob for an older revision", |env, middle| {
             let rev = env.read(&format!("theirs/.verso.doc/objects/{middle}"));
             let mut lines = rev.lines();
@@ -456,6 +459,20 @@ fn a_damaged_copy_is_refused_before_the_import() {
             std::fs::write(env.path(&path), text).unwrap();
             craft_content_hash(env, &hash);
         }),
+        ("a revision as content", |env, middle| {
+            craft_content_hash(env, middle);
+        }),
+        (
+            "a content blob as the parent of a detached revision",
+            |env, _| {
+                // Without touching HEAD, whose history is checked anyway.
+                let head = env.head("theirs");
+                let rev = env.read(&format!("theirs/.verso.doc/objects/{head}"));
+                let field = |name| rev.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+                craft_revision(env, field("parent:"), field("content-hash:"));
+                env.write("theirs/.verso.doc/HEAD", &format!("{head}\n"));
+            },
+        ),
         ("bad contributors", |env, _| {
             env.write("theirs/.verso.doc/contributors.jsonl", "{\n");
         }),
@@ -512,16 +529,88 @@ fn a_fifo_is_refused() {
     }
 }
 
+/// A directory can't pass off another document's files as its own.
 #[cfg(unix)]
 #[test]
-fn a_dangling_lock_symlink_is_not_followed() {
+fn symlinks_in_a_copy_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    for name in [
+        "",
+        "objects",
+        "asset-blobs",
+        "HEAD",
+        "contributors.jsonl",
+        "comments.jsonl",
+        "lock",
+    ] {
+        let env = Env::new();
+        env.ok(&["comment", "theirs/doc.md", "add", "private", "--line", "1"]);
+        let path = env.path("theirs/.verso.doc").join(name);
+        // `join("")` ends in a slash, which would follow the link.
+        let path = path.components().collect::<PathBuf>();
+        if path.exists() {
+            std::fs::rename(&path, env.path("elsewhere")).unwrap();
+        }
+        // For `lock`, this may dangle.
+        symlink(env.path("elsewhere"), &path).unwrap();
+        let existed = env.path("elsewhere").exists();
+        let before = files(&env.path("ours"));
+        let (_, stderr) = env.fails(&["merge", "ours/doc.md", "--from", "theirs"]);
+        assert!(stderr.contains("not a regular"), "{name}: {stderr}");
+        assert_eq!(files(&env.path("ours")), before);
+        assert_eq!(env.path("elsewhere").exists(), existed);
+    }
+
+    // The path the user gives may be one.
     let env = Env::new();
-    let lock = env.path("theirs/.verso.doc/lock");
-    let _ = std::fs::remove_file(&lock);
-    std::os::unix::fs::symlink(env.path("planted"), &lock).unwrap();
-    let (_, stderr) = env.fails(&["merge", "ours/doc.md", "--from", "theirs"]);
-    assert!(stderr.contains("not a regular file"), "{stderr}");
-    assert!(!env.path("planted").exists());
+    symlink(env.path("theirs"), env.path("link")).unwrap();
+    env.ok(&["merge", "ours/doc.md", "--from", "link"]);
+}
+
+/// Nothing next to the output is written through or replaced, and the bundle
+/// isn't left private to the user.
+#[cfg(unix)]
+#[test]
+fn pack_leaves_files_next_to_the_output_alone() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let env = Env::new();
+    symlink(env.path("ours/doc.md"), env.path("a.verso.tmp")).unwrap();
+    env.write("b.verso.tmp", "mine");
+    env.ok(&["pack", "ours/doc.md", "--output", "a.verso"]);
+    env.ok(&["pack", "ours/doc.md", "--output", "b.verso"]);
+    assert_eq!(env.read("ours/doc.md"), BASE);
+    assert_eq!(env.read("b.verso.tmp"), "mine");
+
+    env.write("ordinary", "");
+    let mode = |path| env.path(path).metadata().unwrap().permissions().mode();
+    assert_eq!(mode("a.verso"), mode("ordinary"));
+
+    // A failed pack leaves no temporary file.
+    std::fs::create_dir_all(env.path("out/dir.verso")).unwrap();
+    env.fails(&["pack", "ours/doc.md", "--output", "out/dir.verso"]);
+    assert_eq!(std::fs::read_dir(env.path("out")).unwrap().count(), 1);
+}
+
+/// A bundle can have any name, but unpacking must not write over it.
+#[test]
+fn a_bundle_with_another_extension() {
+    let env = Env::new();
+    let head = env.commit("theirs", "one\n\ntwo\n\nTHREE\n");
+    env.ok(&["pack", "theirs/doc.md", "--output", "transfer.md"]);
+    env.ok(&["merge", "ours/doc.md", "--from", "transfer.md"]);
+    assert_eq!(env.head("ours"), head);
+
+    std::fs::copy(env.path("transfer.md"), env.path("manifest.json")).unwrap();
+    for (bundle, store) in [
+        ("transfer.md", ".verso.transfer"),
+        ("manifest.json", ".verso.manifest"),
+    ] {
+        let before = std::fs::read(env.path(bundle)).unwrap();
+        let (_, stderr) = env.fails(&["unpack", bundle]);
+        assert!(stderr.contains("rename the bundle"), "{stderr}");
+        assert_eq!(std::fs::read(env.path(bundle)).unwrap(), before);
+        assert!(!env.path(store).exists());
+    }
 }
 
 #[test]
