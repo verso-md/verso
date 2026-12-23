@@ -231,6 +231,8 @@ impl<'a> LockWait<'a> {
 
     /// Sleep until the next try. Fails once the time is up.
     fn sleep(&mut self) -> Result<()> {
+        #[cfg(test)]
+        tests::report_lock_wait();
         let mut pause = self.backoff;
         if let Some(deadline) = self.deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2170,6 +2172,20 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    std::thread_local! {
+        /// Told each time this thread is about to sleep while it waits for a
+        /// lock, so with the lock file open or just found to be replaced.
+        static ON_LOCK_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn report_lock_wait() {
+        ON_LOCK_WAIT.with_borrow(|waits| {
+            // Fails once the test has heard enough.
+            waits.as_ref().map(|waits| waits.send(()));
+        });
+    }
+
     /// As `unpack --force` does while another process waits for the lock.
     #[cfg(unix)]
     #[test]
@@ -2180,24 +2196,21 @@ mod tests {
         type Lock = fn(&Store) -> Result<Option<FileLockGuard>>;
         let locks: [Lock; 2] = [|s| s.lock().map(Some), Store::read_lock];
         for lock in locks {
-            // Complete before it is moved into place, so that a waiter that
-            // comes late finds it as it is at the end.
             let new = Store::init(&dir.join("new"), "document").unwrap();
             // With a lock file, so that it is a matter of which file it is.
             drop(new.lock().unwrap());
             let old = store.lock().unwrap();
-            let (starting, started) = std::sync::mpsc::channel();
+            let (waits, is_waiting) = std::sync::mpsc::channel();
             std::thread::scope(|s| {
-                let waiter = s.spawn(|| {
-                    starting.send(()).unwrap();
-                    let _guard = lock(&store).unwrap().unwrap();
+                let (store, lock) = (&store, &lock);
+                let waiter = s.spawn(move || {
+                    ON_LOCK_WAIT.set(Some(waits));
+                    let _guard = lock(store).unwrap().unwrap();
                     store.write_head("rev1").unwrap();
                     let new_file = fs::File::open(store.lock_path()).unwrap();
                     assert!(new_file.try_lock().is_err(), "not the new store's lock");
                 });
-                started.recv().unwrap();
-                // Until it waits, most likely. If not, there is less to test.
-                std::thread::sleep(Duration::from_millis(100));
+                is_waiting.recv().unwrap();
                 fs::rename(store.verso_dir(), &away).unwrap();
                 fs::rename(new.verso_dir(), store.verso_dir()).unwrap();
                 drop(old);
@@ -2216,9 +2229,14 @@ mod tests {
         let dir = tmp_dir();
         let store = Store::init(&dir, "document").unwrap();
         let guard = store.lock().unwrap();
+        let (waits, is_waiting) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| store.lock_with_timeout(Duration::from_secs(30)).map(drop));
-            std::thread::sleep(Duration::from_millis(100));
+            let store = &store;
+            let waiter = s.spawn(move || {
+                ON_LOCK_WAIT.set(Some(waits));
+                store.lock_with_timeout(Duration::from_secs(30)).map(drop)
+            });
+            is_waiting.recv().unwrap();
             fs::rename(store.verso_dir(), dir.join("away")).unwrap();
             drop(guard);
             let err = waiter.join().unwrap().unwrap_err();
