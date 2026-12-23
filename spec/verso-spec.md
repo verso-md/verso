@@ -2013,7 +2013,7 @@ Base is the 3,000 lines `line 0\n` through `line 2999\n`. Left (revision `aaa`, 
 - Old: `| a | b |\n| - | - |\n| x | 5 |\n| y | 5 |\n`
 - New: `| a   | b |\n| --- | - |\n| x   | 5 |\n| y   | 5 |\n`
 - Anchor: `{start: 36, end: 37, exact: "5", prefix: "| a | b |\n| - | - |\n| x | 5 |\n| y | ", suffix: " |"}`
-- Step 1 fails. Step 1b (Section 14.8): the normal form of the table is `|a|b|\n|-|-|\n|x|5|\n|y|5|`, with two occurrences.
+- Step 1 fails. Step 1b (Section 14.8): the normal form of the table is `|a|b|\n|---|-|\n|x|5|\n|y|5|`, with two occurrences.
 - First occurrence: the rows above, the cells before (`|x|` instead of `|y|`) and the rows below have changed, and the cells after say nothing. It is doubtful.
 - Second occurrence: the rows above, the cells before and the rows below (none) fit, and the cells after say nothing.
 - Result: ATTACHED at [44, 45)
