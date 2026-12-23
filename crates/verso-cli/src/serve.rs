@@ -8693,8 +8693,8 @@ mod tests {
     }
 
     /// Post a suggestion while the file is `on_disk`, on its `nth` text (from 0) that is
-    /// `exact` with that context, naming HEAD as the browser does. Returns the response, and how many
-    /// records are stored then.
+    /// `exact` with that context, naming HEAD as the browser does. Returns the response,
+    /// and how many records are stored then.
     async fn suggest_on_disk(
         head: &str,
         on_disk: &str,

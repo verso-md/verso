@@ -93,3 +93,14 @@ it('asks to select the text again if other text was committed', async () => {
   expect(document.querySelector('.tooltip-retry')).toBeNull();
   expect(sent.at(-1)!.rev).toBe('old');
 });
+
+it('can still send it if the server was unreachable in between', async () => {
+  await send('.tooltip-submit');
+  vi.mocked(fetch).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  await send('.tooltip-retry');
+  expect(error()).toContain('Could not reach the server');
+  head = 'new';
+  doc.set(docAt('new'));
+  await send('.tooltip-retry');
+  expect(onClose).toHaveBeenCalled();
+});
