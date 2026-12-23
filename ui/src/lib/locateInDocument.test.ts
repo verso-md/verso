@@ -94,6 +94,26 @@ describe('locateInDocument', () => {
     }
   });
 
+  it('finds rendered text whose offsets are within Markdown or around HTML', () => {
+    for (const [first, start, end] of [
+      ['**bold** text here', 2, 13],
+      ['**very bold** text here', 7, 18],
+      ['<b>bold</b> text here', 0, 16],
+    ] as const) {
+      const text = `${first}\n\nplain\n\nbold text here\n`;
+      for (const suffix of ['', ' here']) {
+        const anchor = { rev: '', exact: 'bold text', prefix: '', suffix, start, end };
+        for (const file of [text, crlf(text)]) expect(copyFound(file, anchor), file).toBe(0);
+      }
+    }
+  });
+
+  it('goes by the text around it when the offsets are past the end of the file', () => {
+    const anchor = { rev: '', exact: 'Same.', prefix: 'gone ', suffix: ' x', start: 500, end: 505 };
+    expect(copyFound('Same. x\n\nmid Same. y\n\nlast Same.', anchor)).toBe(0);
+    expect(copyFound('A the b\n\nlast the c the end.', { ...anchor, exact: 'the', prefix: 'was ', suffix: ' gone' })).toBeNull();
+  });
+
   it('follows text past an uncommitted edit above it, not a copy where it was', () => {
     const file = `Same. x\n\n${PLAN.replace('- Same.', '- The Same.')}`;
     const anchor = { ...anchorFor(file, 'Same.', 2), prefix: 'The ', start: 0, end: 5 };

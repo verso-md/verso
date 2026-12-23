@@ -20,7 +20,8 @@ export function locateInDocument(
   const { exact, start, end } = spanInFile(content, anchor, plainTextWithDefinitions(definitions));
   // Rendered elements have the offsets the Markdown parser reported.
   const skipped = sourceOffset(content, 0);
-  const byPosition = article.querySelector('pre.source-fallback')
+  // Offsets past the end of the file hold nothing, and say nothing about where the text is.
+  const byPosition = start >= end ? null : article.querySelector('pre.source-fallback')
     ? findInSourceFallback(article, content, exact, start, end)
     : findTextBySourcePosition(article, exact, start - skipped, end - skipped, sourceIndex, definitions, content.slice(skipped));
   return byPosition

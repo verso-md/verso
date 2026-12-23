@@ -184,12 +184,17 @@ export function spanInFile(
   // the source here has Markdown in it.
   if (!literal) {
     const plain = normalizeWhitespace(anchor.exact);
-    const asRendered = readings.find(r => normalizeWhitespace(rendered(textAt(r))) === plain);
+    const bare = withoutMarkup(anchor.exact);
+    const asRendered = readings.find(r => r.start < r.end
+      && (normalizeWhitespace(rendered(textAt(r))) === plain || withoutMarkup(textAt(r)) === bare));
     if (asRendered) return { exact: anchor.exact, ...asRendered };
   }
   if (span) return found(span);
   return literal ? found(literal) : { exact: anchor.exact, ...committed };
 }
+
+/** `source` without inline HTML tags and emphasis or code marks, which rendering a part that has only one of a pair keeps. */
+const withoutMarkup = (source: string) => normalizeWhitespace(source.replace(/<[^<>]*>|[*_~`]/g, ''));
 
 /** The anchored span, if `anchor` fits `content` at code point `usv`. */
 function spanAtOffset(content: string, { exact, prefix, suffix }: Locatable, usv: number): { start: number; end: number } | null {
