@@ -590,6 +590,12 @@ describe('buildAnchorUsv / buildAnchorFromUtf16', () => {
     expect(anchor.end).toBe(7);
   });
 
+  // The server must not look for that space in the canonicalized file, which hasn't got it.
+  it('keeps a space at the end of the line as context', () => {
+    const anchor = buildAnchorFromUtf16('Todo \n\nTodo list.\n', 'rev1', 0, 4);
+    expect(anchor).toEqual({ rev: 'rev1', start: 0, end: 4, exact: 'Todo', prefix: '', suffix: ' ' });
+  });
+
   it('converts UTF-16 offsets to USV offsets', () => {
     const content = '😀 hello world';
     // In UTF-16, "😀" occupies indices 0-1, so "hello" starts at UTF-16 index 3.

@@ -8703,6 +8703,16 @@ mod tests {
         }
     }
 
+    /// The space after the text is not in the canonical text, where only the other
+    /// `Todo` is followed by one.
+    #[tokio::test]
+    async fn test_accept_never_replaces_a_copy_when_a_trailing_space_is_the_context() {
+        let head = "Intro.\n\nTodo list for later.\n";
+        let on_disk = format!("Todo \n\n{head}");
+        let (code, after, _) = accept_on_disk(head, &on_disk, &[("Todo", 0, "", " ")]).await;
+        assert_eq!((code, after), (StatusCode::OK, format!("X\n\n{head}")));
+    }
+
     #[test]
     fn test_changed_ranges_leaves_out_what_stays() {
         let text = "- [ ] a\n- [ ] a\n";
