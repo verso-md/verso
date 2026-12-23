@@ -27,6 +27,12 @@ pub(crate) fn contributor(name: &str) -> Contributor {
     }
 }
 
+/// Record `store`'s document in the index, and return its ID.
+pub(crate) fn register(store: &Store) -> String {
+    let doc = (store.working_copy_path(), store.stem.clone());
+    crate::index::register(&[doc]).unwrap().remove(0).local_id
+}
+
 /// A store named `doc` in a directory of its own under `root`.
 fn replica(root: &Path, name: &str) -> Store {
     let dir = root.join(name);
@@ -846,8 +852,9 @@ async fn a_failed_push_still_names_the_losing_revision() {
     let (ours, theirs) = ours_and_theirs(&a, &remote);
     remote.before_next_push(|server| std::fs::remove_dir_all(server.verso_dir()).unwrap());
 
+    let id = register(&a);
     let err = Syncer::default()
-        .sync("x", &a, SyncRequest::default())
+        .sync(&id, &a, SyncRequest::default())
         .await
         .unwrap_err();
     let err = format!("{err:#}");
@@ -872,8 +879,9 @@ async fn a_failure_after_head_moves_names_the_losing_revision() {
         std::fs::create_dir(&comments).unwrap();
     });
 
+    let id = register(&a);
     let err = Syncer::default()
-        .sync("x", &a, SyncRequest::default())
+        .sync(&id, &a, SyncRequest::default())
         .await
         .unwrap_err();
     let err = format!("{err:#}");
@@ -1193,10 +1201,11 @@ async fn a_remote_with_no_revisions_is_pushed_to() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_last_sync_is_kept() {
     let (_tmp, a, _remote) = setup().await;
+    let id = register(&a);
     let syncer = Syncer::default();
-    assert!(syncer.last("x").is_none());
-    syncer.sync("x", &a, SyncRequest::default()).await.unwrap();
-    assert_eq!(syncer.last("x").unwrap().report.state, SyncState::Synced);
+    assert!(syncer.last(&id).is_none());
+    syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
+    assert_eq!(syncer.last(&id).unwrap().report.state, SyncState::Synced);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1305,8 +1314,9 @@ async fn syncer_needs_a_remote() {
     let tmp = tempfile::tempdir().unwrap();
     let a = replica(tmp.path(), "a");
     commit(&a, &contributor("Ann"), BASE);
+    let id = register(&a);
     let err = Syncer::default()
-        .sync("x", &a, SyncRequest::default())
+        .sync(&id, &a, SyncRequest::default())
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("no remote"), "{err:#}");
@@ -1634,14 +1644,15 @@ async fn a_failed_image_write_is_reported_and_retried() {
     // A file where the image's directory should be.
     std::fs::write(a.root.join("assets"), b"in the way").unwrap();
 
+    let id = register(&a);
     let syncer = Syncer::default();
-    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
+    let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
     assert_eq!(last.report.change, HeadChange::FastForward);
     assert!(last.report.asset_restore_error.is_some());
     assert!(!a.root.join(PIC).exists());
 
     std::fs::remove_file(a.root.join("assets")).unwrap();
-    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
+    let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
     assert_eq!(last.report.change, HeadChange::Unchanged);
     assert!(last.report.asset_restore_error.is_none());
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
@@ -1680,18 +1691,19 @@ async fn a_failed_image_replacement_is_retried() {
     let in_the_way = a.root.join(temp);
     std::fs::create_dir(&in_the_way).unwrap();
 
+    let id = register(&a);
     let syncer = Syncer::default();
-    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
+    let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
     assert_eq!(last.report.change, HeadChange::FastForward);
     assert!(last.report.asset_restore_error.is_some());
     let r3 = push(&text.replace("Third.", "3rd."));
-    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
+    let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
     assert!(last.report.asset_restore_error.is_some());
     assert_eq!(a.read_head().unwrap().unwrap(), r2);
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"base");
 
     std::fs::remove_dir(&in_the_way).unwrap();
-    let last = syncer.sync("a", &a, SyncRequest::default()).await.unwrap();
+    let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
     assert!(last.report.asset_restore_error.is_none());
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
     assert_eq!(a.read_head().unwrap().unwrap(), r3);
@@ -1798,6 +1810,7 @@ async fn a_fetch_is_not_applied_once_the_document_was_excluded() {
     commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
     let (before, remote_before) = (snapshot(&a), snapshot(&server));
     let lock = tokio::sync::Mutex::new(());
+    let id = register(&a);
     let syncer = Syncer::default();
     let request = || SyncRequest {
         write_lock: Some(&lock),
@@ -1813,7 +1826,7 @@ async fn a_fetch_is_not_applied_once_the_document_was_excluded() {
         a.set_excluded(true).unwrap();
         drop(held);
     };
-    let (result, ()) = tokio::join!(syncer.sync("a", &a, request()), exclude);
+    let (result, ()) = tokio::join!(syncer.sync(&id, &a, request()), exclude);
     let err = format!("{:#}", result.err().unwrap());
     assert!(err.contains("excluded from syncing during"), "{err}");
     assert_eq!(snapshot(&a), before);
@@ -1821,7 +1834,7 @@ async fn a_fetch_is_not_applied_once_the_document_was_excluded() {
 
     // It was only the exclusion that held all of it back.
     a.set_excluded(false).unwrap();
-    syncer.sync("a", &a, request()).await.unwrap();
+    syncer.sync(&id, &a, request()).await.unwrap();
     assert_eq!(ids(&a), ["c1", "s1"]);
     assert_eq!(remote.pushes(), 1);
     assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
@@ -1843,13 +1856,14 @@ async fn a_new_name_is_pushed_once_pushing_is_allowed_again() {
         config.sync.auto_push = Some(auto_push);
         a.write_config(&config).unwrap();
     };
+    let id = register(&a);
     let syncer = Syncer::default();
     let sync = || {
         let request = SyncRequest {
             is_background: true,
             ..Default::default()
         };
-        syncer.sync("a", &a, request)
+        syncer.sync(&id, &a, request)
     };
     let name = || remote.store().read_contributors().unwrap()[0].name.clone();
     let state = || LocalState::read(&a).unwrap().unwrap();
@@ -1861,11 +1875,11 @@ async fn a_new_name_is_pushed_once_pushing_is_allowed_again() {
         head: state().head,
         comments_digest: state().comments_digest,
     };
-    assert!(needs_sync(&state(), &same, syncer.last("a").as_ref()));
+    assert!(needs_sync(&state(), &same, syncer.last(&id).as_ref()));
     let report = sync().await.unwrap().report;
     assert_eq!((report.author, report.unpushed), (None, false));
     assert_eq!(name(), "Ann");
-    assert!(!needs_sync(&state(), &same, syncer.last("a").as_ref()));
+    assert!(!needs_sync(&state(), &same, syncer.last(&id).as_ref()));
     set("Anna", true);
     sync().await.unwrap();
     assert_eq!(name(), "Anna");

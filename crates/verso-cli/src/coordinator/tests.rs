@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::consent;
-use crate::sync::tests::{clone, comment, commit, contributor, serve_remote, Remote, BASE};
+use crate::sync::tests::{
+    clone, comment, commit, contributor, register, serve_remote, Remote, BASE,
+};
 
 const TIMING: Timing = Timing {
     poll: Duration::from_millis(200),
@@ -67,12 +69,6 @@ impl Shared {
     fn is_current(&self) -> bool {
         self.store.read_head().unwrap() == Some(self.remote.head())
     }
-}
-
-/// Record `store`'s document in the index, and return its ID.
-fn register(store: &Store) -> String {
-    let doc = (store.working_copy_path(), store.stem.clone());
-    index::register(&[doc]).unwrap().remove(0).local_id
 }
 
 fn start(max_active: usize, timing: Timing) -> Arc<Coordinator> {
