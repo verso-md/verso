@@ -1424,12 +1424,16 @@ impl Catalog {
     /// Whether the config of one of the documents `ids` was changed since the
     /// last refresh read it, such as by hand.
     fn is_config_changed(&self, ids: &HashSet<String>) -> bool {
-        let records = self.records.lock().unwrap();
-        let known = ids.iter().filter_map(|id| records.get(id));
-        // `read_each` has just read the stamp.
-        known
-            .filter_map(|r| Some((r.stamp.as_ref()?.0[CONFIG], r.remote.stamp)))
-            .any(|(now, then)| now != then)
+        let known: Vec<_> = {
+            let records = self.records.lock().unwrap();
+            let known = ids.iter().filter_map(|id| records.get(id));
+            known.map(|r| (r.path.clone(), r.remote.stamp)).collect()
+        };
+        // Not the stamp in the record, which stays old while the store is busy.
+        known.iter().any(|(path, then)| {
+            let store = Store::open_for_file(Path::new(path));
+            store.is_ok_and(|s| Stamp::of(&s).0[CONFIG] != *then)
+        })
     }
 
     async fn read_each(self: &Arc<Self>, ids: HashSet<String>) {

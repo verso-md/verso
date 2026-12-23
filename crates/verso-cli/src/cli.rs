@@ -940,7 +940,6 @@ fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
                 cfg!(windows)
             )
         );
-        return Ok(());
     }
     let consent = consent::of(&target.url, &target.doc_id).unwrap_or_default();
     if consent == consent::Consent::default() {
@@ -3761,6 +3760,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
     }
 
+    let mut paths = entries_data.iter().map(|(path, _)| path);
+    if !paths.any(|path| is_store_file(path, "config.toml")) {
+        bail!("invalid bundle: it has no config.toml");
+    }
+
     // The user's own `auto_push = false`, and whether they excluded the document
     // from background sync, outlive the store they were set in.
     let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
@@ -3770,6 +3774,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         lock => lock.and_then(Result::ok),
     };
     let old_config = old_store.as_ref().and_then(|s| s.read_config().ok());
+    let old_setting = old_config.as_ref().map(|c| c.sync.excluded);
     let was_excluded = match (&old_store, &old_config) {
         (None, _) => Some(None),
         (Some(_), None) => None,
@@ -3819,6 +3824,14 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     };
     // Its key is the path, where the new store gets a lock of its own.
     drop(old_lock);
+    // On Windows, it wasn't locked just before the move.
+    if let Some(replaced) = replaced.as_ref().filter(|_| cfg!(windows)) {
+        let config = fs::read_to_string(replaced.old.join("config.toml")).ok();
+        let config = config.and_then(|c| toml::from_str::<verso_core::store::Config>(&c).ok());
+        if config.map(|c| c.sync.excluded) != old_setting {
+            bail!("the document's settings were just changed; try again");
+        }
+    }
 
     // manifest.json is written unconditionally below, before the store is
     // even opened; remember whether it already existed so a failure further

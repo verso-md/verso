@@ -420,6 +420,8 @@ pub(crate) fn exclude(store: &Store, excluded: bool) -> Result<()> {
 }
 
 fn exclude_in(home_dir: &Path, store: &Store, excluded: bool) -> Result<()> {
+    // Another change can't come between the config and the index.
+    let _guard = store.lock()?;
     store.set_excluded(excluded)?;
     let path = canonicalize_index_path(&store.working_copy_path())?;
     let config = config_at(&path);
@@ -437,7 +439,9 @@ pub(crate) fn set_excluded(local_id: &str, excluded: bool) -> Result<bool> {
     let Some(known) = find(&state::open(&home_dir)?, "local_id", local_id)? else {
         return Ok(false);
     };
-    Store::open_for_file(Path::new(&known.path))?.set_excluded(excluded)?;
+    let store = Store::open_for_file(Path::new(&known.path))?;
+    let _guard = store.lock()?;
+    store.set_excluded(excluded)?;
     set_flag_in(&home_dir, local_id, "excluded", excluded)
 }
 

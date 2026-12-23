@@ -2367,3 +2367,56 @@ fn a_moved_document_stays_excluded() {
         pushes.load(std::sync::atomic::Ordering::SeqCst) > before
     });
 }
+
+/// A bundle can need both `include` and `allow` before it syncs.
+#[test]
+fn unpacking_an_excluded_document_with_an_unknown_remote_names_both() {
+    let (env, other) = (Env::new(), Env::new());
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "one", &file]);
+    set_origin(&env, &file, "http://127.0.0.1:9");
+    env.ok(&["daemon", "exclude", &file]);
+    env.ok(&["pack", &file]);
+    let bundle = other.tmp.path().join("plan.verso");
+    std::fs::copy(Path::new(&file).with_extension("verso"), &bundle).unwrap();
+    let out = other.run(&["unpack", bundle.to_str().unwrap()]);
+    assert!(out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("daemon include"), "{err}");
+    assert!(err.contains("daemon allow"), "{err}");
+}
+
+/// The config holds what the user chose, so a bundle without one must not
+/// replace a store that has it.
+#[test]
+fn a_bundle_without_a_config_replaces_nothing() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "one", &file]);
+    env.ok(&["pack", &file]);
+    env.ok(&["daemon", "exclude", &file]);
+    let bundle = Path::new(&file).with_extension("verso");
+
+    let whole = zstd::decode_all(std::fs::File::open(&bundle).unwrap()).unwrap();
+    let mut without = tar::Builder::new(Vec::new());
+    let mut left_out = 0;
+    for entry in tar::Archive::new(&whole[..]).entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().into_owned();
+        if path.ends_with("config.toml") {
+            left_out += 1;
+            continue;
+        }
+        let mut header = entry.header().clone();
+        without.append_data(&mut header, path, &mut entry).unwrap();
+    }
+    assert_eq!(left_out, 1);
+    let packed = zstd::encode_all(&without.into_inner().unwrap()[..], 3).unwrap();
+    std::fs::write(&bundle, packed).unwrap();
+
+    let err = env.fails(&["unpack", "--force", bundle.to_str().unwrap()]);
+    assert!(err.contains("it has no config.toml"), "{err}");
+    let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+    let text = std::fs::read_to_string(config).unwrap();
+    assert!(text.contains("excluded = true"), "{text}");
+}
