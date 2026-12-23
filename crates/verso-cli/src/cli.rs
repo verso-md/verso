@@ -5688,7 +5688,10 @@ async fn cmd_share_inner(
         .and_then(|v| v.as_str())
         .context("missing id in response")?;
     validate_doc_id(doc_id).with_context(|| {
-        format!("{server_url} created the document, but with an ID that can't be used")
+        format!(
+            "{server_url} created the document, but with an ID that can't be used; \
+             running `verso share` again would create another copy there"
+        )
     })?;
 
     // Save remote config

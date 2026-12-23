@@ -153,7 +153,7 @@ Before uploading, implementations SHOULD print the resolved server and the rule 
 
 Servers chosen by rules 1–3 are explicit choices and MUST NOT prompt. `--quiet` MUST NOT skip the confirmation. A declined or failed confirmation MUST exit with a non-zero status, MUST upload nothing, and MUST NOT write or change remote configuration.
 
-After the document is created, implementations MUST record the server URL and returned `doc_id` in the remote (spec §6.3). If the remote already existed without a `doc_id`, its `url` is replaced by the server the document was created on.
+After the document is created, implementations MUST record the server URL and returned `doc_id` in the remote (spec §6.3). If the returned `doc_id` is not valid (protocol §3.1), they MUST instead fail without writing the remote, and the error SHOULD say that the document was created and that sharing again would create another. If the remote already existed without a `doc_id`, its `url` is replaced by the server the document was created on.
 
 ## `verso push <stem>.md [<remote>]`
 

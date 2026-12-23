@@ -521,8 +521,19 @@ fn share_rejects_an_invalid_doc_id_from_the_server() {
         let err = stderr(&out);
         assert!(err.contains("invalid document ID"), "{}", err);
         assert!(err.contains("created the document"), "{}", err);
+        assert!(err.contains("would create another copy"), "{}", err);
         assert!(!env.remote_configured(), "{:?}", bad);
     }
+}
+
+#[test]
+fn share_takes_only_the_server_from_a_link() {
+    // The link's path, and so its document ID, isn't used (protocol §3.5).
+    let env = Env::new();
+    let server = MockServer::start();
+    let link = format!("{}/base/d/a.b/doc", server.url);
+    env.run_ok(&["share", "doc.md", &link]);
+    assert_eq!(server.hits(), 1);
 }
 
 #[test]

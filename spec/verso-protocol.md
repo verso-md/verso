@@ -378,11 +378,12 @@ A document's link (its share link) is made from the remote's `url`, without a sl
 **Servers.**
 
 - A server that has web pages for documents SHOULD answer `GET {url}/d/{doc_id}` with the document's page or a redirect to it. A server whose pages are elsewhere needs only this redirect for the links clients print to work.
-- It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document. The one exception to the page: a server MAY serve the document's assets under `{url}/d/{doc_id}/` (Section 5.6), and answer with the asset when `{name}` is the path of one.
+- It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document.
+- It MAY serve the document's assets at longer paths under `{url}/d/{doc_id}/`, such as `{url}/d/{doc_id}/assets/diagram.png` (Section 5.6). These can't be confused with `{name}`, because an asset's path starts with its directory.
 - Where its pages offer a link to copy, that link SHOULD have one of the two forms above, because clients can't read a `doc_id` from any other.
 - A server without web pages for documents still conforms to this protocol. Documents sync as usual, but the links that clients print for them don't open.
 
-**Clients.** A client that accepts a document link reads `url` and `doc_id` from the end of its path, as the CLI Reference describes under `verso remote add`. It MUST reject a link whose `doc_id` is not valid (Section 3.1), and MUST NOT decode or repair it. It sends its requests to `{url}/graphql` and doesn't need to fetch the link itself.
+**Clients.** A client that accepts a link to say which document it means, as `verso push`, `verso pull` and `verso remote add` do, reads `url` and `doc_id` from the end of its path, as the CLI Reference describes under `verso remote add`. It MUST reject a link whose `doc_id` is not valid (Section 3.1), and MUST NOT decode or repair it. It sends its requests to `{url}/graphql` and doesn't need to fetch the link itself. These rules don't apply where a link only names a server, as in `verso share <stem>.md <url>`, which ignores the link's path (CLI Reference, Section 9).
 
 ---
 
