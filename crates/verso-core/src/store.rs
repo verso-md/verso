@@ -77,8 +77,9 @@ impl FileLockGuard {
     /// directory: this thread then holds the lock of `path`, and no longer that
     /// of the path it was acquired at.
     ///
-    /// Fails, and releases the lock, if the locked file isn't the one at `path`,
-    /// or if this thread has another guard for the old path or for `path`.
+    /// Fails, and drops this guard, if the locked file isn't the one at `path`,
+    /// or if this thread has another guard for the old path or holds the lock of
+    /// `path` already.
     pub fn moved_to(mut self, path: &Path) -> Result<Self> {
         let key = canonical_lock_key(path);
         LOCK_DEPTH.with(|depths| {

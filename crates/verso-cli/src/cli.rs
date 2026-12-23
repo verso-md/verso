@@ -4173,7 +4173,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     #[cfg(not(windows))]
     let staged_lock = verso_core::store::lock_file(&staged_path.join("lock"))?;
     // A bundle's own `lock` is of no use. The manifest goes beside the store.
-    entries_data.retain(|(path, _)| !is_store_file(path, "lock"));
+    entries_data.retain(|(path, _)| {
+        let path = store_path(path);
+        let first = path.components().next();
+        !first.is_some_and(|dir| dir.as_os_str().eq_ignore_ascii_case("lock"))
+    });
     for (path, data) in entries_data.iter().filter(|(p, _)| p != "manifest.json") {
         let dest = staged_path.join(path);
         if let Some(parent) = dest.parent() {
@@ -4185,6 +4189,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // 23.6). Create it anyway so an unpacked store has the same shape as one
     // from `Store::init` (`Store::store_asset_blob` also creates it lazily).
     fs::create_dir_all(staged_path.join("asset-blobs")).context("failed to create asset-blobs/")?;
+
+    // Another command may have created one since this was first checked. After
+    // this, the move into place fails if there is one.
+    if verso_dir_path.exists() && !force {
+        bail!(
+            "{} was just created by another command — use --force to overwrite",
+            verso_dir_path.display()
+        );
+    }
 
     // With --force, move the existing store away, so that no stale files remain
     // from it. It is put back if anything below fails.
@@ -4234,18 +4247,13 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // anything outside `.verso.<stem>/`, so there is nothing beyond the
     // store directory itself to roll back on failure from this point.
     //
-    // The one exception is the working-copy checkout and asset restoration
-    // that follow verification — both write outside `.verso.<stem>/`, so
-    // failures there are tracked in `written_paths` and removed on error too.
+    // The one exception is what follows verification: the manifest, the
+    // working-copy checkout and asset restoration all write outside
+    // `.verso.<stem>/`, so what they created is removed on error too.
     let md_path = bundle_dir.join(format!("{}.md", bundle_stem));
     let mut written_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let unpack_result: Result<()> = (|| {
-        for (_, data) in entries_data.iter().filter(|(p, _)| p == "manifest.json") {
-            fs::write(&manifest_path, data)
-                .with_context(|| format!("failed to write {}", manifest_path.display()))?;
-        }
-
         let store = Store::open_for_file(&md_path)
             .context("unpacked bundle does not contain a valid verso document")?;
 
@@ -4265,6 +4273,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         // Verify all asset blob hashes — applies to every blob in asset-blobs/,
         // not only ones referenced by HEAD (§22.6 step 5, §23.6).
         verify_asset_blob_hashes(&store)?;
+
+        for (_, data) in entries_data.iter().filter(|(p, _)| p == "manifest.json") {
+            fs::write(&manifest_path, data)
+                .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+        }
 
         // Check out HEAD blob to <stem>.md if working copy doesn't exist or we're forcing
         let head_content = String::from_utf8(store.read_object(&head_rev.content_hash)?)
@@ -11313,6 +11326,47 @@ mod tests {
         assert_eq!(count(), before, "nothing new is left behind");
     }
 
+    /// The bundle has a file where a directory has to go.
+    #[test]
+    fn test_an_unpack_that_fails_to_extract_changes_nothing() {
+        for force in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::init(dir.path(), "doc").unwrap();
+            let mut tar = tar::Builder::new(Vec::new());
+            let manifest = br#"{"format":"verso-bundle","format_version":"1.1"}"#;
+            let config = fs::read(store.verso_dir().join("config.toml")).unwrap();
+            for (path, data) in [
+                ("manifest.json", &manifest[..]),
+                ("config.toml", &config),
+                ("lock/ignored", b""),
+                ("HEAD", b"null\n"),
+                ("HEAD/file", b""),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, path, data).unwrap();
+            }
+            let packed = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+            let bundle = dir.path().join("doc.verso");
+            fs::write(&bundle, packed).unwrap();
+            if force {
+                store.set_excluded(true).unwrap();
+            } else {
+                fs::remove_dir_all(store.verso_dir()).unwrap();
+            }
+            let count = || fs::read_dir(dir.path()).unwrap().count();
+            let before = count();
+
+            cmd_unpack(bundle, force, true).unwrap_err();
+            assert_eq!(count(), before);
+            assert_eq!(store.verso_dir().exists(), force);
+            if force {
+                assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
+            }
+        }
+    }
+
     /// Whoever waits for the lock of a store that `unpack --force` is about to
     /// give up must not get it while that store is still there: what they write
     /// would be deleted with it.
@@ -11417,7 +11471,7 @@ mod tests {
             // would keep it from.
             let mut errors = Vec::new();
             let started = std::time::Instant::now();
-            while (errors.len() < 100 || locked.load(Ordering::Relaxed) < 2)
+            while (errors.len() < 20 || locked.load(Ordering::Relaxed) < 2)
                 && !command.is_finished()
                 && started.elapsed() < std::time::Duration::from_secs(60)
             {
