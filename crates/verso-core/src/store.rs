@@ -2113,50 +2113,25 @@ mod tests {
     #[test]
     fn test_lock_stores_canonical_order_avoids_deadlock() {
         let dir = tmp_dir();
-        let _a = Store::init(&dir, "alpha").unwrap();
-        let _b = Store::init(&dir, "beta").unwrap();
+        let alpha = Store::init(&dir, "alpha").unwrap();
+        let beta = Store::init(&dir, "beta").unwrap();
 
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let d1 = dir.clone();
-        let b1 = barrier.clone();
-        let t1 = std::thread::spawn(move || {
-            let sa = Store {
-                root: d1.clone(),
-                stem: "alpha".to_string(),
+        // Both threads start each round together, so every round is a chance to
+        // deadlock, and neither waits for more than one turn of the other: the
+        // lock timeout is the production one, and fsyncs are slow under load.
+        for _ in 0..10 {
+            let barrier = std::sync::Barrier::new(2);
+            let lock_and_write = |first: &Store, second: &Store| {
+                barrier.wait();
+                let _g = lock_stores(first, second).unwrap();
+                first.write_head("a").unwrap();
+                second.write_head("b").unwrap();
             };
-            let sb = Store {
-                root: d1,
-                stem: "beta".to_string(),
-            };
-            b1.wait();
-            for _ in 0..25 {
-                let _g = lock_stores(&sa, &sb).unwrap();
-                sa.write_head("a").unwrap();
-                sb.write_head("b").unwrap();
-            }
-        });
-
-        let d2 = dir.clone();
-        let b2 = barrier;
-        let t2 = std::thread::spawn(move || {
-            let sa = Store {
-                root: d2.clone(),
-                stem: "alpha".to_string(),
-            };
-            let sb = Store {
-                root: d2,
-                stem: "beta".to_string(),
-            };
-            b2.wait();
-            for _ in 0..25 {
-                let _g = lock_stores(&sb, &sa).unwrap();
-                sb.write_head("b2").unwrap();
-                sa.write_head("a2").unwrap();
-            }
-        });
-
-        t1.join().unwrap();
-        t2.join().unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| lock_and_write(&alpha, &beta));
+                s.spawn(|| lock_and_write(&beta, &alpha));
+            });
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
