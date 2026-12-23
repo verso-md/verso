@@ -3146,6 +3146,10 @@ async fn accept_suggestion_as(
             // Committing would attach the suggestion to the text that is there now,
             // which is only right if that is the same text.
             let hint = |e| match e {
+                UnsureAnchor::Edited if !is_dirty => {
+                    ", or the suggestion was made on uncommitted text that is gone; \
+                     reject it and make it again"
+                }
                 _ if !is_dirty => "",
                 UnsureAnchor::Repeated => {
                     "; commit the changes to the file first, \

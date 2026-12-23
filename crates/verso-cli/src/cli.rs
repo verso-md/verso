@@ -11019,7 +11019,7 @@ mod tests {
         init_doc_with(&dir3, "a\tb\nc\n\na\tb\nc\n");
         let err = add_quote_comment(&dir3, "a\tb\nc").unwrap_err().to_string();
         assert!(err.contains("quoted text \"a\\tb\\nc\" matches 2"), "{err}");
-        assert!(err.contains("  1. line 1: [a\\tb\\nc]"), "{err}");
+        assert!(err.contains("] line 1: [a\\tb\\nc]"), "{err}");
         fs::remove_dir_all(&dir3).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
