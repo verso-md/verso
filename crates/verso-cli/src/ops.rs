@@ -1292,6 +1292,13 @@ pub(crate) fn revision_text(store: &Store, rev: &str) -> Option<String> {
     String::from_utf8(store.read_object(&hash).ok()?).ok()
 }
 
+/// Where byte `at` of `raw` is in its canonical form.
+fn canonical_offset(raw: &str, at: usize) -> usize {
+    // The end of a text is canonicalized differently, so don't let it be the end.
+    let before = canon::canonicalize(&format!("{}x", &raw[..at]));
+    before.len() - "x\n".len()
+}
+
 /// The file an accepted suggestion changes, to find anchors in.
 pub(crate) struct AcceptTarget<'a> {
     store: &'a Store,
@@ -1375,57 +1382,65 @@ impl<'a> AcceptTarget<'a> {
     }
 
     /// Which of `others` overlap `accepted`, all on revision `rev`, going by their
-    /// offsets alone. Those can be for the text of `rev` or, if that is `HEAD`, for
-    /// the file. Only if every text that one fits has both, or has it at the same
-    /// place as one that does and nowhere else, do they overlap for certain.
-    fn overlap_by_offsets(&self, rev: &str, accepted: &Anchor, others: &[&Anchor]) -> Vec<bool> {
+    /// offsets alone. `replaced` is the range of the canonicalized file that accepting
+    /// it replaces. The offsets can be for the text of `rev` or, if that is `HEAD`, for
+    /// the file. If one fits both, it must overlap in both to do so for certain.
+    fn overlap_by_offsets(
+        &self,
+        rev: &str,
+        accepted: &Anchor,
+        replaced: &Range<usize>,
+        others: &[&Anchor],
+    ) -> Vec<bool> {
         let older;
-        let texts = match self.head {
-            Some((head, text)) if head == rev => vec![text, self.content],
+        let (committed, file) = match self.head {
+            Some((head, text)) if head == rev => (Some(text), Some(self.content)),
             _ => {
                 older = revision_text(self.store, rev);
-                older.as_deref().into_iter().collect()
+                (older.as_deref(), None)
             }
         };
         // Unlike `anchor_fits`, also for the empty anchors of older versions.
-        let fits = |text: &str, anchor: &Anchor| {
-            usv_range_to_bytes(text, anchor.start, anchor.end).is_some_and(|(start, end)| {
+        let fitting = |text: &str, anchor: &Anchor| {
+            usv_range_to_bytes(text, anchor.start, anchor.end).filter(|&(start, end)| {
                 text[start..end] == anchor.exact
                     && text[..start].ends_with(&anchor.prefix)
                     && text[end..].starts_with(&anchor.suffix)
-            })
-        };
-        let accepted_fits: Vec<bool> = texts.iter().map(|t| fits(t, accepted)).collect();
-        // Whether the offset is for the same place in both texts, as when the only
-        // edits are after it. An edit there can be in the context of just one of them.
-        // Not if text was inserted right there that is the same up to the edit, so an
-        // anchor must also be the only one that fits.
-        let same_place = |a: &str, b: &str, at: usize| {
-            let byte = |text: &str| usv_range_to_bytes(text, at, at).map(|(start, _)| start);
-            byte(a).zip(byte(b)).is_some_and(|(in_a, in_b)| {
-                a[..in_a] == b[..in_b] || (in_a == in_b && a[in_a..] == b[in_b..])
             })
         };
         let is_only_one = |text: &str, anchor: &Anchor| {
             let in_context = [&*anchor.prefix, &*anchor.exact, &*anchor.suffix].concat();
             occurrences(text, in_context).take(2).count() == 1
         };
+        let fits_committed = committed.is_some_and(|text| fitting(text, accepted).is_some());
         let overlaps = |other: &&Anchor| {
-            if accepted.start >= other.end || other.start >= accepted.end {
-                return false;
+            let offsets_overlap = accepted.start < other.end && other.start < accepted.end;
+            let in_committed = committed.and_then(|text| Some((text, fitting(text, other)?)));
+            let in_file = file.and_then(|text| Some((text, fitting(text, other)?)));
+            let is_replaced = |(file, (start, end)): (&str, (usize, usize))| {
+                canonical_offset(file, start) < replaced.end
+                    && canonical_offset(file, end) > replaced.start
+            };
+            match (in_committed, in_file) {
+                (None, None) => false,
+                (Some(_), None) => offsets_overlap && fits_committed,
+                (None, Some(at)) => is_replaced(at),
+                (Some((committed, (was, _))), Some((file, (now, _)))) => {
+                    // `accepted` may only fit the file, if there is an edit in its
+                    // context. The other one is then in the same place in both if only
+                    // the text on one side of it was edited. But that can also be a
+                    // similar text that was inserted there, unless it is the only one.
+                    let is_same_place = || {
+                        (committed[..was] == file[..now]
+                            || (was == now && committed[was..] == file[now..]))
+                            && is_only_one(committed, other)
+                            && is_only_one(file, other)
+                    };
+                    offsets_overlap
+                        && (fits_committed || is_same_place())
+                        && is_replaced((file, (now, now + other.exact.len())))
+                }
             }
-            let (both, only_other): (Vec<_>, Vec<_>) = texts
-                .iter()
-                .zip(&accepted_fits)
-                .filter(|(text, _)| fits(text, other))
-                .partition(|(_, accepted_fits)| **accepted_fits);
-            both.first().is_some_and(|(text, _)| {
-                only_other.iter().all(|(edited, _)| {
-                    same_place(text, edited, other.start)
-                        && is_only_one(text, other)
-                        && is_only_one(edited, other)
-                })
-            })
         };
         others.iter().map(overlaps).collect()
     }
@@ -1459,7 +1474,7 @@ impl<'a> AcceptTarget<'a> {
                 continue;
             };
             let by_offsets = if rev == accepted.rev && found.iter().any(|at| at.is_err()) {
-                self.overlap_by_offsets(&rev, accepted, &anchors)
+                self.overlap_by_offsets(&rev, accepted, replaced, &anchors)
             } else {
                 vec![false; anchors.len()]
             };
@@ -1850,9 +1865,7 @@ pub(crate) fn apply_suggestion(
                 ),
                 1 => {
                     content.insert_str(positions[0], replacement);
-                    // The end of a text is canonicalized differently, so add some.
-                    let before = canon::canonicalize(&format!("{}x", &working[..positions[0]]));
-                    let at = before.len() - "x\n".len();
+                    let at = canonical_offset(&working, positions[0]);
                     at..at
                 }
                 n => fail!(Ambiguous,
@@ -6096,6 +6109,27 @@ mod tests {
                 let expected = if overlaps { vec![other] } else { vec![] };
                 assert_eq!(applied.not_applicable, expected, "{by_suggestion}");
             }
+        }
+    }
+
+    /// Another copy of the other one's text doesn't matter if this one is what was replaced.
+    #[test]
+    fn a_suggestion_on_repeated_text_overlaps_one_that_replaced_it() {
+        let head = "DONE\n\nWrite teh intro for the new guide.\n\nDONE\n\nShip it.\n";
+        for (occurrence, overlaps) in [(1, true), (2, false)] {
+            let (_dir, store) = doc(head);
+            let long = suggest(&store, &quote("DONE\n\nWrite teh", None), "Write the");
+            let done = suggest(&store, &quote("DONE", Some(occurrence)), "Done");
+            let edited = head.replace("new", "short");
+            store.overwrite_working_copy(&edited).unwrap();
+            let id = long.unwrap().value.id;
+            let applied = apply_suggestion(&store, &id, false, AGENT).unwrap().value;
+            let expected = if overlaps {
+                vec![done.unwrap().value.id]
+            } else {
+                vec![]
+            };
+            assert_eq!(applied.not_applicable, expected, "{occurrence}");
         }
     }
 
