@@ -56,8 +56,8 @@ function linkError(e: unknown): unknown {
   // On a local server, a 401 is about this browser's session, not the revision.
   if (e.status === 401 && !BASE) return e;
   if (saysAmbiguous(e)) return new RevisionLinkError('ambiguous');
-  if (e.status === 400) return new RevisionLinkError('invalid');
   if (e.status === 404 || e.status === 410) return new RevisionLinkError('unknown');
   if (e.status === 401 || e.status === 403 || e.status === 451) return new RevisionLinkError('refused', e.reason);
+  // Also a 400: the ID was checked before asking, so the link isn't what's wrong.
   return new RevisionLinkError('failed', e.reason);
 }

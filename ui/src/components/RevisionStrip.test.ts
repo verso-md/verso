@@ -1,10 +1,15 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
-import { OLD_IMAGES_NOTICE } from '../lib/oldImages';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { hasImages, OLD_IMAGES_NOTICE } from '../lib/oldImages';
 import { applyLatest, clearRevisionSelection, showLinkedRevision } from '../lib/revisionView';
 import { doc, revisions } from '../lib/stores';
 import type { Doc, Revision } from '../lib/types';
 import RevisionStrip from './RevisionStrip.svelte';
+
+vi.mock('../lib/oldImages', async original => {
+  const actual = await original<typeof import('../lib/oldImages')>();
+  return { ...actual, hasImages: vi.fn(actual.hasImages) };
+});
 
 const rev = (rev_id: string) => ({ rev_id, parents: [], contributor: 'c', message: 'm', created_at: '2026-08-21T12:00:00Z', content_hash: 'h' }) as Revision;
 
@@ -38,6 +43,16 @@ describe('RevisionStrip', () => {
     expect(text()).toContain('This is the latest revision.');
     applyLatest('one\nmore\n', 'head1');
     expect(text()).toContain('uncommitted changes');
+  });
+
+  it('looks for images once, not at every live update', () => {
+    const text = show('old1', '![x](a.png)\n', 'x\n', 'head1');
+    text();
+    vi.mocked(hasImages).mockClear();
+    applyLatest('y\n', 'head1');
+    applyLatest('z\n', 'head2');
+    expect(text()).toContain(OLD_IMAGES_NOTICE);
+    expect(hasImages).not.toHaveBeenCalled();
   });
 
   it('notes that images may be newer on an old revision only', () => {

@@ -23,7 +23,9 @@
     const uncommitted = $liveDocument !== null && canonicalize($liveDocument.content) !== canonicalize($doc.content);
     return uncommitted ? 'There are newer, uncommitted changes.' : 'This is the latest revision.';
   });
-  let imagesMayBeNewer = $derived(view !== null && !isHead && hasImages($doc?.content ?? ''));
+  // On its own, as every live update replaces `$doc` but not this text: it is parsed once.
+  let shownText = $derived($doc?.content ?? '');
+  let imagesMayBeNewer = $derived(view !== null && !isHead && hasImages(shownText));
   // Comments and suggestions are hidden while one revision is shown (their
   // anchors point into the latest text); say so only when there are some to miss.
   let hasReviewItems = $derived(

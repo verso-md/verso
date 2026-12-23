@@ -69,6 +69,12 @@ describe('fetchLinkedRevision', () => {
     await expect(fetchLinkedRevision([A], null, list(A))).rejects.toMatchObject({ problem: 'failed', reason: 'disk error' });
   });
 
+  it('does not call a valid prefix invalid when the server refuses it and the list has no match', async () => {
+    serve({ abcdef12: [400, 'full revision ID required'] });
+    await expect(fetchLinkedRevision(['abcdef12'], null, list(C))).rejects
+      .toMatchObject({ problem: 'failed', reason: 'full revision ID required' });
+  });
+
   it('does not take another revision for the one asked for', async () => {
     serve({ [A]: C });
     expect(await problem([A])).toBe('failed');
