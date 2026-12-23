@@ -1929,7 +1929,10 @@ impl<'a> AnchoredText<'a> {
     /// ([`moved_span`](crate::edit::moved_span)). If the anchor was made on
     /// uncommitted text, its context must be unique instead. If that text is gone,
     /// text like it that was committed is never certain to be it: a copy of a
-    /// paragraph has the same context as the paragraph.
+    /// paragraph has the same context as the paragraph. That includes an anchor made on
+    /// a file with nothing uncommitted, if its offsets differed from the committed ones
+    /// by other than CRLF line endings or a byte order mark, such as by spaces at the
+    /// ends of lines, and the text has moved since.
     /// Not refused: if its context isn't committed either, the only text in the
     /// document with that context is taken, wherever it is.
     pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
@@ -2037,7 +2040,7 @@ impl<'a> AnchoredText<'a> {
                 // counts, as old anchors can differ from the text in whitespace.
                 if let Some(committed) = committed {
                     if let [was] = matches_up_to_two(committed, &anchor.exact).as_slice() {
-                        if committed[..was.start].chars().count() != anchor.start {
+                        if !starts_at(committed, was.start, raw, anchor.start) {
                             return Err(UnsureAnchor::Edited);
                         }
                     }
@@ -2082,6 +2085,21 @@ pub enum UnsureAnchor {
     Repeated,
     #[error("the document was edited, and text like the anchored text may be other text")]
     Edited,
+}
+
+/// Whether an anchor's offset `start` is for byte `at` of `committed`: as it is, or in
+/// a file with that text and the byte order marks and CRLF line endings that `raw`,
+/// an edited version of the file, has.
+fn starts_at(committed: &str, at: usize, raw: &str, start: usize) -> bool {
+    let before = &committed[..at];
+    let in_committed = before.chars().count();
+    let marks = raw.chars().take_while(|c| *c == '\u{FEFF}').count();
+    let returns = if raw.contains("\r\n") {
+        before.matches('\n').count()
+    } else {
+        0
+    };
+    start == in_committed || start == in_committed + marks + returns
 }
 
 /// Where the byte range `at` of `raw` is in `text`, its canonical form. `None` if it
@@ -2492,6 +2510,35 @@ mod tests {
             let found = locate_anchored_text(&text, &text, Some(head), &a);
             let start = start + "New.\n\n".len();
             assert_eq!(found, Ok(Some(start..start + exact.len())), "{exact:?}");
+        }
+    }
+
+    /// The browser makes anchors on the file, where offsets differ from those in the
+    /// committed text even if nothing is uncommitted.
+    #[test]
+    fn locating_follows_offsets_in_the_file_past_an_edit_above() {
+        let head = "One.\n\nTwo.\n\nThe cost is 10.\n";
+        let crlf = head.replace('\n', "\r\n");
+        for file in [
+            head.to_string(),
+            crlf.clone(),
+            format!("\u{feff}{head}"),
+            format!("\u{feff}{crlf}"),
+        ] {
+            for (exact, context) in [("10", ("The cost is ", ".")), ("The cost is 10.", ("", ""))] {
+                let start = file[..file.find(exact).unwrap()].chars().count();
+                let edited = file.replace("Two.", "Two more.");
+                let text = crate::canon::canonicalize(&edited);
+                let locate = |start| {
+                    let a = spot(&file, exact, start, context);
+                    locate_anchored_text(&text, &edited, Some(head), &a)
+                };
+                let at = text.find(exact).unwrap();
+                let found = Ok(Some(at..at + exact.len()));
+                assert_eq!(locate(start), found, "{file:?} {exact}");
+                // On a copy further down that is gone.
+                assert_eq!(locate(start + 19), Err(UnsureAnchor::Edited));
+            }
         }
     }
 

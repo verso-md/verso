@@ -123,6 +123,11 @@ function fitting(content: string, { exact, prefix, suffix }: Locatable): number[
  * canonical, or for the file. Null when they are for neither, or for two different
  * places, and the text occurs more than once: a preview of the wrong copy is worse
  * than none.
+ *
+ * If they are for neither and the text occurs once, that is the span, though the
+ * server refuses it if the suggestion was made on an uncommitted copy that is gone.
+ * Without the committed text, that looks the same as an edit above the anchor, which
+ * the server follows.
  */
 export function certainSpan(content: string, anchor: Locatable): { start: number; end: number } | null {
   if (!anchor.exact) return null;
