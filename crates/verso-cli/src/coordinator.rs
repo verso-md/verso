@@ -631,7 +631,8 @@ impl Coordinator {
                         }
                         continue;
                     }
-                    self.catalog.remote_checked(id, since, Err(error.clone()));
+                    self.catalog
+                        .remote_checked(id, since, &local.target, Err(error.clone()));
                     if let Some(doc) = self.registry.get(id) {
                         doc.note_sync_failure(false).await;
                     }
@@ -648,7 +649,8 @@ impl Coordinator {
             let Some(remote) = states.get(&local.target.doc_id) else {
                 let error = "the server doesn't have this document".to_string();
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
-                self.catalog.remote_checked(id, since, Err(error));
+                self.catalog
+                    .remote_checked(id, since, &local.target, Err(error));
                 self.failures.lock().unwrap().remove(id);
                 continue;
             };
@@ -664,7 +666,8 @@ impl Coordinator {
             } else {
                 self.failures.lock().unwrap().remove(id);
                 let matched = remote.matches(local).then(|| Matched::of(local));
-                self.catalog.remote_checked(id, since, Ok(matched));
+                self.catalog
+                    .remote_checked(id, since, &local.target, Ok(matched));
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {

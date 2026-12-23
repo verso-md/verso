@@ -1103,14 +1103,20 @@ impl Catalog {
 
     /// Record what the document and its remote both have, if they were found
     /// to be the same, or why the remote couldn't be checked. `since` is when the check
-    /// began: what a sync found after that is newer.
+    /// began: what a sync found after that is newer. Ignored if the document
+    /// has another remote than `checked` by now.
     pub(crate) fn remote_checked(
         &self,
         id: &str,
         since: Instant,
+        checked: &SyncTarget,
         found: Result<Option<Matched>, String>,
     ) {
         self.update_sync(id, |r| match found {
+            _ if r
+                .remote
+                .target()
+                .is_some_and(|t| t.url != checked.url || t.doc_id != checked.doc_id) => {}
             _ if r.syncing || r.synced_at.is_some_and(|at| at > since) => {}
             Ok(matched) => {
                 r.matched = matched;

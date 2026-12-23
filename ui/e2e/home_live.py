@@ -171,6 +171,13 @@ try:
     paused = make_doc("paused", base("Paused"), url)
     verso("daemon", "exclude", paused)
 
+    # A row with everything on it: both counts, and the longest status.
+    busy = make_doc("busy", base("Busy"), url)
+    commit_on_remote("busy", base("Busy").replace("One", "1"))
+    verso("comment", busy, "add", "--quote", "Two.", "Why?")
+    verso("suggest", busy, "create", "--line", "7", "Three!")
+    write(busy, base("Busy") + "\nUncommitted.\n")
+
     write(ahead, base("Remote ahead") + "\nUncommitted.\n")
     commit_on_remote("ahead", base("Remote ahead").replace("One", "1"))
     config = os.path.join(DOCS, ".verso.clash", "config.toml")
@@ -254,8 +261,13 @@ try:
         ok("all without a reload")
 
         page.set_viewport_size({"width": 360, "height": 700})
-        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "scrolls sideways"
+        for text in ("1 comment", "1 suggestion", "remote updates waiting"):
+            expect(row("Busy")).to_contain_text(text)
+        # The list scrolls in an element of its own.
+        assert page.evaluate("(e => e.scrollWidth <= e.clientWidth)(document.querySelector('.home-view'))"), "scrolls sideways"
+        row("Busy").scroll_into_view_if_needed()
         shot("narrow")
+        ok("everything fits a narrow screen")
         page.set_viewport_size({"width": 1000, "height": 700})
 
         # `verso serve`, with no daemon API.

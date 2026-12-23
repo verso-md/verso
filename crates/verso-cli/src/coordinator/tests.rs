@@ -143,11 +143,12 @@ async fn a_summary_says_whether_the_remote_is_the_same() {
     // A check that began before that sync ended knows less.
     let catalog = &coordinator.catalog;
     let begun = Instant::now();
+    let target = coordinator.last(&doc.id).unwrap().local().target.clone();
     let matched = || Some(Matched::of(coordinator.last(&doc.id).unwrap().local()));
     catalog.synced(&doc.id, SyncState::Synced, None, None);
-    catalog.remote_checked(&doc.id, begun, Ok(matched()));
+    catalog.remote_checked(&doc.id, begun, &target, Ok(matched()));
     assert!(has("matches_remote: false"));
-    catalog.remote_checked(&doc.id, Instant::now(), Ok(matched()));
+    catalog.remote_checked(&doc.id, Instant::now(), &target, Ok(matched()));
     assert!(has("matches_remote: true"));
 
     // What is known of one remote says nothing about another.
@@ -157,6 +158,12 @@ async fn a_summary_says_whether_the_remote_is_the_same() {
     doc.store.write_config(&config).unwrap();
     catalog.refresh().unwrap();
     assert!(has("matches_remote: false"));
+    // Nor does a check of the old one that ends only now.
+    catalog.remote_checked(&doc.id, Instant::now(), &target, Ok(matched()));
+    assert!(has("matches_remote: false"));
+    let late = Err("too late".to_string());
+    catalog.remote_checked(&doc.id, Instant::now(), &target, late);
+    assert!(!has("too late"));
 }
 
 /// A Cold document is only synced by a sweep, but isn't called the same until

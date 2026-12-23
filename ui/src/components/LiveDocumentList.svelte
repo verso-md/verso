@@ -175,5 +175,10 @@
       flex-direction: column;
       align-items: stretch;
     }
+
+    .facts {
+      flex-wrap: wrap;
+      gap: 2px 16px;
+    }
   }
 </style>
