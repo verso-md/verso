@@ -40,9 +40,18 @@ pub fn display_path(path: &str) -> String {
     abbreviate_home(path, home.as_deref())
 }
 
-/// `path` with a leading `~/` replaced by the user's home directory.
+/// `path` with a leading `~/` replaced by the user's home directory. On Windows
+/// also `~\\`, which [`display_path`] gives there.
 pub fn expand_tilde(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), user_home_dir()) {
+    expand_home(path, user_home_dir(), cfg!(windows))
+}
+
+fn expand_home(path: &str, home: Option<PathBuf>, windows: bool) -> PathBuf {
+    let rest = path.strip_prefix('~').and_then(|rest| {
+        rest.strip_prefix('/')
+            .or_else(|| rest.strip_prefix('\\').filter(|_| windows))
+    });
+    match (rest, home) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
     }
@@ -179,6 +188,30 @@ mod tests {
         );
         assert_eq!(abbreviate_home("/srv/b.md", home), "/srv/b.md");
         assert_eq!(abbreviate_home("/srv/b.md", None), "/srv/b.md");
+    }
+
+    #[test]
+    fn test_a_leading_tilde_is_the_home_directory() {
+        let expand = |path: &str, windows: bool| {
+            expand_home(path, Some(PathBuf::from("/Users/ann")), windows)
+        };
+        for windows in [false, true] {
+            assert_eq!(expand("~/a/b.md", windows), Path::new("/Users/ann/a/b.md"));
+            assert_eq!(expand("~bob/b.md", windows), Path::new("~bob/b.md"));
+            assert_eq!(expand("/srv/~/b.md", windows), Path::new("/srv/~/b.md"));
+        }
+        let home = Path::new("/Users/ann");
+        assert_eq!(expand(r"~\a.md", true), home.join("a.md"));
+        assert_eq!(
+            expand(r"~\a.md", false),
+            Path::new(r"~\a.md"),
+            "a file name"
+        );
+        // What is shown for a path leads back to it.
+        let path = home.join("notes").join("doc.md");
+        let shown = abbreviate_home(path.to_str().unwrap(), Some(home));
+        assert_eq!(expand(&shown, cfg!(windows)), path);
+        assert_eq!(expand_home("~/a.md", None, true), Path::new("~/a.md"));
     }
 
     #[test]

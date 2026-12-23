@@ -1182,7 +1182,7 @@ fn docs_at(path: &Path) -> Result<Vec<String>> {
         let files: Vec<PathBuf> = docs
             .values()
             .map(|s| s.working_copy_path())
-            .filter(|f| f.exists())
+            .filter(|f| f.is_file())
             .collect();
         if files.is_empty() {
             bail!(
@@ -1280,6 +1280,16 @@ pub fn set_excluded(file: PathBuf, excluded: bool, quiet: bool) -> Result<()> {
     }
     if !excluded && !quiet {
         note_if_archived(&file);
+    }
+    Ok(())
+}
+
+/// `verso daemon relocate`. Works without a daemon; a running one sees the
+/// change in `state.db`.
+pub fn relocate(old: &Path, new: &Path, quiet: bool) -> Result<()> {
+    let entry = index::relocate_from(old, new)?;
+    if !quiet {
+        println!("{} is now at {}", old.display(), entry.path);
     }
     Ok(())
 }

@@ -145,11 +145,11 @@ it('says why a document cannot be relocated, and keeps the path', async () => {
   expect(input.value).toBe('~/moved.md');
   input.value = ' ~/new.md ';
   input.dispatchEvent(new Event('input'));
-  daemon.relocateDocument.mockRejectedValueOnce(new Error('no store found'));
+  daemon.relocateDocument.mockRejectedValueOnce(new Error("can't confirm\n  hint: run `verso daemon relocate a b`"));
   button('Relocate').click();
   await settle();
   expect(daemon.relocateDocument).toHaveBeenCalledWith('moved', '~/new.md');
-  expect(document.querySelector('[role=alert]')!.textContent).toBe('no store found');
+  expect(document.querySelector('[role=alert]')!.textContent).toBe("can't confirm\n  hint: run `verso daemon relocate a b`");
   expect(document.querySelector('input')!.value).toBe(' ~/new.md ');
 });
 

@@ -339,6 +339,41 @@ async fn a_running_sync_stops_once_the_document_is_archived_or_forgotten() {
     assert!(may_push(&doc.id).is_err());
 }
 
+/// It keeps its ID, but a sync of the old files says nothing about the new ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_relocated_during_a_sync_is_synced_where_it_is_now() {
+    let doc = Shared::new().await;
+    let new = clone(&doc.store, doc.tmp.path(), "relocated");
+    new.write_config(&doc.store.read_config().unwrap()).unwrap();
+    let coordinator = start(&doc, 50, TIMING);
+    wait_for("the socket", || doc.remote.sockets() > 0).await;
+    let runtime = coordinator.registry.get(&doc.id).unwrap();
+    let lock = runtime.write_lock();
+    let held = lock.lock().await;
+    let pulls = doc.remote.pulls();
+    crate::sync::tests::push_from_elsewhere(&doc.remote, &BASE.replace("Third", "3rd"));
+    doc.remote.announce();
+    // It has fetched, and waits to apply that.
+    wait_for("the fetch", || doc.remote.pulls() > pulls).await;
+    let old_head = doc.store.read_head().unwrap();
+    std::fs::remove_file(doc.store.working_copy_path()).unwrap();
+    index::relocate(&doc.id, &new.working_copy_path(), false).unwrap();
+    drop(held);
+
+    wait_for("the sync of the new files", || {
+        new.read_head().unwrap() == Some(doc.remote.head())
+    })
+    .await;
+    assert_eq!(doc.store.read_head().unwrap(), old_head);
+    assert!(coordinator.failures.lock().unwrap().is_empty());
+    wait_for("the outcome", || {
+        let summary = format!("{:?}", coordinator.catalog.summary(&doc.id));
+        assert!(!summary.contains("relocated during"), "{summary}");
+        summary.contains("sync_state: Some(Synced)")
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_push_off_keeps_commits_local_but_brings_in_the_remotes() {
     let doc = Shared::new().await;

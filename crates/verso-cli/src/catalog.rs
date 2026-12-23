@@ -1026,21 +1026,19 @@ impl Catalog {
             "path is not absolute: {}",
             path.display()
         );
-        let store = Store::open_for_file(path)?;
-        // A store can outlive its working copy, which has nothing to show.
-        anyhow::ensure!(
-            store.working_copy_path().exists(),
-            "file not found: {}",
-            path.display()
-        );
         let docs = self.registry.register(&[path.to_path_buf()])?;
         let id = &docs.first().context("nothing was registered")?.local_id;
         self.reread(id)
     }
 
     /// The Missing document `id` is now at `path`, which may start with `~/`:
-    /// see [`crate::index::relocate`].
-    pub(crate) fn relocate(&self, id: &str, path: &str) -> Result<DocumentSummary> {
+    /// see [`crate::index::relocate`], also for `only_if_same`.
+    pub(crate) fn relocate(
+        &self,
+        id: &str,
+        path: &str,
+        only_if_same: bool,
+    ) -> Result<DocumentSummary> {
         let path = crate::home::expand_tilde(path);
         // Relative to the daemon's directory, which the caller doesn't know.
         anyhow::ensure!(
@@ -1048,7 +1046,7 @@ impl Catalog {
             "path is not absolute: {}",
             path.display()
         );
-        crate::index::relocate(id, &path)?.context("document not found")?;
+        crate::index::relocate(id, &path, only_if_same)?.context("document not found")?;
         self.reread(id)
     }
 
@@ -1145,6 +1143,12 @@ impl Catalog {
             r.synced_at = Some(Instant::now());
         });
         self.read(id);
+    }
+
+    /// Record that a sync ended which was of the files the document `id` had
+    /// before it was relocated.
+    pub(crate) fn sync_dropped(&self, id: &str) {
+        self.update_sync(id, |r| r.syncing = false);
     }
 
     /// Record what the document and its remote both have, if they were found

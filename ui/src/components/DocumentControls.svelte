@@ -177,7 +177,7 @@
   .error {
     margin: 0;
     color: var(--diff-del-text);
-    white-space: pre-line;
+    white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 

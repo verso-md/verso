@@ -594,7 +594,11 @@ impl DocRegistry {
         // Open them all first, so a bad path registers nothing.
         let stores = paths
             .iter()
-            .map(|p| Store::open_for_file(p))
+            .map(|p| {
+                let store = Store::open_for_file(p)?;
+                index::ensure_working_copy(&store)?;
+                Ok(store)
+            })
             .collect::<Result<Vec<_>>>()?;
         let batch: Vec<(PathBuf, String)> = stores
             .iter()

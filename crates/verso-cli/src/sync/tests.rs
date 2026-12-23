@@ -1840,6 +1840,53 @@ async fn a_fetch_is_not_applied_once_the_document_was_excluded() {
     assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
 }
 
+/// The document keeps its ID, but the sync is of the files at the old path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_is_not_applied_once_the_document_was_relocated() {
+    let (tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+    let id = register(&a);
+    let (before, remote_before) = (snapshot(&a), snapshot(&remote.store()));
+    let new = clone(&a, tmp.path(), "relocated");
+    new.write_config(&a.read_config().unwrap()).unwrap();
+    let lock = tokio::sync::Mutex::new(());
+    let syncer = Syncer::default();
+    let request = || SyncRequest {
+        write_lock: Some(&lock),
+        ..Default::default()
+    };
+    // The sync has fetched, and waits to apply that.
+    let held = lock.lock().await;
+    let relocate = async {
+        while remote.pulls() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The old store stays behind.
+        let file = a.working_copy_path();
+        let content = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        crate::index::relocate(&id, &new.working_copy_path(), false).unwrap();
+        std::fs::write(&file, content).unwrap();
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(syncer.sync(&id, &a, request()), relocate);
+    let err = format!("{:#}", result.err().unwrap());
+    assert!(err.contains("relocated during the sync"), "{err}");
+    assert_eq!(snapshot(&a), before);
+    assert_eq!(remote.pushes(), 0);
+    assert_eq!(snapshot(&remote.store()), remote_before);
+    assert!(
+        syncer.last(&id).is_none(),
+        "not an outcome of the new files"
+    );
+    let config = a.read_config().unwrap();
+    let origin = &config.remotes["origin"];
+    let err = ensure_may_push(&a, "origin", origin, Some(&id)).unwrap_err();
+    assert!(err.to_string().contains("relocated"), "{err}");
+    syncer.sync(&id, &new, request()).await.unwrap();
+}
+
 /// The remote doesn't have a name that was withheld from it, so the next sync
 /// must not take it for pushed.
 #[tokio::test(flavor = "multi_thread")]

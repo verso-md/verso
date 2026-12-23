@@ -9,7 +9,7 @@ Not run in CI. Needs Python Playwright (`pip install playwright` and
 The daemon runs on a free port with a state directory of its own. Exits
 non-zero on the first failed check.
 """
-import hashlib, os, re, shutil, socket, subprocess, sys, tempfile, time
+import hashlib, os, re, shlex, shutil, socket, subprocess, sys, tempfile, time
 from playwright.sync_api import expect, sync_playwright
 
 BIN = os.path.abspath(sys.argv[1])
@@ -160,16 +160,29 @@ try:
         gone = page.locator(".doc-item").filter(has_text="~/notes/plan.md")
         gone.get_by_role("button", name="Relocate…").click()
         expect(gone.locator("input")).to_be_focused()
-        gone.locator("input").fill("~/notes/spare.md")
-        gone.get_by_role("button", name="Relocate", exact=True).click()
-        expect(gone.get_by_role("alert")).to_contain_text("already in the list", timeout=WAIT)
-        shot("relocate")
+        # It has no remote to know it by, so Home can't choose the file.
         gone.locator("input").fill("~/elsewhere/roadmap.md")
-        page.keyboard.press("Enter")
+        gone.get_by_role("button", name="Relocate", exact=True).click()
+        expect(gone.get_by_role("alert")).to_contain_text("verso daemon relocate", timeout=WAIT)
+        shot("relocate")
+        command = re.search(r"`verso (daemon relocate .*?)`", gone.get_by_role("alert").inner_text()).group(1)
+        verso(*shlex.split(command))
         expect(gone).to_have_count(0, timeout=WAIT)
+        ok("the command that Home shows relocates a document that was never shared")
         page.goto(f"http://127.0.0.1:{PORT}{old_url}")
         expect(page.locator(".prose h1")).to_contain_text("Plan", timeout=WAIT)
         ok("a relocated document opens at its old URL")
+        for there, back in ((DOCS, "elsewhere"), (os.path.join(HOME, "elsewhere"), "notes")):
+            for name in ("shared.md", ".verso.shared"):
+                os.rename(os.path.join(there, name), os.path.join(HOME, back, name))
+            verso("daemon", "status")
+            page.goto(f"http://127.0.0.1:{PORT}/home#missing")
+            gone = page.locator(".doc-item").filter(has_text="shared.md")
+            gone.get_by_role("button", name="Relocate…").click(timeout=WAIT)
+            gone.locator("input").fill(f"~/{back}/shared.md")
+            page.keyboard.press("Enter")
+            expect(gone).to_have_count(0, timeout=WAIT)
+        ok("Home relocates a shared document by itself")
 
         # -- Forget
         page.goto(f"http://127.0.0.1:{PORT}/home")

@@ -248,12 +248,14 @@ impl Query {
     ) -> async_graphql::Result<Vec<DocumentSummary>> {
         let mut documents = refreshed(ctx).await?.summaries();
         documents.retain(|d| {
-            let is_wanted = if d.is_excluded() {
-                include_excluded
-            } else {
-                include_cold
-            };
-            (include_archived || !d.is_archived()) && (d.is_active() || is_wanted)
+            // An excluded or archived document isn't Active or Cold, so those
+            // two filters are what counts for it.
+            match (d.is_excluded(), d.is_archived()) {
+                (false, false) => d.is_active() || include_cold,
+                (excluded, archived) => {
+                    (include_excluded || !excluded) && (include_archived || !archived)
+                }
+            }
         });
         Ok(documents)
     }
@@ -427,21 +429,20 @@ impl Mutation {
 
     /// Say where a Missing document's files are now. It keeps its `id`. Fails
     /// if the document isn't Missing, or `path` isn't a verso document or is in
-    /// the index already.
+    /// the index already. Without the daemon's token, also unless the document
+    /// at `path` has the remote that the index has for the Missing one.
     //
-    // A browser session is enough, unlike for `registerDocument`, as Home has
-    // nothing else. So another local server that is sent the session cookie can
-    // use this, but only on a document that is Missing, and to reach one other
-    // verso document whose path it knows. Until that succeeds it can also try
-    // any number of paths, and tell from the errors which are verso documents.
+    // Other local servers are sent the session cookie, and must not choose
+    // which files the daemon serves: see `register_document`.
     async fn relocate_document(
         &self,
         ctx: &Context<'_>,
         doc_id: ID,
         #[graphql(desc = "Path of the `.md` file, absolute or starting with `~/`.")] path: String,
     ) -> async_graphql::Result<DocumentSummary> {
+        let has_token = ctx.data::<HasToken>().is_ok_and(|t| t.0);
         let catalog = ctx.data_unchecked::<Arc<Catalog>>().clone();
-        spawn_blocking(move || catalog.relocate(&doc_id, &path))
+        spawn_blocking(move || catalog.relocate(&doc_id, &path, !has_token))
             .await
             .map_err(to_error)
     }

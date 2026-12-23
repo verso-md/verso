@@ -727,6 +727,11 @@ impl Coordinator {
         let local = spawn_blocking(move || read_local(&store)).await;
         match self.sync(id, &doc, remote.clone(), true).await {
             Ok(_) => {}
+            // Nothing is known yet about the files it has now.
+            Err(_) if self.was_relocated(id, &doc).await => {
+                self.refresh().await;
+                self.request_check(id);
+            }
             Err(e) => {
                 self.log_once(id, &format!("{}: {}", known.path, describe(&e)));
                 self.note_failure(id, local.ok().flatten(), remote);
@@ -805,6 +810,9 @@ impl Coordinator {
                 let message = report.message.clone();
                 spawn_blocking(move || catalog.synced(&key, state, message, matched)).await;
             }
+            Err(_) if self.was_relocated(id, doc).await => {
+                spawn_blocking(move || catalog.sync_dropped(&key)).await;
+            }
             Err(e) => {
                 let error = describe(e);
                 doc.note_sync_failure(crate::sync::is_push_failure(e)).await;
@@ -812,6 +820,11 @@ impl Coordinator {
             }
         }
         result
+    }
+
+    async fn was_relocated(&self, id: &str, doc: &DocRuntime) -> bool {
+        let (id, store) = (id.to_string(), doc.store().clone());
+        spawn_blocking(move || crate::sync::was_relocated(&id, &store)).await
     }
 
     // -- Failures ------------------------------------------------------------

@@ -1327,6 +1327,9 @@ fn documents_are_pinned_archived_and_forgotten_without_touching_their_files() {
         docs["documents"].as_array().unwrap().len()
     };
     assert_eq!((count(""), count("(includeArchived: true)")), (1, 2));
+    // `other` is Cold, which an archived document isn't.
+    assert_eq!(count("(includeCold: false, includeArchived: true)"), 1);
+    assert_eq!(count("(includeCold: false)"), 0);
     let listed = run("{ documents(includeArchived: true) { id state pinned archived } }");
     let listed = listed["documents"].as_array().unwrap();
     let kept = listed.iter().find(|d| d["id"] == old.as_str()).unwrap();
@@ -1412,6 +1415,101 @@ fn a_relocated_document_keeps_its_page() {
     env.ok(&["daemon", "restart"]);
     let shown = get_json(env.port(), &format!("{page}/api/doc"), &env.bearer());
     assert_eq!(shown["filename"], "renamed.md");
+}
+
+/// Reading a named pipe would never end, so it is never added to the index.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_no_document() {
+    let env = Env::new();
+    let doc = env.doc("a", "doc");
+    env.ok(&["open", "--no-open", &doc]);
+    let pipe = env.doc("b", "pipe");
+    env.ok(&["daemon", "stop"]);
+    std::fs::remove_file(env.home().join("state.db")).unwrap();
+    std::fs::remove_file(&pipe).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    env.ok(&["open", "--no-open", &doc]);
+    let error = env.fails(&["open", "--no-open", &pipe]);
+    assert!(error.contains("not a regular file"), "{error}");
+    let query = format!("mutation {{ registerDocument(path: {pipe:?}) {{ id }} }}");
+    let error = post_graphql(env.port(), &env.bearer(), &query).1;
+    assert!(error.contains("not a regular file"), "{error}");
+    assert_eq!(env.index().len(), 1);
+}
+
+/// Other local servers are sent the session cookie. With it, one must not be
+/// able to have the daemon serve a document of its choice.
+#[test]
+fn a_session_relocates_a_document_only_to_the_same_one() {
+    let env = Env::new();
+    let (shared, local) = (env.doc("a", "shared"), env.doc("b", "local"));
+    let nowhere = "http://127.0.0.1:9";
+    set_origin(&env, &shared, nowhere);
+    let (port, link) = split_link(&env.ok(&["open", "--no-open", &shared]));
+    let (cookie, bearer) = (sign_in(port, &link), env.bearer());
+    env.ok(&["open", "--no-open", &local]);
+    let id = |name: &str| {
+        let index = env.index();
+        let found = index.iter().find(|e| e.0.ends_with(name));
+        found.unwrap_or_else(|| panic!("no {name}")).1.clone()
+    };
+    let (shared_id, local_id) = (id("shared.md"), id("local.md"));
+
+    let dir = env.tmp.path();
+    let to = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::rename(dir.join("a"), dir.join("a2")).unwrap();
+    std::fs::rename(dir.join("b"), dir.join("b2")).unwrap();
+    // A document that the daemon doesn't know, as it is made with another home.
+    let private = Env::new();
+    let secret = private.doc("c", "secret");
+    let relocate = |auth: &str, id: &str, path: &str| {
+        let path = Value::from(path);
+        let query =
+            format!("mutation {{ relocateDocument(docId: \"{id}\", path: {path}) {{ id }} }}");
+        let body: Value = serde_json::from_str(&post_graphql(port, auth, &query).1).unwrap();
+        match body["errors"][0]["message"].as_str() {
+            Some(error) => Err(error.to_string()),
+            None => Ok(body["data"]["relocateDocument"]["id"].clone()),
+        }
+    };
+    let plain = to("plain.md");
+    std::fs::write(&plain, "# Plain\n").unwrap();
+    let page = |id: &str| {
+        let path = format!("/d/{id}/api/doc");
+        http(port, "GET", &path, &bearer)
+    };
+    for id in [&shared_id, &local_id] {
+        // The same answer whether or not there is a document.
+        for path in [&secret, &plain, &to("none.md")] {
+            let error = relocate(&cookie, id, path).unwrap_err();
+            assert!(error.contains("can't confirm from here"), "{error}");
+            assert!(error.contains("verso daemon relocate"), "{error}");
+        }
+        assert!(!page(id).1.contains("Title of secret"));
+    }
+    assert!(!env.index().iter().any(|e| e.0.ends_with("secret.md")));
+
+    // The remote in its config is the one in the index.
+    let moved = relocate(&cookie, &shared_id, &to("a2/shared.md"));
+    assert_eq!(moved, Ok(shared_id.as_str().into()));
+    assert!(page(&shared_id).1.contains("Title of shared"));
+
+    // Without a remote there is nothing to compare: with the command, or the
+    // token.
+    let new = to("b2/local.md");
+    assert!(relocate(&cookie, &local_id, &new).is_err());
+    env.ok(&["daemon", "relocate", &local, &new]);
+    assert_eq!(id("b2/local.md"), local_id);
+    wait_for("the daemon to notice", || {
+        page(&local_id).1.contains("Title of local")
+    });
+    std::fs::rename(dir.join("b2"), dir.join("b3")).unwrap();
+    let moved = relocate(&bearer, &local_id, &to("b3/local.md"));
+    assert_eq!(moved, Ok(local_id.as_str().into()));
+    let error = env.fails(&["daemon", "relocate", &to("none.md"), &new]);
+    assert!(error.contains("no document in the list was at"), "{error}");
 }
 
 /// The list is where an archived or missing document can be brought back.

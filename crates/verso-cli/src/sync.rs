@@ -403,8 +403,8 @@ fn ensure_same_remote(
     Ok(())
 }
 
-/// Fail if the user has excluded, archived or forgotten the document `local_id`
-/// since the sync began.
+/// Fail if the user has excluded, archived, forgotten or relocated the document
+/// `local_id` since the sync of `store` began.
 fn ensure_still_synced(
     store: &Store,
     config: &verso_core::store::Config,
@@ -415,11 +415,24 @@ fn ensure_still_synced(
         "the document was excluded from syncing during the sync"
     );
     // By ID, as a forgotten document may have been listed again.
-    anyhow::ensure!(
-        crate::index::by_id(local_id)?.is_some_and(|e| !e.archived),
-        "the document was archived or forgotten during the sync"
-    );
+    let entry = crate::index::by_id(local_id)?.filter(|e| !e.archived);
+    let entry = entry.context("the document was archived or forgotten during the sync")?;
+    ensure_same_place(store, &entry)
+}
+
+/// Fail if the document `entry` was relocated away from `store`.
+fn ensure_same_place(store: &Store, entry: &crate::index::IndexEntry) -> Result<()> {
+    anyhow::ensure!(crate::index::is_at(entry, store)?, RELOCATED);
     Ok(())
+}
+
+const RELOCATED: &str = "the document was relocated during the sync";
+
+/// Whether the document `local_id` has its files somewhere else than `store` by
+/// now, so that a sync of `store` says nothing about it.
+pub(crate) fn was_relocated(local_id: &str, store: &Store) -> bool {
+    let entry = crate::index::by_id(local_id).ok().flatten();
+    entry.is_some_and(|e| ensure_same_place(store, &e).is_err())
 }
 
 /// Fail if the user has changed their mind since the sync began. Called under
@@ -1059,6 +1072,11 @@ impl Syncer {
             discarded.clear();
         }
         let report = result.map_err(|e| failed_after_merge(e, &discarded, store))?;
+        // What the sync found isn't about the files the document has now.
+        anyhow::ensure!(
+            !cli::run_blocking_sync(|| was_relocated(id, store)),
+            RELOCATED
+        );
         let before = before.context("the remote was changed during the sync")?;
         let synced = LastSync {
             local: LocalState {
