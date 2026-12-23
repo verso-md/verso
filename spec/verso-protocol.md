@@ -396,7 +396,7 @@ Such a link means the document's latest revision: the one that is the server's h
 
 - A server that has web pages for documents SHOULD answer `GET {url}/d/{doc_id}` with the document's page or a redirect to it. A server whose pages are elsewhere needs only this redirect for the links clients print to work.
 - It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document.
-- It MAY serve the document's assets at longer paths under `{url}/d/{doc_id}/`, such as `{url}/d/{doc_id}/assets/diagram.png` (Section 5.6). These can't be confused with `{name}`, because an asset's path starts with its directory.
+- It MAY serve the document's assets at longer paths under `{url}/d/{doc_id}/`, such as `{url}/d/{doc_id}/assets/diagram.png` (Section 5.6), which can name a revision too. These can't be confused with `{name}`, because an asset's path starts with its directory.
 - Where its pages offer a link to copy, that link SHOULD have one of the two forms above, with or without `rev`, because clients can't read a `doc_id` from any other.
 - A server without web pages for documents still conforms to this protocol. Documents sync as usual, but the links that clients print for them don't open.
 
@@ -548,6 +548,14 @@ A push has no way to ask which blobs the server holds. A client can leave out th
 ## 5.6 HTTP Serving
 
 A server MAY serve a hosted document's assets over HTTP, for web pages that show the document. The CLI does not use this, and the URL pattern is up to the server. A server that does MUST keep a document's HTML and SVG files from running script in its own origin, for example with a `Content-Security-Policy: sandbox` header. A request path is looked up in the **head revision's own asset list** to obtain a blob hash; a path absent from that list is a 404. The server does not consult `assets_dirs` — the asset list is an exact allowlist for the revision, so a lookup miss is the whole access-control check.
+
+An asset's address can name one revision with `rev` in its query, as a document's link does: `…/assets/diagram.png?rev=<rev_id>`. Then:
+
+- The path is looked up in **that revision's** asset list instead. The answer MUST be a 404 if the path isn't in that list, if there is no such revision, or if the server doesn't have the blob. It MUST NOT be the head revision's file, or any other, in its place.
+- What Section 3.5 says about `rev` in links applies: which values are valid, that a prefix of at least 8 characters is accepted if it matches exactly one revision, that an invalid or ambiguous one is an error, and that naming a revision grants no access to it.
+- The file is kept from running script as above, also if the head revision no longer has it.
+
+Software that doesn't know `rev` here ignores it and sends the head revision's file, without saying so. A client that needs the revision's own file MUST NOT take a successful answer for it, unless it knows that the server supports this, or compares the file's SHA256 with the hash in that revision's asset list.
 
 ---
 

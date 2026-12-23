@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { doc, revisions, selectedRevision, comments, suggestions } from '../lib/stores';
+  import { doc, imageRevision, revisions, selectedRevision, comments, suggestions } from '../lib/stores';
   import { fixedRevisionView, liveDocument, viewRevision } from '../lib/revisionView';
   import { canonicalize } from '../lib/canon';
-  import { hasImages, OLD_IMAGES_NOTICE } from '../lib/oldImages';
+  import { hasImages, OLD_DIAGRAM_IMAGES_NOTICE, OLD_IMAGES_NOTICE } from '../lib/oldImages';
   // Same formatter as the history rows, so both show the same date.
   import { formatRevisionTime, fullTimestamp } from '../lib/revisionList';
 
@@ -25,7 +25,11 @@
   });
   // On its own, as every live update replaces `$doc` but not this text: it is parsed once.
   let shownText = $derived($doc?.content ?? '');
-  let imagesMayBeNewer = $derived(view !== null && !isHead && hasImages(shownText));
+  let imagesNotice = $derived.by(() => {
+    if (view === null || isHead) return '';
+    if ($imageRevision === null) return hasImages(shownText) ? OLD_IMAGES_NOTICE : '';
+    return hasImages(shownText, 'inDiagrams') ? OLD_DIAGRAM_IMAGES_NOTICE : '';
+  });
   // Comments and suggestions are hidden while one revision is shown (their
   // anchors point into the latest text); say so only when there are some to miss.
   let hasReviewItems = $derived(
@@ -48,7 +52,7 @@
       {/if}
       <span class="strip-note">
         <span class="strip-status">{status}</span>
-        {#if imagesMayBeNewer}{OLD_IMAGES_NOTICE}{/if}
+        {#if imagesNotice}{imagesNotice}{/if}
         {#if hasReviewItems}Go back to latest for comments and suggestions.{/if}
       </span>
     </span>

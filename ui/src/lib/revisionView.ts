@@ -1,5 +1,5 @@
 import { get, writable, type Readable } from 'svelte/store';
-import { currentDocId, diffRevisions, doc, selectedRevision, viewMode } from './stores';
+import { currentDocId, diffRevisions, doc, imageRevision, selectedRevision, viewMode } from './stores';
 import { getRevision } from './api';
 import { dropRevisionFromAddress } from './revisionAddress';
 import type { Doc, Revision, RevisionWithContent } from './types';
@@ -63,6 +63,30 @@ export function applyLatest(content: string, head: string | null): void {
   }
 }
 
+let returnsToLatest = 0;
+
+/**
+ * What to add to the addresses of the images of the text on screen: `rev=<rev_id>` for a
+ * revision's own (see `imageRevision`), or '' for nothing. After a return to the latest text
+ * it is a number, so that the address is new: its images may have been replaced meanwhile,
+ * and a browser reuses one that the page has loaded before, also if the server says
+ * `no-cache`. With `no-store` it doesn't, but then images flash at every live update.
+ */
+export function imageParameter(): string {
+  const rev = get(imageRevision);
+  if (rev) return `rev=${rev}`;
+  return returnsToLatest ? `reload=${returnsToLatest}` : '';
+}
+
+/** Select the revision to show, or null for the latest text. To be called before `doc` gets
+ *  the text: its subscribers take that for the latest if nothing is selected, and render it
+ *  with `imageParameter()`. */
+function select(revision: RevisionWithContent | null): void {
+  if (revision === null && get(selectedRevision) !== null) returnsToLatest++;
+  imageRevision.set(revision?.assets_by_rev ? revision.rev_id : null);
+  selectedRevision.set(revision?.rev_id ?? null);
+}
+
 /** The link whose revision is on screen: the document, and `rev` as in the address. */
 let shownLink: { docId: string | null; asked: string } | null = null;
 
@@ -75,8 +99,7 @@ export function showsLinkedRevision(docId: string | null, asked: string[]): bool
 export function showLinkedRevision(d: Doc, revision: RevisionWithContent, docId: string | null, asked: string): void {
   viewSeq++;
   shownLink = { docId, asked };
-  // Before `doc`, whose subscribers take its text for the latest if nothing is selected.
-  selectedRevision.set(revision.rev_id);
+  select(revision);
   live.set({ content: d.content, head: d.head });
   doc.set({ ...d, content: revision.content });
 }
@@ -107,7 +130,7 @@ export async function viewRevision(revId: string | null): Promise<boolean> {
   const selection = revId === current.head ? null : revId;
   if (selection === null) {
     const latest = get(live);
-    selectedRevision.set(null);
+    select(null);
     if (latest) doc.set({ ...current, ...latest });
     leaveLink();
     return true;
@@ -116,7 +139,7 @@ export async function viewRevision(revId: string | null): Promise<boolean> {
   const rev = await getRevision(selection, docId);
   // Drop the result if a newer request started or the reader moved to another document.
   if (seq !== viewSeq || get(currentDocId) !== docId) return false;
-  selectedRevision.set(selection);
+  select(rev);
   doc.update(d => (d ? { ...d, content: rev.content } : d));
   leaveLink();
   return true;
@@ -135,7 +158,7 @@ export function cancelRevisionRequest(): void {
 export function clearRevisionSelection(): void {
   viewSeq++;
   shownLink = null;
-  selectedRevision.set(null);
+  select(null);
 }
 
 /**

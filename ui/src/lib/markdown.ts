@@ -94,6 +94,56 @@ export function rewriteRelativeUrls(base: LinkBase | (() => LinkBase)) {
   };
 }
 
+/** Stands in for this server when resolving a src; `.invalid` never resolves. */
+const LOCAL = 'http://verso.invalid/d/doc/';
+
+/**
+ * A src fetched from somewhere other than this server. Resolved with the URL parser,
+ * as the browser would, so spellings it normalizes (`\\host/x`, `/\host`, tabs or
+ * newlines inside `//`, mixed-case schemes) can't pass for relative. Anything that
+ * doesn't parse counts as remote.
+ */
+export function isRemote(src: unknown): boolean {
+  if (typeof src !== 'string') return false;
+  try {
+    const url = new URL(src, LOCAL);
+    return url.protocol !== 'http:' || url.host !== 'verso.invalid';
+  } catch {
+    return true;
+  }
+}
+
+/** `src` with `parameter` in its query, unless it already names a revision itself. */
+function withParameter(src: string, parameter: string): string {
+  const [, path, query = '', fragment = ''] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(src)!;
+  if (!path || new URLSearchParams(query).has('rev')) return src;
+  return `${path}${query ? `${query}&` : '?'}${parameter}${fragment}`;
+}
+
+/**
+ * Rehype plugin, run after `rewriteRelativeUrls`: add `parameter()` (see `imageParameter`),
+ * if it isn't empty, to the addresses of the images on this server. With `rev=<rev_id>`, an
+ * image that the revision didn't record fails to load, rather than showing the file as it
+ * is now (protocol §5.6).
+ */
+export function addImageParameter(parameter: () => string) {
+  return () => (tree: any) => {
+    const added = parameter();
+    if (!added) return;
+    const ofRevision = added.startsWith('rev=');
+    function visit(node: any) {
+      const src = node.properties?.src;
+      if (node.tagName === 'img' && typeof src === 'string' && !isRemote(src)) {
+        node.properties.src = withParameter(src, added);
+      }
+      // A <picture>'s alternatives (srcset) aren't recorded in revisions; its <img> is.
+      if (ofRevision && node.children) node.children = node.children.filter((c: any) => c.tagName !== 'source');
+      node.children?.forEach(visit);
+    }
+    visit(tree);
+  };
+}
+
 /** Rehype plugin: record each element's source range in data-source-start and -end. */
 export function addSourcePositions() {
   return (tree: any) => {

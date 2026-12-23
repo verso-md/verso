@@ -19,6 +19,11 @@ describe('hasImages', () => {
     expect(hasImages('```yaml\nA@{ img: "/assets/p.png" }\n```\n')).toBe(false);
   });
 
+  it('can look in diagrams only', () => {
+    expect(hasImages('![x](a.png) <img src="a.png">', 'inDiagrams')).toBe(false);
+    expect(hasImages('```mermaid\nflowchart LR\n  A@{ img: "/a.png" }\n```\n', 'inDiagrams')).toBe(true);
+  });
+
   it('is not misled by code or links', () => {
     expect(hasImages('`![x](a.png)` [x](a.png)\n\n```\n<img src="a.png">\n```\n')).toBe(false);
   });

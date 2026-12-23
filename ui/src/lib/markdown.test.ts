@@ -9,7 +9,7 @@ import rehypeSanitize from 'rehype-sanitize';
 import rehypeStringify from 'rehype-stringify';
 import rehypeSlug from 'rehype-slug';
 import rehypeAutolinkHeadings from 'rehype-autolink-headings';
-import { addDirAuto, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, type LinkBase } from './markdown';
+import { addDirAuto, addImageParameter, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, type LinkBase } from './markdown';
 import { renderPassage, renderPassageDiff, renderProseDiff } from './proseDiff';
 
 // Stands in for DocumentView's addSourcePositions, which runs before addDirAuto.
@@ -328,5 +328,39 @@ describe('rewriteRelativeUrls', () => {
     expect(render('[a](b.pdf)', at)).toContain('href="b.pdf"');
     base = '/d/abc';
     expect(render('[a](b.pdf)', at)).toContain('href="/d/abc/b.pdf"');
+  });
+});
+
+describe('addImageParameter', () => {
+  const render = (html: string, base: LinkBase, parameter: string) =>
+    String(unified().use(remarkParse).use(remarkRehype, { allowDangerousHtml: true }).use(rehypeRaw)
+      .use(rewriteRelativeUrls(base)).use(addImageParameter(() => parameter)).use(rehypeStringify).processSync(html));
+  const src = (url: string, base: LinkBase = '') => /src="([^"]*)"/.exec(render(`<img src="${url}">`, base, 'rev=r1'))![1];
+
+  it('names the revision at the address of each image on this server', () => {
+    expect(src('assets/a.png')).toBe('assets/a.png?rev=r1');
+    expect(src('/assets/a.png')).toBe('/assets/a.png?rev=r1');
+    expect(src('./assets/a.png', '/d/abc')).toBe('/d/abc/assets/a.png?rev=r1');
+    expect(src('../assets/a.png', { prefix: '/d/id', path: 'x/spec' })).toBe('/d/assets/a.png?rev=r1');
+    expect(src('a.svg?v=2#part')).toBe('a.svg?v=2&#x26;rev=r1#part');
+    expect(src('a.svg#part')).toBe('a.svg?rev=r1#part');
+  });
+
+  it('leaves other images, and one that names a revision itself', () => {
+    for (const url of ['https://x.example/a.png', '//x.example/a.png', '/\\x.example/a.png', 'data:image/png;base64,AA', '#x', 'a.png?rev=r0']) {
+      expect(src(url), url).toBe(url);
+    }
+  });
+
+  it('leaves links, and shows the <img> of a <picture>', () => {
+    expect(render('[a](assets/a.png)', '', 'rev=r1')).toBe('<p><a href="assets/a.png">a</a></p>');
+    expect(render('<picture><source srcset="assets/dark.png"><img src="assets/a.png"></picture>', '', 'rev=r1'))
+      .toBe('<p><picture><img src="assets/a.png?rev=r1"></picture></p>');
+  });
+
+  it('changes nothing else without a revision', () => {
+    const html = '<picture><source srcset="b.png"><img src="a.png"></picture>';
+    expect(render(html, '', '')).toBe(`<p>${html}</p>`);
+    expect(render(html, '', 'reload=1')).toBe(`<p>${html.replace('a.png', 'a.png?reload=1')}</p>`);
   });
 });
