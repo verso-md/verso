@@ -3,7 +3,8 @@
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const NO_DOCUMENTS: &str =
     "No indexed verso documents. Open or commit a document first, or pass --dir <path>.";
@@ -445,14 +446,12 @@ fn archived_documents_are_only_found_with_dir() {
 fn an_update_elsewhere_is_reported() {
     let env = Env::new();
     env.add("a.md", "# A\n\nfirst words\n");
+    assert_eq!(env.slugs(&["first"]), ["a"]);
     let lock = env.lock();
-    let (stdout, stderr) = env.run(&["search", "first"]);
-    assert_eq!(stdout, "");
-    let building = "note: search index is being built by another process; retry shortly\n";
-    assert_eq!(stderr, building);
+    let (_, stderr) = env.run(&["search", "first"]);
+    assert_eq!(stderr, "", "nothing changed");
     drop(lock);
 
-    assert_eq!(env.slugs(&["first"]), ["a"]);
     env.write("a.md", "# A\n\nsecond version\n");
     let _lock = env.lock();
     let (stdout, stderr) = env.run(&["search", "first"]);
@@ -464,6 +463,82 @@ fn an_update_elsewhere_is_reported() {
     // Without a query, that would be all it does.
     let out = env.output(&["search", "--reindex"]);
     assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn searches_at_the_same_time_all_find_the_document() {
+    let env = Env::new();
+    env.add("a.md", "# A\n\nfirst words\n");
+    // The first round builds the index.
+    for round in 0..2 {
+        let searches: Vec<_> = (0..8)
+            .map(|_| {
+                let mut search = env.command(&["search", "first"]);
+                search.stdout(Stdio::piped()).stderr(Stdio::piped());
+                search.spawn().unwrap()
+            })
+            .collect();
+        for search in searches {
+            let out = search.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(out.stdout.starts_with(b"1. A (a.md)"), "{round}: {out:?}");
+            assert!(out.stderr.is_empty(), "{round}: {out:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_skipped() {
+    let env = Env::new();
+    env.add("a.md", "# A\n\nfirst words\n");
+    env.add("pipe.md", "# P\n\nfirst words\n");
+    let make_pipe = || {
+        fs::remove_file(env.file("pipe.md")).unwrap();
+        let made = Command::new("mkfifo").arg(env.file("pipe.md")).status();
+        assert!(made.unwrap().success());
+    };
+    // Killed at the end, so that a search that hangs fails the test.
+    let search = |args: &[&str]| {
+        let mut search = env.command(&[&["search"], args].concat());
+        search.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = search.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("{args:?} hangs");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    make_pipe();
+    for args in [
+        &["first"][..],
+        &["first", "--reindex"],
+        &["first", "--dir", "."],
+    ] {
+        let (stdout, stderr) = search(args);
+        assert_eq!(stdout, "1. A (a.md)\n   (line 3)\n   first words\n");
+        assert!(stderr.starts_with("warning: could not read "), "{stderr}");
+        assert!(stderr.ends_with("pipe.md\n"), "{stderr}");
+    }
+    search(&["--status"]);
+
+    // One that was indexed as a file before.
+    fs::remove_file(env.file("pipe.md")).unwrap();
+    env.write("pipe.md", "# P\n\nfirst words\n");
+    assert_eq!(env.slugs(&["first"]).len(), 2);
+    make_pipe();
+    for args in [&["first"][..], &["first", "--reindex"]] {
+        assert!(search(args).1.contains("could not read"));
+    }
 }
 
 #[test]
