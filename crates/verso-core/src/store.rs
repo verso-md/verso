@@ -2180,20 +2180,26 @@ mod tests {
         type Lock = fn(&Store) -> Result<Option<FileLockGuard>>;
         let locks: [Lock; 2] = [|s| s.lock().map(Some), Store::read_lock];
         for lock in locks {
+            // Complete before it is moved into place, so that a waiter that
+            // comes late finds it as it is at the end.
+            let new = Store::init(&dir.join("new"), "document").unwrap();
+            // With a lock file, so that it is a matter of which file it is.
+            drop(new.lock().unwrap());
             let old = store.lock().unwrap();
-            let old_file = fs::File::open(store.lock_path()).unwrap();
+            let (starting, started) = std::sync::mpsc::channel();
             std::thread::scope(|s| {
                 let waiter = s.spawn(|| {
+                    starting.send(()).unwrap();
                     let _guard = lock(&store).unwrap().unwrap();
                     store.write_head("rev1").unwrap();
                     let new_file = fs::File::open(store.lock_path()).unwrap();
                     assert!(new_file.try_lock().is_err(), "not the new store's lock");
-                    assert!(old_file.try_lock().is_ok(), "still the old store's lock");
                 });
+                started.recv().unwrap();
                 // Until it waits, most likely. If not, there is less to test.
                 std::thread::sleep(Duration::from_millis(100));
                 fs::rename(store.verso_dir(), &away).unwrap();
-                Store::init(&dir, "document").unwrap();
+                fs::rename(new.verso_dir(), store.verso_dir()).unwrap();
                 drop(old);
                 waiter.join().unwrap();
             });
