@@ -55,12 +55,26 @@ enum Target {
     Line(usize),
     /// From the first cell's text to the last one's, as selected in the browser.
     Selection(usize),
+    /// A header cell as selected in the browser, by column. It shows headers in capitals,
+    /// so the selected text isn't in the source, and the anchor is on the whole cell: its
+    /// `|` and spaces too, and in the last column also the `|` that ends the line.
+    HeaderSelection(usize),
 }
 
 impl Target {
     fn row(self) -> usize {
         match self {
             Target::Cell(row, _) | Target::Line(row) | Target::Selection(row) => row,
+            Target::HeaderSelection(_) => HEADER,
+        }
+    }
+
+    /// The row and column, unless it is a whole row.
+    fn cell(self) -> Option<(usize, usize)> {
+        match self {
+            Target::Cell(row, col) => Some((row, col)),
+            Target::HeaderSelection(col) => Some((HEADER, col)),
+            Target::Line(_) | Target::Selection(_) => None,
         }
     }
 }
@@ -198,10 +212,7 @@ impl Table {
 
     /// The other columns than `target`'s, or all for a whole row.
     fn other_cols(&self, target: Target) -> Vec<usize> {
-        let own = match target {
-            Target::Cell(_, col) => Some(col),
-            _ => None,
-        };
+        let own = target.cell().map(|(_, col)| col);
         let others = self.cols.iter().copied();
         others.filter(|&col| Some(col) != own).collect()
     }
@@ -222,6 +233,13 @@ impl Rendered {
                 let last = of_row.next_back()?.2.end;
                 Some(first..last)
             }
+            Target::HeaderSelection(col) => {
+                let cell = of_row.find(|cell| cell.1 == col)?;
+                // `| ` is before each cell.
+                let next = of_row.next().map(|next| next.2.start - 2);
+                let line_end = self.span(Target::Line(HEADER))?.end;
+                Some(cell.2.start - 2..next.unwrap_or(line_end))
+            }
         }
     }
 
@@ -230,9 +248,9 @@ impl Rendered {
         self.cells
             .iter()
             .filter(|(_, _, cell)| span.start < cell.end && cell.start < span.end)
-            .map(|&(row, col, _)| match target {
-                Target::Cell(..) => target == Target::Cell(row, col),
-                _ => target.row() == row,
+            .map(|&(row, col, _)| match target.cell() {
+                Some(cell) => cell == (row, col),
+                None => target.row() == row,
             })
             .collect()
     }
@@ -278,9 +296,9 @@ fn anchor_of(record: &Value) -> Anchor {
     serde_json::from_value(record["anchor"].clone()).unwrap()
 }
 
-/// A comment and a suggestion on `target`, with the anchor that the browser and the
-/// CLI make. (`spec/fixtures/anchors.json` keeps the browser's code the same as
-/// `build_anchor`.)
+/// A comment and a suggestion on `target`, with the anchor that the CLI makes, or the
+/// browser. The browser has its own code for that, which `spec/fixtures/anchors.json`
+/// keeps the same as `build_anchor`. Only the span can differ, as [`Target`] says.
 fn records(old: &Rendered, target: Target) -> [Value; 2] {
     assert_eq!(canonicalize(&old.text), old.text, "not a revision's text");
     let span = old.span(target).unwrap();
@@ -333,6 +351,7 @@ const ONCE: Target = Target::Cell(3, OWNER);
 const LINE: Target = Target::Line(3);
 const SELECTION: Target = Target::Selection(3);
 const HEADER_CELL: Target = Target::Cell(HEADER, READY);
+const HEADER_SELECTION: Target = Target::HeaderSelection(READY);
 
 fn services() -> Table {
     Table {
@@ -386,6 +405,7 @@ fn row_inserted_above() {
             (LINE, Right, Right),
             (SELECTION, Right, Right),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -459,6 +479,7 @@ fn row_inserted_further_below() {
             (LINE, Right, Right),
             (SELECTION, Right, Right),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
 }
@@ -474,6 +495,7 @@ fn another_row_removed() {
             (LINE, Right, Right),
             (SELECTION, Right, Right),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -505,6 +527,7 @@ fn another_row_removed() {
             (LINE, Right, Right),
             (SELECTION, Right, Right),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
 }
@@ -534,6 +557,7 @@ fn rows_sorted() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -545,6 +569,7 @@ fn rows_sorted() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -556,6 +581,7 @@ fn rows_sorted() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
 }
@@ -571,6 +597,7 @@ fn rows_reordered() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -626,6 +653,7 @@ fn column_added() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -637,6 +665,7 @@ fn column_added() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Stale, Stale),
+            (HEADER_SELECTION, Stale, Stale),
         ],
     );
     check(
@@ -648,6 +677,7 @@ fn column_added() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -659,6 +689,7 @@ fn column_added() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
 }
@@ -674,6 +705,7 @@ fn another_column_removed() {
             (LINE, Orphaned, Orphaned),
             (SELECTION, Orphaned, Orphaned),
             (HEADER_CELL, Stale, Stale),
+            (HEADER_SELECTION, Stale, Stale),
         ],
     );
     check(
@@ -685,6 +717,7 @@ fn another_column_removed() {
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
 }
@@ -697,6 +730,7 @@ fn anchored_column_removed() {
         &[
             (REPEATED, Orphaned, Orphaned),
             (HEADER_CELL, Orphaned, Orphaned),
+            (HEADER_SELECTION, Orphaned, Orphaned),
         ],
     );
     check(
@@ -717,6 +751,7 @@ fn column_moved() {
             (LINE, Orphaned, Orphaned),
             (SELECTION, Orphaned, Orphaned),
             (HEADER_CELL, Stale, Stale),
+            (HEADER_SELECTION, Stale, Stale),
         ],
     );
     check(
@@ -728,6 +763,7 @@ fn column_moved() {
             (LINE, Orphaned, Orphaned),
             (SELECTION, Orphaned, Orphaned),
             (HEADER_CELL, Stale, Stale),
+            (HEADER_SELECTION, Stale, Stale),
         ],
     );
 }
@@ -743,6 +779,7 @@ fn column_widths_changed() {
             (LINE, Right, Right),
             (SELECTION, Right, Right),
             (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
 }
@@ -809,7 +846,10 @@ fn anchored_cell_edited() {
     check(
         "the header renamed",
         |t| *t.cell(HEADER, READY) = "Live".to_string(),
-        &[(HEADER_CELL, Orphaned, Orphaned)],
+        &[
+            (HEADER_CELL, Orphaned, Orphaned),
+            (HEADER_SELECTION, Orphaned, Orphaned),
+        ],
     );
 }
 
@@ -1122,14 +1162,16 @@ enum Kind {
     Line,
     Selection,
     Header,
+    HeaderSelection,
 }
 
-const KINDS: [Kind; 5] = [
+const KINDS: [Kind; 6] = [
     Kind::Repeated,
     Kind::Once,
     Kind::Line,
     Kind::Selection,
     Kind::Header,
+    Kind::HeaderSelection,
 ];
 
 impl Kind {
@@ -1157,6 +1199,7 @@ impl Kind {
             Kind::Line => Some(Target::Line(row)),
             Kind::Selection => Some(Target::Selection(row)),
             Kind::Header => Some(Target::Cell(HEADER, rng.pick(0..table.cols.len()))),
+            Kind::HeaderSelection => Some(Target::HeaderSelection(rng.pick(0..table.cols.len()))),
         }
     }
 }
@@ -1292,7 +1335,7 @@ const EDITS: &[(&str, Edit)] = &[
         Some(new)
     }),
     ("Anchored column removed", |s, t, _| {
-        let Target::Cell(_, col) = t else { return None };
+        let (_, col) = t.cell()?;
         let mut new = s.table.clone();
         new.remove_col(col);
         Some(new)
@@ -1315,9 +1358,7 @@ const EDITS: &[(&str, Edit)] = &[
         Some(new)
     }),
     ("Anchored cell edited", |s, t, rng| {
-        let Target::Cell(row, col) = t else {
-            return None;
-        };
+        let (row, col) = t.cell()?;
         let mut new = s.table.clone();
         s.edit_cell(&mut new, row, col, rng);
         Some(new)
@@ -1361,10 +1402,7 @@ const PLACES: [&str; 5] = [
 /// The index in [`PLACES`] of `target`. Whole rows are only in the last row or elsewhere.
 fn place(table: &Table, target: Target) -> usize {
     let in_last_row = table.row_index(target.row()) + 1 == table.rows.len();
-    let col = match target {
-        Target::Cell(_, col) => Some(table.col_index(col)),
-        _ => None,
-    };
+    let col = target.cell().map(|(_, col)| table.col_index(col));
     let in_last_col = col.is_some_and(|col| col + 1 == table.cols.len());
     let applies = [
         in_last_row && in_last_col,
@@ -1468,21 +1506,21 @@ fn describe((old, new, target, record): &Example) -> String {
 const OUTCOMES: &str = "\
 | Row inserted further above | 400 | 399 | 0 | 0 | 1 | 0 | 399 | 0 | 1 | 0 |
 | Row inserted directly above | 400 | 394 | 0 | 2 | 1 | 3 | 394 | 2 | 1 | 3 |
-| Row inserted directly below | 500 | 498 | 2 | 0 | 0 | 0 | 498 | 2 | 0 | 0 |
-| Row inserted further below | 500 | 500 | 0 | 0 | 0 | 0 | 500 | 0 | 0 | 0 |
+| Row inserted directly below | 600 | 598 | 2 | 0 | 0 | 0 | 598 | 2 | 0 | 0 |
+| Row inserted further below | 600 | 600 | 0 | 0 | 0 | 0 | 600 | 0 | 0 | 0 |
 | Another row above removed | 400 | 398 | 0 | 0 | 2 | 0 | 398 | 0 | 2 | 0 |
-| Another row below removed | 500 | 497 | 3 | 0 | 0 | 0 | 497 | 3 | 0 | 0 |
+| Another row below removed | 600 | 597 | 3 | 0 | 0 | 0 | 597 | 3 | 0 | 0 |
 | Anchored row removed | 400 | 0 | 0 | 89 | 296 | 15 | 0 | 89 | 296 | 15 |
 | Rows sorted by a column | 400 | 144 | 222 | 17 | 14 | 3 | 144 | 239 | 14 | 3 |
 | Rows shuffled | 400 | 106 | 242 | 19 | 27 | 6 | 106 | 261 | 27 | 6 |
 | Anchored row moved | 400 | 43 | 282 | 27 | 31 | 17 | 43 | 309 | 31 | 17 |
-| Column added | 500 | 117 | 353 | 1 | 29 | 0 | 116 | 355 | 29 | 0 |
-| Another column removed | 500 | 72 | 299 | 3 | 126 | 0 | 72 | 302 | 126 | 0 |
-| Anchored column removed | 300 | 0 | 0 | 7 | 293 | 0 | 0 | 7 | 293 | 0 |
-| Column moved | 500 | 50 | 308 | 0 | 141 | 1 | 50 | 308 | 141 | 1 |
-| Column widths changed | 500 | 424 | 0 | 0 | 75 | 1 | 424 | 0 | 75 | 1 |
-| Another cell of the row edited | 500 | 366 | 94 | 6 | 34 | 0 | 285 | 181 | 34 | 0 |
-| Anchored cell edited | 300 | 0 | 96 | 53 | 144 | 7 | 0 | 149 | 144 | 7 |
+| Column added | 600 | 187 | 383 | 1 | 29 | 0 | 186 | 385 | 29 | 0 |
+| Another column removed | 600 | 120 | 351 | 3 | 126 | 0 | 120 | 354 | 126 | 0 |
+| Anchored column removed | 400 | 0 | 0 | 7 | 393 | 0 | 0 | 7 | 393 | 0 |
+| Column moved | 600 | 77 | 381 | 0 | 141 | 1 | 77 | 381 | 141 | 1 |
+| Column widths changed | 600 | 524 | 0 | 0 | 75 | 1 | 524 | 0 | 75 | 1 |
+| Another cell of the row edited | 600 | 448 | 112 | 6 | 34 | 0 | 367 | 199 | 34 | 0 |
+| Anchored cell edited | 400 | 0 | 116 | 53 | 224 | 7 | 0 | 169 | 224 | 7 |
 | Two identical rows apart, other one removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
 | Two identical rows apart, anchored one removed | 400 | 0 | 0 | 315 | 30 | 55 | 0 | 315 | 30 | 55 |
 | Two adjacent identical rows, other one removed | 400 | 398 | 0 | 1 | 0 | 1 | 398 | 1 | 0 | 1 |
@@ -1496,27 +1534,27 @@ const OUTCOMES: &str = "\
 /// of an anchor on the whole row, but not that of an anchor on a cell. With two identical
 /// rows, a value that occurred once occurs twice.
 const BY_KIND: &str = "\
-| Row inserted further above | 99/0/0/1/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
-| Row inserted directly above | 96/0/1/1/2 | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | - |
-| Row inserted directly below | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Row inserted further below | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Another row above removed | 98/0/0/2/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
-| Another row below removed | 100/0/0/0/0 | 99/1/0/0/0 | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Anchored row removed | 0/0/55/30/15 | 0/0/6/94/0 | 0/0/18/82/0 | 0/0/10/90/0 | - |
-| Rows sorted by a column | 43/23/17/14/3 | 39/61/0/0/0 | 23/77/0/0/0 | 39/61/0/0/0 | - |
-| Rows shuffled | 22/28/18/26/6 | 39/59/1/1/0 | 15/85/0/0/0 | 30/70/0/0/0 | - |
-| Anchored row moved | 13/13/26/31/17 | 17/82/1/0/0 | 0/100/0/0/0 | 13/87/0/0/0 | - |
-| Column added | 19/66/0/15/0 | 17/83/0/0/0 | 4/94/1/1/0 | 6/81/0/13/0 | 71/29/0/0/0 |
-| Another column removed | 10/43/2/45/0 | 13/87/0/0/0 | 0/65/0/35/0 | 0/53/1/46/0 | 49/51/0/0/0 |
-| Anchored column removed | 0/0/7/93/0 | 0/0/0/100/0 | - | - | 0/0/0/100/0 |
-| Column moved | 9/55/0/35/1 | 2/98/0/0/0 | 0/51/0/49/0 | 0/43/0/57/0 | 39/61/0/0/0 |
-| Column widths changed | 27/0/0/72/1 | 97/0/0/3/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Another cell of the row edited | 100/0/0/0/0 | 100/0/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 85/15/0/0/0 |
-| Anchored cell edited | 0/5/50/38/7 | 0/0/3/97/0 | - | - | 0/91/0/9/0 |
-| Two identical rows apart, other one removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
-| Two identical rows apart, anchored one removed | 0/0/49/30/21 | 0/0/82/0/18 | 0/0/100/0/0 | 0/0/84/0/16 | - |
-| Two adjacent identical rows, other one removed | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
-| Two adjacent identical rows, anchored one removed | 0/0/1/1/98 | 0/0/0/0/100 | 0/0/0/0/100 | 0/0/0/0/100 | - |
+| Row inserted further above | 99/0/0/1/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Row inserted directly above | 96/0/1/1/2 | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Row inserted directly below | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Row inserted further below | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Another row above removed | 98/0/0/2/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Another row below removed | 100/0/0/0/0 | 99/1/0/0/0 | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Anchored row removed | 0/0/55/30/15 | 0/0/6/94/0 | 0/0/18/82/0 | 0/0/10/90/0 | - | - |
+| Rows sorted by a column | 43/23/17/14/3 | 39/61/0/0/0 | 23/77/0/0/0 | 39/61/0/0/0 | - | - |
+| Rows shuffled | 22/28/18/26/6 | 39/59/1/1/0 | 15/85/0/0/0 | 30/70/0/0/0 | - | - |
+| Anchored row moved | 13/13/26/31/17 | 17/82/1/0/0 | 0/100/0/0/0 | 13/87/0/0/0 | - | - |
+| Column added | 19/66/0/15/0 | 17/83/0/0/0 | 4/94/1/1/0 | 6/81/0/13/0 | 71/29/0/0/0 | 70/30/0/0/0 |
+| Another column removed | 10/43/2/45/0 | 13/87/0/0/0 | 0/65/0/35/0 | 0/53/1/46/0 | 49/51/0/0/0 | 48/52/0/0/0 |
+| Anchored column removed | 0/0/7/93/0 | 0/0/0/100/0 | - | - | 0/0/0/100/0 | 0/0/0/100/0 |
+| Column moved | 9/55/0/35/1 | 2/98/0/0/0 | 0/51/0/49/0 | 0/43/0/57/0 | 39/61/0/0/0 | 27/73/0/0/0 |
+| Column widths changed | 27/0/0/72/1 | 97/0/0/3/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Another cell of the row edited | 100/0/0/0/0 | 100/0/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 85/15/0/0/0 | 82/18/0/0/0 |
+| Anchored cell edited | 0/5/50/38/7 | 0/0/3/97/0 | - | - | 0/91/0/9/0 | 0/20/0/80/0 |
+| Two identical rows apart, other one removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Two identical rows apart, anchored one removed | 0/0/49/30/21 | 0/0/82/0/18 | 0/0/100/0/0 | 0/0/84/0/16 | - | - |
+| Two adjacent identical rows, other one removed | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Two adjacent identical rows, anchored one removed | 0/0/1/1/98 | 0/0/0/0/100 | 0/0/0/0/100 | 0/0/0/0/100 | - | - |
 ";
 
 /// The comments on a wrong cell by [`PLACES`], without the edits of identical rows.
