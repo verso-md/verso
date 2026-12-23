@@ -485,6 +485,31 @@ pub(crate) fn push_from_elsewhere(remote: &Remote, text: &str) -> String {
     id
 }
 
+/// [`sync_document_with`], with only `asset_retry`.
+async fn sync_document(
+    store: &Store,
+    remote_name: &str,
+    asset_retry: Option<AssetRetry>,
+) -> Result<SyncReport> {
+    let options = SyncOptions {
+        asset_retry,
+        ..Default::default()
+    };
+    sync_document_with(store, remote_name, options, |_| {}).await
+}
+
+/// Ann's commit here and Bob's on the remote, changing the same line. Ann's is
+/// strictly later, so it wins: on equal timestamps the revision IDs decide.
+fn ours_and_theirs(a: &Store, remote: &Remote) -> (String, String) {
+    let theirs = push_from_elsewhere(remote, &BASE.replace("Second line.", "Theirs."));
+    let pushed_at = remote.store().read_revision(&theirs).unwrap().created_at;
+    while crate::time::now_iso8601() <= pushed_at {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let text = BASE.replace("Second line.", "Ours.");
+    (commit(a, &contributor("Ann"), &text), theirs)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -640,7 +665,7 @@ async fn edits_that_dont_overlap_merge_without_auto_resolve() {
     let report = sync_document(&a, "origin", None).await.unwrap();
     assert_eq!(report.state, SyncState::Synced);
     assert_eq!(report.change, HeadChange::Merge);
-    assert_eq!(report.lww_count, 0);
+    assert_eq!(report.lww_count(), 0);
     assert!(report.pushed);
     let text = a.read_working_copy().unwrap();
     assert!(text.contains("1st") && text.contains("3rd."), "{text}");
@@ -668,6 +693,206 @@ async fn overlapping_edits_with_auto_resolve_merge_without_markers() {
     let head = a.read_head().unwrap().unwrap();
     assert_eq!(remote.head(), head);
     assert_eq!(a.read_revision(&head).unwrap().parents.len(), 2);
+}
+
+/// The one of `revs` whose text isn't in the working copy.
+fn losing<'a>(a: &Store, revs: [&'a str; 2]) -> &'a str {
+    let kept = verso_core::canon::content_hash(&a.read_working_copy().unwrap());
+    let lost: Vec<_> = revs
+        .into_iter()
+        .filter(|r| a.read_revision(r).unwrap().content_hash != kept)
+        .collect();
+    assert_eq!(lost.len(), 1, "exactly one side should have lost");
+    lost[0]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_discards_text_names_the_losing_revision() {
+    let (_tmp, a, remote) = setup().await;
+    let (ours, theirs) = ours_and_theirs(&a, &remote);
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    let expected = DiscardedText {
+        rev_id: losing(&a, [&ours, &theirs]).to_string(),
+        lww_count: 1,
+        whole_document: false,
+    };
+    assert_eq!(report.discarded, [expected]);
+
+    let text = describe_discarded(&report.discarded, Path::new("/my docs/doc.md"));
+    let rev = &report.discarded[0].rev_id[..12];
+    assert!(text.contains("1 overlapping edit(s)"), "{text}");
+    let command = format!("recover with: verso show '/my docs/doc.md' {rev}\n");
+    assert!(text.contains(&command), "{text}");
+}
+
+/// Spec §8.2.1: past the edit distance cap, one side's whole document is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_over_the_cap_is_reported_as_the_whole_document() {
+    for auto_resolve in [true, false] {
+        let (_tmp, a, remote) = setup().await;
+        set_auto_resolve(&a, auto_resolve);
+        let added: String = (0..=verso_core::merge::MAX_LINE_EDIT_DISTANCE)
+            .map(|i| format!("- item {i}\n"))
+            .collect();
+        // The two sides' edits don't overlap.
+        let theirs = push_from_elsewhere(&remote, &format!("{BASE}\n{added}"));
+        let ours = commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+
+        let report = sync_document(&a, "origin", None).await.unwrap();
+        if !auto_resolve {
+            assert_eq!(report.state, SyncState::Conflict);
+            assert!(report.discarded.is_empty());
+            let message = report.message.unwrap();
+            assert!(message.contains("whole document"), "{message}");
+            assert!(!message.contains("edit(s)"), "{message}");
+            continue;
+        }
+        let expected = DiscardedText {
+            rev_id: losing(&a, [&ours, &theirs]).to_string(),
+            lww_count: 1,
+            whole_document: true,
+        };
+        assert_eq!(report.discarded, [expected]);
+        let text = describe_discarded(&report.discarded, Path::new("doc.md"));
+        assert!(text.contains("whole document"), "{text}");
+        assert!(!text.contains("overlapping"), "{text}");
+        assert!(text.contains("recover with: verso show doc.md "), "{text}");
+    }
+}
+
+/// A push that loses a race makes the sync merge again: both merges' losers
+/// are named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_that_merges_twice_names_both_losers() {
+    let (_tmp, a, remote) = setup().await;
+    // "Ours." has to win the first merge: if "Theirs." did, Bob's next edit
+    // would replace it without a conflict.
+    let (_, theirs) = ours_and_theirs(&a, &remote);
+    remote.before_next_push(|server| {
+        let head = server.read_head().unwrap().unwrap();
+        let text = BASE.replace("Second line.", "Theirs again.");
+        let id = revision(server, &[&head], &contributor("Bob"), &text, Vec::new());
+        server.write_head(&id).unwrap();
+    });
+
+    let mut applied = Vec::new();
+    let options = SyncOptions::default();
+    let report = sync_document_with(&a, "origin", options, |r| {
+        applied.extend(r.discarded.clone());
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.discarded.len(), 2, "{:?}", report.discarded);
+    assert_eq!(report.discarded, applied);
+    assert_eq!(report.lww_count(), 2);
+    assert_eq!(report.discarded[0].rev_id, theirs);
+}
+
+/// Another replica pushed the same merge, and a commit on top of it, first:
+/// the retry fast-forwards, and the merge's loser is still named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_then_a_fast_forward_names_the_losing_revision() {
+    let (_tmp, a, remote) = setup().await;
+    let (ours, theirs) = ours_and_theirs(&a, &remote);
+    let local = Store::open_for_file(&a.working_copy_path()).unwrap();
+    let commit = ours.clone();
+    remote.before_next_push(move |server| {
+        let merge = local.read_head().unwrap().unwrap();
+        for id in [&commit, &merge] {
+            let rev = local.read_revision(id).unwrap();
+            let text = local.read_object(&rev.content_hash).unwrap();
+            server.store_object(&rev.content_hash, &text).unwrap();
+            server.store_revision(&rev).unwrap();
+        }
+        let text = format!("{}\nMore.\n", local.read_working_copy().unwrap());
+        let id = revision(server, &[&merge], &contributor("Bob"), &text, Vec::new());
+        server.write_head(&id).unwrap();
+    });
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.change, HeadChange::FastForward);
+    assert_eq!(a.read_head().unwrap().unwrap(), remote.head());
+    let [lost] = &report.discarded[..] else {
+        panic!("{:?}", report.discarded);
+    };
+    assert!([ours, theirs].contains(&lost.rev_id));
+}
+
+/// The merge stays when the push after it fails, and the next sync has
+/// nothing to merge, so the error is what names the losing revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_push_still_names_the_losing_revision() {
+    let (_tmp, a, remote) = setup().await;
+    let (ours, theirs) = ours_and_theirs(&a, &remote);
+    remote.before_next_push(|server| std::fs::remove_dir_all(server.verso_dir()).unwrap());
+
+    let err = Syncer::default()
+        .sync("x", &a, SyncRequest::default())
+        .await
+        .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.starts_with("push failed: "), "{err}");
+    let rev = losing(&a, [&ours, &theirs]);
+    assert!(
+        err.contains(&format!("discarded text from {}", &rev[..12])),
+        "{err}"
+    );
+    assert!(err.contains("verso show "), "{err}");
+}
+
+/// As above, when the failure comes while finishing the merge itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_after_head_moves_names_the_losing_revision() {
+    let (_tmp, a, remote) = setup().await;
+    let (ours, theirs) = ours_and_theirs(&a, &remote);
+    // Reading the comments to re-anchor them fails.
+    let _edit = ops::outside_edit::before_each_write(|store| {
+        let comments = store.verso_dir().join("comments.jsonl");
+        let _ = std::fs::remove_file(&comments);
+        std::fs::create_dir(&comments).unwrap();
+    });
+
+    let err = Syncer::default()
+        .sync("x", &a, SyncRequest::default())
+        .await
+        .unwrap_err();
+    let err = format!("{err:#}");
+    assert_ne!(
+        a.read_head().unwrap().unwrap(),
+        ours,
+        "HEAD should have moved: {err}"
+    );
+    let rev = losing(&a, [&ours, &theirs]);
+    assert_eq!(err.matches("discarded text from").count(), 1, "{err}");
+    assert!(
+        err.contains(&format!("discarded text from {}", &rev[..12])),
+        "{err}"
+    );
+}
+
+/// When HEAD can't be moved after the file was replaced, the error says that
+/// the file has the merged text, and which text that left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_head_write_names_the_losing_revision() {
+    let (_tmp, a, remote) = setup().await;
+    let (ours, theirs) = ours_and_theirs(&a, &remote);
+    let pulled = cli::fetch_pull(&a, "origin", None, &AssetsMode::All)
+        .await
+        .unwrap();
+    // A file can't be renamed over a directory.
+    let _edit = ops::outside_edit::before_each_write(|store| {
+        let head = store.verso_dir().join("HEAD");
+        std::fs::remove_file(&head).unwrap();
+        std::fs::create_dir(&head).unwrap();
+    });
+
+    let err = format!("{:#}", apply(&a, &pulled, None).unwrap_err());
+    assert!(err.starts_with("failed to write HEAD"), "{err}");
+    assert!(err.contains("uncommitted edits"), "{err}");
+    let rev = losing(&a, [&ours, &theirs]);
+    let named = format!("discarded text from {}", &rev[..12]);
+    assert_eq!(err.matches(&named).count(), 1, "{err}");
 }
 
 /// A commit lands between the fetch and the decision: the sync must merge
@@ -812,7 +1037,7 @@ async fn a_merge_is_announced_before_a_push_that_fails() {
         panic!("{reports:?}");
     };
     assert_eq!(report.change, HeadChange::Merge);
-    assert_eq!(report.lww_count, 1);
+    assert_eq!(report.lww_count(), 1);
     assert_eq!(report.head, a.read_head().unwrap());
 }
 
@@ -1106,7 +1331,7 @@ async fn an_image_both_sides_changed_is_reported_with_auto_resolve() {
     let report = sync_document(&a, "origin", None).await.unwrap();
     assert_eq!(report.state, SyncState::Synced);
     assert_eq!(report.change, HeadChange::Merge);
-    assert_eq!(report.lww_count, 0);
+    assert_eq!(report.lww_count(), 0);
     assert_eq!(report.asset_conflict_count, 1);
     assert!(report.pushed);
 }
@@ -1558,4 +1783,15 @@ async fn a_commit_made_after_opting_out_during_a_sync_is_not_pushed() {
         assert!(err.contains("during the sync"), "{err}");
         assert_eq!((remote.pushes(), remote.head()), (0, before));
     }
+}
+
+/// The error of a sync that merged twice, each over the edit distance cap,
+/// and then failed with `e`.
+pub(crate) fn failed_after_two_merges(e: anyhow::Error, store: &Store) -> anyhow::Error {
+    let discarded = ["0123456789abcdef", "ba9876543210fedc"].map(|rev_id| DiscardedText {
+        rev_id: rev_id.to_string(),
+        lww_count: 1,
+        whole_document: true,
+    });
+    failed_after_merge(e, &discarded, store)
 }

@@ -1549,6 +1549,53 @@ fn daemon_sync_syncs_a_document_and_reports_its_state() {
     wait_for("the inclusion", || status()["enabled"] == true);
 }
 
+/// The printed command shows the text that the merge discarded.
+#[test]
+fn daemon_sync_names_the_losing_revision() {
+    let env = Env::new();
+    let dir = env.tmp.path();
+    let long: String = (0..=2000).map(|i| format!("- item {i}\n")).collect();
+    for (name, ours, says) in [
+        ("overlap", "Ours.\n".to_string(), "1 overlapping edit(s)"),
+        (
+            "capped",
+            format!("Base.\n\n{long}"),
+            "replaced the whole document",
+        ),
+    ] {
+        let file = env.doc(name, "plan");
+        std::fs::write(&file, "# Plan\n\nBase.\n").unwrap();
+        env.ok(&["commit", "-m", "base", &file]);
+        let copy = format!("{name}-remote");
+        copy_dir(&dir.join(name), &dir.join(&copy));
+        let remote = dir.join(copy).join("plan.md").to_str().unwrap().to_string();
+        std::fs::write(&remote, "# Plan\n\nTheirs.\n").unwrap();
+        env.ok(&["commit", "-m", "theirs", &remote]);
+        // Later than the remote's, so this side wins.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, format!("# Plan\n\n{ours}")).unwrap();
+        env.ok(&["commit", "-m", "ours", &file]);
+
+        let (url, _) = store_remote(&remote);
+        set_origin(&env, &file, &url);
+        // This remote doesn't take new revisions.
+        let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{text}\n[sync]\nauto_push = false\n")).unwrap();
+        let out = env.ok(&["daemon", "sync", &file]);
+        // The daemon may have merged by itself before it was asked to. Then
+        // only its log says so.
+        let log = std::fs::read_to_string(env.home().join("daemon.log")).unwrap();
+        assert!(log.contains(says), "{name}: {log}");
+        let out = if out.contains("Merged") { out } else { log };
+        assert!(out.contains(says), "{name}: {out}");
+        let (_, command) = out.rsplit_once("recover with: verso show ").unwrap();
+        let rev = command.lines().next().unwrap().rsplit(' ').next().unwrap();
+        let shown = env.ok(&["show", &file, rev]);
+        assert!(shown.contains("Theirs."), "{name}: {shown}");
+    }
+}
+
 #[test]
 fn daemon_sync_leaves_uncommitted_edits_and_conflicts_alone() {
     let env = Env::new();

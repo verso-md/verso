@@ -760,9 +760,9 @@
   }
 
   /**
-   * The save overlapped another edit and last-writer-wins discarded one side
-   * (spec §8.3.5). The discarded text stays in `lww_loser`; offer a diff of it
-   * against the new HEAD.
+   * Last-writer-wins discarded one side of a merged save: the edits that
+   * overlapped (spec §8.3.5), or all of them (§8.2.1). The discarded text
+   * stays in `lww_loser`; offer a diff of it against the new HEAD.
    */
   function notifyOverlap(merge: SaveMerge, head: string, baseRev: string) {
     const toast = overlapToast(merge, head, baseRev, get(revisions), get(contributors));
@@ -1174,6 +1174,8 @@
               <p id="disk-conflict-title" class="disk-conflict-title">Not saved: the file changed on disk</p>
               <p id="disk-conflict-body" class="disk-conflict-body">{diskConflict.reason === 'overlap'
                 ? 'It was changed outside this editor since you opened it, in the same place you edited. Your edits are kept.'
+                : diskConflict.reason === 'whole_document'
+                ? 'It was changed outside this editor since you opened it, and too many lines changed to merge automatically. Your edits are kept.'
                 : diskConflict.reason === 'changing'
                   ? 'Another program kept writing to it while saving. Your edits are kept.'
                   : 'It was changed outside this editor since you opened it, and a revision was saved meanwhile, so it can’t be merged automatically. Your edits are kept.'}</p>

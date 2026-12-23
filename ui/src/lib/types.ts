@@ -95,7 +95,7 @@ export type WsEvent =
   /** Comments or suggestions changed some other way (a CLI write, a push):
    *  refetch both. */
   | { type: 'review' }
-  | { type: 'sync:merged'; head: string; summary: string; lwwCount: number; assetConflictCount: number; at: string }
+  | { type: 'sync:merged'; head: string; summary: string; lwwCount: number; lwwLoser: string | null; wholeDocument: boolean; assetConflictCount: number; at: string }
   | { type: 'connected' };
 
 export type SyncState = 'disabled' | 'synced' | 'ahead' | 'behind' | 'error' | 'conflict';

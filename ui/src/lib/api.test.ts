@@ -379,6 +379,12 @@ describe('postDoc', () => {
     expect((err as DiskConflictError).reason).toBe('uncommitted');
   });
 
+  it('passes on that too many lines changed to merge', async () => {
+    mockPush(409, JSON.stringify({ code: 'WORKING_COPY_CONFLICT', reason: 'whole_document', head: 'r1', content: 'on disk' }));
+    const err = await postDoc('x', 'r1', undefined, undefined, null, { baseContent: 'x0' }).catch((e: unknown) => e);
+    expect((err as DiskConflictError).reason).toBe('whole_document');
+  });
+
   it('passes on a file that kept changing during the save', async () => {
     mockPush(409, JSON.stringify({ code: 'WORKING_COPY_CONFLICT', reason: 'changing', head: 'r2', content: 'on disk' }));
     const err = await postDoc('x', 'r1', undefined, undefined, null, { baseContent: 'x0' }).catch((e: unknown) => e);

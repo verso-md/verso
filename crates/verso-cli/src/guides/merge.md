@@ -43,10 +43,10 @@ verso merge doc.md 5e8d21f0aa3c --no-auto-resolve
   revision with the later timestamp keeps its text.
 - If both sides changed, to different text, and either added plus removed
   more than 2,000 lines, nothing is combined: the later revision's whole
-  document wins, reported as one overlapping edit. This applies even when
-  the two versions are nearly the same: if both sides make the same large
-  reformat and one also fixes a typo, the fix is lost if that side is the
-  earlier one.
+  document wins, and merge says it replaced the whole document. This applies
+  even when the two versions are nearly the same: if both sides make the same
+  large reformat and one also fixes a typo, the fix is lost if that side is
+  the earlier one.
 - `--no-auto-resolve` skips auto-resolution and sends every overlap to
   last-writer-wins.
 - The merge revision's author is `verso-merge` and its message is
@@ -54,8 +54,8 @@ verso merge doc.md 5e8d21f0aa3c --no-auto-resolve
 
 ## Recovering discarded text
 
-When last-writer-wins drops text, merge prints the losing revision and the
-command to see it:
+When last-writer-wins drops text, merge, bundle-pull and daemon sync print
+the losing revision and the command to see it:
 
 ```
 verso show doc.md 7b2e9a14c0d3

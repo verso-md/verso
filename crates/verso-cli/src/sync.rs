@@ -25,12 +25,15 @@
 //!   fast-forward starts the sync again, a few times at most.
 
 use anyhow::{Context, Result};
-use async_graphql::Enum;
+use async_graphql::{Enum, SimpleObject};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use verso_core::annotations::{compute_comments_digest, merge_annotations};
 use verso_core::canon;
+use verso_core::merge::AutoResolveStats;
 use verso_core::store::Store;
 
 use crate::cli::{self, AssetsMode};
@@ -63,6 +66,113 @@ pub(crate) enum HeadChange {
     Merge,
 }
 
+/// Text that a merge's last-writer-wins resolutions discarded. All of them in
+/// one merge go against the same side (spec §8.3.5).
+#[derive(SimpleObject, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiscardedText {
+    /// The revision that still holds the text.
+    pub(crate) rev_id: String,
+    /// Overlapping edits settled against it. 1 if `wholeDocument`.
+    pub(crate) lww_count: usize,
+    /// Too many lines changed to combine the two sides, so the other side's
+    /// whole document was kept, and none of this revision's edits (spec §8.2.1).
+    pub(crate) whole_document: bool,
+}
+
+impl DiscardedText {
+    /// `None` if the merge discarded nothing.
+    pub(crate) fn from_stats(stats: &AutoResolveStats) -> Option<Self> {
+        stats.lww_loser.as_ref().map(|loser| DiscardedText {
+            rev_id: loser.clone(),
+            lww_count: stats.lww,
+            whole_document: stats.whole_document,
+        })
+    }
+}
+
+/// What to tell the user about text that merging `file` discarded, and how to
+/// recover it. Empty if there is none.
+pub(crate) fn describe_discarded(discarded: &[DiscardedText], file: &Path) -> String {
+    let mut out = String::new();
+    for d in discarded {
+        if d.whole_document {
+            out += &format!("  {}; check the result\n", cli::WHOLE_DOCUMENT_KEPT);
+        } else {
+            out += &format!(
+                "  {} overlapping edit(s) kept the newer side's text; check the result\n",
+                d.lww_count
+            );
+        }
+        out += &cli::recovery_line(&d.rev_id, file);
+    }
+    if !out.is_empty() {
+        out += &format!("  {}\n", crate::guide::hint("merge"));
+    }
+    out
+}
+
+/// The error for a sync of `store` that failed with `e` after merging. The
+/// merge stands, and the next sync has nothing left to merge, so this is the
+/// only chance to say what it discarded.
+fn failed_after_merge(
+    e: anyhow::Error,
+    discarded: &[DiscardedText],
+    store: &Store,
+) -> anyhow::Error {
+    if discarded.is_empty() {
+        return e;
+    }
+    let details = describe_discarded(discarded, &store.working_copy_path());
+    FailedAfterMerge {
+        error: format!("{e:#}"),
+        details: format!(
+            "The remote's changes were merged before that:\n{}",
+            details.trim_end()
+        ),
+        is_push: is_push_failure(&e),
+    }
+    .into()
+}
+
+/// The error of a sync that had changed the document before it failed.
+#[derive(Debug)]
+pub(crate) struct FailedAfterMerge {
+    /// What went wrong, which can hold whatever the server answered.
+    pub(crate) error: String,
+    /// What was changed, and how to get back what it discarded.
+    pub(crate) details: String,
+    is_push: bool,
+}
+
+impl std::fmt::Display for FailedAfterMerge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n{}", self.error, self.details)
+    }
+}
+
+impl std::error::Error for FailedAfterMerge {}
+
+/// The error for a sync of `store` that failed with `e` after bringing the
+/// file up to date but before moving `HEAD` to match.
+fn failed_before_head_moved(
+    e: anyhow::Error,
+    discarded: &[DiscardedText],
+    store: &Store,
+) -> anyhow::Error {
+    let details = describe_discarded(discarded, &store.working_copy_path());
+    let details = format!(
+        "The file already holds the text with the remote's changes. Where that differs from the \
+         last commit, it now counts as uncommitted edits\n{details}"
+    );
+    FailedAfterMerge {
+        error: format!("{e:#}"),
+        details: details.trim_end().to_string(),
+        is_push: false,
+    }
+    .into()
+}
+
 /// The outcome of [`sync_document_with`].
 #[derive(Debug, Clone)]
 pub(crate) struct SyncReport {
@@ -82,8 +192,9 @@ pub(crate) struct SyncReport {
     /// The digest of the local comments and suggestions, once the remote's
     /// were brought in.
     pub(crate) comments_digest: String,
-    /// Overlapping edits a merge settled by last-writer-wins.
-    pub(crate) lww_count: usize,
+    /// What each merge discarded by last-writer-wins, oldest first. A sync
+    /// merges more than once when its push loses a race.
+    pub(crate) discarded: Vec<DiscardedText>,
     /// Asset files both sides changed, which a merge settled by
     /// last-writer-wins, keeping the later revision's bytes.
     pub(crate) asset_conflict_count: usize,
@@ -103,6 +214,13 @@ pub(crate) struct SyncReport {
     pub(crate) staged: Vec<Value>,
 }
 
+impl SyncReport {
+    /// Overlapping edits settled by last-writer-wins.
+    pub(crate) fn lww_count(&self) -> usize {
+        self.discarded.iter().map(|d| d.lww_count).sum()
+    }
+}
+
 /// `HEAD`'s asset files that a sync couldn't write, for a later one to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AssetRetry {
@@ -118,6 +236,10 @@ pub(crate) struct Applied {
     pub(crate) push: bool,
     /// All there is to push is contributors' names and emails.
     pub(crate) contributors_only: bool,
+    /// Why the sync has to stop, if something failed once `HEAD` had moved.
+    /// `report` still says what changed, for the caller to announce first: a
+    /// later sync won't repeat the merge.
+    pub(crate) unfinished: Option<anyhow::Error>,
 }
 
 /// Context on an error from a sync that failed while pushing.
@@ -132,13 +254,15 @@ impl std::fmt::Display for PushFailed {
 
 /// Whether a sync failed with `e` while pushing.
 pub(crate) fn is_push_failure(e: &anyhow::Error) -> bool {
-    e.is::<PushFailed>()
+    let after_merge = e.downcast_ref::<FailedAfterMerge>();
+    e.is::<PushFailed>() || after_merge.is_some_and(|f| f.is_push)
 }
 
 /// How [`sync_document_with`] differs from a sync the user asked for.
 #[derive(Default)]
 pub(crate) struct SyncOptions<'a> {
-    /// From the previous sync's report.
+    /// From the previous sync's report: asset files it couldn't write are
+    /// written even when `HEAD` doesn't move.
     pub(crate) asset_retry: Option<AssetRetry>,
     /// This replica's author, once a sync has pushed it. While it stays the
     /// same, nothing is pushed when contributors' names and emails are all
@@ -155,20 +279,6 @@ pub(crate) struct SyncOptions<'a> {
     /// pushes to remotes it may ([`Consent`]), and once the document is
     /// excluded, pushes nothing more.
     pub(crate) local_id: Option<&'a str>,
-}
-
-/// [`sync_document_with`], as a sync the user asked for.
-#[cfg(test)]
-pub(crate) async fn sync_document(
-    store: &Store,
-    remote_name: &str,
-    asset_retry: Option<AssetRetry>,
-) -> Result<SyncReport> {
-    let options = SyncOptions {
-        asset_retry,
-        ..Default::default()
-    };
-    sync_document_with(store, remote_name, options, |_| {}).await
 }
 
 /// Sync the document in `store` with the remote named `remote_name`. The
@@ -214,6 +324,7 @@ pub(crate) async fn sync_document_with(
             mut report,
             push,
             contributors_only,
+            unfinished,
         } = cli::run_blocking_sync(|| {
             // `unpack --force` may have put another store in this one's place.
             let _guard = store.lock()?;
@@ -226,13 +337,16 @@ pub(crate) async fn sync_document_with(
         })?;
         on_applied(&report);
         drop(guard);
+        if let Some(e) = unfinished {
+            return Err(e);
+        }
         options.asset_retry = report.asset_retry.clone();
         // A merge or fast-forward on an earlier attempt still happened.
         if let Some(earlier) = earlier.take() {
             if report.change == HeadChange::Unchanged {
                 report.change = earlier.change;
             }
-            report.lww_count += earlier.lww_count;
+            report.discarded.splice(0..0, earlier.discarded);
             report.asset_conflict_count += earlier.asset_conflict_count;
         }
         let may_upload = match options.local_id {
@@ -339,7 +453,13 @@ pub(crate) fn apply(
 ) -> Result<Applied> {
     let _guard = store.lock()?;
     let mut applied = apply_locked(store, pulled, asset_retry)?;
-    applied.report.comments_digest = compute_comments_digest(&store.read_comments()?);
+    match store.read_comments() {
+        Ok(comments) => applied.report.comments_digest = compute_comments_digest(&comments),
+        // `HEAD` may have moved, which the caller has to hear of.
+        Err(e) => {
+            applied.unfinished.get_or_insert(e);
+        }
+    }
     Ok(applied)
 }
 
@@ -390,7 +510,7 @@ fn apply_locked(
         unpushed: false,
         held: false,
         comments_digest: String::new(),
-        lww_count: 0,
+        discarded: Vec::new(),
         asset_conflict_count: 0,
         message: None,
         asset_restore_error: None,
@@ -411,6 +531,7 @@ fn apply_locked(
             report,
             push: head.is_some(),
             contributors_only: false,
+            unfinished: None,
         });
     };
     let behind = match &head {
@@ -453,21 +574,33 @@ fn apply_locked(
         let PreparedMerge {
             revision,
             canonical,
-            lww,
+            discarded,
             asset_conflicts,
         } = merge;
-        if (lww > 0 || asset_conflicts > 0) && !store.read_config()?.merge.auto_resolve {
+        if (discarded.is_some() || asset_conflicts > 0) && !store.read_config()?.merge.auto_resolve
+        {
             let mut overlaps = Vec::new();
-            if lww > 0 {
-                overlaps.push(format!("{lww} edit(s)"));
+            let whole_document = discarded.as_ref().is_some_and(|d| d.whole_document);
+            if let Some(d) = discarded.filter(|_| !whole_document) {
+                overlaps.push(format!("{} edit(s)", d.lww_count));
             }
             if asset_conflicts > 0 {
                 overlaps.push(format!("{asset_conflicts} asset file(s)"));
             }
+            let mut problems = Vec::new();
+            if whole_document {
+                problems.push(
+                    "too many lines changed to combine this document with the remote's, so a \
+                     merge would keep only the newer side's whole document"
+                        .to_string(),
+                );
+            }
+            if !overlaps.is_empty() {
+                problems.push(format!("{} overlap the remote's", overlaps.join(" and ")));
+            }
             let reason = format!(
-                "{} overlap the remote's and [merge] auto_resolve is off; run `{}` from the \
-                 document's directory",
-                overlaps.join(" and "),
+                "{} and [merge] auto_resolve is off; run `{}` from the document's directory",
+                problems.join("; "),
                 merge_command(store, &["merge"], &remote_head)
             );
             return hold(store, report, &annotations, SyncState::Conflict, reason);
@@ -475,7 +608,7 @@ fn apply_locked(
         store.store_object(&revision.content_hash, canonical.as_bytes())?;
         store.store_revision(&revision)?;
         report.change = HeadChange::Merge;
-        report.lww_count = lww;
+        report.discarded = discarded.into_iter().collect();
         report.asset_conflict_count = asset_conflicts;
         (revision.rev_id, canonical)
     };
@@ -486,19 +619,27 @@ fn apply_locked(
         Ok(()) => {}
         Err(e) if ops::is_working_copy_changed(&e) => {
             report.change = HeadChange::Unchanged;
-            report.lww_count = 0;
+            report.discarded.clear();
             report.asset_conflict_count = 0;
             let reason = "the file changed during the sync".to_string();
             return hold(store, report, &annotations, SyncState::RemoteAhead, reason);
         }
         Err(e) => return Err(e),
     }
-    store.write_head(&new_head)?;
+    store
+        .write_head(&new_head)
+        .map_err(|e| failed_before_head_moved(e, &report.discarded, store))?;
     restore_assets(store, head.as_deref(), &new_head, &mut report);
-    cli::append_merged_annotations(store, &annotations)?;
-    reanchor(store, &new_head)?;
     report.head = Some(new_head.clone());
-    applied(store, report, &new_head, &remote_head, pulled)
+    let finished = cli::append_merged_annotations(store, &annotations)
+        .and_then(|_| reanchor(store, &new_head))
+        .and_then(|_| applied(store, report.clone(), &new_head, &remote_head, pulled));
+    Ok(finished.unwrap_or_else(|e| Applied {
+        report,
+        push: false,
+        contributors_only: false,
+        unfinished: Some(e),
+    }))
 }
 
 /// Bring the asset files to `new_head`'s, from `old_head`'s. `HEAD` has
@@ -591,6 +732,7 @@ fn hold(
         report,
         push: false,
         contributors_only: false,
+        unfinished: None,
     })
 }
 
@@ -626,6 +768,7 @@ fn applied(
         report,
         push: review_or_revisions || contributors_only,
         contributors_only,
+        unfinished: None,
     })
 }
 
@@ -893,12 +1036,19 @@ impl Syncer {
         // Before the sync, so a change during it counts as one after it.
         // `None` without a document ID, which the sync itself reports.
         let before = cli::run_blocking_sync(|| LocalState::read(store))?;
-        let report = sync_document_with(store, &name, options, |report| {
+        let mut discarded = Vec::new();
+        let result = sync_document_with(store, &name, options, |report| {
+            discarded.extend(report.discarded.iter().cloned());
             if let Some(on_applied) = request.on_applied {
                 on_applied(report);
             }
         })
-        .await?;
+        .await;
+        // `on_applied` is what logs it for a background sync.
+        if request.is_background {
+            discarded.clear();
+        }
+        let report = result.map_err(|e| failed_after_merge(e, &discarded, store))?;
         let before = before.context("the remote was changed during the sync")?;
         let synced = LastSync {
             local: LocalState {
