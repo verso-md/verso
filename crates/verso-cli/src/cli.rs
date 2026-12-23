@@ -931,8 +931,19 @@ fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     let Some(target) = SyncTarget::at(&file).filter(|_| !quiet) else {
         return Ok(());
     };
+    if index::is_path_excluded(&file).unwrap_or(false) {
+        eprintln!(
+            "note: this document is excluded from background sync\n  hint: to allow it, run `{}`",
+            verso_command(
+                &["daemon", "include"],
+                &[&file.to_string_lossy()],
+                cfg!(windows)
+            )
+        );
+        return Ok(());
+    }
     let consent = consent::of(&target.url, &target.doc_id).unwrap_or_default();
-    if consent == consent::Consent::default() && !index::is_path_excluded(&file).unwrap_or(false) {
+    if consent == consent::Consent::default() {
         eprintln!(
             "note: the bundle came with its own remote ({}), so the daemon won't sync this \
              document by itself\n  hint: to allow it, run `{}`",
@@ -3750,16 +3761,30 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
     }
 
-    // The user's own `auto_push = false` and exclusion from background sync
-    // outlive the store they were set in.
+    // The user's own `auto_push = false`, and whether they excluded the document
+    // from background sync, outlive the store they were set in.
     let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
     let old_config = old_store.as_ref().and_then(|s| s.read_config().ok());
-    let was_excluded = (old_store.as_ref())
-        .is_some_and(|s| index::is_excluded(s, old_config.as_ref()).unwrap_or(false));
-    if was_excluded {
-        for (path, data) in &mut entries_data {
-            if is_store_file(path, "config.toml") {
-                *data = with_exclusion(data).context("the bundle's config.toml can't be read")?;
+    let was_excluded = match (&old_store, &old_config) {
+        (None, _) => None,
+        (Some(_), None) => {
+            if !quiet {
+                eprintln!(
+                    "note: can't tell from the old config.toml whether the document was excluded \
+                     from background sync, so now it is"
+                );
+            }
+            Some(true)
+        }
+        (Some(store), Some(config)) => match config.sync.excluded {
+            None => index::is_excluded(store, Some(config))?.then_some(true),
+            excluded => excluded,
+        },
+    };
+    for (path, data) in &mut entries_data {
+        if is_store_file(path, "config.toml") {
+            if let Some(changed) = set_bundled_exclusion(data, was_excluded)? {
+                *data = changed;
             }
         }
     }
@@ -3952,15 +3977,30 @@ fn keep_auto_push_off(old: &verso_core::store::Config, new: &[u8]) -> Option<Vec
     toml::to_string_pretty(&config).ok().map(String::into_bytes)
 }
 
-/// `config`, the text of a config, with `[sync] excluded = true`.
-fn with_exclusion(config: &[u8]) -> Result<Vec<u8>> {
-    let mut config: toml::Table = toml::from_str(std::str::from_utf8(config)?)?;
+/// `config`, the text of a bundle's config, with `[sync] excluded` as the user
+/// had it. Without that, a bundle may exclude the document, but its `false` is
+/// left out: it would override an exclusion in the index. `None` if it can stay
+/// as it is.
+fn set_bundled_exclusion(config: &[u8], was_excluded: Option<bool>) -> Result<Option<Vec<u8>>> {
+    let parse = || -> Result<toml::Table> { Ok(toml::from_str(std::str::from_utf8(config)?)?) };
+    let mut config = match parse() {
+        Err(_) if was_excluded != Some(true) => return Ok(None),
+        config => config.context("the bundle's config.toml can't be read")?,
+    };
     let sync = config
         .entry("sync")
         .or_insert_with(|| toml::Table::new().into());
     let sync = sync.as_table_mut().context("[sync] is not a table")?;
-    sync.insert("excluded".into(), true.into());
-    Ok(toml::to_string_pretty(&config)?.into_bytes())
+    let bundled = sync.get("excluded").and_then(toml::Value::as_bool);
+    let wanted = was_excluded.or(bundled.filter(|excluded| *excluded));
+    if wanted == bundled {
+        return Ok(None);
+    }
+    match wanted {
+        Some(excluded) => sync.insert("excluded".into(), excluded.into()),
+        None => sync.remove("excluded"),
+    };
+    Ok(Some(toml::to_string_pretty(&config)?.into_bytes()))
 }
 
 /// Check that no record in a bundle's `comments.jsonl` has a key that could make

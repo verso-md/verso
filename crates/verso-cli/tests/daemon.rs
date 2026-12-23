@@ -1672,7 +1672,9 @@ fn commits_are_pushed_by_a_running_daemon_unless_that_is_turned_off() {
 
     let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
     let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, format!("{text}\n[sync]\nauto_push = false\n")).unwrap();
+    // Including it left the section there.
+    let text = text.replace("[sync]\n", "[sync]\nauto_push = false\n");
+    std::fs::write(&config, text).unwrap();
     // The last sync that may still push has to be over.
     let out = env.ok(&["daemon", "sync", &file]);
     assert!(out.contains("run `verso push`"), "{out}");
@@ -1739,8 +1741,40 @@ fn an_unpacked_documents_remote_is_not_synced_with_until_allowed() {
     unpack(&["--force"]);
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.contains("excluded = true"), "{text}");
-    let err = other.fails(&["daemon", "sync", &unpacked]);
+    let is_excluded = || {
+        let out = other.run(&["daemon", "sync", &unpacked]);
+        String::from_utf8(out.stderr).unwrap().contains("excluded")
+    };
+    assert!(is_excluded());
+    // Not even after a move, with a config that can't be read.
+    std::fs::rename(there.join("b"), there.join("c")).unwrap();
+    std::fs::create_dir(there.join("b")).unwrap();
+    let moved = |name: &str| there.join("c").join(name).to_str().unwrap().to_string();
+    std::fs::write(moved(".verso.plan/config.toml"), "<<<<<<<\n").unwrap();
+    let out = other.run(&["unpack", "--force", &moved("plan.verso")]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("daemon include"), "{err}");
+    let err = other.fails(&["daemon", "sync", &moved("plan.md")]);
     assert!(err.contains("excluded"), "{err}");
+    std::fs::remove_dir(there.join("b")).unwrap();
+    std::fs::rename(there.join("c"), there.join("b")).unwrap();
+
+    // What the bundle says doesn't undo what the user chose.
+    env.ok(&["daemon", "include", &file]);
+    env.ok(&["pack", &file]);
+    std::fs::copy(dir.join("a/plan.verso"), &theirs).unwrap();
+    unpack(&["--force"]);
+    assert!(is_excluded());
+    std::fs::remove_dir_all(there.join("b/.verso.plan")).unwrap();
+    std::fs::remove_file(&unpacked).unwrap();
+    unpack(&[]);
+    assert!(is_excluded(), "by the index");
+    other.ok(&["daemon", "include", &unpacked]);
+    env.ok(&["daemon", "exclude", &file]);
+    env.ok(&["pack", &file]);
+    std::fs::copy(dir.join("a/plan.verso"), &theirs).unwrap();
+    unpack(&["--force"]);
+    assert!(!is_excluded());
     let left: Vec<_> = std::fs::read_dir(there.join("b"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())

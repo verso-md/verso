@@ -261,9 +261,9 @@ pub(crate) fn try_upsert(
         return Ok(());
     };
     let path = canonicalize_index_path(file_path)?;
-    let target = target_at(&path);
+    let config = config_at(&path);
     write_with(&mut state::open_with(&dir, warnings)?, &dir, |tx| {
-        record(tx, &path, slug, doc_id, remote_url, target.as_ref()).map(|_| ())
+        record(tx, &path, slug, doc_id, remote_url, config.as_ref()).map(|_| ())
     })
 }
 
@@ -276,9 +276,9 @@ fn upsert_in(
     remote_url: Option<&str>,
 ) -> Result<IndexEntry> {
     let path = canonicalize_index_path(file_path)?;
-    let target = target_at(&path);
+    let config = config_at(&path);
     write(home_dir, |tx| {
-        record(tx, &path, slug, doc_id, remote_url, target.as_ref())
+        record(tx, &path, slug, doc_id, remote_url, config.as_ref())
     })
 }
 
@@ -293,13 +293,13 @@ fn register_in(home_dir: &Path, docs: &[(PathBuf, String)]) -> Result<Vec<IndexE
         .iter()
         .map(|(path, slug)| {
             let path = canonicalize_index_path(path)?;
-            let target = target_at(&path);
-            Ok((path, slug, target))
+            let config = config_at(&path);
+            Ok((path, slug, config))
         })
         .collect::<Result<Vec<_>>>()?;
     write(home_dir, |tx| {
         docs.iter()
-            .map(|(path, slug, target)| record(tx, path, slug, None, None, target.as_ref()))
+            .map(|(path, slug, config)| record(tx, path, slug, None, None, config.as_ref()))
             .collect()
     })
 }
@@ -328,28 +328,32 @@ fn write_with<T>(
     Ok(result)
 }
 
-/// The remote the document at `path` syncs with, if that can be read. Doesn't
-/// wait for the store's lock.
-fn target_at(path: &str) -> Option<SyncTarget> {
+/// The config of the document at `path`, if it can be read. Doesn't wait for
+/// the store's lock.
+fn config_at(path: &str) -> Option<Config> {
     let store = Store::open_for_file(Path::new(path)).ok()?;
-    SyncTarget::of(&crate::catalog::read_config_now(&store)?)
+    crate::catalog::read_config_now(&store)
 }
 
-/// [`upsert_row`], noting `target`, the remote in the document's config, if no
-/// other one is.
+/// [`upsert_row`], and note the remote that the document syncs with according
+/// to its `config`, unless one of its remotes is noted already.
 fn record(
     tx: &Transaction,
     path: &str,
     slug: &str,
     doc_id: Option<&str>,
     remote_url: Option<&str>,
-    target: Option<&SyncTarget>,
+    config: Option<&Config>,
 ) -> Result<IndexEntry> {
     let entry = upsert_row(tx, path, slug, doc_id, remote_url)?;
     if let (Some(doc_id), Some(url)) = (doc_id.filter(|id| !id.is_empty()), remote_url) {
         consent::note_set_up(tx, url, doc_id)?;
     }
-    let (None, Some(target)) = (&entry.doc_id, target) else {
+    let is_noted = |c: &Config| {
+        let mut remotes = c.remotes.values();
+        remotes.any(|r| is_for(&entry, &r.url, &r.doc_id))
+    };
+    let Some(target) = config.filter(|c| !is_noted(c)).and_then(SyncTarget::of) else {
         return Ok(entry);
     };
     tx.execute(
@@ -410,7 +414,7 @@ fn find(conn: &Connection, column: &str, value: &str) -> rusqlite::Result<Option
 ///
 /// The document's config is what counts, as it moves with the document. The
 /// flag in the index is for a document whose config doesn't say, such as one
-/// that an older verso excluded, or that isn't there now.
+/// that an older verso excluded.
 pub(crate) fn exclude(store: &Store, excluded: bool) -> Result<()> {
     exclude_in(&require_home()?, store, excluded)
 }
@@ -426,6 +430,7 @@ fn exclude_in(home_dir: &Path, store: &Store, excluded: bool) -> Result<()> {
 }
 
 /// [`exclude`], for the document `local_id`. Returns whether there is one.
+/// Fails if its store is missing.
 pub(crate) fn set_excluded(local_id: &str, excluded: bool) -> Result<bool> {
     let home_dir = require_home()?;
     let Some(known) = find(&state::open(&home_dir)?, "local_id", local_id)? else {
@@ -716,6 +721,38 @@ mod tests {
         std::fs::remove_file(new).unwrap();
         assert_eq!(find("d").as_deref(), Some("old.md"), "still there");
         assert_eq!(find("other"), None);
+    }
+
+    #[test]
+    fn test_the_noted_remote_follows_the_config() {
+        let env = Env::new();
+        let doc = env.doc("a.md");
+        let store = Store::init(doc.parent().unwrap(), "a").unwrap();
+        let noted = |doc_id: Option<&str>| {
+            let url = doc_id.map(|_| "https://a.example");
+            let entry = upsert_in(&env.home(), &doc, "a", doc_id, url).unwrap();
+            entry.doc_id
+        };
+        let configure = |remotes: &[(&str, &str)]| {
+            let mut config = store.read_config().unwrap();
+            let remote = |(name, doc_id): &(&str, &str)| {
+                let remote = verso_core::store::RemoteConfig {
+                    url: "https://a.example/".into(),
+                    doc_id: doc_id.to_string(),
+                    ..Default::default()
+                };
+                (name.to_string(), remote)
+            };
+            config.remotes = remotes.iter().map(remote).collect();
+            store.write_config(&config).unwrap();
+        };
+        assert_eq!(noted(None), None);
+        configure(&[("origin", "d1")]);
+        assert_eq!(noted(None).as_deref(), Some("d1"));
+        configure(&[("origin", "d2"), ("backup", "d3")]);
+        assert_eq!(noted(None).as_deref(), Some("d2"), "d1 is gone");
+        assert_eq!(noted(Some("d3")).as_deref(), Some("d3"), "as given");
+        assert_eq!(noted(None).as_deref(), Some("d3"));
     }
 
     #[test]
