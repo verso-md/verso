@@ -270,6 +270,18 @@ verso suggest reject <suggestion-id> --reason "Too informal"   # also records wh
 
 Suggestion IDs can be abbreviated to 8+ characters if unambiguous.
 
+### Edit in batches
+
+Apply several edits and commit them as one revision. If any of them doesn't match, nothing changes:
+
+```sh
+echo '[
+  { "exact": "First paragraph.", "replacement": "Opening paragraph." },
+  { "exact": "An aside.", "replacement": "" }
+]' | verso apply - -m "Tighten the intro"
+verso apply edits.json --dry-run   # only show the diff
+```
+
 ### Check status
 
 ```sh

@@ -18,7 +18,7 @@ verso gives Markdown files a built-in revision history with deterministic merges
 
 ## If you are an agent, say so
 
-Set `VERSO_AGENT` to your name, or pass `--agent <name>`, on **every** command that writes: `new`, `commit`, `comment add`, `comment resolve`, `suggest create`, `suggest apply --commit`. verso doesn't detect agents, so without it your work is recorded as the person's own.
+Set `VERSO_AGENT` to your name, or pass `--agent <name>`, on **every** command that writes: `new`, `commit`, `comment add`, `comment resolve`, `suggest create`, `suggest apply --commit`, `apply`. verso doesn't detect agents, so without it your work is recorded as the person's own.
 
 ```bash
 export VERSO_AGENT=claude                    # for the whole shell session
@@ -47,6 +47,7 @@ verso commit --agent claude -m "Fix typos"   # or per command, if exports don't 
 | `verso comment <file> add <body> --anchor TOKEN` | Add a comment anchored to the block with this token, from `verso read --anchors` |
 | `verso comment <file> add <body> --quote TEXT [--occurrence N]` | Add a comment anchored to the span matching `TEXT` in HEAD (may span paragraphs; only whitespace, such as line wrapping or a paragraph break, may differ). If `TEXT` isn't there, the error lists the closest blocks. If `TEXT` matches more than once, the error lists candidates; `--occurrence N` (1-based) picks one |
 | `verso suggest <file> create (--quote TEXT [--occurrence N] \| --anchor TOKEN \| --line N) <replacement>` | Suggest a replacement for the quoted text, a block or a line, found as for comments. `--delete` instead of a replacement suggests deleting it |
+| `verso apply [file] <edits.json> [-m msg] [--base REV] [--dry-run] [--json]` | Make up to 100 edits and commit them as one revision, or change nothing. `-` reads stdin. Each edit is `{"exact": TEXT, "replacement": NEW}` (with `"occurrence": N` if TEXT repeats) or `{"anchor": TOKEN, "replacement": NEW}`; an empty replacement deletes. Needs a clean working copy |
 | `verso gc [file] --assets [--keep-recent N]` | Prune asset blobs no retained revision references (default: keep only HEAD's; `N` must be at least 1). Asks first; `--yes` skips the prompt |
 | `verso pack [file] [--output PATH] [--assets all\|recent:N\|head]` | Bundle the document + full history into a portable `<stem>.verso` file (tar+zstd), or into `PATH` |
 | `verso unpack <bundle.verso>` | Restore the store and check out the working copy from a bundle |

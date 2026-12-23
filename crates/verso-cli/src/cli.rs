@@ -531,6 +531,33 @@ enum Command {
         #[command(subcommand)]
         action: SuggestAction,
     },
+    /// Apply a batch of edits and commit them as one revision, or change nothing
+    ///
+    /// The edits are a JSON array of at most 100 objects. Each has a
+    /// `replacement` (empty to delete the text), and says what to replace with
+    /// either `anchor`, a token from `verso read --anchors`, or `exact`, text
+    /// that must occur exactly once unless `occurrence` (1-based) picks a match.
+    /// If any edit can't be applied, or two overlap, nothing is changed. Refuses
+    /// to run while there are uncommitted changes.
+    #[command(override_usage = "verso apply [OPTIONS] [FILE] <EDITS_JSON>")]
+    Apply {
+        /// The .md file (inferred when the current directory contains exactly one
+        /// verso document), and the JSON file with the edits, or `-` for stdin
+        #[arg(required = true, num_args = 1..=2, value_name = "[FILE] EDITS_JSON")]
+        args: Vec<std::ffi::OsString>,
+        /// Commit message (optional)
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Fail if HEAD is no longer this revision
+        #[arg(long, value_name = "REV")]
+        base: Option<String>,
+        /// Print the diff, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Print JSON: the new revision, and the lines each edit is on
+        #[arg(long)]
+        json: bool,
+    },
     /// Prune asset blobs not referenced by any retained revision
     Gc {
         /// Path to the .md file (inferred when the current directory contains exactly one verso document)
@@ -1132,6 +1159,22 @@ pub async fn run(cli: Cli) -> Result<()> {
             )?;
             cmd_suggest(file, action, cli.quiet)
         }
+        Command::Apply {
+            args,
+            message,
+            base,
+            dry_run,
+            json,
+        } => {
+            let (file, edits) = apply_args(args).unwrap_or_else(|e| e.exit());
+            let file = resolve_document(file, DocUsage::with_suffix("apply", " <edits.json>"))?;
+            let options = ops::ApplyOptions {
+                base: base.as_deref(),
+                message: message.as_deref(),
+                dry_run,
+            };
+            cmd_apply(file, &edits, options, json, cli.quiet)
+        }
         Command::Merge {
             args,
             from,
@@ -1355,7 +1398,7 @@ fn anchor_target(
         .or(quote.map(|text| AnchorTarget::Quote { text, occurrence }))
 }
 
-fn abbreviate(rev_id: &str) -> &str {
+pub(crate) fn abbreviate(rev_id: &str) -> &str {
     &rev_id[..12.min(rev_id.len())]
 }
 
@@ -1474,6 +1517,27 @@ pub(crate) enum MergeSource {
 fn is_md_path(path: &Path) -> bool {
     let path = path.to_string_lossy().to_ascii_lowercase();
     path.ends_with(".md")
+}
+
+/// The document and the file with the edits that `verso apply`'s arguments name.
+/// The error is a usage error (exit code 2).
+fn apply_args(
+    mut args: Vec<std::ffi::OsString>,
+) -> std::result::Result<(Option<PathBuf>, PathBuf), clap::Error> {
+    let edits = args.pop().map(PathBuf::from).unwrap_or_default();
+    if is_md_path(&edits) {
+        let mut cli = Cli::command();
+        cli.build();
+        let apply = cli.find_subcommand_mut("apply");
+        return Err(apply.expect("apply is a subcommand").error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            format!(
+                "the last argument must be the JSON file with the edits, or `-` for stdin, got: {}",
+                edits.display()
+            ),
+        ));
+    }
+    Ok((args.pop().map(PathBuf::from), edits))
 }
 
 /// The document and the source that `verso merge`'s arguments name. What a
@@ -1903,15 +1967,53 @@ fn cmd_commit(file: PathBuf, message: Option<&str>, quiet: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_apply(
+    file: PathBuf,
+    edits: &Path,
+    options: ops::ApplyOptions,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
+    let store = open_document(&file)?;
+    let (name, input) = if edits == Path::new("-") {
+        (
+            "stdin".to_string(),
+            std::io::read_to_string(std::io::stdin()),
+        )
+    } else {
+        (edits.display().to_string(), fs::read_to_string(edits))
+    };
+    let input = input.with_context(|| format!("failed to read edits from {name}"))?;
+    let edits: Vec<ops::BatchEdit> =
+        serde_json::from_str(&input).with_context(|| format!("invalid edits in {name}"))?;
+
+    let applied = ops::apply_edits(&store, &edits, options, current_agent());
+    let applied = finish(applied, quiet)?;
+    if json {
+        write_stdout(&(serde_json::to_string_pretty(&applied)? + "\n"))?;
+    } else if let Some(diff) = &applied.diff {
+        write_stdout(diff)?;
+    } else if !quiet {
+        print_new_revision(applied.committed, &applied.rev_id, options.message);
+    }
+    if applied.committed && !quiet {
+        if let Some(notice) = daemon::commit_notice(&store) {
+            eprintln!("{notice}");
+        }
+    }
+    Ok(())
+}
+
+fn print_new_revision(committed: bool, rev_id: &str, message: Option<&str>) {
+    match message {
+        _ if !committed => println!("no changes"),
+        Some(msg) => println!("[{}] {}", abbreviate(rev_id), msg),
+        None => println!("[{}]", abbreviate(rev_id)),
+    }
+}
+
 fn print_commit(file: &Path, commit: &ops::Commit) {
-    if !commit.committed {
-        println!("no changes");
-        return;
-    }
-    match &commit.message {
-        Some(msg) => println!("[{}] {}", abbreviate(&commit.rev_id), msg),
-        None => println!("[{}]", abbreviate(&commit.rev_id)),
-    }
+    print_new_revision(commit.committed, &commit.rev_id, commit.message.as_deref());
     if commit.changed_meanwhile {
         eprintln!("{}", changed_meanwhile_note(file, "the commit"));
     }
@@ -2249,12 +2351,9 @@ fn cmd_diff(file: PathBuf, rev_a: Option<String>, rev_b: Option<String>) -> Resu
     }
 
     if left_content != right_content {
-        let diff = similar::TextDiff::from_lines(&left_content, &right_content);
         print!(
             "{}",
-            diff.unified_diff()
-                .context_radius(3)
-                .header(&left_label, &right_label)
+            ops::unified_diff(&left_content, &right_content, &left_label, &right_label)
         );
     }
 
@@ -5035,7 +5134,7 @@ pub(crate) fn is_ancestor(store: &Store, ancestor: &str, descendant: &str) -> Re
     Ok(false)
 }
 
-fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
+pub(crate) fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
     if prefix.len() < 8 {
         bail!("revision prefix too short (minimum 8 characters)");
     }
