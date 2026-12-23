@@ -483,7 +483,7 @@ No credentials are needed by default. With `--auth`, requests need them as on th
 
 ## `verso mcp [--author "<name> <<email>>"]`
 
-Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read and review documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr. The tools MUST keep working if the client doesn't read stderr; notes may then be dropped. There is no note about uncommitted changes, as `read` returns `modified`.
+Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read, review and edit documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr. The tools MUST keep working if the client doesn't read stderr; notes may then be dropped. There is no note about uncommitted changes, as `read` returns `modified`.
 
 | Tool | Arguments | Result |
 |------|-----------|--------|
@@ -493,29 +493,46 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
 | `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
 | `list_annotations` | `path`, `include_closed?` | `head`, `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
+| `edit` | `path`, `edits`, `message?`, `base?`, `dry_run?` | As `verso apply --json`: all `edits` are committed as one revision, or none are |
+| `accept` | `path`, `id` | Applies a pending suggestion and commits it. `suggestion`, `committed` and `rev_id` as for `edit`, and `not_applicable`, the IDs of the pending suggestions it ruled out (spec §16.2) |
+| `reject` | `path`, `id`, `reason?` | The rejected suggestion, as `verso suggest reject` |
+| `resolve` | `path`, `id` | The resolved comment, as `verso comment resolve`. `id` MUST be that of a thread's first comment: for a reply, the call fails with `invalid_input` and names the first comment |
+| `log` | `path`, `limit?` | `revisions`, in the order of `verso log`, each with `rev_id`, `parents`, `author`, `created_at` and `message` if it has one, or, if it can't be read, `rev_id` and `error`. `remaining_revisions` is how many were left out |
 
-- No tool changes the `.md` file or creates a revision. Only `comment` and `suggest` write to the document's store or the document index.
-- `path` is absolute, or relative to the server's working directory.
+- Only `edit` and `accept` change the `.md` file or create a revision. They MUST fail, changing nothing, if the working copy or an asset it refers to has uncommitted changes, or if another program changes the file meanwhile. `comment`, `suggest`, `reject` and `resolve` write only to the document's store and the document index, and the other tools write nothing.
+- In the tool annotations, `readOnlyHint` is true for the tools that write nothing, and `destructiveHint` for `edit`, `accept`, `reject` and `resolve`, which do more than add something, so that clients can ask for approval.
+- The server doesn't push. A running daemon that syncs the document pushes what the tools write, as for other commands, unless `auto_push = false`.
+- `path` is absolute, or relative to the server's working directory. It can also be a document share URL (`…/d/<doc_id>[/<slug>]`, protocol §3.5) of a document that the document index locates on this machine and that has a remote with that server and `doc_id`. Otherwise the call MUST fail. It MUST NOT download the document or make any other network request.
+- A share URL can name a revision, by its ID or at least the first 8 characters of it, as `rev` or `revision` in the query or the fragment (`?rev=<rev_id>`). The call MUST fail unless that is HEAD. `edit` and `accept` MUST check this while they hold the store lock. Other parts of the query and fragment are ignored, such as `#revision` without a `=`, which is a link to a heading.
+- `edits` is an array of 1 to 100 edits as in `verso apply`. `base` and `dry_run` are its `--base` and `--dry-run`. A blank `message` counts as none.
+- `id` is an ID or a unique prefix of it of at least 8 characters.
+- `log` returns at most 20 revisions unless `limit` (at least 1) says otherwise.
 - `read` returns at most 50 blocks, of at most 2000 characters each, unless `limit` (at least 1) and `max_block_chars` say otherwise.
 - `text` must not be blank.
 - `anchor`, and `exact` with `occurrence?`, are the targets `--anchor`, and `--quote` with `--occurrence`, of `comment add` and `suggest create`, with the same rules.
 - A comment has `id`, `status`, `author`, `text` and `created_at`, and a reply also `reply_to`. A suggestion has `replacement` instead of `text`, and `rejection_reason` if one was given. If they are on some text, `exact` is that text, `prefix` and `suffix` are the text around it, and `anchor_state` is `attached`, `stale` or `orphaned` (only while open or pending).
 - In `list_annotations`, a thread or suggestion whose anchor is for `head` also has `line`, the line it starts on in the text of `head` (1-based), and `token`, the token of the block it starts in (`null` outside of any block).
 
-Results are given as structured content, and as the same JSON in a text block; `guide` returns only text. A failed call is a tool error (`isError`) with an object `error`, and the server keeps running. The object has a `code`, a `message`, sometimes a `hint`, and, where `comment add` or `suggest create` would list places in the document (see **Targets** above), `candidates`: those places, each with `token` (`null` outside of any block), `line` and `text`, which may be cut. Each match of an ambiguous `exact` also has the `occurrence` that picks it; its `token` is for the whole block. The codes are:
+Results are given as structured content, and as the same JSON in a text block; `guide` returns only text. A failed call is a tool error (`isError`) with an object `error`, and the server keeps running. The object has a `code`, a `message`, sometimes a `hint`, and, where `comment add` or `suggest create` would list places in the document (see **Targets** above), `candidates`: those places, each with `token` (`null` outside of any block), `line` and `text`, which may be cut. Each match of an ambiguous `exact` also has the `occurrence` that picks it; its `token` is for the whole block. If `edit` can't apply some of the edits, the `code` is `edits_failed`, and `edits` lists those: each has its `index` in the array, from 0, and its own `code`, `message`, and maybe `hint` and `candidates`. The codes are:
 
 | Code | Meaning |
 |------|---------|
-| `not_a_document` | The path isn't a verso document |
-| `dirty_working_copy` | The target can't be used because of uncommitted changes |
+| `not_a_document` | The path isn't a verso document, or there is no copy of the share URL's document on this machine |
+| `dirty_working_copy` | The target can't be used, or nothing can be committed, because of uncommitted changes |
 | `working_copy_changed`, `busy` | Another program was using the document. Trying again may work |
-| `no_match` | No such text, block or comment |
+| `no_match` | No such text, block, comment or suggestion |
 | `ambiguous` | The text or ID prefix matches more than once, or the number of identical blocks changed |
+| `edits_failed` | Some edits can't be applied, so none were |
+| `overlap` | Only within `edits`: the edit replaces some of the same text as another one |
+| `head_moved` | HEAD isn't `base`, or the revision that the share URL names |
+| `not_pending` | The suggestion was already accepted, rejected or ruled out |
+| `not_active` | The comment is already resolved or deleted |
+| `stale_anchor`, `orphaned_anchor` | The text that the suggestion replaces has changed, or can't be found any more |
 | `no_author` | No author can be resolved (Section 8) |
 | `invalid_input` | An argument is missing, unknown, malformed or out of range |
 | `other` | Anything else, such as an I/O error |
 
-Comments and suggestions are by the contributor that Section 8 resolves, with the agent of `--agent` or `VERSO_AGENT` (Section 8.1). `--author` names another person instead. That author is recorded as a contributor of the document, but MUST NOT be written to its `config.toml`. If `--author` or the agent name is malformed, the server doesn't start (exit 1).
+Comments, suggestions, revisions, and decisions on comments and suggestions are by the contributor that Section 8 resolves, with the agent of `--agent` or `VERSO_AGENT` (Section 8.1). `--author` names another person instead. That author is recorded as a contributor of the document, but MUST NOT be written to its `config.toml`. If `--author` or the agent name is malformed, the server doesn't start (exit 1).
 
 # 5. Exit Codes
 

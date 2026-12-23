@@ -241,18 +241,28 @@ impl IndexReader {
 /// Find the local copy of the document `doc_id` to use for the server `url`:
 /// the most recently seen one whose file exists, but rather one from that
 /// server, as another may use the same ID. Returns `None` if there is none.
-pub fn find_local_copy(url: &str, doc_id: &str) -> Result<Option<IndexEntry>> {
+/// Leaves it to the caller to show what is added to `warnings`.
+pub(crate) fn find_local_copy(
+    url: &str,
+    doc_id: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<IndexEntry>> {
     match home::verso_home_dir() {
-        Some(dir) => find_local_copy_in(&dir, url, doc_id),
+        Some(dir) => find_local_copy_in(&dir, url, doc_id, warnings),
         None => Ok(None),
     }
 }
 
-fn find_local_copy_in(home_dir: &Path, url: &str, doc_id: &str) -> Result<Option<IndexEntry>> {
+fn find_local_copy_in(
+    home_dir: &Path,
+    url: &str,
+    doc_id: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<IndexEntry>> {
     if !state::exists(home_dir) {
         return Ok(None);
     }
-    let conn = state::open_to_read(home_dir)?;
+    let conn = state::open_to_read_with(home_dir, warnings)?;
     let sql = format!("SELECT {COLUMNS} FROM documents WHERE doc_id = ?1 ORDER BY last_seen DESC");
     let mut query = conn.prepare(&sql)?;
     let copies = query.query_map([doc_id], IndexEntry::from_row)?;
@@ -906,9 +916,11 @@ mod tests {
     fn test_reads_create_nothing() {
         let env = Env::new();
         assert!(read_index_in(&env.home()).unwrap().is_empty());
-        assert!(find_local_copy_in(&env.home(), "https://a.example", "d")
-            .unwrap()
-            .is_none());
+        assert!(
+            find_local_copy_in(&env.home(), "https://a.example", "d", &mut Vec::new())
+                .unwrap()
+                .is_none()
+        );
         assert!(!env.home().exists());
         std::fs::create_dir(env.home()).unwrap();
         assert!(read_index_in(&env.home()).unwrap().is_empty());
@@ -929,7 +941,7 @@ mod tests {
         };
         const URL: &str = "https://a.example";
         let find = |doc_id: &str| {
-            let found = find_local_copy_in(&env.home(), URL, doc_id).unwrap();
+            let found = find_local_copy_in(&env.home(), URL, doc_id, &mut Vec::new()).unwrap();
             found.map(|e| {
                 let name = Path::new(&e.path).file_name().unwrap();
                 name.to_str().unwrap().to_string()

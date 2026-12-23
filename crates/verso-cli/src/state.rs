@@ -96,9 +96,14 @@ pub(crate) fn print_warnings<T>(f: impl FnOnce(&mut Vec<String>) -> T) -> T {
 }
 
 /// [`open`], for a command that only reads, which works even where nothing
-/// can be written (a sandbox, or a read-only mount).
+/// can be written (a sandbox, or a read-only mount). Warnings are printed.
 pub(crate) fn open_to_read(home_dir: &Path) -> Result<Connection> {
-    let error = match open(home_dir) {
+    print_warnings(|warnings| open_to_read_with(home_dir, warnings))
+}
+
+/// [`open_to_read`], adding warnings to `warnings` as [`open_with`] does.
+pub(crate) fn open_to_read_with(home_dir: &Path, warnings: &mut Vec<String>) -> Result<Connection> {
+    let error = match open_with(home_dir, warnings) {
         Err(e) if is_write_failure(&e) => e,
         result => return result,
     };

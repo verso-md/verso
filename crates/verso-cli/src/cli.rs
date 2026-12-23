@@ -171,7 +171,7 @@ fn verso_home() -> Result<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Returns true if `s` looks like an HTTP/HTTPS URL.
-fn is_verso_url(s: &str) -> bool {
+pub(crate) fn is_verso_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
@@ -180,7 +180,7 @@ fn is_verso_url(s: &str) -> bool {
 /// Query strings and fragments are stripped before parsing. The slug is
 /// returned as-is; callers must pass it through `sanitize_slug` before
 /// using it as a filename or path component.
-fn parse_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
+pub(crate) fn parse_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
     let parts = split_verso_url(url)?;
     validate_doc_id(&parts.1)?;
     Ok(parts)
@@ -739,13 +739,13 @@ enum Command {
     /// title, headings, text or path. Uncommitted edits are searched too. The
     /// index is kept in ~/.verso/search/ and updated by each search.
     Search(SearchArgs),
-    /// Run an MCP server, for AI apps to read and review documents
+    /// Run an MCP server, for AI apps to read, review and edit documents
     ///
     /// Speaks the Model Context Protocol on stdin and stdout; the app starts it.
-    /// Its tools read documents, comment and suggest changes, and never change
-    /// a document's text. See `verso guide mcp`.
+    /// Its tools read documents, comment, suggest changes, accept or reject
+    /// them, and commit edits. See `verso guide mcp`.
     Mcp {
-        /// Who comments and suggestions are by, if not the configured author
+        /// Who changes, comments and decisions are by, if not the configured author
         #[arg(long, value_name = "NAME <EMAIL>")]
         author: Option<String>,
     },
@@ -1172,6 +1172,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 base: base.as_deref(),
                 message: message.as_deref(),
                 dry_run,
+                expected_head: None,
             };
             cmd_apply(file, &edits, options, json, cli.quiet)
         }
@@ -2251,7 +2252,7 @@ fn format_asset_diff_block(changes: &[AssetChange]) -> String {
 
 fn cmd_log(file: PathBuf, limit: Option<usize>, oneline: bool) -> Result<()> {
     let store = open_document(&file)?;
-    for entry in finish(ops::log(&store, limit), false)? {
+    for entry in finish(ops::log(&store, limit), false)?.entries {
         match entry {
             LogEntry::Readable {
                 revision: rev,
@@ -5489,7 +5490,7 @@ fn validate_remote_name(name: &str, label: &str, url_hint: &str) -> Result<()> {
 /// host (case-insensitive), port (default ports filled in) and path (ignoring
 /// a trailing `/`). Falls back to a trailing-slash-insensitive string compare
 /// when either value doesn't parse.
-fn same_server_url(a: &str, b: &str) -> bool {
+pub(crate) fn same_server_url(a: &str, b: &str) -> bool {
     fn key(u: &str) -> Option<(String, String, u16, String)> {
         let url = reqwest::Url::parse(u.trim()).ok()?;
         Some((
@@ -6997,7 +6998,10 @@ async fn cmd_pull_from_url(url: &str, scope: &AssetsMode, quiet: bool) -> Result
     let (server_url, doc_id, url_slug) = parse_verso_url(url)?;
 
     // Check index for an existing local copy of this document.
-    let known = index::find_local_copy(&server_url, &doc_id).unwrap_or_else(|e| {
+    let found = crate::state::print_warnings(|warnings| {
+        index::find_local_copy(&server_url, &doc_id, warnings)
+    });
+    let known = found.unwrap_or_else(|e| {
         eprintln!("warning: could not read the document index: {e:#}");
         None
     });
