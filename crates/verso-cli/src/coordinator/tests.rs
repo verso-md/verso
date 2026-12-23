@@ -654,14 +654,26 @@ async fn a_cold_document_whose_server_is_gone_waits_between_tries() {
     wait_for("the next try to be put off", || due(&coordinator) > past).await;
 }
 
-/// An error after a merge ends in how to get the discarded text back.
+/// However long the error and the details are.
 #[test]
-fn a_long_error_keeps_its_start_and_its_end() {
-    let command = "recover with: verso show plan.md 0123456789ab";
-    let error = anyhow::anyhow!("server error: {}\n  {command}", "é".repeat(5000));
+fn a_long_error_never_loses_how_to_get_discarded_text_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().join("a".repeat(120));
+    std::fs::create_dir(&dir).unwrap();
+    let store = Store::init(&dir, "plan").unwrap();
+    let error = crate::sync::tests::failed_after_two_merges(
+        anyhow::anyhow!("server error: {}", "é".repeat(5000)),
+        &store,
+    );
     let text = describe(&error);
     assert!(text.starts_with("server error: é"), "{text}");
-    assert!(text.ends_with(command), "{text}");
-    assert_eq!(text.chars().count(), MAX_ERROR + 1);
-    assert_eq!(describe(&anyhow::anyhow!("a\nb")), "a b");
+    for rev in ["0123456789ab", "ba9876543210"] {
+        assert!(text.contains(&format!("plan.md {rev}")), "{rev}: {text}");
+    }
+    assert!(!text.contains('\n'), "{text}");
+    assert!(text.chars().filter(|c| *c == 'é').count() < MAX_ERROR);
+
+    let plain = describe(&anyhow::anyhow!("a\n{}", "é".repeat(5000)));
+    assert!(plain.starts_with("a é") && plain.ends_with('…'), "{plain}");
+    assert_eq!(plain.chars().count(), MAX_ERROR + 1);
 }

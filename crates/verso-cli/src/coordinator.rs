@@ -868,18 +868,23 @@ fn read_local(store: &Store) -> Result<Option<LocalState>> {
 }
 
 /// `error` in one line, fit to log and show: it can hold whatever the server
-/// answered, such as a whole error page. A long one is cut in the middle: it
-/// can end in how to get back text that the sync discarded.
+/// answered, such as a whole error page. How to get back text that the sync
+/// discarded is never cut.
 fn describe(error: &anyhow::Error) -> String {
-    let text = redact_url_userinfo(&format!("{error:#}"));
-    let line = text.chars().map(|c| if c.is_control() { ' ' } else { c });
-    let line: Vec<char> = line.collect();
-    if line.len() <= MAX_ERROR {
-        return line.into_iter().collect();
+    let one_line = |text: &str, max: usize| -> String {
+        let text = redact_url_userinfo(text);
+        let is_long = text.chars().nth(max).is_some();
+        let line = text.chars().take(max);
+        let line = line.map(|c| if c.is_control() { ' ' } else { c });
+        line.chain(is_long.then_some('…')).collect()
+    };
+    match error.downcast_ref::<crate::sync::FailedAfterMerge>() {
+        Some(e) => {
+            let error = one_line(&e.error, MAX_ERROR);
+            format!("{error} {}", one_line(&e.details, usize::MAX))
+        }
+        None => one_line(&format!("{error:#}"), MAX_ERROR),
     }
-    let start = &line[..MAX_ERROR / 4];
-    let end = &line[line.len() - (MAX_ERROR - start.len())..];
-    start.iter().chain(&['…']).chain(end).collect()
 }
 
 // ---------------------------------------------------------------------------

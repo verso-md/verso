@@ -1784,3 +1784,14 @@ async fn a_commit_made_after_opting_out_during_a_sync_is_not_pushed() {
         assert_eq!((remote.pushes(), remote.head()), (0, before));
     }
 }
+
+/// The error of a sync that merged twice, each over the edit distance cap,
+/// and then failed with `e`.
+pub(crate) fn failed_after_two_merges(e: anyhow::Error, store: &Store) -> anyhow::Error {
+    let discarded = ["0123456789abcdef", "ba9876543210fedc"].map(|rev_id| DiscardedText {
+        rev_id: rev_id.to_string(),
+        lww_count: 1,
+        whole_document: true,
+    });
+    failed_after_merge(e, &discarded, store)
+}

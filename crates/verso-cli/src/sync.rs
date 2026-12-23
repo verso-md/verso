@@ -124,26 +124,30 @@ fn failed_after_merge(
         return e;
     }
     let details = describe_discarded(discarded, &store.working_copy_path());
-    let message = format!(
-        "{e:#}\nThe remote's changes were merged before that:\n{}",
-        details.trim_end()
-    );
     FailedAfterMerge {
-        message,
+        error: format!("{e:#}"),
+        details: format!(
+            "The remote's changes were merged before that:\n{}",
+            details.trim_end()
+        ),
         is_push: is_push_failure(&e),
     }
     .into()
 }
 
+/// The error of a sync that had changed the document before it failed.
 #[derive(Debug)]
-struct FailedAfterMerge {
-    message: String,
+pub(crate) struct FailedAfterMerge {
+    /// What went wrong, which can hold whatever the server answered.
+    pub(crate) error: String,
+    /// What was changed, and how to get back what it discarded.
+    pub(crate) details: String,
     is_push: bool,
 }
 
 impl std::fmt::Display for FailedAfterMerge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        write!(f, "{}\n{}", self.error, self.details)
     }
 }
 
@@ -157,11 +161,16 @@ fn failed_before_head_moved(
     store: &Store,
 ) -> anyhow::Error {
     let details = describe_discarded(discarded, &store.working_copy_path());
-    let message = format!(
-        "{e:#}\nThe file already holds the text with the remote's changes, which now counts as \
-         uncommitted edits\n{details}"
+    let details = format!(
+        "The file already holds the text with the remote's changes. Where that differs from the \
+         last commit, it now counts as uncommitted edits\n{details}"
     );
-    anyhow::anyhow!("{}", message.trim_end())
+    FailedAfterMerge {
+        error: format!("{e:#}"),
+        details: details.trim_end().to_string(),
+        is_push: false,
+    }
+    .into()
 }
 
 /// The outcome of [`sync_document_with`].
