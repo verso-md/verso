@@ -1931,8 +1931,9 @@ impl<'a> AnchoredText<'a> {
     /// text like it that was committed is never certain to be it: a copy of a
     /// paragraph has the same context as the paragraph. That includes an anchor made on
     /// a file with nothing uncommitted, if its offsets differed from the committed ones
-    /// by other than CRLF line endings or a byte order mark, such as by spaces at the
-    /// ends of lines, and the text has moved since.
+    /// by other than a byte order mark or CRLF at every line ending, such as by spaces
+    /// at the ends of lines or CRLF at only some, and the text has moved since. But a
+    /// copy that began where the original was committed can't be told from it.
     /// Not refused: if its context isn't committed either, the only text in the
     /// document with that context is taken, wherever it is.
     pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
@@ -2089,7 +2090,8 @@ pub enum UnsureAnchor {
 
 /// Whether an anchor's offset `start` is for byte `at` of `committed`: as it is, or in
 /// a file with that text and the byte order marks and CRLF line endings that `raw`,
-/// an edited version of the file, has.
+/// an edited version of the file, has. If `raw` has any CRLF, all line endings are
+/// taken to have been: an edit can add others.
 fn starts_at(committed: &str, at: usize, raw: &str, start: usize) -> bool {
     let before = &committed[..at];
     let in_committed = before.chars().count();
@@ -2538,6 +2540,14 @@ mod tests {
                 assert_eq!(locate(start), found, "{file:?} {exact}");
                 // On a copy further down that is gone.
                 assert_eq!(locate(start + 19), Err(UnsureAnchor::Edited));
+                // One pasted right above the original began where that was, so it has
+                // the same anchor as the original, and is taken for it.
+                let paragraph = file.find("The cost").unwrap();
+                let (above, below) = file.split_at(paragraph);
+                let copied = format!("{above}{below}{below}");
+                let copy = spot(&copied, exact, start, context);
+                let found_copy = locate_anchored_text(&text, &edited, Some(head), &copy);
+                assert_eq!(found_copy, found);
             }
         }
     }
