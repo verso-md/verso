@@ -4,6 +4,7 @@ import { get, writable } from 'svelte/store';
 import { getDoc, postDocEdits, type DocEditsResult } from './api';
 import { loadCommittedHead } from './committedHead';
 import { contributorIdentity, currentDocId, doc, editMode, effectiveIdentityFor, isDirty, pushToast, selectedRevision } from './stores';
+import { latestDocument } from './revisionView';
 import { createTaskToggles, resultShown } from './taskToggles';
 
 /** The last revision that saved ticks in the open document, until shown or until a
@@ -26,15 +27,15 @@ function notify(message: string, retry?: () => void) {
  *  lost (null). Resolves to the latest text known, or null as for `applied`. */
 async function showLatest(result: DocEditsResult | null) {
   // The live update for the commit usually gets here before the response.
-  if (!result || !resultShown(get(doc), result)) {
+  if (!result || !resultShown(latestDocument(), result)) {
     const committed = result?.rev_id && result.content !== null ? { rev_id: result.rev_id, content: result.content } : null;
     const loaded = await loadCommittedHead(committed);
     if (!loaded) return null;
-    // Not on screen: the editor holds unsaved text, or an older revision is shown.
+    // Not on screen: the editor holds unsaved text, or one revision is shown.
     if (get(selectedRevision) !== null || (get(editMode) && get(isDirty))) return loaded;
   }
   // App keeps the newest it knows of, which may be newer than what was loaded.
-  const d = get(doc);
+  const d = latestDocument();
   return d?.head ? { content: d.content, head: d.head } : null;
 }
 
@@ -63,7 +64,7 @@ export function connectTaskToggles(): () => void {
     // Before `doc`: a document's text arrives after its ID.
     currentDocId.subscribe(id => taskToggles.switchDoc(id)),
     doc.subscribe(d => {
-      // An older revision on screen isn't the latest text.
+      // One revision on screen isn't the latest text.
       if (d?.head && get(selectedRevision) === null) taskToggles.setDoc(d.content, d.head, d.author ?? null);
     }),
     editMode.subscribe(on => { if (on) taskToggles.flush(); }),

@@ -5,7 +5,7 @@
   import { toSvg } from 'lean-qr/extras/svg';
   import { doc, workspaceDocs, sidebarOpen, connectionStatus, outlinePaneOpen, viewMode, reviewPanelOpen, syncStatus, editMode, isDirty, effectiveIdentity, editorContent, savingContent, editorDraftOrigin, editorDraftKey, revisions, contributors, pushToast, diffRevisions, editorBaseRev, editorBaseContent, diskChanged, markDiskChanged, docEventGeneration, currentDocId, selectedRevision, titleHeadingInView, modeSwitchAnchor, savesSettling } from '../lib/stores';
   import { captureModeSwitchAnchor } from '../lib/modeSwitchAnchor';
-  import { oldRevisionView, clearRevisionSelection, liveDocContent } from '../lib/revisionView';
+  import { clearRevisionSelection, liveDocument } from '../lib/revisionView';
   import { postPush, postDoc, getDoc, HttpError, NoRemoteError, DiskConflictError } from '../lib/api';
   import type { SaveMerge, CommitDocResponse, DiskConflictReason } from '../lib/api';
   import { loadCommittedHead } from '../lib/committedHead';
@@ -234,11 +234,11 @@
   // The editor always starts from HEAD and saves against it, so starting an
   // edit while an older revision is on screen would edit text the reader
   // isn't looking at. Require going back to latest first.
-  let viewingOldRevision = $derived(oldRevisionView($selectedRevision, $doc?.head, $revisions) !== null);
+  let viewingFixedRevision = $derived($selectedRevision !== null);
   // Saving needs the server, so don't start an edit that can't be saved.
   // An edit already open stays open, keeping its unsaved text.
   let offline = $derived(isOffline($connectionStatus));
-  let editBlockReason = $derived(editBlockedReason({ editMode: $editMode, viewingOldRevision, offline }));
+  let editBlockReason = $derived(editBlockedReason({ editMode: $editMode, viewingFixedRevision, offline }));
   let editBlocked = $derived(editBlockReason !== null);
   let save = $derived(saveState({ editMode: $editMode, saving, dirty: $isDirty, offline }));
   // Read-only documents (the hosted landing page, spec, install guide) show
@@ -281,7 +281,7 @@
     if ($editMode || $doc === null || ($doc.read_only ?? false)) return false;
     void $draftVersion;
     const head = $doc.head;
-    const latest = $selectedRevision !== null ? (liveDocContent() ?? $doc.content) : $doc.content;
+    const latest = $selectedRevision !== null ? ($liveDocument?.content ?? $doc.content) : $doc.content;
     return listDrafts(draftDocKeys(window.__VERSO_API__, $currentDocId, $workspaceDocs, $doc.filename, $doc.path))
       .some(({ draft }) => restorableDraft(draft, head, latest) !== null);
   });

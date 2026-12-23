@@ -86,7 +86,17 @@ describe('handleWorkspaceLinkClick', () => {
     const event = click('other#intro'); // a sibling of designs/spec.md
     window.removeEventListener('verso:navigate', listener);
     expect(event.defaultPrevented).toBe(true);
-    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('designs/other'), hash: '#intro' });
+    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('designs/other'), suffix: '#intro' });
+  });
+
+  it('keeps the revision a link names, and no other query', () => {
+    currentDocId.set(id('designs/spec'));
+    workspaceDocs.set([d('designs/spec'), d('designs/other')]);
+    const listener = vi.fn();
+    window.addEventListener('verso:navigate', listener);
+    click('other.md?a=1&amp;rev=abcdef12#intro');
+    window.removeEventListener('verso:navigate', listener);
+    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('designs/other'), suffix: '?rev=abcdef12#intro' });
   });
 
   it('resolves .md links from the default document, which has no currentDocId', () => {
@@ -97,7 +107,7 @@ describe('handleWorkspaceLinkClick', () => {
     const event = click('other.md');
     window.removeEventListener('verso:navigate', listener);
     expect(event.defaultPrevented).toBe(true);
-    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('designs/other'), hash: '' });
+    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('designs/other'), suffix: '' });
   });
 
   it('reads a link as written when rendering gave it the document prefix', () => {
@@ -110,8 +120,8 @@ describe('handleWorkspaceLinkClick', () => {
     const asset = click('/d/id-designs-spec/assets/guide.pdf');
     window.removeEventListener('verso:navigate', listener);
     expect(listener.mock.calls.map(c => (c[0] as CustomEvent).detail)).toEqual([
-      { docId: id('designs/other'), hash: '#intro' },
-      { docId: id('alpha'), hash: '' },
+      { docId: id('designs/other'), suffix: '#intro' },
+      { docId: id('alpha'), suffix: '' },
     ]);
     expect(asset.defaultPrevented).toBe(false);
   });
@@ -148,7 +158,7 @@ describe('handleWorkspaceLinkClick', () => {
     expect(click('b.md#top').defaultPrevented).toBe(true);
     await vi.waitFor(() => expect(listener).toHaveBeenCalledOnce());
     window.removeEventListener('verso:navigate', listener);
-    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('notes/b'), hash: '#top' });
+    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('notes/b'), suffix: '#top' });
     expect(document.querySelector('.verso-link-hint')).toBeNull();
   });
 
@@ -203,7 +213,7 @@ describe('handleWorkspaceLinkClick', () => {
       click('c.md#top');
       expect(answers).toHaveLength(2);
       for (const n of order) await answer(n, fresh);
-      expect(navigated).toEqual([{ docId: id('c'), hash: '#top' }]);
+      expect(navigated).toEqual([{ docId: id('c'), suffix: '#top' }]);
       expect(hint()).toBeNull();
     });
 
@@ -214,7 +224,7 @@ describe('handleWorkspaceLinkClick', () => {
         await answer(n, fresh);
         expect(hint()).toBeNull();
       }
-      expect(navigated).toEqual([{ docId: id('c'), hash: '' }]);
+      expect(navigated).toEqual([{ docId: id('c'), suffix: '' }]);
     });
 
     it('reports the second one missing rather than opening the first', async () => {
@@ -238,7 +248,7 @@ describe('handleWorkspaceLinkClick', () => {
       click('b.md');
       click('a.md#top'); // the open document, so currentDocId stays the same
       await answer(0, fresh);
-      expect(navigated).toEqual([{ docId: id('a'), hash: '#top' }]);
+      expect(navigated).toEqual([{ docId: id('a'), suffix: '#top' }]);
     });
   });
 
@@ -256,7 +266,7 @@ describe('handleWorkspaceLinkClick', () => {
     window.addEventListener('verso:navigate', listener);
     click('my%20doc.md?x=1#top');
     window.removeEventListener('verso:navigate', listener);
-    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('notes/my doc'), hash: '#top' });
+    expect((listener.mock.calls[0][0] as CustomEvent).detail).toEqual({ docId: id('notes/my doc'), suffix: '#top' });
   });
 
   it('leaves external links to the browser', () => {

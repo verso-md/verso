@@ -35,26 +35,26 @@ describe('visibleControls', () => {
 });
 
 describe('editBlockedReason', () => {
-  const base = { editMode: false, viewingOldRevision: false, offline: false };
+  const base = { editMode: false, viewingFixedRevision: false, offline: false };
 
   it('allows editing when online and on the latest revision', () => {
     expect(editBlockedReason(base)).toBeNull();
   });
 
-  it('blocks entering edit mode on an older revision', () => {
-    expect(editBlockedReason({ ...base, viewingOldRevision: true })).toBe(EDIT_BLOCKED_REASON);
+  it('blocks entering edit mode while one revision is shown', () => {
+    expect(editBlockedReason({ ...base, viewingFixedRevision: true })).toBe(EDIT_BLOCKED_REASON);
   });
 
   it('blocks entering edit mode while offline', () => {
     expect(editBlockedReason({ ...base, offline: true })).toBe(EDIT_OFFLINE_REASON);
   });
 
-  it('names the older revision first when both apply', () => {
-    expect(editBlockedReason({ ...base, offline: true, viewingOldRevision: true })).toBe(EDIT_BLOCKED_REASON);
+  it('names the shown revision first when both apply', () => {
+    expect(editBlockedReason({ ...base, offline: true, viewingFixedRevision: true })).toBe(EDIT_BLOCKED_REASON);
   });
 
   it('never blocks leaving edit mode', () => {
-    expect(editBlockedReason({ editMode: true, viewingOldRevision: true, offline: true })).toBeNull();
+    expect(editBlockedReason({ editMode: true, viewingFixedRevision: true, offline: true })).toBeNull();
   });
 });
 

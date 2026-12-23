@@ -1,8 +1,8 @@
 <script lang="ts">
   import { get } from 'svelte/store';
   import { tick } from 'svelte';
-  import { comments, doc, contributors, suggestions, scrollToAnchorRequest, showSuggestionHistory, showResolvedComments, effectiveIdentity, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, currentDocId, openThreadRequest, reviewPanelOpen, selectedRevision, revisions, viewMode, editMode } from '../lib/stores';
-  import { oldRevisionView, viewRevision } from '../lib/revisionView';
+  import { comments, doc, contributors, suggestions, scrollToAnchorRequest, showSuggestionHistory, showResolvedComments, effectiveIdentity, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, currentDocId, openThreadRequest, reviewPanelOpen, selectedRevision, viewMode, editMode } from '../lib/stores';
+  import { viewRevision } from '../lib/revisionView';
   import { contributorLabel as labelFor, commentAuthorLabel, type AuthorLabel } from '../lib/contributor';
   import AuthorName from './AuthorName.svelte';
   import type { Comment, Suggestion } from '../lib/types';
@@ -24,7 +24,7 @@
 
   // Comments and suggestions belong to the latest revision; an older one on
   // screen doesn't show them (see DocumentView).
-  const viewingOldRevision = $derived(oldRevisionView($selectedRevision, $doc?.head, $revisions) !== null);
+  const viewingFixedRevision = $derived($selectedRevision !== null);
 
   // Cards lead into the rendered document, which isn't mounted while editing
   // or comparing revisions; there a click does nothing, as before.
@@ -35,7 +35,7 @@
    * before acting on a card. Returns false if going back failed.
    */
   async function showLatest(): Promise<boolean> {
-    if (!oldRevisionView(get(selectedRevision), get(doc)?.head, get(revisions))) return true;
+    if (get(selectedRevision) === null) return true;
     try {
       await viewRevision(null);
     } catch {
@@ -148,7 +148,7 @@
     void $comments;
     // Anchors are checked against the latest text; an older revision on
     // screen says nothing about them, so keep the last result.
-    if (viewingOldRevision) return;
+    if (viewingFixedRevision) return;
     // Include resolved threads when visible so stale resolved threads also get detected
     // and don't falsely show a pointer cursor that silently does nothing on click.
     const currentThreads = $showResolvedComments
@@ -272,7 +272,7 @@
   // rather than on every render. The latest revision only: an old one may not
   // have the section.
   const sections = $derived(
-    viewingOldRevision
+    viewingFixedRevision
       ? new Map<string, string | null>()
       : new Map(visibleSuggestions.map(s => [s.id, sectionHeading($doc?.content ?? null, s.anchor)])),
   );
@@ -544,7 +544,7 @@
 
 <aside class="review-panel" aria-label="Review panel" use:panelFocus={{ name: 'review', close: () => reviewPanelOpen.set(false) }}>
   <div class="panel-body" bind:this={panelBodyEl}>
-    {#if viewingOldRevision}
+    {#if viewingFixedRevision}
       <p class="old-revision-note">These are on the latest revision. Choosing one goes back to it.</p>
     {/if}
     <div class="panel-section">
@@ -563,7 +563,7 @@
         {/if}
       </div>
       {#if commentCount === 0 && resolvedThreads.length === 0}
-        <p class="empty-state">No comments{#if !$doc?.read_only && !viewingOldRevision}. Select text to comment or suggest.{/if}</p>
+        <p class="empty-state">No comments{#if !$doc?.read_only && !viewingFixedRevision}. Select text to comment or suggest.{/if}</p>
       {:else if commentCount === 0 && !$showResolvedComments}
         <p class="empty-state">No open threads</p>
       {:else}

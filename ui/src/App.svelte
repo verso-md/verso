@@ -11,7 +11,9 @@
   import SessionBanner from './components/SessionBanner.svelte';
   import SyncBanner from './components/SyncBanner.svelte';
   import RevisionStrip from './components/RevisionStrip.svelte';
-  import { clearRevisionSelection, exitCompare, oldRevisionView, recordLiveDoc } from './lib/revisionView';
+  import { applyLatest, cancelRevisionRequest, clearRevisionSelection, exitCompare, latestDocument, showLinkedRevision, showsLinkedRevision } from './lib/revisionView';
+  import { dropRevisionFromAddress, revisionQuery, revisionsInAddress } from './lib/revisionAddress';
+  import { fetchLinkedRevision, RevisionLinkError } from './lib/revisionLink';
   import { stepHeading } from './lib/headingNav';
   import { doc, revisions, comments, suggestions, contributors, contributorsOrder, viewMode, sidebarOpen, reviewPanelOpen, outlinePaneOpen, currentDocId, workspaceDocs, outlineItems, activeHeadingId, loadError, syncStatus, pushToast, editMode, isDirty, editorBaseRev, selectedRevision, markDiskChanged, editorBaseContent, docEventGeneration } from './lib/stores';
   import { isNewerHead, diskChangeNotice } from './lib/committed';
@@ -107,7 +109,7 @@
         // was being fetched (an external edit doesn't move HEAD), so any
         // such event wins.
         if (generation !== get(docEventGeneration)) return;
-        const known = pendingRemoteDoc ?? get(doc);
+        const known = pendingRemoteDoc ?? latestDocument();
         if (!known || known.content === content) return;
         if (get(editMode) && get(isDirty)) {
           pendingRemoteDoc = { content, head };
@@ -150,7 +152,7 @@
       docEventGeneration.update(n => n + 1);
       pendingRemoteDoc = null;
       markDiskChanged(false);
-      doc.update(d => d ? { ...d, content, head } : d);
+      applyLatest(content, head);
       // Outside edit mode no editor is mounted and editorBaseRev stays null.
       if (get(editMode)) {
         window.dispatchEvent(new CustomEvent('verso:remote-content', { detail: content }));
@@ -174,7 +176,7 @@
     if (!$isDirty && pendingRemoteDoc !== null) {
       const pending = pendingRemoteDoc;
       pendingRemoteDoc = null;
-      doc.update(d => d ? { ...d, content: pending.content, head: pending.head } : d);
+      applyLatest(pending.content, pending.head);
       if (get(editMode)) {
         window.dispatchEvent(new CustomEvent('verso:remote-content', { detail: pending.content }));
         editorBaseRev.set(pending.head);
@@ -322,9 +324,35 @@
   const commentsOrder = latestWins();
   const suggestionsOrder = latestWins();
 
-  /** Load a document by local ID (null = default document). Returns true on success. */
+  /** Loading the revision that the address names, with nothing to show meanwhile. */
+  let openingRevision = $state(false);
+
+  /**
+   * Load a document by local ID (null = default document), at the revision that the
+   * address names, if any. Returns true on success.
+   */
   async function loadDocument(docId: string | null): Promise<boolean> {
     loadError.set(null);
+    cancelRevisionRequest();
+    const asked = revisionsInAddress();
+    openingRevision = false;
+    if (asked.length > 0) {
+      if (!showsLinkedRevision(docId, asked)) {
+        // Whatever is on screen isn't the revision asked for: take it away at once.
+        exitCompare();
+        editMode.set(false);
+        openingRevision = true;
+        doc.set(null);
+        revisions.set([]);
+        comments.set([]);
+        suggestions.set([]);
+      } else if (suggestionsDocId === docId) {
+        // It's on screen, and doesn't change (a click on a heading's link, say).
+        // Drop a load for wherever the reader has come back from.
+        docLoadGeneration++;
+        return true;
+      }
+    }
     // A navigation always supersedes any in-flight reconnect refetch for the
     // previously-viewed document — bump the generation so that fetch discards
     // its result instead of clobbering the newly-loaded document's state.
@@ -350,16 +378,23 @@
       const d = await getDoc(docId);
       // Contributors load alongside revisions so history never renders
       // before names are known. A failure here is not fatal.
-      const [c, r, ct] = await Promise.all([
+      const list = getRevisions(docId);
+      const [c, r, ct, linked] = await Promise.all([
         getComments(docId),
-        getRevisions(docId),
+        list,
         getContributors(docId).catch(() => null),
+        asked.length > 0 ? fetchLinkedRevision(asked, docId, list) : null,
       ]);
       // The reader moved on while this was loading, perhaps to another document
       // and back: the later load has the newer content.
       if (generation !== docLoadGeneration) return false;
-      clearRevisionSelection();
-      doc.set(d);
+      openingRevision = false;
+      if (linked) {
+        showLinkedRevision(d, linked, docId, asked[0]);
+      } else {
+        clearRevisionSelection();
+        doc.set(d);
+      }
       commentsOrder.apply(commentsTicket, () => comments.set(c));
       revisions.set(r);
       // Contributors are per document: never show the previous one's.
@@ -371,6 +406,11 @@
       return true;
     } catch (e) {
       if (generation !== docLoadGeneration) return false;
+      openingRevision = false;
+      if (e instanceof RevisionLinkError) {
+        loadError.set(e);
+        return false;
+      }
       // fetch() throws TypeError for network errors (server unreachable).
       // Doc-fetch endpoints throw HttpError; sibling fetches throw plain Error.
       console.error('Failed to load document:', e);
@@ -402,13 +442,19 @@
     return ok;
   }
 
-  /** Navigate to a cross-document link. */
-  function navigateToDoc(docId: string, hash: string) {
+  /** Give up on a link whose revision can't be shown. */
+  function openLatestInstead() {
+    dropRevisionFromAddress('push');
+    void openDocument(get(currentDocId));
+  }
+
+  /** Navigate to a cross-document link. `suffix` is its `?rev=…` and `#…`, if any. */
+  function navigateToDoc(docId: string, suffix: string) {
     exitCompare();
     currentDocId.set(docId);
-    window.history.pushState({ docId }, '', `${docBase(docId)}${hash}`);
+    window.history.pushState({ docId }, '', `${docBase(docId)}${suffix}`);
     openDocument(docId).then(ok => {
-      if (ok && hash) {
+      if (ok && window.location.hash) {
         // Explicitly dispatch hashchange since pushState already set the hash,
         // so setting window.location.hash to the same value won't fire the event.
         window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -428,8 +474,8 @@
     openDocument(docId);
   }
 
-  function handleNavigateEvent(e: CustomEvent<{ docId: string; hash: string }>) {
-    navigateToDoc(e.detail.docId, e.detail.hash);
+  function handleNavigateEvent(e: CustomEvent<{ docId: string; suffix: string }>) {
+    navigateToDoc(e.detail.docId, e.detail.suffix);
   }
 
   let docRefreshInFlight = false;
@@ -468,9 +514,14 @@
       ]);
       // The reader opened another document while this was in flight.
       if (get(currentDocId) !== docId) return;
-      clearRevisionSelection();
       // Refetch contributors so the toast below can name a new author.
-      doc.set(d);
+      // One revision on screen stays there, as for any other update.
+      if (get(selectedRevision) !== null) {
+        applyLatest(d.content, d.head);
+      } else if (get(doc)) {
+        clearRevisionSelection();
+        doc.set(d);
+      }
       // Counts as a document update: an older fetch still in flight (a save's
       // reconcile, a reconnect catch-up) must not replace it.
       docEventGeneration.update(n => n + 1);
@@ -516,18 +567,11 @@
       const notice = diskChangeNotice(event, pendingRemoteDoc ?? get(doc), get(editorBaseContent));
       if (notice !== null) markDiskChanged(notice);
       pendingRemoteDoc = { content: event.content, head: event.head };
-    } else if (!get(editMode) && oldRevisionView(get(selectedRevision), get(doc)?.head, get(revisions)) !== null) {
-      // Reader is looking at an older revision on purpose: keep showing
-      // what they chose. Track the new HEAD (so the strip stays accurate)
-      // and the live content, which "Back to latest" restores.
-      recordLiveDoc(event.content, event.head);
-      doc.update(d => d ? { ...d, head: event.head } : d);
-      pendingRemoteDoc = null;
     } else {
-      // Editor is clean (or not in edit mode): apply the incoming revision.
-      // Nothing old is on screen here, so don't cancel a pending history
-      // click — the reader still gets the revision they asked for.
-      doc.update(d => d ? { ...d, content: event.content, head: event.head } : d);
+      // Editor is clean (or not in edit mode): apply the incoming revision,
+      // behind the one the reader chose to view, if any. Don't cancel a
+      // pending history click: the reader still gets what they asked for.
+      applyLatest(event.content, event.head);
       pendingRemoteDoc = null;
       // Notify the source editor (if mounted) so it can update its CodeMirror
       // content to match the new server head without marking the buffer dirty.
@@ -718,7 +762,7 @@
     // A `doc` message (or a save, or a reload) that landed meanwhile may be
     // newer than this fetch.
     if (eventGeneration !== get(docEventGeneration)) return false;
-    const known = pendingRemoteDoc ?? get(doc);
+    const known = pendingRemoteDoc ?? latestDocument();
     if (known && (known.content !== d.content || known.head !== d.head)) {
       applyRemoteDoc({ content: d.content, head: d.head });
     }
@@ -911,6 +955,32 @@
               <a class="retry-button" href="/">Open the document</a>
             {/if}
           </div>
+        {:else if $loadError instanceof RevisionLinkError}
+          <div class="error-state">
+            <p class="error-title">This revision can't be shown.</p>
+            <p class="error-body">
+              {#if $loadError.problem === 'invalid'}
+                The link doesn't name a valid revision. It needs a revision ID, or at least the first 8 characters of one.
+              {:else if $loadError.problem === 'several'}
+                The link names more than one revision.
+              {:else if $loadError.problem === 'ambiguous'}
+                More than one revision has an ID that starts like this. Ask for a link with the full ID.
+              {:else if $loadError.problem === 'unknown'}
+                The document has no such revision here. The link may be broken, or the revision may not have been pushed.
+              {:else if $loadError.problem === 'refused'}
+                The server doesn't let you see it.
+              {:else}
+                The server couldn't provide it.
+              {/if}
+              {$loadError.reason ?? ''}
+            </p>
+            <p class="error-doc-id">{revisionQuery(window.location.search).slice(0, 80)}</p>
+            <button type="button" class="retry-button" onclick={openLatestInstead}>Open the latest revision</button>
+          </div>
+        {:else if openingRevision}
+          <div class="error-state" role="status">
+            <p class="error-body">Loading revision…</p>
+          </div>
         {:else if $viewMode === 'doc' && $editMode}
           <SourceEditor />
         {:else if $viewMode === 'doc'}
@@ -1089,6 +1159,7 @@
     font-size: var(--font-size-small);
     color: var(--ink-faint);
     margin: 4px 0 0;
+    overflow-wrap: anywhere;
   }
 
   .retry-button {
