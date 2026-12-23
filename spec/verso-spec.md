@@ -1335,7 +1335,7 @@ Each of the four parts then *fits*, has *changed*, or *says nothing*:
 - **Cells before**, and likewise **cells after**: they have changed if they are not equal to those of the match. If the row itself is cut on that side, because it is the first or the last line of a cut table, it is enough that those of the match continue them. If they haven't changed, they fit if they have a character other than `|`, `-` and whitespace, and otherwise say nothing.
 - **Rows above**, and likewise **rows below**: they fit if those of the match continue them, and otherwise have changed. If they are empty, they fit if those of the match are empty too. But if the table is cut on that side, and they are empty or have nothing but `|` and line breaks, it is not known what was there: they fit if the cells on the same side fit, and otherwise say nothing.
 
-The match is **doubtful** if it is newly inside a word, or if not more parts fit than have changed. For this comparison:
+The match is **doubtful** if it is newly inside a word, if it begins in the delimiter row of its table and the rows above don't fit, or if not more parts fit than have changed. For this comparison:
 
 - If the anchored text was all the text of its row or rows, that is one more part that fits. It was if the cells before and the cells after both have no character other than `|`, `-` and whitespace in the old text, the row is not cut on either side, and neither has changed.
 - If there are no rows above, neither in the old text nor for the match, and the table is not cut there, rows below that have changed don't count: the match is still in the header row, and adding a column changes every row.

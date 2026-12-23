@@ -1034,17 +1034,60 @@ fn cells_of_dashes_when_only_column_widths_change() {
     }
     let edit = |t: &mut Table| t.padded = true;
     check_small(rows, edit, Target::Selection(3), [Right; 2]);
-    // Without a `|` at the ends of the row, and with more padding than is stored.
-    let wide = "-".repeat(70);
-    let (old, new) = (
-        "a | b\n--- | ---\n[[--]] | 1\n",
-        "a | b\n---- | ---\n[[--]]   | 1\n",
-    );
-    check_marked(old, new, "attached");
-    let table =
-        |pad: &str| format!("| a | {pad}b |\n| - | {wide} |\n| c | [[--]]{pad} |\n| d | 1 |\n");
-    let pads = [" ".repeat(68), " ".repeat(69)];
-    check_marked(&table(&pads[0]), &table(&pads[1]), "attached");
+}
+
+/// The same if there is no `|` next to the cell, or if it is out of reach.
+#[test]
+fn cells_of_dashes_at_the_edge_of_what_is_stored() {
+    let pad = |n: usize| " ".repeat(n);
+    let dash = |n: usize| "-".repeat(n);
+    // No `|` at the ends of a row.
+    let table = |n: usize| {
+        let (p, d) = (pad(n), dash(n));
+        format!("a{p} | b\n---{d} | ---\n--{p} | 1\n[[--]]{p} | 2\n--{p} | 3\n")
+    };
+    check_marked(&table(0), &table(40), "attached");
+    // More padding than is stored.
+    let table = |n: usize, m: usize| {
+        let (p, d, q, e) = (pad(n), dash(n), pad(m), dash(m));
+        format!("| a{p} | b{q} |\n| -{d} | -{e} |\n| d{p} | [[--]]{q} |\n| e{p} | 1{q} |\n")
+    };
+    check_marked(&table(0, 70), &table(60, 75), "attached");
+    // An escaped `|` is no border.
+    let table = |n: usize| {
+        let (p, d) = (pad(n), dash(n));
+        format!("| a{p} | b |\n| -{d} | - |\n| c{p} | 5 |\n| x \\| [[--]]{p} | 1 |\n| d{p} | 2 |\n")
+    };
+    check_marked(&table(0), &format!("New.\n\n{}", table(40)), "attached");
+}
+
+/// A row of nothing but dashes looks like the delimiter row, which is where it was if it is
+/// removed and was the first one.
+#[test]
+fn row_of_dashes_when_it_is_removed() {
+    for cell in ["-", "--", "---"] {
+        let row = format!("{cell} | {cell} | {cell}");
+        for rows in [
+            vec!["Task | Mon | Tue", &row, "a | 1 | 2"],
+            vec!["Task | Mon | Tue", &row],
+        ] {
+            let old = Table::parse(&rows);
+            let mut padded = old.clone();
+            padded.padded = true;
+            // So wide that nothing above the row is stored.
+            let mut wide = padded.clone();
+            *wide.cell(HEADER, 0) = "Task ".repeat(16).trim().to_string();
+            for old in [old, padded, wide] {
+                let mut new = old.clone();
+                new.remove_row(1);
+                for target in [Target::Cell(1, 0), Target::Cell(1, 1), Target::Cell(1, 2)] {
+                    let outcomes = reanchor_both(&old, &new, target);
+                    let is_wrong = outcomes.iter().any(|o| matches!(o, Right | Wrong));
+                    assert!(!is_wrong, "{target:?} {outcomes:?}:\n{}", old.render().text);
+                }
+            }
+        }
+    }
 }
 
 /// Dashes can also be only a part of a cell, or of the anchored text.

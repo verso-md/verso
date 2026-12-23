@@ -2211,6 +2211,44 @@
       }
     },
     {
+      "id": "table/row-of-dashes-removed",
+      "section": "14.8",
+      "description": "the cells of the delimiter row are the same, but it is directly below the header row, and the removed row wasn't",
+      "anchor": {
+        "rev": "rev1",
+        "start": 48,
+        "end": 50,
+        "exact": "--",
+        "prefix": "| Task | Mon | Tue |\n| --- | --- | --- |\n| -- | ",
+        "suffix": " | -- |\n| a | 1 | 2 |"
+      },
+      "content": "| Task | Mon | Tue |\n| --- | --- | --- |\n| a | 1 | 2 |\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "table/cell-of-dashes-after-a-quote-marker",
+      "section": "14.8",
+      "description": "all that is stored before the cell is a `>` and padding, so it is a whole cell",
+      "anchor": {
+        "rev": "rev1",
+        "start": 94,
+        "end": 98,
+        "exact": "--|1",
+        "prefix": ">                                                               ",
+        "suffix": " | 5\n> 2 | 3 | 5"
+      },
+      "content": "> a | b | c\n> --- | --- | ---\n>                                                               -- | 1 | 5\n> 2 | 3 | 5\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 94,
+        "end": 100,
+        "prefix": ">                                                               ",
+        "suffix": " | 5\n> 2 | 3 | 5\n"
+      }
+    },
+    {
       "id": "table/dashes-in-text",
       "section": "14.8",
       "description": "the dashes are only a part of the cell, so their number counts",

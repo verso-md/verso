@@ -150,18 +150,21 @@ impl Tables {
         let is_whole_row = stored.is_whole_row && before != Part::Changed && after != Part::Changed;
         // Many tables have the same header, so if there are no other rows, that and the end
         // of the table aren't much.
-        let is_third = index >= 2 && self.rows[index - 2].at.start == first.table.start;
-        let is_only_row = is_third && last.at.end == last.table.end;
+        let is_row = |n: usize| index >= n && self.rows[index - n].at.start == first.table.start;
+        let is_only_row = is_row(2) && last.at.end == last.table.end;
         let is_only_header = is_only_row && above == Part::Fits && below == Part::Fits;
         let fitting = count(Part::Fits) + usize::from(is_whole_row) - usize::from(is_only_header);
         // A table has only one header row, and a new column changes all rows below it.
         let is_header = matches!(stored.above, Rows::None) && above == Part::Fits;
         let excused = usize::from(is_header && below == Part::Changed);
+        // Dashes from another row can be the same as the delimiter row, but not the header
+        // row above them.
+        let is_in_delimiter_row = is_row(1) && above != Part::Fits;
         Changes {
             changed,
             before: above != Part::Changed && before != Part::Changed,
             after: after != Part::Changed && below != Part::Changed,
-            is_doubtful: fitting <= changed - excused,
+            is_doubtful: fitting <= changed - excused || is_in_delimiter_row,
         }
     }
 
@@ -431,11 +434,12 @@ impl TableContext {
             .all(|cells| !cells.is_cut && !cells.has_text());
         // Whether its first and last cell are whole. More whitespace than is stored can only
         // be padding.
-        let outside =
-            [begin(first)..at.start, at.end..lines[last].end].map(|part| trim(&old[part]));
+        let row_start = &old[begin(first)..at.start];
+        let row_start = trim(&row_start[quote_markers(row_start)..]);
+        let row_end = trim(&old[at.end..lines[last].end]);
         let is_whole = (
-            outside[0].is_empty() || is_border(outside[0], outside[0].len() - 1),
-            outside[1].is_empty() || is_border(outside[1], 0),
+            row_start.is_empty() || is_border(row_start, row_start.len() - 1),
+            row_end.is_empty() || is_border(row_end, 0),
         );
         let mut exact = String::new();
         normalize(old, at.clone(), is_whole, |c, _| exact.push(c));
