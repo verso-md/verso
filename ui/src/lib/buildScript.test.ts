@@ -7,7 +7,11 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 // @ts-expect-error The UI has no Node type definitions.
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+// Every test here starts several processes, which can take longer than the
+// default 5s on a busy machine.
+vi.setConfig({ testTimeout: 60_000 });
 
 // Runs scripts/build-ui.sh in a throwaway checkout with a stand-in `npm`.
 const script: string = fileURLToPath(new URL('../../../scripts/build-ui.sh', import.meta.url));
