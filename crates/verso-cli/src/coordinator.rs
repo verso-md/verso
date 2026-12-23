@@ -34,14 +34,14 @@ use tokio_tungstenite::tungstenite::{self, handshake, protocol::Role};
 use tokio_tungstenite::WebSocketStream;
 use verso_core::store::Store;
 
-use crate::catalog::{is_held, Catalog, Stamp};
+use crate::catalog::{is_held, Catalog, Matched, Stamp};
 use crate::cli;
 use crate::index;
 use crate::remote_api;
 use crate::serve::{redact_url_userinfo, spawn_blocking, DocRegistry, DocRuntime};
 use crate::sync::{
-    describe_discarded, needs_sync, LastSync, LocalState, RemoteState, SyncRequest, SyncTarget,
-    Syncer,
+    describe_discarded, needs_sync, LastSync, LocalState, RemoteState, SyncRequest, SyncState,
+    SyncTarget, Syncer,
 };
 use crate::watch::{is_store_noise, DirWatch};
 
@@ -561,6 +561,7 @@ impl Coordinator {
         if ids.is_empty() {
             return;
         }
+        let since = Instant::now();
         let this = self.clone();
         let docs = spawn_blocking(move || this.local_states(ids)).await;
         let mut by_server: HashMap<String, Vec<(String, LocalState)>> = HashMap::new();
@@ -572,7 +573,7 @@ impl Coordinator {
             let this = self.clone();
             tokio::spawn(async move {
                 for batch in docs.chunks(MAX_BATCH) {
-                    this.check_batch(&server, batch, is_sweep).await;
+                    this.check_batch(&server, batch, since, is_sweep).await;
                 }
             });
         }
@@ -605,6 +606,7 @@ impl Coordinator {
         self: &Arc<Self>,
         server: &str,
         docs: &[(String, LocalState)],
+        since: Instant,
         is_sweep: bool,
     ) {
         let doc_ids: HashSet<&str> = docs.iter().map(|(_, l)| l.target.doc_id.as_str()).collect();
@@ -630,7 +632,8 @@ impl Coordinator {
                         }
                         continue;
                     }
-                    self.catalog.remote_checked(id, Some(error.clone()));
+                    self.catalog
+                        .remote_checked(id, since, &local.target, Err(error.clone()));
                     if let Some(doc) = self.registry.get(id) {
                         doc.note_sync_failure(false).await;
                     }
@@ -647,7 +650,8 @@ impl Coordinator {
             let Some(remote) = states.get(&local.target.doc_id) else {
                 let error = "the server doesn't have this document".to_string();
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
-                self.catalog.remote_checked(id, Some(error));
+                self.catalog
+                    .remote_checked(id, since, &local.target, Err(error));
                 self.failures.lock().unwrap().remove(id);
                 continue;
             };
@@ -662,7 +666,9 @@ impl Coordinator {
                 self.request_sync(id, Some(remote.clone()));
             } else {
                 self.failures.lock().unwrap().remove(id);
-                self.catalog.remote_checked(id, None);
+                let matched = remote.matches(local).then(|| Matched::of(local));
+                self.catalog
+                    .remote_checked(id, since, &local.target, Ok(matched));
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {
@@ -785,8 +791,12 @@ impl Coordinator {
                 } else {
                     self.logged.lock().unwrap().remove(&format!("held {id}"));
                 }
-                let state = last.report.state;
-                spawn_blocking(move || catalog.synced(&key, state)).await;
+                let report = &last.report;
+                let state = report.state;
+                let matches = state == SyncState::Synced && !report.held && !report.unpushed;
+                let matched = matches.then(|| Matched::of(last.local()));
+                let message = report.message.clone();
+                spawn_blocking(move || catalog.synced(&key, state, message, matched)).await;
             }
             Err(e) => {
                 let error = describe(e);

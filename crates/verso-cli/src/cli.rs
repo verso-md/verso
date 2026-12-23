@@ -5820,7 +5820,7 @@ fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str> {
 /// `windows`, PowerShell. PowerShell also takes a single-quoted string
 /// literally, but writes an embedded `'` as `''`, and reads a bare leading
 /// `@` as splatting, so those arguments are quoted too.
-fn quote_for_shell(arg: &str, windows: bool) -> String {
+pub(crate) fn quote_for_shell(arg: &str, windows: bool) -> String {
     let quoted = shell_quote(arg);
     if windows && (quoted.starts_with('\'') || arg.starts_with('@')) {
         format!("'{}'", arg.replace('\'', "''"))

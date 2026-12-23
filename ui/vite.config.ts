@@ -56,6 +56,8 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': toBackend({ ws: true }),
+      // The daemon's API. `verso serve` answers that it has none.
+      '/graphql': toBackend({ ws: true }),
       // Document image assets are served by the backend under /assets/
       '/assets': toBackend(),
       // A document's page is the SPA. Everything else is the backend's: its

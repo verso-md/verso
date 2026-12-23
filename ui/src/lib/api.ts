@@ -1,6 +1,7 @@
 import type { Doc, Revision, RevisionWithContent, Comment, Contributor, Anchor, Suggestion, SyncStatus, WsEvent, WorkspaceDoc } from './types';
 import type { LinkBase } from './markdown';
-import { connectionStatus, signedOutOf } from './stores';
+import { keepSocketOpen } from './liveSocket';
+import { signedOutOf } from './stores';
 import type { ContributorIdentity } from './stores';
 
 export class HttpError extends Error {
@@ -22,7 +23,7 @@ export class UnreadableReplyError extends Error {
 }
 
 /** The JSON body of a successful response, or an `UnreadableReplyError`. */
-async function readJson<T>(res: Response): Promise<T> {
+export async function readJson<T>(res: Response): Promise<T> {
   // Outside the `try`: this rejects when the connection drops mid-reply.
   const text = await res.text();
   try {
@@ -115,7 +116,7 @@ export const BASE = RAW_BASE;
  * `fetch`, also tracking whether the local server still accepts this browser:
  * the daemon and `verso serve --auth` answer 401 without a valid session.
  */
-async function apiFetch(...args: Parameters<typeof fetch>): Promise<Response> {
+export async function apiFetch(...args: Parameters<typeof fetch>): Promise<Response> {
   const res = await fetch(...args);
   if (BASE) return res; // Hosted: no sessions.
   if (res.status === 401) {
@@ -592,111 +593,14 @@ export function connectWS(
   onReconnect?: () => void,
   docId?: string | null,
 ): () => void {
-  // Also clears the "disconnected" left by closing another document's socket,
-  // so moving between documents doesn't flash "offline".
-  connectionStatus.set('connecting');
-  let ws: WebSocket | null = null;
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let backoff = 1000;
-  let closed = false;
-  // Consecutive failed attempts since the last open. A blip shows as
-  // "reconnecting"; once this many attempts have failed (about 15s of
-  // backoff) the status becomes "disconnected" (shown as "offline"), while
-  // retries continue in the background.
-  let failedAttempts = 0;
-  const OFFLINE_AFTER_FAILURES = 4;
-  // Set once the first connection succeeds, so onReconnect fires only for
-  // connections after a gap — not the initial page-load connect, which has
-  // nothing to have missed.
-  let hasConnectedBefore = false;
-  // Set if any connection attempt fails before the first one succeeds — a
-  // gap existed (events since page load may have been missed) even though
-  // hasConnectedBefore is still false, so the first successful open still
-  // needs to refetch.
-  let hadFailedAttempt = false;
-
-  function connect() {
-    if (closed) return;
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}${docBase(docId)}/api/ws`;
-
-    // Handlers ignore a socket that has been replaced: reconnectNow() can
-    // start a new one while an old one is still closing, and that old one's
-    // close must not schedule a second reconnect.
-    const sock = new WebSocket(url);
-    ws = sock;
-
-    sock.onopen = () => {
-      if (ws !== sock) return;
-      backoff = 1000;
-      failedAttempts = 0;
-      connectionStatus.set('connected');
-      signedOutOf.set(null);
-      if (hasConnectedBefore || hadFailedAttempt) {
-        onReconnect?.();
-      }
-      hasConnectedBefore = true;
-    };
-
-    sock.onmessage = (e) => {
-      if (ws !== sock) return;
-      try {
-        const event: WsEvent = JSON.parse(e.data);
-        onEvent(event);
-      } catch {
-        // ignore malformed messages
-      }
-    };
-
-    sock.onclose = () => {
-      if (closed || ws !== sock) return;
-      if (!hasConnectedBefore) hadFailedAttempt = true;
-      failedAttempts++;
-      connectionStatus.set(failedAttempts >= OFFLINE_AFTER_FAILURES ? 'disconnected' : 'reconnecting');
-      // A refused WebSocket doesn't say why. If it was for want of a session,
-      // this request is refused too, and `apiFetch` notes it.
-      if (!BASE) getSyncStatus(docId).catch(() => {});
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        backoff = Math.min(backoff * 2, 30000);
-        connect();
-      }, backoff);
-    };
-
-    sock.onerror = () => {
-      sock.close();
-    };
-  }
-
-  // The network coming back, or the tab becoming visible again (a laptop
-  // waking from sleep, a backgrounded tab), is a good moment to retry: don't
-  // make the reader wait out a backoff that may have grown to 30s. Only when
-  // the socket is down; an open or opening one is left alone.
-  function reconnectNow() {
-    if (closed || document.visibilityState === 'hidden') return;
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-    // The socket being replaced failed; its close will be ignored, so record
-    // the gap here (see hadFailedAttempt).
-    if (!hasConnectedBefore) hadFailedAttempt = true;
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    backoff = 1000;
-    connect();
-  }
-  window.addEventListener('online', reconnectNow);
-  document.addEventListener('visibilitychange', reconnectNow);
-
-  connect();
-
-  return () => {
-    closed = true;
-    window.removeEventListener('online', reconnectNow);
-    document.removeEventListener('visibilitychange', reconnectNow);
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    ws?.close();
-    connectionStatus.set('disconnected');
-  };
+  return keepSocketOpen({
+    path: `${docBase(docId)}/api/ws`,
+    onOpen: (_socket, mayHaveMissed) => {
+      if (mayHaveMissed) onReconnect?.();
+    },
+    onMessage: data => onEvent(data as WsEvent),
+    // A refused WebSocket doesn't say why. If it was for want of a session,
+    // this request is refused too, and `apiFetch` notes it.
+    onDown: () => { if (!BASE) getSyncStatus(docId).catch(() => {}); },
+  });
 }

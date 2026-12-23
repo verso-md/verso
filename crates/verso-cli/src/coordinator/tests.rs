@@ -3,7 +3,6 @@
 use super::*;
 use crate::consent;
 use crate::sync::tests::{clone, comment, commit, contributor, serve_remote, Remote, BASE};
-use crate::sync::SyncState;
 
 const TIMING: Timing = Timing {
     poll: Duration::from_millis(200),
@@ -111,6 +110,88 @@ async fn an_active_document_syncs_both_ways_by_itself() {
     tokio::time::sleep(A_WHILE).await;
     assert_eq!((doc.remote.pulls(), doc.remote.pushes()), before);
     assert_eq!(doc.remote.pushes(), 1);
+}
+
+/// Also when no sync was needed to find out, which leaves `sync_state` empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_says_whether_the_remote_is_the_same() {
+    let doc = Shared::new().await;
+    let coordinator = start(50, TIMING);
+    let has = |what: &str| {
+        let summary = coordinator.catalog.summary(&doc.id);
+        format!("{summary:?}").contains(what)
+    };
+    wait_for("the check", || has("matches_remote: true")).await;
+    assert!(has("sync_state: None"));
+
+    doc.set_auto_push(false);
+    doc.commit(&BASE.replace("Third", "3rd"));
+    wait_for("the sync", || has("sync_state: Some(Synced)")).await;
+    assert!(has("matches_remote: false"));
+
+    // Still so after a check that finds nothing to do.
+    let checks = doc.remote.checks();
+    doc.remote.announce();
+    wait_for("another check", || doc.remote.checks() > checks).await;
+    tokio::time::sleep(A_WHILE).await;
+    assert!(has("matches_remote: false"));
+
+    doc.set_auto_push(true);
+    register(&doc.store);
+    wait_for("the push", || has("matches_remote: true")).await;
+
+    // A check that began before that sync ended knows less.
+    let catalog = &coordinator.catalog;
+    let begun = Instant::now();
+    let target = coordinator.last(&doc.id).unwrap().local().target.clone();
+    let matched = || Some(Matched::of(coordinator.last(&doc.id).unwrap().local()));
+    catalog.synced(&doc.id, SyncState::Synced, None, None);
+    catalog.remote_checked(&doc.id, begun, &target, Ok(matched()));
+    assert!(has("matches_remote: false"));
+    catalog.remote_checked(&doc.id, Instant::now(), &target, Ok(matched()));
+    assert!(has("matches_remote: true"));
+
+    // What is known of one remote says nothing about another.
+    let real = doc.store.read_config().unwrap();
+    let mut config = real.clone();
+    config.remotes.get_mut("origin").unwrap().doc_id = "another00000".into();
+    doc.store.write_config(&config).unwrap();
+    catalog.refresh().unwrap();
+    assert!(has("matches_remote: false"));
+    // Nor does a check of the old one that ends only now.
+    catalog.remote_checked(&doc.id, Instant::now(), &target, Ok(matched()));
+    assert!(has("matches_remote: false"));
+    let late = Err("too late".to_string());
+    catalog.remote_checked(&doc.id, Instant::now(), &target, late);
+    assert!(!has("too late"));
+}
+
+/// A Cold document is only synced by a sweep, but isn't called the same until
+/// then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_cold_document_no_longer_matches_its_remote() {
+    let doc = Shared::new().await;
+    let coordinator = start(0, TIMING);
+    let matches = || {
+        coordinator.catalog.refresh().unwrap();
+        let summary = coordinator.catalog.summary(&doc.id);
+        format!("{summary:?}").contains("matches_remote: true")
+    };
+    wait_for("the check", matches).await;
+
+    let record = comment("c1", &doc.remote.head(), &contributor("Ann"));
+    doc.store.append_comment(&record.to_string()).unwrap();
+    wait_for("the comment to be noticed", || !matches()).await;
+    std::fs::write(doc.store.verso_dir().join("comments.jsonl"), "").unwrap();
+    wait_for("the comment to be gone", matches).await;
+
+    commit(
+        &doc.store,
+        &contributor("Ann"),
+        &BASE.replace("Third", "3rd"),
+    );
+    wait_for("the commit to be noticed", || !matches()).await;
+    assert_eq!(doc.remote.pushes(), 0);
 }
 
 /// Not through the index: `git checkout`, or `verso serve`.
@@ -319,6 +400,11 @@ async fn changes_held_back_by_edits_are_merged_after_a_commit() {
     })
     .await;
     assert_eq!(doc.store.read_working_copy().unwrap(), edited);
+    wait_for("the reason", || {
+        let summary = coordinator.catalog.summary(&doc.id);
+        format!("{summary:?}").contains("commit them to merge")
+    })
+    .await;
     tokio::time::sleep(A_WHILE).await;
     let before = doc.remote.pulls();
     tokio::time::sleep(A_WHILE).await;
