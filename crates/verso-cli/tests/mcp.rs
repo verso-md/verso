@@ -466,6 +466,7 @@ fn errors_are_structured_and_the_server_keeps_running() {
         ("accept", json!({ "id": "" })),
         ("reject", json!({ "id": "abc" })),
         ("resolve", json!({ "id": " " })),
+        ("resolve", json!({ "id": "0123456" })),
         ("guide", json!({ "topic": "nope" })),
     ] {
         let mut args = args;
@@ -880,6 +881,29 @@ fn decisions_and_edits_are_by_the_given_author() {
     assert_eq!(latest(&second)["rejected_by"], *bot);
     assert_eq!(latest(&comment)["resolved_by"], *bot);
     assert_eq!(env.read("config.toml"), config);
+}
+
+#[test]
+fn resolve_refuses_a_reply() {
+    let env = Env::new();
+    let mut client = env.serve(&[]);
+    let root = client.ok("comment", json!({ "path": "doc.md", "text": "Why?" }))["id"].clone();
+    let args = json!({ "path": "doc.md", "text": "Because.", "reply_to": root });
+    let reply = client.ok("comment", args)["id"].clone();
+    let list = client.ok("list_annotations", json!({ "path": "doc.md" }));
+
+    let error = client.err("resolve", json!({ "path": "doc.md", "id": reply }));
+    assert_eq!(error["code"], "invalid_input");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(root.as_str().unwrap()), "{message}");
+    let after = client.ok("list_annotations", json!({ "path": "doc.md" }));
+    assert_eq!(after, list);
+
+    let prefix = &root.as_str().unwrap()[..8];
+    client.ok("resolve", json!({ "path": "doc.md", "id": prefix }));
+    let status = client.ok("status", json!({ "path": "doc.md" }));
+    assert_eq!(status["open_comments"], 0);
+    client.close();
 }
 
 #[test]

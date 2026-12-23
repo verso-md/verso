@@ -496,16 +496,16 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `edit` | `path`, `edits`, `message?`, `base?`, `dry_run?` | As `verso apply --json`: all `edits` are committed as one revision, or none are |
 | `accept` | `path`, `id` | Applies a pending suggestion and commits it. `suggestion`, `committed` and `rev_id` as for `edit`, and `not_applicable`, the IDs of the pending suggestions it ruled out (spec §16.2) |
 | `reject` | `path`, `id`, `reason?` | The rejected suggestion, as `verso suggest reject` |
-| `resolve` | `path`, `id` | The resolved comment, as `verso comment resolve` |
+| `resolve` | `path`, `id` | The resolved comment, as `verso comment resolve`. `id` MUST be that of a thread's first comment: for a reply, the call fails with `invalid_input` and names the first comment |
 | `log` | `path`, `limit?` | `revisions`, in the order of `verso log`, each with `rev_id`, `parents`, `author`, `created_at` and `message` if it has one, or, if it can't be read, `rev_id` and `error`. `remaining_revisions` is how many were left out |
 
 - Only `edit` and `accept` change the `.md` file or create a revision. They MUST fail, changing nothing, if the working copy or an asset it refers to has uncommitted changes, or if another program changes the file meanwhile. `comment`, `suggest`, `reject` and `resolve` write only to the document's store and the document index, and the other tools write nothing.
 - In the tool annotations, `readOnlyHint` is true for the tools that write nothing, and `destructiveHint` for `edit` and `accept`, so that clients can ask for approval.
 - The server doesn't push. A running daemon that syncs the document pushes what the tools write, as for other commands, unless `auto_push = false`.
 - `path` is absolute, or relative to the server's working directory. It can also be a document share URL (`…/d/<doc_id>[/<slug>]`, protocol §3.5) of a document that the document index locates on this machine and that has a remote with that server and `doc_id`. Otherwise the call MUST fail. It MUST NOT download the document or make any other network request.
-- A share URL can name a revision, by its ID or at least the first 8 characters of it, as `rev` or `revision` in the query or the fragment (`?rev=<rev_id>`). The call MUST fail unless that is HEAD. Other parts of the query and fragment are ignored, such as `#revision` without a `=`, which is a link to a heading.
+- A share URL can name a revision, by its ID or at least the first 8 characters of it, as `rev` or `revision` in the query or the fragment (`?rev=<rev_id>`). The call MUST fail unless that is HEAD. `edit` and `accept` MUST check this while they hold the store lock. Other parts of the query and fragment are ignored, such as `#revision` without a `=`, which is a link to a heading.
 - `edits` is an array of 1 to 100 edits as in `verso apply`. `base` and `dry_run` are its `--base` and `--dry-run`. A blank `message` counts as none.
-- `id` is an ID or a unique prefix of it, for a suggestion of at least 8 characters.
+- `id` is an ID or a unique prefix of it of at least 8 characters.
 - `log` returns at most 20 revisions unless `limit` (at least 1) says otherwise.
 - `read` returns at most 50 blocks, of at most 2000 characters each, unless `limit` (at least 1) and `max_block_chars` say otherwise.
 - `text` must not be blank.

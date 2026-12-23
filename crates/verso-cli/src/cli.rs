@@ -1172,6 +1172,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 base: base.as_deref(),
                 message: message.as_deref(),
                 dry_run,
+                expected_head: None,
             };
             cmd_apply(file, &edits, options, json, cli.quiet)
         }

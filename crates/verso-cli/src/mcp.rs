@@ -34,6 +34,9 @@ const DEFAULT_MAX_BLOCK_CHARS: usize = 2000;
 /// How many revisions `log` returns unless asked for more.
 const DEFAULT_LOG_LIMIT: usize = 20;
 
+/// The least characters of a comment's ID that `resolve` takes.
+const MIN_ID_PREFIX: usize = 8;
+
 /// The most characters of a block to show as a candidate in an error.
 const MAX_CANDIDATE_CHARS: usize = 500;
 
@@ -292,7 +295,7 @@ const TOOLS: &[ToolDef] = &[
         name: "resolve",
         title: "Resolve a comment",
         description: "Mark a comment thread as resolved, by the ID of its first comment, once \
-            what it asks for is done. The document's text doesn't change. This stays on this \
+            what it asks for is done. The ID of a reply is refused. The document's text doesn't change. This stays on this \
             machine until someone runs `verso push`, unless the verso daemon is syncing the \
             document, which shares it with everyone who has access to it.",
         effect: Effect::Reviews,
@@ -303,8 +306,8 @@ const TOOLS: &[ToolDef] = &[
         name: "log",
         title: "Revision history",
         description: "List a document's revisions, newest first: from HEAD back. After a merge, \
-            those of both sides are interleaved. Returns at most 20 unless `limit` says otherwise; `remaining_revisions` is how many more there \
-            are.",
+            those of both sides are interleaved. Returns at most 20 unless `limit` says \
+            otherwise; `remaining_revisions` is how many more there are.",
         effect: Effect::Reads,
         schema: schema::<LogArgs>,
         call: |server, args| server.log(parse(args)?),
@@ -456,7 +459,7 @@ struct RejectArgs {
 struct ResolveArgs {
     /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
     path: String,
-    /// ID, or unique prefix of it, of the comment.
+    /// ID of the thread's first comment, not of a reply, or at least the first 8 characters of it.
     id: String,
 }
 
@@ -533,11 +536,17 @@ fn guide(args: GuideArgs) -> ToolResult {
 
 impl Server {
     fn open(&self, path: &str) -> std::result::Result<Store, ToolError> {
+        Ok(self.open_at(path)?.0)
+    }
+
+    /// [`Server::open`], also returning the revision that `path` names if it is a
+    /// share URL. It is `HEAD` now; what commits must check that it still is.
+    fn open_at(&self, path: &str) -> std::result::Result<(Store, Option<String>), ToolError> {
         if crate::cli::is_verso_url(path) {
             return self.finish(ops::open_shared(path));
         }
-        self.finish(ops::open(Path::new(path)).map(|value| ops::Outcome {
-            value,
+        self.finish(ops::open(Path::new(path)).map(|store| ops::Outcome {
+            value: (store, None),
             notices: Vec::new(),
         }))
     }
@@ -714,9 +723,10 @@ impl Server {
                 replacement: edit.replacement,
             })
             .collect();
-        let store = self.open(&args.path)?;
+        let (store, named) = self.open_at(&args.path)?;
         let options = ops::ApplyOptions {
             base: args.base.as_deref(),
+            expected_head: named.as_deref(),
             message: args.message.as_deref().filter(|m| !m.trim().is_empty()),
             dry_run: args.dry_run.unwrap_or(false),
         };
@@ -725,8 +735,9 @@ impl Server {
     }
 
     fn accept(&self, args: AcceptArgs) -> ToolResult {
-        let store = self.open(&args.path)?;
-        let accepted = ops::accept_suggestion(&store, &args.id, self.identity.by());
+        let (store, named) = self.open_at(&args.path)?;
+        let by = self.identity.by();
+        let accepted = ops::accept_suggestion(&store, &args.id, named.as_deref(), by);
         let accepted = self.finish(accepted)?;
         let mut result = json!({
             "suggestion": SuggestionView::new(accepted.suggestion),
@@ -747,12 +758,13 @@ impl Server {
     }
 
     fn resolve(&self, args: ResolveArgs) -> ToolResult {
-        // It would be a prefix of every ID.
-        if args.id.trim().is_empty() {
-            return Err(invalid("`id` is empty"));
+        // As for suggestions. A shorter one could be of another comment.
+        if args.id.len() < MIN_ID_PREFIX {
+            let message = format!("`id` is too short (minimum {MIN_ID_PREFIX} characters)");
+            return Err(invalid(message));
         }
         let store = self.open(&args.path)?;
-        let resolved = ops::resolve_comment(&store, &args.id, self.identity.by());
+        let resolved = ops::resolve_thread(&store, &args.id, self.identity.by());
         reply(&CommentView::new(self.finish(resolved)?))
     }
 
@@ -963,8 +975,8 @@ impl ToolError {
                  from 0."
             }
             ErrorKind::HeadMoved => {
-                "Call `read` for the current text, tokens and `head`, with no revision in the \
- URL if `path` is one."
+                "Call `read` for the current text, tokens and `head`, with no revision in \
+                 the URL if `path` is one."
             }
             ErrorKind::StaleAnchor | ErrorKind::OrphanedAnchor => {
                 "Its text has changed since. `reject` it, and `suggest` again if it still applies."
@@ -1064,6 +1076,68 @@ mod tests {
             (edit.schema)()["properties"]["edits"]["maxItems"],
             MAX_EDITS
         );
+    }
+
+    /// Another program moves HEAD between looking up the URL and taking the lock.
+    #[test]
+    fn commits_check_the_revision_in_a_share_url_again() {
+        use verso_core::store::RemoteConfig;
+        const URL: &str = "https://verso.example";
+        const NO_AGENT: ops::Agent = ops::Agent(None);
+        let server = Server {
+            identity: Identity {
+                author: None,
+                agent: NO_AGENT,
+                quiet: true,
+            },
+            notices: sync_channel(MAX_WAITING_NOTICES).0,
+        };
+        for tool in ["edit", "accept"] {
+            let (_dir, store) = ops::tests::doc("one\n\ntwo\n");
+            let other = store.read_head().unwrap().unwrap();
+            let file = store.working_copy_path();
+            std::fs::write(&file, "one\n").unwrap();
+            ops::commit(&store, None, NO_AGENT).unwrap();
+            let head = store.read_head().unwrap().unwrap();
+            let doc_id = format!("doc-{tool}");
+            let mut config = store.read_config().unwrap();
+            let remote = RemoteConfig {
+                url: URL.to_string(),
+                doc_id: doc_id.clone(),
+                ..Default::default()
+            };
+            config.remotes.insert("origin".to_string(), remote);
+            store.write_config(&config).unwrap();
+            crate::index::upsert(&file, "doc", Some(&doc_id), Some(URL));
+            let target = AnchorTarget::Line(1);
+            let made = ops::create_suggestion(&store, &target, "ONE", None, NO_AGENT).unwrap();
+
+            let mut args = json!({ "path": format!("{URL}/d/{doc_id}?rev={head}") });
+            if tool == "edit" {
+                args["edits"] = json!([{ "exact": "one", "replacement": "1" }]);
+            } else {
+                args["id"] = json!(made.value.id);
+            }
+            let _guard = ops::outside_edit::before_each_write({
+                let other = other.clone();
+                move |store| {
+                    std::fs::write(store.working_copy_path(), "one\n\ntwo\n").unwrap();
+                    store.write_head(&other).unwrap();
+                }
+            });
+            let call = TOOLS.iter().find(|t| t.name == tool).unwrap().call;
+            let error = call(&server, args.as_object().unwrap().clone()).err();
+            let error = error.unwrap_or_else(|| panic!("{tool} succeeded"));
+            assert_eq!(
+                error.code,
+                ErrorKind::HeadMoved,
+                "{tool}: {}",
+                error.message
+            );
+            assert!(error.message.contains("no longer"), "{}", error.message);
+            assert_eq!(store.read_head().unwrap(), Some(other));
+            assert_eq!(store.read_working_copy().unwrap(), "one\n\ntwo\n");
+        }
     }
 
     #[test]

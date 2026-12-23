@@ -69,7 +69,7 @@ commit someone's unfinished work.
 
 `list_annotations` gives the IDs. `accept` or `reject` each suggestion the user
 decided on, with a `reason` if there is one. `resolve` a comment, by the ID of
-the thread's first one, once it is dealt with.
+the thread's first one, once it is dealt with. A reply's ID is refused.
 
 ## Publishing
 

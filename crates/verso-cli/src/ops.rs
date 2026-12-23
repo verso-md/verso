@@ -376,8 +376,9 @@ pub(crate) fn open(file: &Path) -> std::result::Result<Store, Error> {
 
 /// Open the copy on this machine of the document with this share URL. Only
 /// looks in the document index, never on the network. If the URL names a
-/// revision, that must be `HEAD`.
-pub(crate) fn open_shared(url: &str) -> OpResult<Store> {
+/// revision, that must be `HEAD`, and its full ID is returned too: `HEAD` can move
+/// before an operation takes the lock, so one that commits has to check it again.
+pub(crate) fn open_shared(url: &str) -> OpResult<(Store, Option<String>)> {
     run(|_| {
         let (server, doc_id, _) = crate::cli::parse_verso_url(url)
             .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("{e:#}")))?;
@@ -409,6 +410,7 @@ pub(crate) fn open_shared(url: &str) -> OpResult<Store> {
                 entry.path
             );
         }
+        let mut named = None;
         if let Some(revision) = revision {
             let head = store.read_head()?.context("no HEAD revision")?;
             if !head.starts_with(&revision) {
@@ -418,8 +420,11 @@ pub(crate) fn open_shared(url: &str) -> OpResult<Store> {
                      leave the revision out of the URL to use HEAD"
                 );
             }
+            named = Some(head);
         }
-        Ok(store)
+        #[cfg(test)]
+        outside_edit::run(&store);
+        Ok((store, named))
     })
 }
 
@@ -1306,17 +1311,46 @@ fn append_comment(store: &Store, comment: &Comment) -> Result<CommentInfo> {
     Ok(CommentInfo::read(&obj, &contributors))
 }
 
-/// Resolve the comment with this ID or unique prefix.
+/// Resolve the comment with this ID or unique prefix. If it is a reply, that
+/// leaves its thread open.
 pub(crate) fn resolve_comment<'a>(
     store: &Store,
     comment_id: &str,
     by: impl Into<By<'a>>,
 ) -> OpResult<CommentInfo> {
-    let by = by.into();
+    resolve_comment_as(store, comment_id, false, by.into())
+}
+
+/// Resolve the thread whose first comment has this ID or unique prefix. Fails for
+/// a reply, unless its thread is missing: [`threads`] lists that as a thread.
+pub(crate) fn resolve_thread<'a>(
+    store: &Store,
+    comment_id: &str,
+    by: impl Into<By<'a>>,
+) -> OpResult<CommentInfo> {
+    resolve_comment_as(store, comment_id, true, by.into())
+}
+
+fn resolve_comment_as(
+    store: &Store,
+    comment_id: &str,
+    only_threads: bool,
+    by: By,
+) -> OpResult<CommentInfo> {
     run_write(store, |notices, changed| {
         let comments = store.read_comments()?;
 
         let matched = resolve_comment_by_id(&comments, comment_id)?;
+        if only_threads {
+            let id = text(matched, "id").context("comment has no id")?;
+            if let Some(root) = thread_root(&thread_links(&comments), &id).filter(|r| *r != id) {
+                fail!(
+                    InvalidInput,
+                    "comment {id} is a reply; to resolve its thread, pass the ID of the \
+                     thread's first comment, {root}"
+                );
+            }
+        }
         let mut matched = matched.clone();
         // It may have none, see `is_type`.
         matched["type"] = "comment".into();
@@ -1431,22 +1465,27 @@ pub(crate) fn apply_suggestion<'a>(
 }
 
 /// Apply the suggestion with this ID prefix and commit just that. Fails if there
-/// are uncommitted changes, which the commit would include.
+/// are uncommitted changes, which the commit would include, or if `HEAD` isn't
+/// `expected_head`, if that is given.
 pub(crate) fn accept_suggestion<'a>(
     store: &Store,
     suggestion_id: &str,
+    expected_head: Option<&str>,
     by: impl Into<By<'a>>,
 ) -> OpResult<AppliedSuggestion> {
-    apply_suggestion_as(store, suggestion_id, ApplyMode::CommitOnlyThis, by.into())
+    let mode = ApplyMode::CommitOnlyThis { expected_head };
+    apply_suggestion_as(store, suggestion_id, mode, by.into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApplyMode {
+enum ApplyMode<'a> {
     LeaveUncommitted,
     /// Commit all that is in the working copy.
     CommitAll,
-    /// Refuse if anything else would be committed.
-    CommitOnlyThis,
+    /// Refuse if anything else would be committed, or if `HEAD` is another revision.
+    CommitOnlyThis {
+        expected_head: Option<&'a str>,
+    },
 }
 
 fn apply_suggestion_as(
@@ -1455,10 +1494,18 @@ fn apply_suggestion_as(
     mode: ApplyMode,
     by: By,
 ) -> OpResult<AppliedSuggestion> {
+    let only_this = matches!(mode, ApplyMode::CommitOnlyThis { .. });
     run_write(store, |notices, changed| {
         if mode != ApplyMode::LeaveUncommitted {
             // Fail on a malformed agent name before touching the working copy.
             by.agent.name()?;
+        }
+        if let ApplyMode::CommitOnlyThis {
+            expected_head: Some(expected),
+        } = mode
+        {
+            let head = store.read_head()?.context("no HEAD revision")?;
+            check_head(&head, expected)?;
         }
         let (obj, all_comments) = resolve_suggestion_with_comments(store, suggestion_id)?;
         let id = obj.get("id").and_then(|v| v.as_str()).unwrap().to_string();
@@ -1520,7 +1567,7 @@ fn apply_suggestion_as(
         let exact = field("exact");
 
         let working = store.read_working_copy()?;
-        if mode == ApplyMode::CommitOnlyThis {
+        if only_this {
             let committed = head_text(store)?;
             check_text_committed(&working, &committed)?;
             let head = store.read_head()?.context("no HEAD revision")?;
@@ -1636,7 +1683,7 @@ fn apply_suggestion_as(
 
         // Write the modified working copy first
         let message = format!("Apply suggestion {}", id);
-        let commit = if mode == ApplyMode::CommitOnlyThis {
+        let commit = if only_this {
             let text = canon::canonicalize(&content);
             let commit =
                 commit_edited(store, &working, &text, Some(&message), by, notices, changed)?;
@@ -1834,6 +1881,8 @@ pub(crate) struct FailedEdit {
 pub(crate) struct ApplyOptions<'a> {
     /// Fail unless HEAD is this revision (an ID or unique prefix).
     pub(crate) base: Option<&'a str>,
+    /// Also fail unless HEAD is this one (a full ID), which the caller found it to be.
+    pub(crate) expected_head: Option<&'a str>,
     /// The commit message.
     pub(crate) message: Option<&'a str>,
     /// Change nothing, and return the diff.
@@ -1886,12 +1935,10 @@ pub(crate) fn apply_edits<'a>(
         if let Some(base) = options.base {
             let base = crate::cli::resolve_rev_id(store, base)
                 .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("base: {e:#}")))?;
-            if base != head {
-                fail!(
-                    HeadMoved,
-                    "HEAD is no longer {base}, but {head}; read the document again"
-                );
-            }
+            check_head(&head, &base)?;
+        }
+        if let Some(expected) = options.expected_head {
+            check_head(&head, expected)?;
         }
 
         let working = store.read_working_copy()?;
@@ -1944,6 +1991,17 @@ pub(crate) fn apply_edits<'a>(
             diff: None,
         })
     })
+}
+
+/// Fail unless `head`, read under the lock, is the revision `expected`.
+fn check_head(head: &str, expected: &str) -> Result<()> {
+    if head != expected {
+        fail!(
+            HeadMoved,
+            "HEAD is no longer {expected}, but {head}; read the document again"
+        );
+    }
+    Ok(())
 }
 
 /// Fail unless `working`, the text of the working copy, is `committed`, that of
@@ -3757,7 +3815,8 @@ pub(crate) fn resolve_suggestion_id(store: &Store, prefix: &str) -> Result<serde
 }
 
 /// Stands in for another program that edits the file while verso is between
-/// reading and replacing it.
+/// reading and replacing it, or changes the document once a share URL is
+/// looked up.
 #[cfg(test)]
 pub(crate) mod outside_edit {
     use super::Store;
@@ -3779,7 +3838,8 @@ pub(crate) mod outside_edit {
         }
     }
 
-    /// Run `edit` before every working copy replacement on this thread.
+    /// Run `edit` before every working copy replacement on this thread, and after
+    /// every [`super::open_shared`].
     pub(crate) fn before_each_write(edit: impl FnMut(&Store) + 'static) -> Guard {
         EDIT.with(|e| *e.borrow_mut() = Some(Box::new(edit)));
         Guard
@@ -3805,7 +3865,7 @@ pub(crate) mod outside_edit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use verso_core::store::{AuthorConfig, Config};
@@ -3814,7 +3874,7 @@ mod tests {
 
     /// A document `doc.md` with `text` committed. Its author is in its config,
     /// so the tests don't depend on the environment.
-    fn doc(text: &str) -> (tempfile::TempDir, Store) {
+    pub(crate) fn doc(text: &str) -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::init(dir.path(), "doc").unwrap();
         let author = AuthorConfig {
@@ -4468,6 +4528,7 @@ mod tests {
             { "exact": "old one", "replacement": "a new\r\none" },
         ]));
         let options = ApplyOptions {
+            expected_head: None,
             base: Some(&before[..8]),
             message: Some("Edit"),
             dry_run: false,
@@ -4856,6 +4917,70 @@ mod tests {
         assert!(message.contains("comments.jsonl"), "{message}");
         assert_eq!(store.read_working_copy().unwrap(), "one\n");
         assert_eq!(store.read_head().unwrap(), head);
+    }
+
+    /// `HEAD` can move after the caller looked at it, before the lock is taken.
+    #[test]
+    fn a_commit_is_refused_if_head_is_not_the_expected_one() {
+        let (_dir, store) = doc("one\n");
+        let old = store.read_head().unwrap().unwrap();
+        commit_text(&store, "one\n\ntwo\n");
+        let target = AnchorTarget::Line(1);
+        let made = create_suggestion(&store, &target, "ONE", None, AGENT).unwrap();
+        let id = made.value.id;
+        let head = store.read_head().unwrap().unwrap();
+        let before = state(&store);
+
+        let edit = |expected| {
+            let options = ApplyOptions {
+                // Doesn't stand in for the expected one.
+                base: Some(&head),
+                expected_head: Some(expected),
+                ..Default::default()
+            };
+            let batch = edits(json!([{ "exact": "two", "replacement": "2" }]));
+            apply_edits(&store, &batch, options, AGENT)
+        };
+        assert_fails(edit(&old), ErrorKind::HeadMoved);
+        let refused = accept_suggestion(&store, &id, Some(&old), AGENT);
+        assert_fails(refused, ErrorKind::HeadMoved);
+        assert_eq!(state(&store), before);
+
+        accept_suggestion(&store, &id, Some(&head), AGENT).unwrap();
+    }
+
+    #[test]
+    fn a_reply_does_not_resolve_its_thread() {
+        let (_dir, store) = doc("one\n");
+        let root = comment(&store, on_line(1)).unwrap().value.id;
+        let reply_to = |id: &str| {
+            let new = NewComment {
+                body: "reply",
+                reply_to: Some(id),
+                ..Default::default()
+            };
+            add_comment(&store, new, AGENT).unwrap().value.id
+        };
+        let reply = reply_to(&root);
+        let nested = reply_to(&reply);
+        for id in [&reply, &nested] {
+            let refused = resolve_thread(&store, id, AGENT);
+            let message = assert_fails(refused, ErrorKind::InvalidInput);
+            assert!(message.contains(&root), "{message}");
+        }
+        assert_eq!(list_comments(&store, false).unwrap().value.len(), 3);
+        resolve_thread(&store, &root, AGENT).unwrap();
+
+        // Without its thread, it is listed as one.
+        let path = store.verso_dir().join("comments.jsonl");
+        let records = fs::read_to_string(&path).unwrap();
+        let only: String = records
+            .lines()
+            .filter(|line| line.contains(&format!("\"id\":\"{reply}\"")))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&path, only).unwrap();
+        resolve_thread(&store, &reply, AGENT).unwrap();
     }
 
     /// As when saving the new anchors failed after a commit.
@@ -5443,7 +5568,7 @@ mod tests {
 
         {
             let _guard = outside_edit::before_next_write("one\n\ntwo and more\n");
-            let result = accept_suggestion(&store, &id, AGENT);
+            let result = accept_suggestion(&store, &id, None, AGENT);
             assert_fails(result, ErrorKind::WorkingCopyChanged);
         }
         unchanged();
@@ -5461,7 +5586,7 @@ mod tests {
             let before = "one\r\n\r\ntwo\r\n";
             fs::write(store.working_copy_path(), before).unwrap();
             let guard = outside_edit::before_each_write(move |store| set_mode(store, 0o500));
-            let result = accept_suggestion(&store, &id, AGENT);
+            let result = accept_suggestion(&store, &id, None, AGENT);
             drop(guard);
             set_mode(&store, 0o700);
             result.unwrap_err();
@@ -5469,7 +5594,7 @@ mod tests {
             assert_eq!(store.read_working_copy().unwrap(), before);
         }
 
-        let accepted = accept_suggestion(&store, &id, AGENT).unwrap().value;
+        let accepted = accept_suggestion(&store, &id, None, AGENT).unwrap().value;
         assert_eq!(store.read_working_copy().unwrap(), "ONE\n\ntwo\n");
         assert_eq!(
             store.read_head().unwrap(),
@@ -5483,7 +5608,7 @@ mod tests {
         let made = create_suggestion(&store, &AnchorTarget::Line(1), "one", None, AGENT).unwrap();
         let before = last_seen(&store);
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let accepted = accept_suggestion(&store, &made.value.id, AGENT).unwrap();
+        let accepted = accept_suggestion(&store, &made.value.id, None, AGENT).unwrap();
         assert!(!accepted.value.commit.unwrap().committed);
         assert_eq!(accepted.value.suggestion.status, "accepted");
         assert_ne!(last_seen(&store), before);
