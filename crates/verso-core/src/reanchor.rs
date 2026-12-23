@@ -2132,15 +2132,12 @@ fn starts_at(committed: &str, at: usize, raw: &str, start: usize) -> bool {
 fn canonical_starts(raw: &str) -> Vec<(usize, usize)> {
     let mut starts = vec![(0, 0)];
     let (mut from, mut canonical_from, mut at) = (0, 0, 0);
-    for line in raw.split_inclusive('\n') {
-        at += line.len();
-        // A lone CR ends a line too. One of only byte order marks can be blank in
-        // canonical form.
-        let content = line.trim_end_matches('\n');
-        let content = content.strip_suffix('\r').unwrap_or(content);
-        let last = content.rsplit('\r').next().unwrap_or("");
-        let is_blank = last.chars().all(|c| c.is_whitespace() || c == '\u{FEFF}');
-        if !is_blank && line.ends_with('\n') {
+    while let Some(len) = raw[at..].find(['\n', '\r']) {
+        let (line, ending) = raw[at..].split_at(len);
+        at += len + if ending.starts_with("\r\n") { 2 } else { 1 };
+        // A line of only byte order marks can be blank in canonical form.
+        let is_blank = line.chars().all(|c| c.is_whitespace() || c == '\u{FEFF}');
+        if !is_blank {
             canonical_from += canonical_part(&raw[from..at], from == 0).len();
             from = at;
             starts.push((from, canonical_from));
@@ -2170,7 +2167,7 @@ fn canonical_span(
     starts: &[(usize, usize)],
     at: std::ops::Range<usize>,
 ) -> Option<std::ops::Range<usize>> {
-    let position = |at: usize| {
+    let position = |at: usize, is_start: bool| {
         let (from, canonical_from) = starts[starts.partition_point(|&(raw, _)| raw <= at) - 1];
         let position_after = |before: &str| {
             let before = canonical_part(before, from == 0);
@@ -2186,14 +2183,20 @@ fn canonical_span(
             // Looking for `before` could find the next line's indentation instead.
             let is_break = format!("{}{rest}", &before[line.len()..]).ends_with("  ");
             let kept = if is_break { 2 } else { 0 };
+            // Leave as many as there are outside the selection, on either side of it.
             let spaces = before[line.len()..].chars().count();
-            position_after(line).map(|end| end + spaces.min(kept))
+            let kept_before = if is_start {
+                spaces.min(kept)
+            } else {
+                spaces.min(kept - rest.chars().count().min(kept))
+            };
+            position_after(line).map(|end| end + kept_before)
         } else {
             position_after(before)
         };
         found.or_else(|| raw[at..].trim().is_empty().then_some(text.len()))
     };
-    let (start, end) = (position(at.start)?, position(at.end)?);
+    let (start, end) = (position(at.start, true)?, position(at.end, false)?);
     (start < end).then_some(start..end)
 }
 
@@ -2726,11 +2729,36 @@ mod tests {
             ("a\n \n  foo\n", "a\n ", 0, 0..2),
             // Part of a hard line break.
             ("x  \ny\n", "x ", 0, 0..2),
+            // Its last two spaces are kept, not what is before them.
+            ("a\t  \nb\n", "a\t", 0, 0..1),
+            ("a\n\n\n\nb\t  \nc\n", "b\t ", 5, 4..6),
         ] {
             let text = crate::canon::canonicalize(raw);
             let a = spot(raw, exact, start, ("", ""));
             let at = locate_anchored_text(&text, raw, Some(&text), &a);
             assert_eq!(at, Ok(Some(found)), "{raw:?}");
+        }
+        // The space before the selection isn't in it.
+        let raw = "a   \nb\n";
+        let text = crate::canon::canonicalize(raw);
+        let at = canonical_span(raw, &text, &canonical_starts(raw), 2..6);
+        assert_eq!(at, Some(2..5));
+        // Of three spaces, the first is removed. Without context, the offsets fit the
+        // committed text too, where the space is a kept one.
+        let raw = "x   \ny\n";
+        let text = crate::canon::canonicalize(raw);
+        let locate = |suffix| {
+            let a = spot(raw, "x ", 0, ("", suffix));
+            locate_anchored_text(&text, raw, Some(&text), &a)
+        };
+        assert_eq!(locate("  "), Ok(Some(0..1)));
+        assert_eq!(locate(""), Err(UnsureAnchor::Repeated));
+        // Nothing is left of a tab before the kept spaces.
+        for (raw, start) in [("a\t  \nb\n", 1), ("a\n\n\n\n\n\t  \nb\n", 6)] {
+            let text = crate::canon::canonicalize(raw);
+            let a = spot(raw, "\t", start, ("", ""));
+            let at = locate_anchored_text(&text, raw, Some(&text), &a);
+            assert_eq!(at, Err(UnsureAnchor::Edited), "{raw:?}");
         }
         // As above, but the offsets also fit the committed text, with that indentation.
         let raw = "a\n\n\n \n  foo\n";
@@ -2740,6 +2768,13 @@ mod tests {
         let a = spot(raw, "a\n\n\n ", 0, ("", ""));
         let found = locate_anchored_text(&text, raw, Some(&text), &a);
         assert_eq!(found, Err(UnsureAnchor::Repeated));
+    }
+
+    /// So that finding a position never canonicalizes most of the file.
+    #[test]
+    fn canonical_starts_are_after_every_kind_of_line_ending() {
+        let starts = canonical_starts("a\rb\r\nc\n\r\rd\re");
+        assert_eq!(starts, [(0, 0), (2, 2), (5, 4), (7, 6), (11, 10)]);
     }
 
     /// Each part of a file is where canonicalizing all that is before it says.
