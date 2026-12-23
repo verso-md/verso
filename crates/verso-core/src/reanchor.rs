@@ -1900,7 +1900,7 @@ pub struct AnchoredText<'a> {
     text: &'a str,
     raw: &'a str,
     committed: Option<&'a str>,
-    from_raw: OnceCell<LineEdits<'a>>,
+    from_raw: OnceCell<Vec<(usize, usize)>>,
     from_committed: OnceCell<LineEdits<'a>>,
 }
 
@@ -1940,7 +1940,8 @@ impl<'a> AnchoredText<'a> {
     /// If the document was edited, the anchored text must be unique, ignoring
     /// whitespace, before and after, and the edits must have kept it
     /// ([`moved_span`](crate::edit::moved_span)). If the anchor was made on
-    /// uncommitted text, its context must be unique instead. If that text is gone,
+    /// uncommitted text, its context must be unique instead, and if its offsets still
+    /// fit `raw`, they decide which text it is. If that text is gone,
     /// text like it that was committed is never certain to be it: a copy of a
     /// paragraph has the same context as the paragraph. That includes an anchor made on
     /// a file with nothing uncommitted, if its offsets differed from the committed ones
@@ -1974,13 +1975,11 @@ impl<'a> AnchoredText<'a> {
                 }
             })
         });
-        let raw_at = anchored_span(raw, anchor);
-        let in_raw = match raw_at.clone() {
+        let in_raw = match anchored_span(raw, anchor) {
+            // Not by comparing the two, which can take a line for a copy of it.
             Some(at) if raw != text => {
-                let edits = self.from_raw.get_or_init(|| LineEdits::new(raw, text));
-                let moved = edits.moved_span(at.clone());
-                let moved = moved.or_else(|| canonical_span(raw, text, at));
-                Some(moved.ok_or(UnsureAnchor::Edited)?)
+                let starts = self.from_raw.get_or_init(|| canonical_starts(raw));
+                Some(canonical_span(raw, text, starts, at).ok_or(UnsureAnchor::Edited)?)
             }
             at => at,
         };
@@ -2041,16 +2040,14 @@ impl<'a> AnchoredText<'a> {
                 // It was made on uncommitted text, so what was committed says nothing.
                 _ => {
                     if let Some(only) = only_fitting {
-                        if at.is_none() || at.as_ref() == Some(&only) {
-                            return checked(only);
+                        // If the offsets lead elsewhere, this is a copy: canonicalization
+                        // removed some of the context there, such as a space at the end of
+                        // the line.
+                        let at = at.unwrap_or(only);
+                        if text[at.clone()] != anchor.exact {
+                            return Err(UnsureAnchor::Edited);
                         }
-                        // Canonicalization removed some of the context where the offsets
-                        // are, such as a space at the end of the line, so this is a copy.
-                        let there = raw_at.and_then(|at| canonical_span(raw, text, at));
-                        return match there {
-                            Some(there) if text[there.clone()] == anchor.exact => checked(there),
-                            _ => Err(UnsureAnchor::Edited),
-                        };
+                        return checked(at);
                     }
                 }
             }
@@ -2129,22 +2126,62 @@ fn starts_at(committed: &str, at: usize, raw: &str, start: usize) -> bool {
     start == in_committed || start == in_committed + marks + returns
 }
 
-/// Where the byte range `at` of `raw` is in `text`, its canonical form. `None` if it
-/// begins or ends within what canonicalization changes, such as a decomposed `é`.
+/// The start of `raw`, and of each line after one that isn't blank, with the byte
+/// offset of each in the canonical form of `raw`. What is before such a line doesn't
+/// change how the text from there on is canonicalized.
+fn canonical_starts(raw: &str) -> Vec<(usize, usize)> {
+    let mut starts = vec![(0, 0)];
+    let (mut from, mut canonical_from, mut at) = (0, 0, 0);
+    for line in raw.split_inclusive('\n') {
+        at += line.len();
+        // A lone CR ends a line too. One of only byte order marks can be blank in
+        // canonical form.
+        let content = line.trim_end_matches('\n');
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let last = content.rsplit('\r').next().unwrap_or("");
+        let is_blank = last.chars().all(|c| c.is_whitespace() || c == '\u{FEFF}');
+        if !is_blank && line.ends_with('\n') {
+            canonical_from += canonical_part(&raw[from..at], from == 0).len();
+            from = at;
+            starts.push((from, canonical_from));
+        }
+    }
+    starts
+}
+
+/// The canonical form of `part`, a part of a text that has more after it. It is the
+/// start of the text, or comes after a line that isn't blank.
+fn canonical_part(part: &str, is_first: bool) -> String {
+    // The start and the end of a text are canonicalized differently.
+    let before = if is_first { "" } else { "x\n" };
+    let mut canonical = canonicalize(&format!("{before}{part}x"));
+    canonical.truncate(canonical.len() - "x\n".len());
+    canonical.split_off(before.len())
+}
+
+/// Where the byte range `at` of `raw` is in `text`, its canonical form, given the
+/// [`canonical_starts`] of `raw`. `None` if it begins or ends within what
+/// canonicalization changes, such as a decomposed `é`, or if nothing is left of it.
+/// Removed whitespace counts as the end of its line.
 fn canonical_span(
     raw: &str,
     text: &str,
+    starts: &[(usize, usize)],
     at: std::ops::Range<usize>,
 ) -> Option<std::ops::Range<usize>> {
-    // The end of a text is canonicalized differently, so don't let it be the end.
-    let up_to = |end: usize| {
-        let mut before = canonicalize(&format!("{}x", &raw[..end]));
-        before.truncate(before.len() - "x\n".len());
-        before
+    let position = |at: usize| {
+        let (from, canonical_from) = starts[starts.partition_point(|&(raw, _)| raw <= at) - 1];
+        let position_after = |before: &str| {
+            let before = canonical_part(before, from == 0);
+            let is_there = text.get(canonical_from..)?.starts_with(&before);
+            is_there.then_some(canonical_from + before.len())
+        };
+        let before = &raw[from..at];
+        let is_space = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r');
+        position_after(before).or_else(|| position_after(before.trim_end_matches(is_space)))
     };
-    let (before, through) = (up_to(at.start), up_to(at.end));
-    let is_there = text.starts_with(&through) && through.starts_with(&before);
-    (is_there && before.len() < through.len()).then_some(before.len()..through.len())
+    let (start, end) = (position(at.start)?, position(at.end)?);
+    (start < end).then_some(start..end)
 }
 
 /// `anchor` with its texts as they are in canonical text: with LF line endings and
@@ -2633,11 +2670,50 @@ mod tests {
         let a = spot("", "Todo", start, ("", " "));
         let at = crate::canon::canonicalize(&raw).rfind("Todo").unwrap();
         assert_eq!(locate(&raw, head, &a), Ok(Some(at..at + 4)));
+        // The line before it is the same in canonical form.
+        for (raw, prefix) in [
+            ("Cafe\u{301} Todo  \nCaf\u{e9} Todo \n", "Caf\u{e9} "),
+            ("\u{feff}Todo  \nTodo \n", ""),
+            ("\u{feff}Todo\nTodo\n", ""),
+        ] {
+            let start = raw[..raw.rfind("Todo").unwrap()].chars().count();
+            let suffix = if raw.ends_with(" \n") { " " } else { "" };
+            let a = spot("", "Todo", start, (prefix, suffix));
+            let text = crate::canon::canonicalize(raw);
+            let at = text.rfind("Todo").unwrap();
+            let found = Ok(Some(at..at + 4));
+            assert_eq!(locate(raw, &text, &a), found, "{raw:?}");
+            // Without context, copies in an edited file aren't told apart.
+            let has_context = !prefix.is_empty() || !suffix.is_empty();
+            let or_repeated = if has_context {
+                found
+            } else {
+                Err(UnsureAnchor::Repeated)
+            };
+            assert_eq!(locate(raw, "Intro.\n", &a), or_repeated, "{raw:?}");
+        }
         // The space was anchored too, and isn't there any more.
         let a = spot("", "Todo ", 2, ("- ", ""));
         let raw = "- Todo \n\nIntro.\n\n- Todo list\n";
         let found = locate(raw, "Intro.\n", &a);
         assert_eq!(found, Err(UnsureAnchor::Edited));
+    }
+
+    /// Each part of a file is where canonicalizing all that is before it says.
+    #[test]
+    fn canonical_starts_are_where_the_whole_text_has_them() {
+        let parts = [
+            "\u{feff}", "a", "e\u{301}", " ", "\t", "\n", "\r\n", "\r", "\u{301}", "\u{a0}",
+        ];
+        let count = parts.len();
+        for n in 0..count.pow(5) {
+            let raw: String = (0..5).map(|i| parts[n / count.pow(i) % count]).collect();
+            let raw = format!("{raw}\nb\n");
+            for (from, canonical_from) in canonical_starts(&raw) {
+                let whole = canonicalize(&format!("{}x", &raw[..from]));
+                assert_eq!(canonical_from, whole.len() - "x\n".len(), "{raw:?} {from}");
+            }
+        }
     }
 
     /// Comparing the text at each of the 500,000 positions would take minutes.
