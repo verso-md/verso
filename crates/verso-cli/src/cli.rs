@@ -1450,7 +1450,7 @@ fn merge_args(
             ),
         ));
     }
-    Ok((file, MergeSource::Revision(rev_id)))
+    Ok((file, MergeSource::Revision(rev_id.to_ascii_lowercase())))
 }
 
 fn resolve_document(file: Option<PathBuf>, usage: DocUsage<'_>) -> Result<PathBuf> {
@@ -3255,7 +3255,8 @@ pub(crate) fn cmd_merge(
 
 /// The text that `rev` records.
 fn read_revision_text(store: &Store, rev: &Revision) -> Result<String> {
-    Ok(String::from_utf8(store.read_object(&rev.content_hash)?)?)
+    String::from_utf8(store.read_object(&rev.content_hash)?)
+        .with_context(|| format!("the text of revision {} is not valid UTF-8", rev.rev_id))
 }
 
 /// Move HEAD from `old` to `new`, whose text is `content`, and bring the
@@ -3288,7 +3289,8 @@ pub(crate) const WHOLE_DOCUMENT_KEPT: &str =
     "1 last-writer-wins resolution replaced the whole document: too many lines changed to combine \
      the two sides, so none of the losing side's edits were kept";
 
-/// What `verso merge` prints about how a merge settled the text of `file`. Empty if both sides' edits simply combined.
+/// What `verso merge` prints about how a merge settled the text of `file`.
+/// Empty if both sides' edits simply combined.
 fn text_merge_report(stats: &merge::AutoResolveStats, file: &Path) -> String {
     let lww = stats.lww;
     let mut out = match (stats.total() - lww, lww) {
@@ -4327,7 +4329,7 @@ fn check_comment_keys(content: &[u8]) -> Result<()> {
 /// Check every object in `store`: its content matches its name, and the content
 /// and parents of each revision are there. With `local`, the store that these
 /// objects are about to be copied into, what `local` has counts as there, and
-/// isn't checked again.
+/// isn't checked again, and the content of each revision must be UTF-8.
 ///
 /// A revision's `content-hash` can be any text, and reading an object joins its
 /// name to a path, so without this a crafted revision could name any file on
@@ -4393,6 +4395,15 @@ fn verify_object_hashes(store: &Store, local: Option<&Store>) -> Result<()> {
                     name,
                     rev.content_hash
                 );
+            }
+            // A merge may need the text of any revision it brings in.
+            if let Some(local) = local {
+                let has_blob = if has_locally(&rev.content_hash) {
+                    local
+                } else {
+                    store
+                };
+                read_revision_text(has_blob, &rev)?;
             }
             // Verify all parent revisions exist
             for parent_id in &rev.parents {

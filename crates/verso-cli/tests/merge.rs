@@ -192,8 +192,8 @@ fn a_revision_that_is_an_ancestor_or_a_descendant_needs_no_merge_revision() {
     let old = env.head("ours");
     let new = env.commit("ours", "one\n\ntwo\n\nthree\n\nfour\n");
     let before = files(&env.path("ours"));
-    for rev in [&old, &new] {
-        let out = env.ok(&["merge", "ours/doc.md", &rev[..12]]);
+    for rev in [&old[..12], &new[..12], &old.to_uppercase()] {
+        let out = env.ok(&["merge", "ours/doc.md", rev]);
         assert!(out.contains("No revision changes"), "{out}");
         assert_eq!(files(&env.path("ours")), before);
     }
@@ -437,7 +437,7 @@ fn a_crafted_content_hash_reads_no_other_file() {
 #[test]
 fn a_damaged_copy_is_refused_before_the_import() {
     type Damage = fn(&Env, &str);
-    let cases: [(&str, Damage); 6] = [
+    let cases: [(&str, Damage); 7] = [
         ("no content blob for an older revision", |env, middle| {
             let rev = env.read(&format!("theirs/.verso.doc/objects/{middle}"));
             let mut lines = rev.lines();
@@ -447,6 +447,14 @@ fn a_damaged_copy_is_refused_before_the_import() {
         ("a corrupt object", |env, _| {
             let path = format!("theirs/.verso.doc/objects/{}", "a".repeat(64));
             env.write(&path, "not what the name says");
+        }),
+        ("text that isn't UTF-8", |env, _| {
+            use sha2::{Digest, Sha256};
+            let text = b"\xff\n";
+            let hash = hex::encode(Sha256::digest(text));
+            let path = format!("theirs/.verso.doc/objects/{hash}");
+            std::fs::write(env.path(&path), text).unwrap();
+            craft_content_hash(env, &hash);
         }),
         ("bad contributors", |env, _| {
             env.write("theirs/.verso.doc/contributors.jsonl", "{\n");
@@ -472,6 +480,10 @@ fn a_damaged_copy_is_refused_before_the_import() {
         let before = files(&env.path("ours"));
         let (code, stderr) = env.fails(&["merge", "ours/doc.md", "--from", "theirs"]);
         assert_eq!(code, 1, "{name}: {stderr}");
+        if name.contains("text") {
+            let expected = format!("revision {} is not valid UTF-8", env.head("theirs"));
+            assert!(stderr.contains(&expected), "{stderr}");
+        }
         assert_eq!(files(&env.path("ours")), before, "{name}");
     }
 }
