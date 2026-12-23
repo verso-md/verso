@@ -27,7 +27,7 @@ use crate::time::now_iso8601;
 use verso_core::annotations::{parse_instant, to_storage_json};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
-use verso_core::edit::{accept_span, moved_span, MAX_EDITS};
+use verso_core::edit::{accept_span, moved_span, usv_range_to_bytes, MAX_EDITS};
 use verso_core::objects::{
     self, compute_agent_contributor_id, compute_contributor_id, compute_suggestion_id, Anchor,
     Comment, Contributor, Revision, Suggestion,
@@ -1292,41 +1292,50 @@ pub(crate) struct AppliedSuggestion {
     pub(crate) not_applicable: Vec<String>,
 }
 
-/// Where the text of `anchor` is in `text`, if that is exactly `committed`, the
+/// Where the anchored text of `suggestion` is in `text`, if that is exactly `committed`, the
 /// text of `HEAD`, with the suggestions in `records` that were applied to it but
 /// not committed. `None` if it isn't: a record doesn't say that the change is still
 /// in the file, or, if it was synced, that it ever was.
+///
+/// Also `None` if any of them was made after the first was applied. The editor
+/// makes anchors on the working copy but names `HEAD`, so its offsets may be for
+/// either, and could fit another copy of the text in `HEAD`.
 fn span_after_applied(
     committed: &str,
     records: &[serde_json::Value],
-    anchor: &Anchor,
+    suggestion: &serde_json::Value,
     text: &str,
 ) -> Option<Range<usize>> {
-    let span_of = |anchor: &Anchor| {
-        reanchor::locate_anchored_text(committed, "", Some(committed), anchor).ok()?
-    };
     let mut applied: Vec<&serde_json::Value> = records
         .iter()
         .filter(|record| {
             record["type"] == "suggestion"
                 && record["status"] == "accepted"
                 && record["applied_in_rev"].is_null()
-                && record["anchor"]["rev"] == anchor.rev.as_str()
+                && record["anchor"]["rev"] == suggestion["anchor"]["rev"]
         })
         .collect();
-    if applied.is_empty() {
-        return None;
-    }
     // The order matters for deletions: the one that empties a line removes it.
     applied.sort_by_key(|record| record["applied_at"].as_str());
 
-    // The spans still to be replaced, and last the anchor's own.
+    let first_applied = applied.first()?["applied_at"].as_str()?;
+
+    // The spans still to be replaced, and last the suggestion's own.
     let mut spans = Vec::new();
-    for record in &applied {
+    for record in applied.iter().copied().chain([suggestion]) {
+        if record["created_at"].as_str()? >= first_applied {
+            return None;
+        }
         let anchor: Anchor = serde_json::from_value(record["anchor"].clone()).ok()?;
-        spans.push(span_of(&anchor)?);
+        let (start, end) = usv_range_to_bytes(committed, anchor.start, anchor.end)?;
+        let fits = committed[start..end] == anchor.exact
+            && committed[..start].ends_with(&anchor.prefix)
+            && committed[end..].starts_with(&anchor.suffix);
+        if !fits {
+            return None;
+        }
+        spans.push(start..end);
     }
-    spans.push(span_of(anchor)?);
 
     let mut replayed = committed.to_string();
     for (i, record) in applied.iter().enumerate() {
@@ -1480,7 +1489,7 @@ pub(crate) fn apply_suggestion(
                 reanchor::locate_anchored_text(&canonical, &working, Some(&committed), &typed);
             // Suggestions applied since the commit aren't edits that leave it unclear.
             let found = found.or_else(|unsure| {
-                span_after_applied(&committed, &all_comments, &typed, &canonical)
+                span_after_applied(&committed, &all_comments, &obj, &canonical)
                     .map(Some)
                     .ok_or(unsure)
             });
@@ -5141,6 +5150,55 @@ mod tests {
             let result = apply_suggestion(&store, &second.id, false, AGENT);
             assert_eq!(result.is_ok(), expected.is_some(), "{edited}");
             assert_eq!(store_text(&store), expected.unwrap_or(edited));
+        }
+    }
+
+    /// As the editor does: with offsets in the working copy, but naming `HEAD`.
+    #[test]
+    fn suggestions_made_on_uncommitted_text_are_not_taken_for_ones_on_head() {
+        for (text, first, new, edited, line) in [
+            // The offsets don't fit HEAD, but it has the same text elsewhere.
+            (
+                "- Pay 20.\n- Fee.\n",
+                quote("Fee", None),
+                "Pay 20",
+                "- Pay 20.\n- Pay 20.\n",
+                2,
+            ),
+            // They fit another copy in HEAD.
+            (
+                "- Pay 20.\n- Pay 20.\n- Pay 20.\n- End.\n",
+                quote("- Pay 20.", Some(1)),
+                "",
+                "- Pay 20.\n- Pay 20.\n- End.\n",
+                2,
+            ),
+        ] {
+            let (_dir, store) = doc(text);
+            let first = suggest(&store, &first, new).unwrap().value;
+            let second = suggest(&store, &quote("20", Some(1)), "30").unwrap().value;
+            apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+            assert_eq!(store_text(&store), edited);
+
+            let line_start: usize = edited
+                .split_inclusive('\n')
+                .take(line - 1)
+                .map(str::len)
+                .sum();
+            let start = line_start + "- Pay ".len();
+            let head = store.read_head().unwrap().unwrap();
+            let anchor = verso_core::anchor::build_anchor(edited, &head, start, start + 2);
+            let mut records = store.read_comments().unwrap();
+            let made = records.iter_mut().find(|r| r["id"] == second.id.as_str());
+            let made = made.unwrap();
+            made["anchor"] = serde_json::to_value(&anchor).unwrap();
+            made["created_at"] = json!(now_iso8601());
+            made["status"] = json!("pending");
+            store.append_comment(&made.to_string()).unwrap();
+
+            let result = apply_suggestion(&store, &second.id, false, AGENT);
+            assert_fails(result, ErrorKind::Ambiguous);
+            assert_eq!(store_text(&store), edited);
         }
     }
 
