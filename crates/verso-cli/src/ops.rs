@@ -1729,6 +1729,9 @@ pub(crate) fn apply_edits(
             );
         }
 
+        // Re-anchoring reads them only once HEAD has moved.
+        store.read_comments()?;
+
         let spans = resolve_edits(&content, edits)?;
         let (edited, places) = splice_edits(&content, &spans);
         let text = canon::canonicalize(&edited);
@@ -1737,8 +1740,11 @@ pub(crate) fn apply_edits(
         // An asset that was changed or added would be committed too. Checked as
         // late as possible, as the commit reads them again.
         let head_assets = store.read_revision(&head)?.assets;
-        let (assets, _) = collect_commit_assets(store, &content, &head_assets)?;
-        if !assets.iter().map(|asset| &asset.entry).eq(&head_assets) {
+        let unchanged = {
+            let (assets, _) = collect_commit_assets(store, &content, &head_assets)?;
+            assets.iter().map(|asset| &asset.entry).eq(&head_assets)
+        };
+        if !unchanged {
             fail!(
                 DirtyWorkingCopy,
                 "assets have uncommitted changes (see `verso status`); commit or undo them first"
@@ -1765,20 +1771,22 @@ pub(crate) fn apply_edits(
 
         // Unlike a commit of what is in the file, this fails if another program
         // changes it meanwhile: the edits weren't made to that text.
-        let write = || replace_working_copy(store, Some(&working), &text).map(|()| true);
+        let wrote = Cell::new(false);
+        let write = || {
+            wrote.set(replace_working_copy_if_different(store, &working, &text)?);
+            Ok(true)
+        };
         let message = options.message;
         let commit = commit_text(store, &text, write, message, agent, notices, changed);
         let commit = commit.map_err(|e| {
-            if !store.read_head().is_ok_and(|now| now == Some(head)) {
+            if !wrote.get() || !store.read_head().is_ok_and(|now| now == Some(head)) {
                 return e;
             }
-            // Take the edits back out of the file, if they got there.
-            // If another program changed it since, they may be part of its text.
+            // Take the edits back out of the file. If another program changed it
+            // since, they may be part of its text.
             match replace_working_copy(store, Some(&text), &working) {
-                Err(undo) if *changed || !is_working_copy_changed(&undo) => {
-                    e.context("the edits may still be in the file, uncommitted")
-                }
-                _ => e,
+                Ok(()) => e,
+                Err(_) => e.context("the edits may still be in the file, uncommitted"),
             }
         })?;
         Ok(AppliedEdits {
@@ -1827,19 +1835,17 @@ fn resolve_edits(content: &str, edits: &[BatchEdit]) -> Result<Vec<(Range<usize>
     if !failed.is_empty() {
         return Err(Failure::with_edits(failed, edits.len()).into());
     }
-    // HEAD has only LF line breaks, so the result does too.
-    let replacement = |edit: &BatchEdit| edit.replacement.replace("\r\n", "\n").replace('\r', "\n");
     let spans = spans.into_iter().zip(edits);
     spans
-        .map(|(span, edit)| Ok((span?, replacement(edit))))
+        .map(|(span, edit)| Ok((span?, edit.replacement.clone())))
         .collect()
 }
 
 /// Make all `edits`, which don't overlap, to `content`. Returns the new text,
-/// not canonicalized, and where in it each replacement is.
+/// not canonicalized but with only LF line breaks, and where in it each replacement is.
 ///
-/// Deletions with only spaces between them count as one, which includes those
-/// spaces: enough of them would make what follows a code block. One that leaves
+/// Deletions with only whitespace between them on a line count as one, which
+/// includes that whitespace: enough of them would make what follows a code block. One that leaves
 /// its line empty takes the line with it, as in [`accept_span`], and one at the
 /// end of a line takes the spaces before it.
 fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec<Range<usize>>) {
@@ -1852,12 +1858,12 @@ fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec
     while first < spans.len() {
         let mut last = first;
         if deletes(first) {
-            // Deletions with at most spaces between them.
+            // Deletions with at most whitespace between them, on one line.
             while last + 1 < spans.len()
                 && deletes(last + 1)
                 && content[spans[last].end..spans[last + 1].start]
-                    .bytes()
-                    .all(|b| b == b' ' || b == b'\t')
+                    .chars()
+                    .all(|c| c.is_whitespace() && c != '\n')
             {
                 last += 1;
             }
@@ -1883,16 +1889,30 @@ fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec
     }
 
     let mut text = String::with_capacity(content.len());
+    // Append with LF line breaks, also if a CR and its LF are in two parts.
+    let mut after_cr = false;
+    let mut push = |text: &mut String, part: &str| {
+        let rest = part.strip_prefix('\n').filter(|_| after_cr);
+        text.push_str(
+            &rest
+                .unwrap_or(part)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n"),
+        );
+        if !part.is_empty() {
+            after_cr = part.ends_with('\r');
+        }
+    };
     let mut places = vec![0..0; edits.len()];
     let mut copied = 0;
     for (span, &i) in spans.iter().zip(&order) {
-        text.push_str(&content[copied..span.start]);
+        push(&mut text, &content[copied..span.start]);
         let start = text.len();
-        text.push_str(&edits[i].1);
+        push(&mut text, &edits[i].1);
         places[i] = start..text.len();
         copied = span.end;
     }
-    text.push_str(&content[copied..]);
+    push(&mut text, &content[copied..]);
     (text, places)
 }
 
@@ -1902,6 +1922,7 @@ fn canonical_lines(text: &str, places: &[Range<usize>]) -> Vec<EditedLines> {
     // For each line of `text`, where it starts, and its number afterwards.
     let mut starts = Vec::new();
     let mut numbers = Vec::new();
+    let mut removed = Vec::new();
     let (mut start, mut number, mut breaks) = (0, 1, 0);
     let mut last_number = 1;
     for line in text.split('\n') {
@@ -1912,22 +1933,28 @@ fn canonical_lines(text: &str, places: &[Range<usize>]) -> Vec<EditedLines> {
         }
         starts.push(start);
         numbers.push(number);
+        removed.push(breaks >= 3);
         start += line.len() + 1;
         breaks += 1;
         if breaks <= 3 {
             number += 1;
         }
     }
-    let line_at = |byte: usize| {
-        let line = starts.partition_point(|&start| start <= byte) - 1;
-        // Blank lines at the end are removed.
-        numbers[line].min(last_number)
-    };
+    let line_of = |byte: usize| starts.partition_point(|&start| start <= byte) - 1;
+    // Blank lines at the end are removed.
+    let number_of = |line: usize| numbers[line].min(last_number);
     places
         .iter()
-        .map(|place| EditedLines {
-            start_line: line_at(place.start),
-            end_line: line_at(place.start.max(place.end.saturating_sub(1))),
+        .map(|place| {
+            let start_line = number_of(line_of(place.start));
+            // A removed line has the number of the one after it, which isn't
+            // part of a replacement that ends there.
+            let last = line_of(place.start.max(place.end.saturating_sub(1)));
+            let end_line = number_of(last) - usize::from(removed[last] && !place.is_empty());
+            EditedLines {
+                start_line,
+                end_line: end_line.max(start_line),
+            }
         })
         .collect()
 }
@@ -1976,7 +2003,7 @@ fn commit_locked(
 }
 
 /// Commit `canonical`, within [`run_write`]. `write` puts it in the working
-/// copy, before HEAD moves. It returns false if it left the file alone because
+/// copy, before anything is stored. It returns false if it left the file alone because
 /// another program changed it; if it fails, HEAD stays where it is.
 fn commit_text(
     store: &Store,
@@ -2012,9 +2039,13 @@ fn commit_text(
         });
     }
 
-    write_commit_asset_blobs(store, &pending_assets)?;
-
     let (contributor_id, _, _) = ensure_contributor(store, agent, notices)?;
+
+    // Before anything is stored, so that if this fails no revision is left behind.
+    let undisturbed = write()?;
+    *changed = true;
+
+    write_commit_asset_blobs(store, &pending_assets)?;
     store.store_object(&content_hash, canonical.as_bytes())?;
 
     let rev_id = Revision::compute_id(
@@ -2036,8 +2067,6 @@ fn commit_text(
     };
 
     store.store_revision(&rev)?;
-    let undisturbed = write()?;
-    *changed = true;
     store.write_head(&rev_id)?;
 
     // Re-anchor comments and suggestions to the new revision
@@ -2650,6 +2679,16 @@ pub(crate) fn replace_working_copy(store: &Store, seen: Option<&str>, content: &
     #[cfg(test)]
     outside_edit::run(store);
     store.replace_working_copy(seen, content)
+}
+
+/// [`replace_working_copy`], returning false if the file already held `content`
+/// because another program had just written the same.
+fn replace_working_copy_if_different(store: &Store, seen: &str, content: &str) -> Result<bool> {
+    #[cfg(test)]
+    outside_edit::run(store);
+    let held = fs::read(store.working_copy_path()).ok();
+    store.replace_working_copy(Some(seen), content)?;
+    Ok(held.as_deref() != Some(content.as_bytes()))
 }
 
 /// Whether `e` says another program changed the working copy meanwhile.
@@ -4393,6 +4432,33 @@ mod tests {
                 "a  \nd\n",
                 vec![(1, 1)],
             ),
+            (
+                "ab  c\nd\n",
+                json!([edit("b", ""), edit("c", "")]),
+                "a\nd\n",
+                vec![(1, 1); 2],
+            ),
+            // Other whitespace between deletions goes too.
+            (
+                "a\nX\u{a0}Y\nb\n",
+                json!([edit("X", ""), edit("Y", "")]),
+                "a\nb\n",
+                vec![(2, 2); 2],
+            ),
+            // A CR and the LF after it are one line break.
+            (
+                "one\nnext\n",
+                json!([edit("one", "two\r")]),
+                "two\nnext\n",
+                vec![(1, 1)],
+            ),
+            // Blank lines at the end of a replacement that are removed.
+            (
+                "Xy\n",
+                json!([edit("X", "A\n\n\n\n")]),
+                "A\n\n\ny\n",
+                vec![(1, 3)],
+            ),
             // Canonicalization removes blank lines before the last edit.
             (
                 "a\n\nb\n\né\n",
@@ -4546,6 +4612,64 @@ mod tests {
         fs::write(store.working_copy_path(), "one\r\n\r\ntwo").unwrap();
         apply(&store, batch()).unwrap();
         assert_eq!(state(&store).0, "1\n\ntwo\n");
+    }
+
+    #[test]
+    fn a_refused_batch_stores_no_revision() {
+        let (_dir, store) = doc("one\n");
+        let stored = || {
+            fs::read_dir(store.verso_dir().join("objects"))
+                .unwrap()
+                .count()
+        };
+        let before = stored();
+        let batch = || json!([{ "exact": "one", "replacement": "1" }]);
+        let edit = outside_edit::before_next_write("mine\n");
+        assert_fails(apply(&store, batch()), ErrorKind::WorkingCopyChanged);
+        drop(edit);
+        assert_eq!(stored(), before);
+    }
+
+    #[test]
+    fn a_batch_is_refused_if_the_comments_cannot_be_read() {
+        let (_dir, store) = doc("one\n");
+        fs::write(store.verso_dir().join("comments.jsonl"), "{\n").unwrap();
+        let head = store.read_head().unwrap();
+        let batch = json!([{ "exact": "one", "replacement": "1" }]);
+        let message = assert_fails(apply(&store, batch), ErrorKind::Other);
+        assert!(message.contains("comments.jsonl"), "{message}");
+        assert_eq!(store.read_working_copy().unwrap(), "one\n");
+        assert_eq!(store.read_head().unwrap(), head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_batch_takes_back_only_what_it_wrote() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let batch = || edits(json!([{ "exact": "one", "replacement": "1" }]));
+        let options = ApplyOptions::default();
+        let set_mode = |store: &Store, mode| {
+            fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // Another program writes the same text first, and HEAD can't be written.
+        let (_dir, store) = doc("one\n");
+        let edit = outside_edit::before_each_write(move |store| {
+            fs::write(store.working_copy_path(), "1\n").unwrap();
+            set_mode(store, 0o500);
+        });
+        let result = apply_edits(&store, &batch(), options, AGENT);
+        drop(edit);
+        set_mode(&store, 0o700);
+        result.unwrap_err();
+        assert_eq!(store.read_working_copy().unwrap(), "1\n");
+
+        // It fails before it writes, so it doesn't touch the file at all.
+        let (_dir, store) = doc("one\n");
+        let _edit = outside_edit::before_each_write(|_| panic!("wrote the file"));
+        let bad_agent = Agent(Some(OsStr::new("a\nb")));
+        let refused = apply_edits(&store, &batch(), options, bad_agent);
+        assert_fails(refused, ErrorKind::InvalidInput);
     }
 
     #[test]

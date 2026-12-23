@@ -254,12 +254,13 @@ Exactly one of `anchor` and `exact` is required. They are found in the HEAD revi
 
 If any edit can't be applied, or replaces some of the same text as another one, implementations MUST NOT change the document, its history or its comments. The error (exit 1) lists every such edit by its index in the array, from 0, as `edits[<index>]`, with the reason and what the target rules list to correct it. Implementations MAY leave out the closest blocks for some edits if finding them for all takes too long. Edits that touch but don't overlap are applied.
 
-A deletion that leaves nothing or only whitespace on its line removes the line too, also if it takes several deletions of the batch. Deletions with only spaces or tabs between them take those too, and a deletion at the end of a line takes the ones before it. The text of a block doesn't include its list marker, checkbox, quote marker or code fences, so deleting it by `anchor` leaves those; `exact` can include them. The result is canonicalized, and comments and suggestions are re-anchored, as in `verso commit`. If the edits leave the text as it was, there is no new revision.
+A deletion that leaves nothing or only whitespace on its line removes the line too, also if it takes several deletions of the batch. Deletions with only whitespace between them on a line take that too, and a deletion at the end of a line takes the spaces and tabs before it. The text of a block doesn't include its list marker, checkbox, quote marker or code fences, so deleting it by `anchor` leaves those; `exact` can include them. The result is canonicalized, and comments and suggestions are re-anchored, as in `verso commit`. If the edits leave the text as it was, there is no new revision.
 
 The command also fails, changing nothing (exit 1), if:
 
 - the working copy, or an asset it refers to, has uncommitted changes, as the revision would include them;
 - `--base <rev>` is given and HEAD is another revision;
+- the document's comments can't be read;
 - another program changes the file while the edits are applied. Its change is kept.
 
 With `--dry-run`, the same checks are made, and the diff that would be committed is printed instead.
