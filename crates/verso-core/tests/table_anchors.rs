@@ -249,13 +249,13 @@ impl Rendered {
 enum Outcome {
     /// Attached to the anchored cell or row, and to no other cell.
     Right,
-    /// Stale, with some text of the anchored cell or row, and maybe of a cell next to it.
+    /// Stale, with some text of the anchored cell or row, and maybe of other cells.
     /// Or a stale suggestion, which isn't moved.
     Stale,
     /// Stale, with no text of the anchored cell or row. Only comments.
     StaleElsewhere,
     Orphaned,
-    /// Attached, with text of another cell.
+    /// Attached, with text of another cell, or of no cell.
     Wrong,
 }
 
