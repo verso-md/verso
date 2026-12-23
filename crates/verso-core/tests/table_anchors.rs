@@ -1074,7 +1074,7 @@ fn row_of_dashes_when_it_is_removed() {
             let old = Table::parse(&rows);
             let mut padded = old.clone();
             padded.padded = true;
-            // So wide that nothing above the row is stored.
+            // So wide that after the first column, nothing above the row is stored.
             let mut wide = padded.clone();
             *wide.cell(HEADER, 0) = "Task ".repeat(16).trim().to_string();
             for old in [old, padded, wide] {

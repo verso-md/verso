@@ -2249,6 +2249,23 @@
       }
     },
     {
+      "id": "table/row-of-dashes-removed-in-a-wide-table",
+      "section": "14.8",
+      "description": "the same if nothing is stored of the rows above: they say nothing, so they don't fit",
+      "anchor": {
+        "rev": "rev1",
+        "start": 237,
+        "end": 239,
+        "exact": "--",
+        "prefix": "                                                              | ",
+        "suffix": " |\n| a                                                          "
+      },
+      "content": "| Task                                                                   | Mon |\n| ---------------------------------------------------------------------- | --- |\n| a                                                                      | 1 |\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
       "id": "table/dashes-in-text",
       "section": "14.8",
       "description": "the dashes are only a part of the cell, so their number counts",
