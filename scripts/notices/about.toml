@@ -1,0 +1,107 @@
+# Configuration of cargo-about, which scripts/notices/generate.mjs runs for the
+# Rust crates. See docs/dev/releasing.md, "Third-party notices".
+
+# The licenses allowed for Rust crates, most preferred first: where a crate
+# offers a choice, the first one here that it offers is used. A crate that these
+# can't satisfy fails `just notices-check`, and so CI. Ask a maintainer before
+# adding one. The UI's npm packages have their own list, in generate.mjs.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+
+# The targets .github/workflows/release.yml builds for.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# ring describes its licenses in prose, which cargo-about can't read by itself.
+workarounds = ["ring"]
+
+# Below are crates whose license text cargo-about doesn't find by itself. For
+# those it would use a template without the copyright line, which generate.mjs
+# rejects. `git` files are read from the crate's repository, at the commit it was
+# published from. If a checksum no longer matches, read the new text, then update
+# the checksum (`shasum -a 256`).
+
+# One file with both licenses.
+[chrono.clarify]
+license = "MIT"
+[[chrono.clarify.files]]
+path = "LICENSE.txt"
+checksum = "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831"
+
+# Moving from MIT to Apache-2.0: some contributions are still under MIT. The file
+# has both texts, and says which applies to what.
+[rmcp.clarify]
+license = "Apache-2.0 AND MIT"
+[[rmcp.clarify.files]]
+path = "LICENSE"
+checksum = "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a"
+
+# The packages of these repositories don't include its LICENSE.
+[include_dir.clarify]
+license = "MIT"
+[[include_dir.clarify.git]]
+path = "LICENSE"
+checksum = "9369f62987b3a116111f2edfdc4cc72633e44ddc94d5d0c68659cf537b76a31f"
+
+[ownedbytes.clarify]
+license = "MIT"
+[[ownedbytes.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-bitpacker.clarify]
+license = "MIT"
+[[tantivy-bitpacker.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-columnar.clarify]
+license = "MIT"
+[[tantivy-columnar.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-common.clarify]
+license = "MIT"
+[[tantivy-common.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-query-grammar.clarify]
+license = "MIT"
+[[tantivy-query-grammar.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-sstable.clarify]
+license = "MIT"
+[[tantivy-sstable.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-stacker.clarify]
+license = "MIT"
+[[tantivy-stacker.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"
+
+[tantivy-tokenizer-api.clarify]
+license = "MIT"
+[[tantivy-tokenizer-api.clarify.git]]
+path = "LICENSE"
+checksum = "acacd14bebbffdb30d62443c282fb4da3e81915a9f69c63d5d745a029f44de8a"

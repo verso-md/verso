@@ -9,8 +9,8 @@ Each GitHub Release contains:
 - `verso-<version>-<target>.tar.gz` for `aarch64-apple-darwin`,
   `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`. Each archive holds a
-  `verso-<version>-<target>/` directory with the `verso` binary, `LICENSE`
-  and `README.md`. The Linux builds are statically linked against musl, so
+  `verso-<version>-<target>/` directory with the `verso` binary, `LICENSE`,
+  `README.md` and [`THIRD-PARTY-NOTICES.txt`](#third-party-notices). The Linux builds are statically linked against musl, so
   they run on any distribution.
 - `SHA256SUMS`, with one line per archive in `sha256sum` format.
 - Release notes generated from the pull requests merged since the previous
@@ -57,6 +57,59 @@ versions that are already published. So after either crate is published,
 ship a fix as a new version: bump it, merge, and tag that. Re-running jobs
 on the unchanged tagged commit is still fine.
 
+## Third-party notices
+
+The binary contains other projects' code: Rust crates and the C code in some of
+them, Rust's standard library, musl in the Linux builds, and the web UI's npm
+packages. Their licenses ask for their notices to come with it.
+`crates/verso-cli/THIRD-PARTY-NOTICES.txt` has them. It is generated, and checked
+in, so that every way to get `verso` has the same file:
+
+- The release archives have it next to `LICENSE`, and Homebrew installs it.
+- `verso licenses` prints it, for `install.sh` and `cargo install`, which install
+  only the binary.
+- The `verso-cli` package on crates.io, which contains the built UI, has it too.
+
+A release needs no step for it. CI's "Third-party notices" job runs
+`just notices-check` on every pull request and on `main`, and fails if the file
+is out of date. After changing a dependency, run `just notices` and commit the
+result. That needs cargo-about, in the version CI uses:
+
+```sh
+cargo install --locked cargo-about@0.9.3
+just notices
+```
+
+`scripts/notices/generate.mjs` puts the file together:
+
+- **Rust crates:** from [cargo-about](https://github.com/EmbarkStudios/cargo-about),
+  for all release targets, without crates used only for building or testing.
+- **npm packages:** from Vite's own license report on the built UI. Some packages
+  contain others that they were built with, such as `langium` in Mermaid's
+  parser. The script finds those by the comments their bundler leaves, and gets
+  their licenses from the npm registry.
+- **The rest:** SQLite, Rust's standard library, musl, and packages without a
+  usable license text, from `scripts/notices/texts/`.
+
+It fails, and says what to do, if something needs a decision:
+
+- **A license isn't allowed, or a package has none.** The allowed licenses are
+  `accepted` in `scripts/notices/about.toml` for crates, and `NPM_ALLOWED` in
+  `generate.mjs` for npm packages. Adding one is up to a maintainer: check that
+  it allows giving out the binary under MIT, and do what it asks for. The lists
+  cover what is in the binary, and crates that run in the compiler. They don't
+  cover packages used only for building or testing, which aren't given out.
+- **A license text or its copyright line is missing.** Find it in the project's
+  repository, and add it to `about.toml` or `texts/`.
+- **A crate compiles C code or contains further licenses, or Rust's standard
+  library has a new part.** Check what it is, add its notice, and then add it to
+  the list the message names. A new Rust release can cause the last one without
+  any change in this repository.
+- **`elkjs` has a new version.** Mermaid uses it to lay out diagrams. It is under
+  EPL-2.0, which asks to say where its source code can be found.
+  `texts/elkjs.txt` says so for one version, and for the projects it is compiled
+  from, so update both the text and the version in `generate.mjs`.
+
 ## Homebrew
 
 After a full release is published, the `homebrew` job writes
@@ -65,7 +118,9 @@ After a full release is published, the `homebrew` job writes
 repository, so `brew install verso-md/tap/verso` installs the new version.
 `.github/scripts/homebrew-formula.sh` renders the formula from the release's
 `SHA256SUMS`, with a URL and SHA256 for each macOS and Linux archive. The
-formula's test runs `verso --version`. Pre-releases leave the tap alone.
+formula's test runs `verso --version`. Homebrew installs the archive's
+`LICENSE` and `README.md` by itself, and the formula adds
+`THIRD-PARTY-NOTICES.txt`. Pre-releases leave the tap alone.
 
 The job pushes to the tap over SSH with a deploy key. The tap repository has
 a read-write deploy key, and its private half is stored as the
@@ -168,7 +223,8 @@ cargo sees the gitignored copy as an uncommitted change, publishing uses
 modified.
 
 `crates/verso-core/LICENSE` and `crates/verso-cli/LICENSE` are symlinks to
-the root `LICENSE`, so both packages ship it. On a checkout with
+the root `LICENSE`, so both packages ship it. `verso licenses` prints the same
+file. On a checkout with
 `core.symlinks=false` (the Git for Windows default), each becomes a text
 file containing `../../LICENSE`, and a package built there would ship that
 instead. Package and publish from macOS or Linux.

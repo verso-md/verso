@@ -46,6 +46,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/error_code.rs` — The sync server error codes the CLI acts on; each must be listed in protocol §3.4
 - `src/remote_api.rs` — Every GraphQL operation the CLI sends to a sync server; tests check them, and the variables sent, against `spec/sync.graphql`
 - `src/graphql.rs` — The daemon's `/graphql` schema and WebSocket transport
+- `src/licenses.rs` — `verso licenses`: prints `THIRD-PARTY-NOTICES.txt`, which `just notices` generates (`scripts/notices/`)
 - `src/main.rs` — Entry point
 
 ## Key Implementation Details
@@ -111,6 +112,7 @@ just install             # rebuilds the SPA first if anything under ui/ changed
 Before opening a PR, verify — don't assume. If you can't do one of these, say so in the PR.
 
 - **Run `just check`.** It runs the same checks as CI's main jobs.
+- **Run `just notices` if `Cargo.lock` or `ui/package-lock.json` changed,** and commit the result. If it reports a license that isn't allowed, ask a maintainer; don't add it to the list yourself.
 - **Review the full diff in a separate pass,** with a review tool or subagent if you have one, and address the findings.
 - **Exercise the real app.** Run the changed command or UI and observe actual behavior, not just unit tests. Follow [Running servers as an agent](#running-servers-as-an-agent): your own ports with `--strict-port`, stop only PIDs you started, never `pkill -f` / `killall`.
 - **For UI work, test in a real browser** against the two-terminal dev setup above (on your own ports). Any browser automation tool is fine. Exercise each behavior the PR changes, and put screenshots of the key states in the PR description.

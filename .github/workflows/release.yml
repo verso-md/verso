@@ -158,7 +158,8 @@ jobs:
         run: |
           name="verso-$VERSION-$TARGET"
           mkdir -p "dist/$name"
-          cp "target/$TARGET/release/verso" LICENSE README.md "dist/$name/"
+          cp "target/$TARGET/release/verso" LICENSE README.md \
+            crates/verso-cli/THIRD-PARTY-NOTICES.txt "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
 
       - name: Upload archive

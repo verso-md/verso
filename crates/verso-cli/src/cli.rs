@@ -754,6 +754,8 @@ enum Command {
         /// Topic name; omit to list the topics
         topic: Option<String>,
     },
+    /// Print verso's license, and those of the other projects' code in it
+    Licenses,
     // Generate shell completions (hidden; not shown in --help)
     #[command(hide = true)]
     Completions {
@@ -1376,6 +1378,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Guide { topic } => crate::guide::run(topic.as_deref()),
+        Command::Licenses => crate::licenses::run(),
         Command::Completions { shell } => {
             let mut command = Cli::command();
             let bin_name = command.get_name().to_owned();
