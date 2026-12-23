@@ -47,6 +47,10 @@ directions too, until you merge by hand.
 `pull` with a share URL finds the local copy, or downloads it to `~/verso/`
 (or the configured verso home) the first time.
 
+A share URL with `?rev=<id>` is a link to that one revision. `push` and `pull`
+ignore the `rev`: `pull` fetches the latest revision as usual. Then
+`verso show doc.md <id>` prints the one in the link.
+
 ## Remote config
 
 ```

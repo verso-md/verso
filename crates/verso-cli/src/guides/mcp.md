@@ -29,7 +29,8 @@ An app that can run commands can use the `verso` command line instead.
 All but `guide` take the `path` of a `.md` file, absolute or relative to the
 directory the server was started in. It can also be the document's share URL, if
 there is a copy on this machine; nothing is downloaded. If the URL names a
-revision (`?rev=<id>`), that has to be HEAD.
+revision (`?rev=<id>`, with at least the first 8 characters of the ID), that has
+to be HEAD.
 
 Only `edit` and `accept` change the document's text. These two, `reject` and
 `resolve` are marked as destructive, as they do more than add something, and the
@@ -89,7 +90,8 @@ are any, with their tokens.
   changed.
 - `ambiguous`: `exact` occurs more than once. Pass the `occurrence` of the
   candidate you mean, or a longer `exact`. Don't pass its token instead: that is
-  for the whole block.
+  for the whole block. An ID, or the `rev` in a share URL, can be cut too short:
+  give more of it.
 - `edits_failed`: some of the `edits` can't be applied, so none were. The error's
   own `edits` has each of those, with its `index` (from 0), `code`, `message` and
   `candidates`. `overlap` means that two replace some of the same text.

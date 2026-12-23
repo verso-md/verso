@@ -980,12 +980,30 @@ fn share_urls_find_documents_on_this_machine_only() {
         "?ref=share".to_string(),
         "#comment=5a5a".to_string(),
         "/doc#revision".to_string(),
+        "/doc#rev".to_string(),
         format!("/doc?rev={short}"),
-        format!("#rev={}", head.as_str().unwrap()),
+        format!("/doc?rev={short}#revision"),
+        format!("?ref=share&rev={}#comment=5a5a", head.as_str().unwrap()),
     ] {
         let url = format!("{link}{suffix}");
         let status = client.ok("status", json!({ "path": url }));
         assert_eq!(status["head"], head, "{suffix}");
+    }
+
+    // Only `?rev=` names a revision. Other ways to are refused, even for HEAD.
+    for suffix in [
+        format!("?revision={short}"),
+        format!("?rev={short}&revision={short}"),
+        format!("#rev={short}"),
+        format!("/doc#revision={short}"),
+        format!("/doc#intro&rev={short}"),
+        format!("/doc#intro?rev={short}"),
+        format!("?rev={short}#rev=0123456789"),
+    ] {
+        let error = client.err("read", json!({ "path": format!("{link}{suffix}") }));
+        assert_eq!(error["code"], "invalid_input", "{suffix}: {error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("use `?rev=<id>`"), "{suffix}: {message}");
     }
 
     let edited = client.ok("edit", json!({ "path": link, "edits": edits }));
@@ -993,10 +1011,8 @@ fn share_urls_find_documents_on_this_machine_only() {
     assert!(env.text().contains("- 1st"));
 
     // No longer HEAD.
-    for suffix in [format!("?rev={short}"), format!("#revision={short}")] {
-        let error = client.err("read", json!({ "path": format!("{link}{suffix}") }));
-        assert_eq!(error["code"], "head_moved", "{suffix}: {error}");
-    }
+    let error = client.err("read", json!({ "path": format!("{link}?rev={short}") }));
+    assert_eq!(error["code"], "head_moved", "{error}");
     let before = (env.text(), env.read("HEAD"));
     let edits = json!([{ "exact": "The end.", "replacement": "Fin." }]);
     let args = json!({ "path": format!("{link}?rev={short}"), "edits": edits });
@@ -1005,7 +1021,9 @@ fn share_urls_find_documents_on_this_machine_only() {
     for url in [
         format!("{link}?rev="),
         format!("{link}?rev=latest"),
-        format!("{link}?rev={short}#rev=0123456789"),
+        format!("{link}?rev={}", &short[..7]),
+        format!("{link}?rev={}0", head.as_str().unwrap()),
+        format!("{link}?rev={short}&rev={short}"),
         format!("{link}/doc/more"),
         format!("{server}/abc123xyz456"),
     ] {
@@ -1021,4 +1039,50 @@ fn share_urls_find_documents_on_this_machine_only() {
     client.close();
     let contacted = listener.accept().map(drop).unwrap_err();
     assert_eq!(contacted.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_share_url_with_an_ambiguous_revision_is_refused() {
+    use verso_core::objects::Revision;
+    let env = Env::new();
+    let store = verso_core::store::Store::open_for_file(&env.tmp.path().join("doc.md")).unwrap();
+    let head = store.read_head().unwrap().unwrap();
+    let content_hash = store.read_revision(&head).unwrap().content_hash;
+    // Two messages, found by trying, that give IDs with the same first 8 characters.
+    let [other, head] = ["53573", "69003"].map(|message| {
+        let revision = Revision {
+            rev_id: Revision::compute_id(&[], "test", Some(message), &content_hash, &[]),
+            parents: Vec::new(),
+            contributor: "test".to_string(),
+            message: Some(message.to_string()),
+            content_hash: content_hash.clone(),
+            assets: Vec::new(),
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            session: None,
+        };
+        store.store_revision(&revision).unwrap();
+        revision.rev_id
+    });
+    assert_eq!(other[..8], head[..8]);
+    store.write_head(&head).unwrap();
+    // A content blob whose name starts like that is not a revision.
+    let blob = env.store(&format!("objects/{}{}", &head[..12], "0".repeat(52)));
+    std::fs::write(blob, "text").unwrap();
+
+    let link = "https://verso.example/d/abc123xyz456";
+    env.cli(&["remote", "doc.md", "add", "origin", link]);
+    // Any command records it in the index.
+    env.cli(&["comment", "doc.md", "add", "Hi"]);
+    let mut client = env.serve(&[]);
+    let error = client.err(
+        "read",
+        json!({ "path": format!("{link}?rev={}", &head[..8]) }),
+    );
+    assert_eq!(error["code"], "ambiguous", "{error}");
+    for rev in [&head[..12], &head] {
+        let read = client.ok("read", json!({ "path": format!("{link}?rev={rev}") }));
+        assert_eq!(read["head"], head);
+    }
+    let error = client.err("read", json!({ "path": format!("{link}?rev={other}") }));
+    assert_eq!(error["code"], "head_moved", "{error}");
 }
