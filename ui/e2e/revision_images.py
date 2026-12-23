@@ -108,7 +108,7 @@ try:
                 os.makedirs(SHOTS, exist_ok=True)
                 page.screenshot(path=os.path.join(SHOTS, f"{name}.png"))
 
-        def images(expected):
+        def images(expected, note="image not stored with this revision"):
             """Wait for exactly these images: name -> width, or None for the placeholder."""
             now = """() => Object.fromEntries([...document.querySelectorAll('article.prose img')].map(i =>
                 [i.alt, i.dataset.missing !== undefined ? null : i.complete ? i.naturalWidth : 'loading']))"""
@@ -121,7 +121,7 @@ try:
             missing = [n for n, w in expected.items() if w is None]
             expect(prose.locator(".img-missing")).to_have_count(len(missing))
             for name in missing:
-                expect(prose.locator(f".img-missing[data-label='image not found: {name}.svg']")).to_be_visible()
+                expect(prose.locator(f".img-missing[data-label='{note}: {name}.svg']")).to_be_visible()
 
         def pick(message):
             page.locator(".revision-item").filter(has_text=message).click()
@@ -189,7 +189,7 @@ try:
         asked.clear()
         page.goto("about:blank")
         page.goto(f"{HOSTED}{HOSTED_DOC}?rev={revs['first']}")
-        images({"chart": 210, "gone": None, "before": None, "lost": 270})
+        images({"chart": 210, "gone": None, "before": None, "lost": 270}, "image not found")
         expect(strip).to_contain_text(NOTICE)
         assert asked and not any(asked), asked
         shot("hosted-without-rev")

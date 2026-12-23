@@ -94,23 +94,24 @@ export function rewriteRelativeUrls(base: LinkBase | (() => LinkBase)) {
   };
 }
 
-/** Stands in for this server when resolving a src; `.invalid` never resolves. */
-const LOCAL = 'http://verso.invalid/d/doc/';
-
 /**
  * A src fetched from somewhere other than this server. Resolved with the URL parser,
  * as the browser would, so spellings it normalizes (`\\host/x`, `/\host`, tabs or
  * newlines inside `//`, mixed-case schemes) can't pass for relative. Anything that
- * doesn't parse counts as remote.
+ * doesn't parse counts as remote. `http:host/x` is relative to an http page and remote to
+ * an https one, so only what is on this server for both is taken for that.
  */
 export function isRemote(src: unknown): boolean {
   if (typeof src !== 'string') return false;
-  try {
-    const url = new URL(src, LOCAL);
-    return url.protocol !== 'http:' || url.host !== 'verso.invalid';
-  } catch {
-    return true;
-  }
+  return ['http:', 'https:'].some(protocol => {
+    try {
+      // Stands in for this server; `.invalid` never resolves.
+      const url = new URL(src, `${protocol}//verso.invalid/d/doc/`);
+      return url.protocol !== protocol || url.host !== 'verso.invalid';
+    } catch {
+      return true;
+    }
+  });
 }
 
 /** `src` with `parameter` in its query, unless it already names a revision itself. */
@@ -136,7 +137,7 @@ export function addImageParameter(parameter: () => string) {
       if (node.tagName === 'img' && typeof src === 'string' && !isRemote(src)) {
         node.properties.src = withParameter(src, added);
       }
-      // A <picture>'s alternatives (srcset) aren't recorded in revisions; its <img> is.
+      // A <picture>'s alternatives (srcset) aren't recorded in revisions: show its <img>.
       if (ofRevision && node.children) node.children = node.children.filter((c: any) => c.tagName !== 'source');
       node.children?.forEach(visit);
     }

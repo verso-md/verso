@@ -541,7 +541,7 @@ describe('suggestionPreview', () => {
   });
 
   it('treats URLs the browser resolves to another host as remote', () => {
-    for (const src of ['\\\\evil.example/p.png', '/\\evil.example/p.png', '/\t/evil.example/p.png', 'HTTPS://evil.example/p.png', ' //evil.example/p.png']) {
+    for (const src of ['\\\\evil.example/p.png', '/\\evil.example/p.png', '/\t/evil.example/p.png', 'HTTPS://evil.example/p.png', 'http:evil.example/p.png', ' //evil.example/p.png']) {
       const html = suggestionPreview(null, { exact: 'x', prefix: '', suffix: '' }, `<img alt="t" src="${src.replace(/\t/g, '&#9;')}">`).suggestedHtml;
       // No fetch: a placeholder, or an <img> the sanitizer left without a src.
       expect(html, src).not.toMatch(/<img[^>]*\ssrc=/);

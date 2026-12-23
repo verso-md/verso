@@ -4887,7 +4887,12 @@ async fn serve_by_path(
     if let Some(response) = file {
         return response;
     }
-    not_found_page(uri, &headers).await
+    let mut response = not_found_page(uri, &headers).await;
+    if names_revision {
+        // Also for a browser, which gets a page: it isn't the file (protocol §5.6).
+        *response.status_mut() = StatusCode::NOT_FOUND;
+    }
+    response
 }
 
 /// [`serve_file_in_tree`] for the daemon, whose documents share no tree.
@@ -7034,6 +7039,15 @@ mod tests {
             let (_, headers, body) = get(router, format!("{base}/a%20b.svg?x=1")).await;
             assert_eq!(body, "<svg>uncommitted</svg>");
             assert!(headers.get(REVISION_HEADER).is_none());
+        }
+
+        // A browser that opens the address itself.
+        for (_, base) in &addresses[1..] {
+            let uri = format!("{base}/untracked.png?rev={old}");
+            let req = Request::get(uri).header("Accept", "text/html");
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            let resp = addresses[1].0.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{base}");
         }
 
         // The revision's list decides, whatever directories are configured now.

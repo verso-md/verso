@@ -347,7 +347,7 @@ describe('addImageParameter', () => {
   });
 
   it('leaves other images, and one that names a revision itself', () => {
-    for (const url of ['https://x.example/a.png', '//x.example/a.png', '/\\x.example/a.png', 'data:image/png;base64,AA', '#x', 'a.png?rev=r0']) {
+    for (const url of ['https://x.example/a.png', '//x.example/a.png', '/\\x.example/a.png', 'http:x.example/a.png', 'data:image/png;base64,AA', '#x', 'a.png?rev=r0']) {
       expect(src(url), url).toBe(url);
     }
   });

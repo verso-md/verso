@@ -552,7 +552,7 @@ A server MAY serve a hosted document's assets over HTTP, for web pages that show
 An asset's address can name one revision with `rev` in its query, as a document's link does: `…/assets/diagram.png?rev=<rev_id>`. Then:
 
 - The path is looked up in **that revision's** asset list instead. The answer MUST be a 404 if the path isn't in that list, if there is no such revision, or if the server doesn't have the blob. It MUST NOT be the head revision's file, or any other, in its place.
-- What Section 3.5 says about `rev` in links applies: which values are valid, that a prefix of at least 8 characters is accepted if it matches exactly one revision, that an invalid or ambiguous one is an error, and that naming a revision grants no access to it.
+- What Section 3.5 says about `rev` in links applies: which values are valid, that a prefix of at least 8 characters is accepted if it matches exactly one revision, and that naming a revision grants no access to it. The answer to a `rev` that is invalid, empty, ambiguous or there more than once MUST have an HTTP error status, and MUST NOT be a file.
 - The file is kept from running script as above, also if the head revision no longer has it.
 
 Software that doesn't know `rev` here ignores it and sends the head revision's file, without saying so. A client that needs the revision's own file MUST NOT take a successful answer for it, unless it knows that the server supports this, or compares the file's SHA256 with the hash in that revision's asset list.
