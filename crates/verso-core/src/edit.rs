@@ -258,23 +258,60 @@ impl<'a> Context<'a> {
 }
 
 /// Every occurrence of non-empty `needle` in `content`, in document order, as
-/// `(byte_start, usv_start)`. Occurrences may overlap (e.g. "aa" in "aaa"), so
-/// the search steps one char past each match start rather than past the whole
-/// match. USV offsets are counted incrementally, so a full pass is linear.
+/// `(byte_start, usv_start)`. Occurrences may overlap (e.g. "aa" in "aaa").
+/// None if `needle` is empty.
+///
+/// A full pass is linear, also for a long `needle` that repeats itself, such as
+/// one half of a long run of dashes: two occurrences are never closer than the
+/// needle's period, and one that is just that far on only needs its end compared.
 pub fn occurrences<'a>(
     content: &'a str,
-    needle: &'a str,
+    needle: impl AsRef<str> + 'a,
 ) -> impl Iterator<Item = (usize, usize)> + 'a {
-    let mut from = 0;
+    let mut last = None;
+    let mut period = None;
     let mut usv = 0;
     let mut usv_at = 0;
     std::iter::from_fn(move || {
-        let start = from + content.get(from..)?.find(needle)?;
+        let needle = needle.as_ref();
+        if needle.is_empty() {
+            return None;
+        }
+        let start = match last {
+            None => content.find(needle)?,
+            Some(last) => {
+                let period = *period.get_or_insert_with(|| smallest_period(needle.as_bytes()));
+                let next = last + period;
+                let rest = &content.as_bytes()[last + needle.len()..];
+                if rest.starts_with(&needle.as_bytes()[needle.len() - period..]) {
+                    next
+                } else {
+                    next + content[next..].find(needle)?
+                }
+            }
+        };
         usv += content[usv_at..start].chars().count();
         usv_at = start;
-        from = start + content[start..].chars().next().map_or(1, char::len_utf8);
+        last = Some(start);
         Some((start, usv))
     })
+}
+
+/// The smallest `p > 0` for which `text[p..]` is a prefix of the non-empty `text`:
+/// its length, if it doesn't repeat itself. For UTF-8, that is at a character
+/// boundary, as the text's first byte is there again.
+fn smallest_period(text: &[u8]) -> usize {
+    // For each prefix, the length of its longest proper prefix that also ends it.
+    let mut borders = vec![0; text.len()];
+    let mut border = 0;
+    for i in 1..text.len() {
+        while border > 0 && text[i] != text[border] {
+            border = borders[border - 1];
+        }
+        border += usize::from(text[i] == text[border]);
+        borders[i] = border;
+    }
+    text.len() - border
 }
 
 /// What an anchor's offsets say about the text it is resolved in.
@@ -761,6 +798,34 @@ fn nearest_word(tokens: &[Token], order: impl Iterator<Item = usize>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occurrences_finds_what_trying_every_position_does() {
+        let texts = [
+            "aaaaaaa",
+            "abaababaabaab",
+            "aabaaabaaaabaa",
+            "éaéaééaéa",
+            "abcabcab",
+        ];
+        for content in texts {
+            let bounds: Vec<usize> = content.char_indices().map(|(at, _)| at).collect();
+            for needle in texts.iter().flat_map(|text| {
+                let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+                ends.into_iter().skip(1).map(|end| &text[..end])
+            }) {
+                let tried: Vec<(usize, usize)> = bounds
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &at)| content[at..].starts_with(needle))
+                    .map(|(usv, &at)| (at, usv))
+                    .collect();
+                let found: Vec<_> = occurrences(content, needle).collect();
+                assert_eq!(found, tried, "{needle} in {content}");
+            }
+        }
+        assert_eq!(occurrences("ab", "").count(), 0);
+    }
 
     /// Moved lines are as much work to compare as changed ones.
     #[test]

@@ -11121,9 +11121,11 @@ mod tests {
         let err = add_quote_comment(&dir, "fox").unwrap_err().to_string();
         assert!(err.contains("\"fox\" matches 3 places"), "{err}");
         assert!(err.contains("--occurrence N"), "{err}");
-        assert!(err.contains("  1. line 1: The [fox] saw a fox."), "{err}");
-        assert!(err.contains("  2. line 1: The fox saw a [fox]."), "{err}");
-        assert!(err.contains("  3. line 3: Another [fox]."), "{err}");
+        assert!(err.contains("] line 1: The [fox] saw a fox."), "{err}");
+        assert!(err.contains("] line 1: The fox saw a [fox]."), "{err}");
+        let token = &verso_core::blocks::split("Another fox.\n")[0].token;
+        let third = format!("  3. [{token}] line 3: Another [fox].");
+        assert!(err.contains(&third), "{err}");
         // Long lines are shortened around the match
         let dir2 = tmp_dir();
         let long = format!("{} needle {}", "a".repeat(40), "b".repeat(40));
@@ -11137,7 +11139,10 @@ mod tests {
         init_doc_with(&dir3, &"x\n".repeat(25));
         let err = add_quote_comment(&dir3, "x").unwrap_err().to_string();
         assert!(err.contains("matches 25 places"), "{err}");
-        assert!(err.contains("  20. line 20: [x]"), "{err}");
+        assert!(
+            err.contains("\n  20. [") && err.contains("] line 20: [x]"),
+            "{err}"
+        );
         assert!(!err.contains("  21."), "{err}");
         assert!(
             err.ends_with("  … and 5 more (use a longer quote to narrow it down)"),
@@ -11149,7 +11154,7 @@ mod tests {
         init_doc_with(&dir3, "a\tb\nc\n\na\tb\nc\n");
         let err = add_quote_comment(&dir3, "a\tb\nc").unwrap_err().to_string();
         assert!(err.contains("quoted text \"a\\tb\\nc\" matches 2"), "{err}");
-        assert!(err.contains("  1. line 1: [a\\tb\\nc]"), "{err}");
+        assert!(err.contains("] line 1: [a\\tb\\nc]"), "{err}");
         fs::remove_dir_all(&dir3).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -13027,10 +13032,13 @@ mod tests {
     /// can exercise phrase-level anchors (e.g. anchors authored in the web UI).
     fn create_suggestion_with_anchor(store: &Store, exact: &str, replacement: &str) -> String {
         let head = store.read_head().unwrap().unwrap();
+        let text = crate::ops::head_text(store).unwrap();
+        let at = reanchor::find_ws_insensitive_matches(&text, exact);
+        let start = at.first().map_or(0, |at| text[..at.start].chars().count());
         let anchor = Anchor {
             rev: head,
-            start: 0,
-            end: exact.chars().count(),
+            start,
+            end: start + exact.chars().count(),
             exact: exact.to_string(),
             prefix: String::new(),
             suffix: String::new(),

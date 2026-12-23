@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest';
+import { canonicalize, canonicalSpan } from './canon';
+
+describe('canonicalize', () => {
+  it('gives what the server does', () => {
+    for (const [text, canonical] of [
+      ['', '\n'],
+      ['\n\n', '\n'],
+      ['\uFEFF\uFEFFa', 'a\n'],
+      ['a\r\nb\rc\n', 'a\nb\nc\n'],
+      ['a   \nb\t\nc  \t\nd\t  \n', 'a  \nb\nc\nd  \n'],
+      ['a\u00a0\nb\uFEFF\n', 'a\nb\uFEFF\n'],
+      ['a\n   \nb\n', 'a\n  \nb\n'],
+      ['a\n\n\n\n\nb\n\n\nc', 'a\n\n\nb\n\n\nc\n'],
+      ['Cafe\u0301\n', 'Caf\u00e9\n'],
+    ]) {
+      expect(canonicalize(text)).toBe(canonical);
+      expect(canonicalize(canonical)).toBe(canonical);
+    }
+  });
+});
+
+describe('canonicalSpan', () => {
+  const spanOf = (content: string, text: string) => {
+    const start = content.lastIndexOf(text);
+    const canonical = canonicalize(content);
+    const at = canonicalSpan(content, canonical, { start, end: start + text.length });
+    return at && [at.start, canonical.slice(at.start, at.end)];
+  };
+
+  it('follows text past what changed before it, and in it', () => {
+    expect(spanOf('\uFEFFa\r\n\r\n\r\n\r\n\r\nb c\r\nd\r\n', 'c\r\nd')).toEqual([6, 'c\nd']);
+    expect(spanOf('Un Cafe\u0301 noir', 'Cafe\u0301')).toEqual([3, 'Caf\u00e9']);
+  });
+
+  it('gives what canonicalizing the text before each end does', () => {
+    const parts = ['a', ' ', '  ', '\t', '\n', '\r\n', '\r', '\uFEFF', 'e\u0301', '\u0301', '🎉'];
+    let seed = 1;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let i = 0; i < 3000; i++) {
+      const content = Array.from({ length: 1 + random(12) }, () => parts[random(parts.length)]).join('');
+      const canonical = canonicalize(content);
+      const start = random(content.length);
+      const end = start + 1 + random(content.length - start);
+      const upTo = (at: number) => canonicalize(`${content.slice(0, at)}x`).slice(0, -2);
+      const [before, through] = [upTo(start), upTo(end)];
+      const fits = canonical.startsWith(before) && canonical.startsWith(through) && before.length < through.length;
+      expect(canonicalSpan(content, canonical, { start, end }), JSON.stringify([content, start, end]))
+        .toEqual(content === canonical ? { start, end } : fits ? { start: before.length, end: through.length } : null);
+    }
+  });
+
+  it('goes over a document once for many spans', () => {
+    // Canonicalizing up to each one takes about 5 seconds, the time limit of a test.
+    const content = 'Some words on a line.\r\n'.repeat(20_000);
+    const canonical = canonicalize(content);
+    for (let i = 19_000; i < 20_000; i++) {
+      expect(canonicalSpan(content, canonical, { start: i * 23, end: i * 23 + 4 })).toEqual({ start: i * 22, end: i * 22 + 4 });
+    }
+  });
+
+  it('is null for a part of a character that was composed', () => {
+    expect(spanOf('Un Cafe\u0301 noir', 'Cafe')).toBeNull();
+    expect(spanOf('Un Cafe\u0301 noir', '\u0301 noir')).toBeNull();
+  });
+});

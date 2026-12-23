@@ -13,6 +13,7 @@ use axum::{
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -1567,14 +1568,58 @@ fn make_head(store: &Store, rev_id: &str, canonical: &str, seen: Option<&str>) -
     crate::cli::reanchor_comments_to_rev(store, canonical, rev_id, true)
 }
 
-/// Re-anchor `records`, made on a working copy that differed from HEAD
-/// `head`, in `canonical`, HEAD's text that has just replaced it.
+/// The bytes of `text` that replacing `at` with `replacement` changes, leaving out what
+/// the two begin or end with alike. That can be done in two ways: in deleting one of
+/// two equal paragraphs, either could be the one that is gone. Both are returned.
+fn changed_ranges(text: &str, at: Range<usize>, replacement: &str) -> Vec<Range<usize>> {
+    let (old, new) = (&text.as_bytes()[at.clone()], replacement.as_bytes());
+    if old == new {
+        return Vec::new();
+    }
+    let shorter = old.len().min(new.len());
+    let same =
+        |pairs: &mut dyn Iterator<Item = (&u8, &u8)>| pairs.take_while(|(a, b)| a == b).count();
+    let before = same(&mut old.iter().zip(new));
+    let after = same(&mut old.iter().rev().zip(new.iter().rev()));
+    vec![
+        at.start + before..at.end - after.min(shorter - before),
+        at.start + before.min(shorter - after)..at.end - after,
+    ]
+}
+
+/// Re-anchor `records`, made on a working copy that differed from HEAD `head`, in
+/// `canonical`, HEAD's text that has just replaced it. `working` is that copy, with the
+/// ranges of it that were changed to get there.
 fn reanchor_from_working_copy(
     store: &Store,
-    mut records: Vec<serde_json::Value>,
+    records: Vec<serde_json::Value>,
+    (working, changed): (&str, &[Range<usize>]),
     canonical: &str,
     head: &str,
 ) -> Result<()> {
+    use verso_core::reanchor::{anchor_fits, AnchoredText};
+    // A suggestion on a copy of a paragraph must not move to the original when the
+    // copy is removed. Nor may it stay where it is, if that has the original now.
+    let from_working = AnchoredText::new(canonical, "", Some(working));
+    let is_gone = |record: &serde_json::Value| {
+        record["type"] == "suggestion"
+            && record["status"] == "pending"
+            && serde_json::from_value::<Anchor>(record["anchor"].clone()).is_ok_and(|anchor| {
+                let at = verso_core::edit::usv_range_to_bytes(working, anchor.start, anchor.end);
+                let is_changed = at.is_some_and(|(start, end)| {
+                    changed.iter().any(|c| c.start < end && start < c.end)
+                });
+                anchor_fits(working, &anchor)
+                    && (is_changed
+                        || (!anchor_fits(canonical, &anchor)
+                            && !matches!(from_working.locate(&anchor), Ok(Some(_)))))
+            })
+    };
+    let (gone, mut records): (Vec<_>, Vec<_>) = records.into_iter().partition(is_gone);
+    for mut record in gone {
+        record["anchor_state"] = "stale".into();
+        store.append_comment(&verso_core::annotations::to_storage_json(&record))?;
+    }
     // Their anchors name `head` but point into other text: clear the
     // revision so re-anchoring doesn't skip them as already anchored there.
     for record in &mut records {
@@ -2373,7 +2418,20 @@ async fn post_doc_edits(
                 .filter(|c| c.pointer("/anchor/rev").and_then(|v| v.as_str()) == Some(&head))
                 .collect();
             make_head(store, &head, &canonical, Some(&working))?;
-            reanchor_from_working_copy(store, on_working_copy, &canonical, &head)?;
+            let changed: Vec<Range<usize>> = req
+                .edits
+                .iter()
+                .zip(&outcomes)
+                .filter_map(|(edit, outcome)| match *outcome {
+                    verso_core::edit::EditOutcome::Applied { start, end } => {
+                        Some(changed_ranges(&working, start..end, &edit.replacement))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let working = (working.as_str(), changed.as_slice());
+            reanchor_from_working_copy(store, on_working_copy, working, &canonical, &head)?;
             return Ok(DocEditsOutcome::Committed(DocEditsResponse {
                 rev_id: head,
                 content_hash,
@@ -2988,6 +3046,8 @@ struct AcceptTarget<'a> {
     store: &'a Store,
     /// `HEAD` and its text, if there is one.
     head: Option<(&'a str, &'a str)>,
+    /// The file as it is.
+    content: &'a str,
     /// The file, for anchors on `HEAD`.
     file: verso_core::reanchor::AnchoredText<'a>,
     /// The file, for offsets that can only be for the text of `HEAD`.
@@ -3009,6 +3069,7 @@ impl<'a> AcceptTarget<'a> {
         AcceptTarget {
             store,
             head,
+            content,
             file: AnchoredText::new(text, content, committed),
             from_head: AnchoredText::new(text, "", committed),
         }
@@ -3037,6 +3098,36 @@ impl<'a> AcceptTarget<'a> {
             self.from_head.locate(&anchor)
         };
         Some(anchors.iter().map(locate).collect())
+    }
+
+    /// Which of `others` overlap `accepted`, all on revision `rev`, going by their
+    /// offsets alone. Those can be for the text of `rev` or, if that is `HEAD`, for
+    /// the file. Only if every text that one fits has both do they overlap for
+    /// certain.
+    fn overlap_by_offsets(&self, rev: &str, accepted: &Anchor, others: &[&Anchor]) -> Vec<bool> {
+        use verso_core::reanchor::anchor_fits;
+        let older;
+        let texts = match self.head {
+            Some((head, text)) if head == rev => vec![text, self.content],
+            _ => {
+                older = revision_text(self.store, rev);
+                older.as_deref().into_iter().collect()
+            }
+        };
+        let accepted_fits: Vec<bool> = texts.iter().map(|t| anchor_fits(t, accepted)).collect();
+        let overlaps = |other: &&Anchor| {
+            let mut fitting = texts
+                .iter()
+                .zip(&accepted_fits)
+                .filter(|(text, _)| anchor_fits(text, other))
+                .map(|(_, accepted_fits)| *accepted_fits)
+                .peekable();
+            accepted.start < other.end
+                && other.start < accepted.end
+                && fitting.peek().is_some()
+                && fitting.all(|accepted_fits| accepted_fits)
+        };
+        others.iter().map(overlaps).collect()
     }
 }
 
@@ -3117,13 +3208,18 @@ async fn accept_suggestion_as(
             // Committing would attach the suggestion to the text that is there now,
             // which is only right if that is the same text.
             let hint = |e| match e {
+                UnsureAnchor::Edited if !is_dirty => {
+                    ", or the suggestion was made on uncommitted text that is gone; \
+                     reject it and make it again"
+                }
                 _ if !is_dirty => "",
                 UnsureAnchor::Repeated => {
                     "; commit the changes to the file first, \
                      and check which one the suggestion is on"
                 }
                 UnsureAnchor::Edited => {
-                    "; undo the changes to it, or reject the suggestion and make it again"
+                    "; undo the changes to it, or reject the suggestion and make it again. \
+                     If it was made on uncommitted text that is gone, only the latter helps"
                 }
             };
             let found = target
@@ -3275,27 +3371,34 @@ async fn accept_suggestion_as(
             for (rev, others) in others {
                 // Locate the other suggestions' text in the pre-edit content using
                 // byte positions so the overlap test is in a consistent coordinate space.
-                // One that can't be located for certain stays pending.
+                // One that can't be located for certain stays pending, unless its
+                // offsets say that it overlaps.
                 let anchors: Vec<&Anchor> = others.iter().map(|(_, oa)| oa).collect();
                 let Some(found) = target.locate(&rev, &anchors) else {
                     continue;
                 };
-                for ((other, _), at) in others.iter().zip(found) {
-                    if let Ok(Some(at)) = at {
-                        if at.start < found_end && at.end > found_start {
-                            let mut na = (*other).clone();
-                            na["status"] = serde_json::json!("not_applicable");
-                            na["last_modified"] =
-                                serde_json::json!(crate::time::next_last_modified(
-                                    other["last_modified"].as_str(),
-                                    &now
-                                ));
-                            let na_line = serde_json::to_string(&na)?;
-                            store.append_comment(&na_line)?;
-                            let ws_msg =
-                                serde_json::json!({"type": "suggestion", "suggestion": na});
-                            doc.broadcast(ws_msg);
-                        }
+                let is_sure = found.iter().all(|at| matches!(at, Ok(Some(_))));
+                let by_offsets = if rev == typed_anchor.rev && !is_sure {
+                    target.overlap_by_offsets(&rev, &typed_anchor, &anchors)
+                } else {
+                    vec![false; anchors.len()]
+                };
+                for (((other, _), at), by_offsets) in others.iter().zip(found).zip(by_offsets) {
+                    let overlaps = match at {
+                        Ok(Some(at)) => at.start < found_end && at.end > found_start,
+                        _ => by_offsets,
+                    };
+                    if overlaps {
+                        let mut na = (*other).clone();
+                        na["status"] = serde_json::json!("not_applicable");
+                        na["last_modified"] = serde_json::json!(crate::time::next_last_modified(
+                            other["last_modified"].as_str(),
+                            &now
+                        ));
+                        let na_line = serde_json::to_string(&na)?;
+                        store.append_comment(&na_line)?;
+                        let ws_msg = serde_json::json!({"type": "suggestion", "suggestion": na});
+                        doc.broadcast(ws_msg);
                     }
                 }
             }
@@ -8276,13 +8379,15 @@ mod tests {
         let head = init_doc_with_revision(&root, content, "test-contributor");
         let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
         for (id, exact, prefix, suffix, replacement) in suggestions {
+            let at = content.find(&format!("{prefix}{exact}{suffix}")).unwrap() + prefix.len();
+            let start = content[..at].chars().count();
             let s = serde_json::json!({
                 "id": id,
                 "type": "suggestion",
                 "contributor": "test-contributor",
                 "created_at": "2025-01-01T00:00:00.000Z",
                 "last_modified": "2025-01-01T00:00:00.000Z",
-                "anchor": {"rev": head, "start": 0, "end": exact.chars().count(),
+                "anchor": {"rev": head, "start": start, "end": start + exact.chars().count(),
                            "exact": exact, "prefix": prefix, "suffix": suffix},
                 "replacement": replacement,
                 "status": "pending",
@@ -8595,6 +8700,172 @@ mod tests {
             assert_eq!(store.read_working_copy().unwrap(), expected);
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// Accept the suggestion `a` on `spots`, made on `head`, after the file became
+    /// `on_disk`. Returns the response's status, the file, and the status of `b`, if
+    /// there are two. Each spot is an anchor's `(exact, start, prefix, suffix)`.
+    async fn accept_on_disk(
+        head: &str,
+        on_disk: &str,
+        spots: &[(&str, usize, &str, &str)],
+    ) -> (StatusCode, String, Option<String>) {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        let rev = init_doc_with_revision(&root, head, "test-contributor");
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        for (id, (exact, start, prefix, suffix)) in ["a", "b"].iter().zip(spots) {
+            let s = serde_json::json!({
+                "id": id, "type": "suggestion", "contributor": "test-contributor",
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "last_modified": "2025-01-01T00:00:00.000Z",
+                "anchor": {"rev": rev, "start": start, "end": start + exact.chars().count(),
+                           "exact": exact, "prefix": prefix, "suffix": suffix},
+                "replacement": "X", "status": "pending",
+                "applied_at": null, "applied_in_rev": null
+            });
+            store.append_comment(&s.to_string()).unwrap();
+        }
+        store.overwrite_working_copy(on_disk).unwrap();
+        let resp = build_router(DocRegistry::single(store.clone()))
+            .oneshot(
+                Request::post("/api/suggestions/a/accept")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let records = store.read_comments().unwrap();
+        let other = records.iter().find(|r| r["id"] == "b");
+        let other = other.map(|r| r["status"].as_str().unwrap().to_string());
+        let after = store.read_working_copy().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        (resp.status(), after, other)
+    }
+
+    /// The shorter one can't be located for certain in the edited file, as there is
+    /// another `Hello`, but both were made on the same text.
+    #[tokio::test]
+    async fn test_accept_marks_an_overlap_that_only_the_offsets_show() {
+        let head = "Hello world. Hello xyz.\n";
+        let edited = format!("{head}\nMore.\n");
+        let long = ("Hello world", 0, "", ". Hello xyz.");
+        for (other, status) in [
+            (("Hello", 0, "", " world. Hello xyz."), "not_applicable"),
+            (("Hello", 13, "Hello world. ", " xyz."), "pending"),
+            // It overlaps, but wasn't made on this text.
+            (("Hello", 2, "Oh", ""), "pending"),
+        ] {
+            let (code, after, found) = accept_on_disk(head, &edited, &[long, other]).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(after, "X. Hello xyz.\n\nMore.\n");
+            assert_eq!(found.as_deref(), Some(status), "{other:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_accept_on_decomposed_text() {
+        let head = "Un Caf\u{e9} noir.\n";
+        let on_disk = "Un Cafe\u{301} noir.\n";
+        let cafe = ("Cafe\u{301}", 3, "Un ", " noir.");
+        let (code, after, _) = accept_on_disk(head, on_disk, &[cafe]).await;
+        assert_eq!((code, &*after), (StatusCode::OK, "Un X noir.\n"));
+    }
+
+    #[tokio::test]
+    async fn test_accept_replaces_only_the_spaces_that_were_anchored() {
+        let spot = ("a ", 0, "", " b");
+        let (code, after, _) = accept_on_disk("a  b\n", "New.\n\na  b\n", &[spot]).await;
+        assert_eq!((code, &*after), (StatusCode::OK, "New.\n\nX b\n"));
+    }
+
+    /// The suggestion was made on an uncommitted copy of the paragraph, which was
+    /// then removed.
+    #[tokio::test]
+    async fn test_accept_refuses_a_suggestion_on_a_copy_that_is_gone() {
+        let head = "Intro.\n\nThe cost is 10.\n";
+        for spot in [
+            ("10", 37, "The cost is ", "."),
+            ("The cost is 10.", 25, "", ""),
+        ] {
+            for on_disk in [head.to_string(), format!("{head}\nMore.\n")] {
+                let (code, after, _) = accept_on_disk(head, &on_disk, &[spot]).await;
+                assert_eq!((code, after), (StatusCode::CONFLICT, on_disk));
+            }
+        }
+    }
+
+    #[test]
+    fn test_changed_ranges_leaves_out_what_stays() {
+        let text = "- [ ] a\n- [ ] a\n";
+        let changed = |at, new| changed_ranges(text, at, new);
+        assert_eq!(changed(0..8, "- [x] a\n"), [3..4, 3..4]);
+        assert_eq!(changed(0..8, ""), [0..8, 0..8]);
+        assert_eq!(changed(0..16, "- [ ] a\n"), [8..16, 0..8]);
+        assert_eq!(changed(6..7, "a b"), [7..7, 7..7]);
+        assert!(changed(0..8, "- [ ] a\n").is_empty());
+    }
+
+    /// As above, when an edit in the browser removes the copy.
+    #[tokio::test]
+    async fn test_edit_that_removes_a_copy_leaves_its_suggestion_behind() {
+        // The second paragraph, then the first, whose offsets the second one gets.
+        for (start, exact, prefix, gone) in [
+            (14, "\nSame.\n", "Same.\n", "second"),
+            (8, "Same.\n\n", "Intro.\n\n", "first"),
+        ] {
+            assert_edit_leaves_suggestion_behind(start, exact, prefix, gone).await;
+        }
+    }
+
+    async fn assert_edit_leaves_suggestion_behind(
+        start: usize,
+        exact: &str,
+        prefix: &str,
+        gone: &str,
+    ) {
+        let root = tmp_dir();
+        let head = "Intro.\n\nSame.\n";
+        let rev = init_doc_with_revision(&root, head, "test-contributor");
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let copied = "Intro.\n\nSame.\n\nSame.\n";
+        store.overwrite_working_copy(copied).unwrap();
+        for (id, start) in [("first", 8), ("second", 15)] {
+            let s = serde_json::json!({
+                "id": id, "type": "suggestion", "contributor": "test-contributor",
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "last_modified": "2025-01-01T00:00:00.000Z",
+                "anchor": {"rev": rev, "start": start, "end": start + 5,
+                           "exact": "Same.", "prefix": "", "suffix": ""},
+                "replacement": "X", "status": "pending", "anchor_state": "attached",
+            });
+            store.append_comment(&s.to_string()).unwrap();
+        }
+        let (status, resp) = post_edits(
+            &edits_state(store.clone()),
+            serde_json::json!({
+                "base_rev": rev,
+                "edits": [{"anchor": {
+                    "rev": rev, "start": start, "end": start + exact.len(), "exact": exact,
+                    "prefix": prefix, "suffix": "",
+                }, "replacement": ""}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(store.read_working_copy().unwrap(), head);
+        for record in store.read_comments().unwrap() {
+            let start = if record["id"] == "first" { 8 } else { 15 };
+            // Only the first paragraph can be left where it was.
+            let is_kept = record["id"] == "first" && gone == "second";
+            let state = if is_kept { "attached" } else { "stale" };
+            assert_eq!(record["anchor_state"], state, "{record}");
+            assert_eq!(record["anchor"]["start"], start);
+            assert_eq!(record["anchor"]["rev"], rev.as_str());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// Deleting a middle list item drops its emptied line, so the list stays

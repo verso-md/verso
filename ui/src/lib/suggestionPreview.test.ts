@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { acceptedContext, affectedRange, classifySuggestion, locateAnchor, sectionHeading, suggestionPreview as preview } from './suggestionPreview';
+import { acceptedContext, affectedRange, classifySuggestion, certainSpan, locateAnchor, sectionHeading, suggestionPreview as preview } from './suggestionPreview';
 
 // Blocks render with a dir (see addDirAuto); these tests are about structure, so
 // drop it and keep assertions like not.toContain('<p>') meaningful.
@@ -87,12 +87,71 @@ describe('locateAnchor', () => {
     expect(locateAnchor('a a a', { ...a, start: 2 })).toEqual({ start: 2, end: 5 });
   });
 
+  it('finds every match of repetitive text fast', () => {
+    // Comparing it at each position takes over 10 seconds.
+    const content = '-'.repeat(1_000_000);
+    const half = content.slice(500_000);
+    expect(locateAnchor(content, { exact: half, prefix: '-', suffix: '', start: 2_000_000 }))
+      .toEqual({ start: 500_000, end: 1_000_000 });
+    // Matches of a long text that overlap, and some that don't.
+    const long = 'ab'.repeat(40);
+    const starts = [0, 2, 100, 102, 104];
+    const text = `${long}ab${' '.repeat(18)}${long}abab`;
+    const found = starts.map(start => locateAnchor(text, { exact: long, prefix: '', suffix: '', start: start + 1 }));
+    expect(found.map(at => at?.start)).toEqual([0, 2, 100, 102, 104]);
+    expect(classifySuggestion(half, content).kind).toBe('replace');
+  });
+
   it('returns null when the text is gone', () => {
     expect(locateAnchor('hello world', { exact: 'bye', prefix: '', suffix: '' })).toBeNull();
   });
 
   it('cannot locate an empty anchor, like the server', () => {
     expect(locateAnchor('ab|cd', { exact: '', prefix: 'ab', suffix: '|cd' })).toBeNull();
+  });
+});
+
+describe('certainSpan', () => {
+  const same = { exact: 'Same.', prefix: '', suffix: '' };
+  const lines = '1\n2\n3\n4\n5\n6\n7\n\n';
+  const text = `# A\n\n${lines}Same.\n\n# B\n\nSame.\n`;
+  const file = text.replaceAll('\n', '\r\n');
+  const [first, second] = [text.indexOf('Same.'), text.lastIndexOf('Same.')];
+
+  it('takes offsets for the committed text or for the file, not the nearest copy', () => {
+    for (const [start, at] of [
+      [first, first],
+      [second, second],
+      [file.indexOf('Same.'), first],
+      [file.lastIndexOf('Same.'), second],
+    ]) {
+      expect(certainSpan(file, { ...same, start })).toEqual({ start: at, end: at + 5 });
+    }
+    expect(sectionHeading(file, { ...same, start: second })).toBe('B');
+  });
+
+  it('is null when it could be either of two', () => {
+    // For neither text.
+    expect(certainSpan(file, { ...same, start: second + 1 })).toBeNull();
+    // For both, but not the same one.
+    const head = 'a\na\na\na\na\na\n\nSame.\n\nSame.\n';
+    expect(certainSpan(head.replaceAll('\n', '\r\n'), { ...same, start: 20 })).toBeNull();
+    expect(certainSpan('x\n\nSame.\n', { ...same, start: 20 })).toEqual({ start: 3, end: 8 });
+  });
+
+  it('follows unique text past an uncommitted edit above it', () => {
+    // The offsets are for the committed text, which the page doesn't have.
+    const anchor = { exact: '10', prefix: 'The cost is ', suffix: '.', start: 20 };
+    const text = 'New.\n\nIntro.\n\nThe cost is 10.\n';
+    expect(certainSpan(text, anchor)).toEqual({ start: 26, end: 28 });
+    expect(suggestionPreview(text, anchor, '20').resultHtml).toContain('20');
+  });
+
+  it('follows decomposed text and a selection of several lines', () => {
+    expect(certainSpan('Un Cafe\u0301 noir.\n', { exact: 'Cafe\u0301', prefix: 'Un ', suffix: ' noir.', start: 3 }))
+      .toEqual({ start: 3, end: 7 });
+    expect(certainSpan('a\r\nb\r\nc\r\n', { exact: 'b\r\nc', prefix: 'a\r\n', suffix: '', start: 3 }))
+      .toEqual({ start: 2, end: 5 });
   });
 });
 
@@ -128,6 +187,14 @@ describe('affectedRange', () => {
 });
 
 describe('suggestionPreview', () => {
+  it('previews the copy that accepting replaces in a file with CRLF line endings', () => {
+    const lines = '1\n2\n3\n4\n5\n6\n7\n\n';
+    const text = `${lines}Same.\n\n- x\n- Same.\n`;
+    const start = text.lastIndexOf('Same.');
+    const p = suggestionPreview(text.replaceAll('\n', '\r\n'), { exact: 'Same.', prefix: '', suffix: '', start }, 'New.');
+    expect(p.resultHtml).toContain('<li>');
+  });
+
   it('previews and labels the block a suggestion on repeated text is for', () => {
     const content = '# A\n\nSame.\n\n# B\n\nSame.\n';
     const anchor = { exact: 'Same.', prefix: '', suffix: '' };
