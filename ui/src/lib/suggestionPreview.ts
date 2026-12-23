@@ -8,6 +8,7 @@ import remarkParse from 'remark-parse';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkGfm from 'remark-gfm';
 import type { Anchor } from './types';
+import { canonicalize, canonicalSpan } from './canon';
 import { MEDIA, nestingTooDeep, renderPassage, renderPassageDiff } from './proseDiff';
 
 export type SuggestionKind = 'replace' | 'delete' | 'insert';
@@ -70,11 +71,14 @@ export function classifySuggestion(exact: string, replacement: string): Suggesti
 function edgeRun(longer: string, shorter: string): string | null {
   const core = shorter.trim();
   if (!core || longer.length <= shorter.length) return null;
-  // Try each occurrence: in `cat` -> `concat cat` the first is inside `concat`.
-  for (let at = longer.indexOf(core); at >= 0; at = longer.indexOf(core, at + 1)) {
+  // The run is all at one end, so `core` is at the start or the end of `longer`: in
+  // `cat` -> `concat cat` it is the second one.
+  const text = longer.trim();
+  const lead = longer.indexOf(text);
+  for (const at of [lead, lead + text.length - core.length]) {
+    if (!longer.startsWith(core, at)) continue;
     const before = longer.slice(0, at);
     const after = longer.slice(at + core.length);
-    if (before.trim() && after.trim()) continue;
     const run = before.trim() ? before : after;
     // The run must be separated from the kept text by whitespace.
     if (before.trim() ? !/\s$/.test(before) : !/^\s/.test(after)) continue;
@@ -104,14 +108,93 @@ export function locateAnchor(content: string, anchor: Locatable): { start: numbe
   const span = (at: number) => ({ start: at, end: at + exact.length });
   const stored = usvToUtf16(content, anchor.start ?? 0);
   if (content.startsWith(exact, stored) && fits(stored)) return span(stored);
-  const at = nearest(content, occurrences(content, exact).filter(fits), anchor.start ?? 0);
+  const at = nearest(content, fitting(content, anchor), anchor.start ?? 0);
   return at === null ? null : span(at);
 }
+
+/** Every UTF-16 offset at which `exact` occurs in `content` between `prefix` and `suffix`. */
+function fitting(content: string, { exact, prefix, suffix }: Locatable): number[] {
+  return occurrences(content, prefix + exact + suffix).map(at => at + prefix.length);
+}
+
+/**
+ * The span of the canonical text of `content`, the file as it is, that accepting a
+ * suggestion on `anchor` replaces. Its offsets are for the committed text, which is
+ * canonical, or for the file. Null when they are for neither, or for two different
+ * places, and the text occurs more than once: a preview of the wrong copy is worse
+ * than none.
+ */
+export function certainSpan(content: string, anchor: Locatable): { start: number; end: number } | null {
+  if (!anchor.exact) return null;
+  const canonical = canonicalText(content);
+  const composed = {
+    exact: composedText(anchor.exact),
+    prefix: composedText(anchor.prefix),
+    suffix: composedText(anchor.suffix),
+  };
+  const spanAt = (start: number) => ({ start, end: start + composed.exact.length });
+  if (anchor.start === undefined) {
+    const first = fitting(canonical, composed)[0];
+    return first === undefined ? null : spanAt(first);
+  }
+  const committed = spanAtOffset(canonical, anchor, anchor.start);
+  const inFile = content === canonical ? null : spanAtOffset(content, anchor, anchor.start);
+  if (inFile) {
+    const mapped = canonicalSpan(content, canonical, inFile);
+    if (!mapped || (committed && committed.start !== mapped.start)) return null;
+    return mapped;
+  }
+  if (committed) return committed;
+  const all = fitting(canonical, composed);
+  return all.length === 1 ? spanAt(all[0]) : null;
+}
+
+/** The anchored span, if `anchor` fits `content` at code point `usv`. */
+function spanAtOffset(content: string, { exact, prefix, suffix }: Locatable, usv: number): { start: number; end: number } | null {
+  const start = usvToUtf16(content, usv);
+  return start >= prefix.length && content.startsWith(prefix + exact + suffix, start - prefix.length)
+    ? { start, end: start + exact.length }
+    : null;
+}
+
+/** `text`, a part of a document, with the line endings and characters of canonical text. */
+const composedText = (text: string) => text.replace(/\r\n?/g, '\n').normalize('NFC');
+
+let canonicalCache: { content: string; canonical: string } | null = null;
+
+function canonicalText(content: string): string {
+  if (canonicalCache?.content !== content) canonicalCache = { content, canonical: canonicalize(content) };
+  return canonicalCache.canonical;
+}
+
+/** Texts up to this long are compared again at every position. */
+const SHORT_TEXT = 64;
 
 /** Every UTF-16 offset at which non-empty `text` occurs in `content`, overlapping ones included. */
 function occurrences(content: string, text: string): number[] {
   const all: number[] = [];
-  for (let at = content.indexOf(text); at >= 0; at = content.indexOf(text, at + 1)) all.push(at);
+  let at = content.indexOf(text);
+  if (at < 0) return all;
+  if (text.length <= SHORT_TEXT) {
+    for (; at >= 0; at = content.indexOf(text, at + 1)) all.push(at);
+    return all;
+  }
+  // Knuth-Morris-Pratt: a long text in a long run of the same character would take
+  // quadratic time above. For each start of `text`, how much of it also ends it.
+  const borders = new Uint32Array(text.length);
+  for (let i = 1, n = 0; i < text.length; i++) {
+    while (n > 0 && text.charCodeAt(i) !== text.charCodeAt(n)) n = borders[n - 1];
+    if (text.charCodeAt(i) === text.charCodeAt(n)) n++;
+    borders[i] = n;
+  }
+  for (let i = at, n = 0; i < content.length; i++) {
+    while (n > 0 && content.charCodeAt(i) !== text.charCodeAt(n)) n = borders[n - 1];
+    if (content.charCodeAt(i) === text.charCodeAt(n)) n++;
+    if (n === text.length) {
+      all.push(i + 1 - n);
+      n = borders[n - 1];
+    }
+  }
   return all;
 }
 
@@ -155,7 +238,7 @@ function plainText(n: MNode): string {
 }
 
 /**
- * Roughly where an anchor is, for labels that can live with a near miss: exactly
+ * Roughly where an anchor is in canonical text, for labels that can live with a near miss: exactly
  * (see locateAnchor) when it still fits, else the occurrence of `exact` that keeps
  * its prefix or its suffix (the nearest to `start`, when given), else the only
  * occurrence. Null when the text is gone, or is common and has lost both: an
@@ -199,10 +282,11 @@ export function sectionHeading(
   anchor: Locatable,
 ): string | null {
   if (!content) return null;
-  const start = approximateAnchor(content, anchor);
+  const canonical = canonicalText(content);
+  const start = certainSpan(content, anchor)?.start ?? approximateAnchor(canonical, anchor);
   if (start === null) return null;
   let title: string | null = null;
-  for (const n of parseDoc(content).children) {
+  for (const n of parseDoc(canonical).children) {
     if (!n.position || startOf(n) > start) break;
     if (n.type === 'heading') title = plainText(n).replace(/\s+/g, ' ').trim() || null;
   }
@@ -470,14 +554,16 @@ const MEMO_MAX = 500;
 let memo: { content: string | null; previews: Map<string, SuggestionPreview> } = { content: null, previews: new Map() };
 
 function buildPreview(
-  content: string | null,
+  file: string | null,
   anchor: Locatable,
   replacement: string,
   base: LinkBase,
   withResult: boolean,
 ): SuggestionPreview {
   const { kind, removed, added, whole } = classifySuggestion(anchor.exact, replacement);
-  const at = content === null ? null : locateAnchor(content, anchor);
+  // What accepting changes is the canonical text of the file.
+  const content = file === null ? null : canonicalText(file);
+  const at = file === null ? null : certainSpan(file, anchor);
   // Reference links resolve against the document's definitions: the current text
   // against the document as it is, the suggested text against the document as it
   // will be, in case the suggestion edits a definition (Markdown uses the first

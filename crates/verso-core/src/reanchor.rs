@@ -1,7 +1,9 @@
+use crate::canon::canonicalize;
 use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::cell::OnceCell;
+use unicode_normalization::UnicodeNormalization;
 
 /// Anchor state after re-anchoring per spec Sections 14 and 15.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -805,7 +807,7 @@ fn reanchor_with_cache(
             // lines with spaces, so a byte-exact search (Step 2) against raw
             // Markdown routinely finds nothing even though the text is present
             // verbatim modulo whitespace.
-            let ws_matches = find_ws_insensitive_matches(new_content, &anchor.exact);
+            let ws_matches = ws_insensitive_matches(new_content, &anchor.exact, 2);
             if ws_matches.len() == 1 {
                 let byte_range = ws_matches[0].clone();
                 let start = new_content[..byte_range.start].chars().count();
@@ -987,21 +989,8 @@ fn plaintext_src_end(map: &[PlainTextMapEntry], out_end: usize) -> usize {
 /// Byte offsets of every occurrence of `needle` in `haystack`, including
 /// overlapping ones, stopping after `limit` of them.
 fn find_all_overlapping(haystack: &str, needle: &str, limit: usize) -> Vec<usize> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while found.len() < limit {
-        let Some(k) = haystack[from..].find(needle) else {
-            break;
-        };
-        let pos = from + k;
-        found.push(pos);
-        // Resume one character later, so an overlapping occurrence is found.
-        from = pos + haystack[pos..].chars().next().map_or(1, char::len_utf8);
-        if from > haystack.len() {
-            break;
-        }
-    }
-    found
+    let found = occurrences(haystack, needle).take(limit);
+    found.map(|(at, _)| at).collect()
 }
 
 /// Whether `tag` opens a block-level element (as opposed to inline markup).
@@ -1288,24 +1277,7 @@ fn ws_insensitive_matches(
 
 /// Find all byte-exact occurrences of `needle` in `haystack`, returning USV offsets.
 fn find_all_exact(haystack: &str, needle: &str) -> Vec<usize> {
-    if needle.is_empty() {
-        return vec![];
-    }
-    let mut results = Vec::new();
-    let haystack_chars: Vec<char> = haystack.chars().collect();
-    let needle_chars: Vec<char> = needle.chars().collect();
-    let needle_len = needle_chars.len();
-
-    if haystack_chars.len() < needle_len {
-        return results;
-    }
-
-    for i in 0..=(haystack_chars.len() - needle_len) {
-        if haystack_chars[i..i + needle_len] == needle_chars[..] {
-            results.push(i);
-        }
-    }
-    results
+    occurrences(haystack, needle).map(|(_, usv)| usv).collect()
 }
 
 /// Shortest candidate window, in USVs, that is compared on the common overlap
@@ -1955,7 +1927,9 @@ impl<'a> AnchoredText<'a> {
     /// If the document was edited, the anchored text must be unique, ignoring
     /// whitespace, before and after, and the edits must have kept it
     /// ([`moved_span`](crate::edit::moved_span)). If the anchor was made on
-    /// uncommitted text, its context must be unique instead.
+    /// uncommitted text, its context must be unique instead. If that text is gone,
+    /// and the document is as committed, it is never certain: a copy of a paragraph
+    /// has the same context as the paragraph.
     pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
         let AnchoredText {
             text,
@@ -1982,10 +1956,14 @@ impl<'a> AnchoredText<'a> {
         let in_raw = match anchored_span(raw, anchor) {
             Some(at) if raw != text => {
                 let edits = self.from_raw.get_or_init(|| LineEdits::new(raw, text));
-                Some(edits.moved_span(at).ok_or(UnsureAnchor::Edited)?)
+                let moved = edits.moved_span(at.clone());
+                let moved = moved.or_else(|| canonical_span(raw, text, at));
+                Some(moved.ok_or(UnsureAnchor::Edited)?)
             }
             at => at,
         };
+        // From here on, it is looked for in canonical text.
+        let anchor = &in_canonical_form(anchor);
 
         let edited = committed != Some(text);
         // An anchor without context on one side ended there with its block. If there is
@@ -2035,6 +2013,9 @@ impl<'a> AnchoredText<'a> {
                 }
                 // Its offsets fit neither text, and it may have been any of these.
                 (Some(_), Some(_)) => return Err(UnsureAnchor::Repeated),
+                // It was made on uncommitted text that is gone. The text that has its
+                // context now can be what that was a copy of.
+                _ if !edited => {}
                 // It was made on uncommitted text, so what was committed says nothing.
                 _ => {
                     if let Some(at) = only_fitting {
@@ -2048,6 +2029,10 @@ impl<'a> AnchoredText<'a> {
         let at = match (at, matches.as_slice()) {
             (_, []) => return Ok(None),
             (Some(at), [_]) => at,
+            // Old anchors have rendered text, which can be there with other whitespace.
+            (None, [only]) if !edited && text[..only.start].chars().count() != anchor.start => {
+                return Err(UnsureAnchor::Edited)
+            }
             (None, [only]) => {
                 // Without offsets, only its context says that this is where it was.
                 // An edited document may have had others like it.
@@ -2091,6 +2076,44 @@ pub enum UnsureAnchor {
     Edited,
 }
 
+/// Where the byte range `at` of `raw` is in `text`, its canonical form. `None` if it
+/// begins or ends within what canonicalization changes, such as a decomposed `é`.
+fn canonical_span(
+    raw: &str,
+    text: &str,
+    at: std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    // The end of a text is canonicalized differently, so don't let it be the end.
+    let up_to = |end: usize| {
+        let mut before = canonicalize(&format!("{}x", &raw[..end]));
+        before.truncate(before.len() - "x\n".len());
+        before
+    };
+    let (before, through) = (up_to(at.start), up_to(at.end));
+    let is_there = text.starts_with(&through) && through.starts_with(&before);
+    (is_there && before.len() < through.len()).then_some(before.len()..through.len())
+}
+
+/// `anchor` with its texts as they are in canonical text: with LF line endings and
+/// composed characters. Its offsets are kept.
+fn in_canonical_form(anchor: &Anchor) -> Anchor {
+    let canonical = |text: &str| -> String {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        text.nfc().collect()
+    };
+    Anchor {
+        exact: canonical(&anchor.exact),
+        prefix: canonical(&anchor.prefix),
+        suffix: canonical(&anchor.suffix),
+        ..anchor.clone()
+    }
+}
+
+/// Whether the anchor's text, prefix and suffix are at its offsets in `content`.
+pub fn anchor_fits(content: &str, anchor: &Anchor) -> bool {
+    anchored_span(content, anchor).is_some()
+}
+
 /// The byte range at the anchor's offsets, if its text is there, with its prefix
 /// and suffix around it.
 fn anchored_span(content: &str, anchor: &Anchor) -> Option<std::ops::Range<usize>> {
@@ -2104,8 +2127,8 @@ fn anchored_span(content: &str, anchor: &Anchor) -> Option<std::ops::Range<usize
 
 /// Whether `at` begins its block if the anchor did, and ends it likewise.
 ///
-/// The browser and [`crate::anchor::build_anchor`] don't agree on every block: a
-/// list item with a nested list, or a footnote. So the end of a line, and the
+/// The browser and [`crate::anchor::build_anchor`] don't agree on every block, such
+/// as a footnote. So the end of a line, and the
 /// start of one after its markers, count as edges too.
 fn keeps_block_edges(content: &str, at: &std::ops::Range<usize>, anchor: &Anchor) -> bool {
     let line_before = content[..at.start].rsplit('\n').next().unwrap_or("");
@@ -2185,7 +2208,8 @@ fn has_context_at(content: &str, at: &std::ops::Range<usize>, anchor: &Anchor) -
 }
 
 /// The first two places where `text` occurs, ignoring differences in whitespace
-/// unless it is nothing else.
+/// unless it is nothing else. If a place has `text` as it is, that is the range:
+/// `a ` in `a  b` has one of the two spaces.
 fn matches_up_to_two(content: &str, text: &str) -> Vec<std::ops::Range<usize>> {
     if text.trim().is_empty() {
         return occurrences(content, text)
@@ -2193,7 +2217,13 @@ fn matches_up_to_two(content: &str, text: &str) -> Vec<std::ops::Range<usize>> {
             .map(|(at, _)| at..at + text.len())
             .collect();
     }
-    ws_insensitive_matches(content, text, 2)
+    let mut matches = ws_insensitive_matches(content, text, 2);
+    for at in &mut matches {
+        if let Some(from) = content[at.clone()].find(text) {
+            *at = at.start + from..at.start + from + text.len();
+        }
+    }
+    matches
 }
 
 /// The `(byte, USV)` offsets of each match of `anchor.exact`, if it isn't empty,
@@ -2202,12 +2232,16 @@ fn context_matches<'a>(
     content: &'a str,
     anchor: &'a Anchor,
 ) -> impl Iterator<Item = (usize, usize)> + 'a {
-    let exact = &anchor.exact;
-    occurrences(content, exact).filter(move |&(start, _)| {
-        !exact.is_empty()
-            && content[..start].ends_with(anchor.prefix.as_str())
-            && content[start + exact.len()..].starts_with(anchor.suffix.as_str())
-    })
+    let Anchor {
+        exact,
+        prefix,
+        suffix,
+        ..
+    } = anchor;
+    let before = (prefix.len(), prefix.chars().count());
+    occurrences(content, format!("{prefix}{exact}{suffix}"))
+        .filter(|_| !exact.is_empty())
+        .map(move |(start, usv)| (start + before.0, usv + before.1))
 }
 
 #[cfg(test)]
@@ -2415,6 +2449,81 @@ mod tests {
         let a = spot(head, "Same.", 0, ("", ""));
         assert_eq!(locate("Same.\n\nSame.\n\nB\n", head, &a), repeated);
         assert_eq!(locate("B\n", head, &a), Ok(None));
+    }
+
+    #[test]
+    fn locating_follows_decomposed_text_to_its_canonical_form() {
+        let head = "Un Caf\u{e9} noir.\n";
+        let raw = "Un Cafe\u{301} noir.\n";
+        let cafe = "Cafe\u{301}";
+        let a = spot(raw, cafe, 3, ("Un ", " noir."));
+        let locate = |raw: &str, a: &Anchor| {
+            let text = crate::canon::canonicalize(raw);
+            locate_anchored_text(&text, raw, Some(head), a)
+                .map(|at| at.map(|at| text[at].to_string()))
+        };
+        let found = Ok(Some("Caf\u{e9}".to_string()));
+        assert_eq!(locate(raw, &a), found);
+        // Also with an uncommitted edit.
+        assert_eq!(locate(&format!("{raw}\nMore.\n"), &a), found);
+        // Half of the character isn't there any more.
+        let a = spot(raw, "Cafe", 3, ("Un ", ""));
+        assert_eq!(locate(raw, &a), Err(UnsureAnchor::Edited));
+    }
+
+    #[test]
+    fn locating_keeps_to_the_spaces_that_were_anchored() {
+        let head = "a  b\n";
+        for (exact, start, context) in [
+            ("a ", 0, ("", " b")),
+            (" b", 2, ("a ", "")),
+            ("a  b", 0, ("", "")),
+        ] {
+            let a = spot(head, exact, start, context);
+            let text = format!("New.\n\n{head}");
+            let found = locate_anchored_text(&text, &text, Some(head), &a);
+            let start = start + "New.\n\n".len();
+            assert_eq!(found, Ok(Some(start..start + exact.len())), "{exact:?}");
+        }
+    }
+
+    /// A paragraph was copied, the copy anchored, and then removed again, all
+    /// without a commit.
+    #[test]
+    fn locating_never_takes_the_original_for_a_copy_that_is_gone() {
+        let head = "Intro.\n\nThe cost is 10.\n";
+        let copied = format!("{head}\nThe cost is 10.\n");
+        for (exact, context) in [("10", ("The cost is ", ".")), ("The cost is 10.", ("", ""))] {
+            let start = copied.rfind(exact).unwrap();
+            let a = spot(&copied, exact, start, context);
+            let locate = |text: &str| {
+                locate_anchored_text(text, text, Some(head), &a).map(|at| at.map(|at| at.start))
+            };
+            assert_eq!(locate(head), Err(UnsureAnchor::Edited), "{exact}");
+            // On the original.
+            let start = head.find(exact).unwrap();
+            let original = spot(head, exact, start, context);
+            let found = locate_anchored_text(head, head, Some(head), &original);
+            assert_eq!(found, Ok(Some(start..start + exact.len())), "{exact}");
+        }
+    }
+
+    /// Comparing the text at each of the 500,000 positions would take minutes.
+    #[test]
+    fn finding_every_match_of_repetitive_text_is_fast() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let content = "-".repeat(1_000_000);
+            let half = &content[..500_000];
+            let last = 500_000;
+            assert_eq!(find_all_exact(&content, half).len(), last + 1);
+            assert_eq!(find_ws_insensitive_matches(&content, half).len(), last + 1);
+            let a = spot(&content, half, 2_000_000, ("-", ""));
+            let found = find_anchor_in_content(&content, &a);
+            send.send(found == Some((last, 2 * last)))
+        });
+        let found = receive.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(found, Ok(true));
     }
 
     #[test]

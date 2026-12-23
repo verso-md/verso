@@ -23,6 +23,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::index;
 use crate::time::now_iso8601;
+use verso_core::anchor::build_anchor;
 use verso_core::annotations::to_storage_json;
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
@@ -1141,7 +1142,8 @@ pub(crate) fn apply_suggestion(
                 ),
                 Err(UnsureAnchor::Edited) if canonical == committed => fail!(
                     StaleAnchor,
-                    "cannot apply suggestion {}: its anchored text \"{}\" is now part of other text; \
+                    "cannot apply suggestion {}: its anchored text \"{}\" is now part of other text, \
+                     or was in uncommitted text that is gone; \
                      reject it and suggest again",
                     id,
                     exact
@@ -2128,84 +2130,36 @@ fn read_clean_head(store: &Store) -> Result<(String, String)> {
     Ok((head, head_content))
 }
 
-/// Build an anchor for the USV range `start..end` of `content`.
-///
-/// A block is a run of contiguous non-blank lines (an approximation of the
-/// CommonMark blocks in spec §13.2: unlike the UI, a heading or list item not
-/// separated by a blank line shares a block with its neighbours). `prefix`
-/// takes up to 64 USVs of context clamped to the block holding the first USV
-/// of the span, and `suffix` up to 64 USVs clamped to the block holding the
-/// last one. The span itself may cross block boundaries (like
-/// cross-block UI selections), but must start and end inside non-blank lines.
-fn anchor_for_span(rev: String, content: &str, start: usize, end: usize) -> Result<Anchor> {
-    let lines: Vec<&str> = content.lines().collect();
-    if start >= end {
+/// Build an anchor for the non-empty byte range `span` of `content`. It may cross
+/// block boundaries (like cross-block UI selections), but must start and end inside
+/// non-blank lines.
+fn anchor_for_span(rev: &str, content: &str, span: Range<usize>) -> Result<Anchor> {
+    if span.is_empty() {
         bail!("anchor span is empty");
     }
-
-    // USV offset at which each line begins (each line is followed by one LF)
-    let mut line_starts = Vec::with_capacity(lines.len());
-    let mut offset = 0usize;
-    for l in &lines {
-        line_starts.push(offset);
-        offset += l.chars().count() + 1;
-    }
-
-    // Line holding USV `pos` (a line's terminating LF belongs to that line)
-    let line_of = |pos: usize| -> Result<usize> {
-        let idx = line_starts
-            .partition_point(|&s| s <= pos)
-            .checked_sub(1)
-            .context("span is outside the document")?;
-        if pos > line_starts[idx] + lines[idx].chars().count() {
-            bail!("span is outside the document");
-        }
-        Ok(idx)
+    // A line's LF belongs to that line.
+    let is_blank_at = |at: usize| {
+        let start = content[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line = content[start..].split('\n').next().unwrap_or("");
+        line.trim().is_empty()
     };
-    let first_line = line_of(start)?;
-    let last_line = line_of(end - 1)?;
-    if lines[first_line].trim().is_empty() || lines[last_line].trim().is_empty() {
+    let text = &content[span.clone()];
+    let last = text.char_indices().next_back().map_or(0, |(at, _)| at);
+    if is_blank_at(span.start) || is_blank_at(span.start + last) {
         fail!(
             InvalidInput,
             "anchor must start and end inside a non-blank line"
         );
     }
-
-    // Block (paragraph) boundaries around a non-blank line
-    let block_start_offset = |idx: usize| -> usize {
-        let first = (0..idx)
-            .rev()
-            .find(|&i| lines[i].trim().is_empty())
-            .map_or(0, |i| i + 1);
-        line_starts[first]
-    };
-    let block_end_offset = |idx: usize| -> usize {
-        let last = (idx + 1..lines.len())
-            .find(|&i| lines[i].trim().is_empty())
-            .map_or(lines.len() - 1, |i| i - 1);
-        line_starts[last] + lines[last].chars().count()
-    };
-
-    // Context: up to 64 USVs before/after, clamped to block boundaries
-    let prefix_start = std::cmp::max(block_start_offset(first_line), start.saturating_sub(64));
-    let suffix_end = std::cmp::min(block_end_offset(last_line), end + 64);
-    let slice =
-        |from: usize, to: usize| -> String { content.chars().skip(from).take(to - from).collect() };
-
-    Ok(Anchor {
-        rev,
-        start,
-        end,
-        exact: slice(start, end),
-        prefix: slice(prefix_start, start),
-        suffix: slice(end, suffix_end),
-    })
+    let start = content[..span.start].chars().count();
+    let end = start + text.chars().count();
+    Ok(build_anchor(content, rev, start, end))
 }
 
 /// The anchor of a new comment, which needs a clean working copy.
 pub(crate) fn comment_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
     let (head, content) = read_clean_head(store)?;
-    resolve_target(head, &content, target)
+    resolve_target(&head, &content, target)
 }
 
 /// The anchor of a new suggestion. The working copy may have changes, which
@@ -2217,7 +2171,7 @@ fn suggestion_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
     let head_rev = store.read_revision(&head)?;
     let content = String::from_utf8(store.read_object(&head_rev.content_hash)?)?;
 
-    let anchor = match resolve_target(head, &content, target) {
+    let anchor = match resolve_target(&head, &content, target) {
         Ok(anchor) => anchor,
         Err(e) => {
             if let AnchorTarget::Token(token) = target {
@@ -2260,15 +2214,13 @@ fn suggestion_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
 
 /// The anchor for `target` in `content`, the text of revision `rev`. An error
 /// unless `target` names exactly one place: nothing is ever guessed.
-fn resolve_target(rev: String, content: &str, target: &AnchorTarget) -> Result<Anchor> {
+fn resolve_target(rev: &str, content: &str, target: &AnchorTarget) -> Result<Anchor> {
     let bytes = match target {
         AnchorTarget::Line(line) => line_span(content, *line)?,
         AnchorTarget::Token(token) => token_span(content, token)?,
         AnchorTarget::Quote { text, occurrence } => quote_span(content, text, *occurrence)?,
     };
-    let start = content[..bytes.start].chars().count();
-    let end = start + content[bytes].chars().count();
-    anchor_for_span(rev, content, start, end)
+    anchor_for_span(rev, content, bytes)
 }
 
 fn line_span(content: &str, line: usize) -> Result<Range<usize>> {
@@ -2466,13 +2418,9 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
 
     // Count every occurrence, including overlapping ones, so an ambiguous
     // quote is never silently resolved to the first match.
-    let mut matches = Vec::new();
-    let mut from = 0;
-    while let Some(pos) = content[from..].find(&quote) {
-        let at = from + pos;
-        matches.push(at..at + quote.len());
-        from = at + content[at..].chars().next().map_or(1, char::len_utf8);
-    }
+    let mut matches: Vec<Range<usize>> = verso_core::edit::occurrences(content, &quote)
+        .map(|(at, _)| at..at + quote.len())
+        .collect();
     let mut how = "";
     if matches.is_empty() {
         how = ", ignoring differences in whitespace";
@@ -2533,8 +2481,10 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
                 matches.len(),
                 how
             );
-            for (i, Candidate { line, text, .. }) in candidates.iter().enumerate() {
-                message.push_str(&format!("\n  {}. line {line}: {text}", i + 1));
+            for (i, Candidate { token, line, text }) in candidates.iter().enumerate() {
+                let token = token.as_ref().map(|token| format!("[{token}] "));
+                let token = token.unwrap_or_default();
+                message.push_str(&format!("\n  {}. {token}line {line}: {text}", i + 1));
             }
             if matches.len() > MAX_MATCHES {
                 message.push_str(&format!(
@@ -3351,6 +3301,20 @@ mod tests {
     }
 
     #[test]
+    fn context_stays_within_the_block() {
+        let text = "# Title\n- first\n- second one\n- third\n";
+        for (target, prefix, suffix) in [
+            (quote("second", None), "", " one"),
+            (quote("one", None), "second ", ""),
+            (AnchorTarget::Line(3), "", ""),
+        ] {
+            let anchor = resolve_target("r", text, &target).unwrap();
+            let context = (&*anchor.prefix, &*anchor.suffix);
+            assert_eq!(context, (prefix, suffix), "{target:?}");
+        }
+    }
+
+    #[test]
     fn a_comment_that_fails_registers_nobody() {
         let (_dir, store) = doc("One.\n");
         let files = || {
@@ -3552,7 +3516,11 @@ mod tests {
             message.contains("matches 2 places in HEAD, ignoring"),
             "{message}"
         );
-        assert!(message.contains("\n  2. line 2: b. A [a  b]."), "{message}");
+        let AnchorTarget::Token(block) = token(&store, 0) else {
+            unreachable!()
+        };
+        let line = format!("\n  2. [{block}] line 2: b. A [a  b].");
+        assert!(message.contains(&line), "{message}");
         assert_eq!(places[0], (1, "One [a\\nb]. A a  b.".to_string()));
         let second = suggest(&store, &quote("a b", Some(2)), "x").unwrap().value;
         assert_eq!(second.original(), "a  b");

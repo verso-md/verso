@@ -20,7 +20,7 @@ pub fn build_anchor(content: &str, rev: &str, start: usize, end: usize) -> Ancho
     let start = start.min(end);
     let exact: String = chars[start..end].iter().collect();
 
-    let (prefix_floor, suffix_ceiling) = block_bounds(content, chars.len(), start, end);
+    let (prefix_floor, suffix_ceiling) = block_bounds(content, &chars, start, end);
 
     let prefix_start = prefix_floor.max(start.saturating_sub(MAX_CONTEXT_LEN));
     let prefix: String = chars[prefix_start..start].iter().collect();
@@ -68,15 +68,35 @@ fn utf16_offsets_to_usv(content: &str, start16: u32, end16: u32) -> (usize, usiz
     (start.unwrap_or(usv_count), end.unwrap_or(usv_count))
 }
 
+/// A block that [`block_bounds`] has seen the start of.
+struct OpenBlock {
+    /// Where its text starts, in bytes.
+    start: usize,
+    is_item: bool,
+    /// It is a list item, and all that it has so far is text.
+    is_text_item: bool,
+}
+
+impl OpenBlock {
+    fn leaf(start: usize) -> Self {
+        OpenBlock {
+            start,
+            is_item: false,
+            is_text_item: false,
+        }
+    }
+}
+
 /// Compute the nearest block-boundary clamp for prefix/suffix capture around
 /// the USV range `[start, end)`, per spec Section 13.2.
 ///
 /// Returns `(prefix_floor, suffix_ceiling)`: the prefix must not start before
 /// `prefix_floor`, and the suffix must not end past `suffix_ceiling`. If
-/// `start`/`end` don't fall within any tracked block (e.g. they sit on a
-/// blank line), the bound on that side stays fully permissive (`0` /
-/// `doc_len`), i.e. no clamping is applied.
-fn block_bounds(content: &str, doc_len: usize, start: usize, end: usize) -> (usize, usize) {
+/// `start`/`end` isn't in any tracked block, as before the marker of a list
+/// item, the context on that side stops at the nearest block, and has no
+/// whitespace next to that.
+fn block_bounds(content: &str, chars: &[char], start: usize, end: usize) -> (usize, usize) {
+    let doc_len = chars.len();
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -97,14 +117,17 @@ fn block_bounds(content: &str, doc_len: usize, start: usize, end: usize) -> (usi
 
     let mut prefix_floor = 0usize;
     let mut suffix_ceiling = doc_len;
+    let (mut start_in_block, mut end_in_block) = (false, false);
+    // The nearest blocks before `start` and after `end`.
+    let (mut block_before, mut block_after) = (0usize, doc_len);
     // Byte offset of each currently-open tracked block, innermost last. Since
     // `note_block` only ever tightens `prefix_floor`/`suffix_ceiling` (via
     // `max`/`min`), applying it for every tracked Start/End pair — regardless
     // of nesting depth — is order-independent: whichever pair is smallest
     // (tightest) around `start`/`end` wins, so no depth bookkeeping is needed.
-    let mut open_blocks: Vec<usize> = Vec::new();
+    let mut open_blocks: Vec<OpenBlock> = Vec::new();
 
-    let mut note_block = |block_start_byte: usize, mut block_end_byte: usize| {
+    let mut note_block = |block_start_byte: usize, mut block_end_byte: usize, is_leaf: bool| {
         // pulldown-cmark includes a paragraph's trailing blank-line newline in
         // its range; trim it so the boundary lands on the block's own text.
         while block_end_byte > block_start_byte && content.as_bytes()[block_end_byte - 1] == b'\n' {
@@ -114,13 +137,32 @@ fn block_bounds(content: &str, doc_len: usize, start: usize, end: usize) -> (usi
         let block_end = byte_to_usv.get(&block_end_byte).copied().unwrap_or(doc_len);
         if block_start <= start && start <= block_end {
             prefix_floor = prefix_floor.max(block_start);
+            start_in_block |= is_leaf;
+        } else if block_end < start {
+            block_before = block_before.max(block_end);
         }
         if block_start <= end && end <= block_end {
             suffix_ceiling = suffix_ceiling.min(block_end);
+            end_in_block |= is_leaf;
+        } else if block_start > end {
+            block_after = block_after.min(block_start);
         }
     };
 
     for (event, range) in Parser::new_ext(content, opts).into_offset_iter() {
+        // The first block in an item ends the item's own text, which has no events
+        // of its own in a tight list.
+        if let Event::Start(tag) = &event {
+            if let Some(item) = open_blocks.last_mut().filter(|open| open.is_text_item) {
+                if is_tracked_block(tag) || matches!(tag, Tag::List(_) | Tag::BlockQuote(_)) {
+                    item.is_text_item = false;
+                    let line_start = content[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                    if item.start < line_start {
+                        note_block(item.start, line_start, true);
+                    }
+                }
+            }
+        }
         match event {
             Event::Start(Tag::Item) => {
                 // A tight list item's range starts at its own list marker
@@ -128,26 +170,41 @@ fn block_bounds(content: &str, doc_len: usize, start: usize, end: usize) -> (usi
                 // item — which TS's `computeBlockBounds` uses — starts after
                 // it. Strip the marker here so both implementations agree on
                 // where the item's content (as opposed to its syntax) begins.
-                open_blocks.push(strip_list_marker(content, range.start));
+                open_blocks.push(OpenBlock {
+                    start: strip_list_marker(content, range.start),
+                    is_item: true,
+                    is_text_item: true,
+                });
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
-                open_blocks.push(indented_code_start(content, range.start));
+                open_blocks.push(OpenBlock::leaf(indented_code_start(content, range.start)));
             }
             Event::Start(tag) if is_tracked_block(&tag) => {
-                open_blocks.push(range.start);
+                open_blocks.push(OpenBlock::leaf(range.start));
             }
             Event::End(tag_end) if is_tracked_block_end(&tag_end) => {
-                if let Some(block_start) = open_blocks.pop() {
-                    note_block(block_start, range.end);
+                if let Some(block) = open_blocks.pop() {
+                    let is_leaf = !block.is_item || block.is_text_item;
+                    note_block(block.start, range.end, is_leaf);
                 }
             }
             Event::Rule => {
-                note_block(range.start, range.end);
+                note_block(range.start, range.end, true);
             }
             _ => {}
         }
     }
 
+    let is_blank = |at: usize| chars[at].is_whitespace();
+    if !start_in_block {
+        let mut between = block_before..start;
+        prefix_floor = prefix_floor.max(between.find(|&at| !is_blank(at)).unwrap_or(start));
+    }
+    if !end_in_block {
+        let mut between = end..block_after;
+        let last = between.rfind(|&at| !is_blank(at));
+        suffix_ceiling = suffix_ceiling.min(last.map_or(end, |at| at + 1));
+    }
     (prefix_floor, suffix_ceiling)
 }
 
@@ -425,5 +482,27 @@ mod tests {
         let anchor = build_anchor(content, "rev1", start, end);
         assert_eq!(anchor.exact, "delta");
         assert_eq!(anchor.prefix, "charlie ");
+    }
+
+    #[test]
+    fn context_of_a_line_with_its_marker_stops_at_the_blocks_around_it() {
+        for (content, exact, prefix, suffix) in [
+            ("- first\n- second\n- third\n", "- second", "", ""),
+            ("- first\n  - second one\n", "  - second", "", " one"),
+            ("Intro.\n\n> Quote.\n", "> Quote", "", "."),
+            ("- first\n- [ ] second\n", "[ ] second", "- ", ""),
+            ("- first one\n  - second\n", "first", "", " one"),
+            ("> - first\n>   - second\n", ">   - second", "", ""),
+            ("- first\n\n  more\n", "  more", "", ""),
+            ("One.\n\n[a]: b\n\nTwo.\n", "a", "[", "]: b"),
+        ] {
+            let start = content.find(exact).unwrap();
+            let anchor = build_anchor(content, "rev1", start, start + exact.len());
+            assert_eq!(
+                (&*anchor.prefix, &*anchor.suffix),
+                (prefix, suffix),
+                "{exact}"
+            );
+        }
     }
 }

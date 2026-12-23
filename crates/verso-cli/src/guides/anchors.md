@@ -41,8 +41,8 @@ verso comment doc.md add "General note on the draft"
   Copy TEXT from the Markdown source; only whitespace, such as line breaks,
   may differ. That includes paragraph breaks: `beta gamma` can match the end of
   one paragraph and the start of the next, and a suggestion made that way joins
-  them. When TEXT occurs more than once, the error lists the matches;
-  pick one with `--occurrence N` (1-based). Prefer `--quote`: it pins the
+  them. When TEXT occurs more than once, the error lists the matches, each
+  with the token of its block; pick one with `--occurrence N` (1-based). Prefer `--quote`: it pins the
   words you mean.
 - `--anchor TOKEN` anchors to all of the block with that token.
 - `--line N` anchors to all of line N (1-based, must not be blank).
