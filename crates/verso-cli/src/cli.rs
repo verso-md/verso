@@ -5492,6 +5492,16 @@ fn collect_revision_ids(store: &Store, head: &str) -> Result<Vec<String>> {
 
 use base64::Engine as _;
 
+/// The contributor records to send to a server: all but those for reserved
+/// identities (spec §5.5). None should be in the store, but a merged copy or
+/// a lenient server can bring one, and a server rejects the whole request for
+/// it (protocol §4.5).
+pub(crate) fn contributors_to_send(store: &Store) -> Result<Vec<Contributor>> {
+    let mut contributors = store.read_contributors()?;
+    contributors.retain(|c| !is_reserved_contributor(&c.id));
+    Ok(contributors)
+}
+
 /// Collect the asset blobs the server needs for `objects` (revision objects
 /// as built by `collect_revision_objects`): one `AssetBlobInput` payload
 /// (`hash`, `size`, base64 `content`) per distinct hash their asset lists
@@ -5684,11 +5694,7 @@ async fn cmd_share_inner(
         .partition(|v| v.get("type").and_then(|t| t.as_str()) == Some("suggestion"));
 
     let assets = collect_asset_blobs(&store, &objects, true, &Default::default())?;
-    let contributors: Vec<serde_json::Value> = store
-        .read_contributors()?
-        .into_iter()
-        .map(|c| serde_json::to_value(c).expect("Contributor is always serializable"))
-        .collect();
+    let contributors = contributors_to_send(&store)?;
 
     let input = serde_json::json!({
         "initialHead": head,
@@ -5898,11 +5904,7 @@ pub(crate) async fn push_from_server_head(
                 }
             }
             let assets = collect_asset_blobs(store, &objects, false, &remote_known)?;
-            let contributors: Vec<serde_json::Value> = store
-                .read_contributors()?
-                .into_iter()
-                .map(|c| serde_json::to_value(c).expect("Contributor is always serializable"))
-                .collect();
+            let contributors = contributors_to_send(store)?;
             Ok((head, objects, comments, suggestions, assets, contributors))
         })?;
 
@@ -17907,6 +17909,14 @@ mod tests {
             agent: Some("claude".to_string()),
         })
         .unwrap();
+        // Not sent: servers reject a record for a reserved identity.
+        src.append_contributor(&Contributor {
+            id: "anonymous".to_string(),
+            name: "Anonymous".to_string(),
+            email: String::new(),
+            agent: None,
+        })
+        .unwrap();
 
         let log = recording_remote(&src, None, serde_json::json!({})).await;
         let url = read_remote(&src, "origin").unwrap().url;
@@ -17945,6 +17955,8 @@ mod tests {
                 let items = input[list].as_array().unwrap();
                 assert!(!items.is_empty(), "{list} in {operation:?}");
             }
+            let contributors = input["contributors"].as_array().unwrap();
+            assert!(contributors.iter().all(|c| c["id"] != "anonymous"));
         }
         fs::remove_dir_all(&dir).unwrap();
     }

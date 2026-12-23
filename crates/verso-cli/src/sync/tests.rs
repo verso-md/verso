@@ -458,6 +458,9 @@ fn push(store: &Store, input: &Value) -> Result<String> {
         // Like the hosted server, the incoming record replaces the stored one,
         // except that a stored `agent` is kept (by `read_contributors`).
         let c: Contributor = serde_json::from_value(c.clone())?;
+        let is_valid =
+            c.id.len() == 16 && c.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        anyhow::ensure!(is_valid, "invalid contributor ID {:?}", c.id);
         if !known.contains(&c) {
             store.append_contributor(&c)?;
         }
@@ -1399,6 +1402,24 @@ async fn a_rename_of_this_replicas_author_is_pushed() {
     assert_eq!(name(&a), "Ann Smith");
     assert_eq!(name(&remote.store()), "Ann Smith");
     assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+}
+
+/// A record for a reserved identity is never sent, as the server would refuse
+/// the push, and doesn't count as something to push.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reserved_contributor_is_not_pushed() {
+    let (_tmp, a, remote) = setup().await;
+    a.append_contributor(&Contributor {
+        id: "anonymous".to_string(),
+        ..contributor("Anonymous")
+    })
+    .unwrap();
+    assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+
+    commit(&a, &contributor("Ann"), "# Changed\n");
+    assert!(sync_document(&a, "origin", None).await.unwrap().pushed);
+    let known = remote.store().read_contributors().unwrap();
+    assert!(known.iter().all(|c| c.id != "anonymous"));
 }
 
 /// An `agent` only one side has reaches the other, whichever side that is,

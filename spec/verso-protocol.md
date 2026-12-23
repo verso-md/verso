@@ -42,7 +42,7 @@ verso push <stem>.md [<remote>]
 | Condition | Result |
 |-----------|--------|
 | Remote HEAD is ancestor of local HEAD | Fast-forward push |
-| Heads are equal | No revisions to send. Comments and suggestions still sync, with the contributors they need |
+| Heads are equal | No revisions to send. Comments, suggestions and contributors still sync |
 | Local HEAD is ancestor of remote HEAD | Push rejected (pull first) |
 | Diverged | Push rejected (pull and merge first) |
 
@@ -477,8 +477,8 @@ An `agent` that is `null` or breaks the rules of spec §5.1.2 counts as absent, 
 - Contributor records have no timestamp: the last record the server receives wins. The server MUST NOT merge `name` and `email` separately.
 - A stored record that the request does not include is unchanged. Clients cannot delete one.
 - The server MUST reject a request with a record whose `id`, `name` or `email` is missing or not a string, or whose `agent` is neither a string nor `null`. The CLI fails every pull that returns such a record.
-- The server MUST reject a request with a record whose `id` is a reserved identity (spec §5.5), since those are never registered.
-- The server MUST NOT reject any other record because its `id` differs from the one computed from its `email` and `agent` (spec §5.1.1). An existing ID is used as stored.
+- The server MUST reject a request with a record whose `id` is not 16 lowercase hex characters (spec §5.1.1). That includes the reserved identities (spec §5.5), which are never registered. Clients MUST NOT send a record for a reserved identity.
+- The server MUST NOT reject a record because its `id`, if it has that form, differs from the one computed from its `email` and `agent` (spec §5.1.1). An existing ID is used as stored.
 - When the server rejects a request, it MUST NOT store any of its contributor records.
 
 `pull` SHOULD return every stored record, not only those that comments and suggestions name. Revisions name contributors too, and when the server's `contributors` lack a record the CLI has, its background sync pushes again, possibly on every sync.
