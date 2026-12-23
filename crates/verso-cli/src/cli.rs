@@ -7019,11 +7019,10 @@ fn split_remote_url(url: &str, doc_id: Option<&str>) -> Result<(String, String)>
         // (`https://host/apps/d/team/api`) are kept as server bases.
         Err(e) if url.ends_with("/d/") || url.contains("/d//") => Err(e),
         Err(_) => {
-            let doc_id = doc_id.unwrap_or_default();
-            if !doc_id.is_empty() {
-                validate_doc_id(doc_id)?;
+            if let Some(id) = doc_id {
+                validate_doc_id(id)?;
             }
-            Ok((url.to_string(), doc_id.to_string()))
+            Ok((url.to_string(), doc_id.unwrap_or_default().to_string()))
         }
     }
 }
@@ -14991,6 +14990,8 @@ mod tests {
             ("https://host", Some("a/b")),
             ("https://host/d/d", None),
             ("https://host", Some("d")),
+            // Not the same as leaving the flag out.
+            ("https://host", Some("")),
         ] {
             let err = cmd_remote_add(file.clone(), "origin", url, flag, true)
                 .unwrap_err()
