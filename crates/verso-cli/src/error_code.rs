@@ -80,7 +80,8 @@ mod tests {
         }
     }
 
-    /// Reading a code anywhere else would bypass the test above.
+    /// Reading a code anywhere else would bypass the test above. This is a
+    /// text search, so it finds only the usual ways to do that.
     #[test]
     fn test_codes_are_read_only_here() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -92,12 +93,13 @@ mod tests {
             let text = std::fs::read_to_string(&file).unwrap();
             for access in [
                 "/extensions/code",
+                "\"/extensions\"",
                 "[\"extensions\"]",
                 "get(\"extensions\")",
             ] {
                 assert!(
                     !text.contains(access),
-                    "{} reads an error code with `{access}`; use ErrorCode::of",
+                    "{} may read an error code (`{access}`); use ErrorCode::of",
                     file.display()
                 );
             }

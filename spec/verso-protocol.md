@@ -356,13 +356,13 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 }
 ```
 
-1. Limits are optional, and their values are up to the server. A server that enforces one of these limits SHOULD use its code.
+1. Limits are optional. A server that enforces one of these SHOULD use its code. For `PULL_TOO_LARGE` and `TOO_MANY_IDS`, Sections 5.2 and 3.2 require it. A `RATE_LIMITED` error SHOULD carry `retryAfter`; without it, the client chooses how long to wait.
 2. When a server rejects a write with `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`, it MUST store nothing from the request.
-3. The message of these three errors SHOULD tell the user what to do next, since clients show it unchanged.
+3. The message of a `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED` error SHOULD tell the user what to do next, since the CLI's commands show it unchanged. It SHOULD be short: the daemon shows it on one line, cut to 500 characters.
 4. Errors with a code SHOULD be returned as HTTP 200 with an `errors` array. The CLI reads codes only from successful responses (Section 3.3).
 5. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
 
-The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry these three errors, and the daemon's background sync tries again after any failure, at growing intervals (CLI Reference, `verso daemon`).
+The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`. The daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
 
 ---
 
