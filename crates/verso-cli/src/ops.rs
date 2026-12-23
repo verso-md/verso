@@ -1355,7 +1355,16 @@ fn span_after_applied(
     if canon::canonicalize(&replayed) != text {
         return None;
     }
-    moved_span(&replayed, text, spans.pop()?)
+    span_in_same_text(&replayed, text, spans.pop()?)
+}
+
+/// [`moved_span`] for two forms of the same text, which can differ in whitespace,
+/// line endings and Unicode form. `None` if it finds another copy, as when lines
+/// differ because of a lone `\r`, which only ends a line in canonical text.
+fn span_in_same_text(from: &str, to: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let words = |text: &str| -> String { text.nfc().filter(|c| !c.is_whitespace()).collect() };
+    let at = moved_span(from, to, span.clone())?;
+    (words(&from[..span.start]) == words(&to[..at.start])).then_some(at)
 }
 
 /// Where the text at the byte range `span` of `canonical` is in `raw`, the file it
@@ -1366,12 +1375,7 @@ fn span_in_file(canonical: &str, raw: &str, span: Range<usize>) -> Option<Range<
     let body = raw.trim_start_matches('\u{FEFF}');
     let bom = raw.len() - body.len();
     let composed: String = body.nfc().collect();
-    let at = moved_span(canonical, &composed, span.clone())?;
-    // A lone `\r` only ends a line in `canonical`, which can lead to another copy.
-    let words = |text: &str| -> String { text.split_whitespace().collect() };
-    if words(&canonical[..span.start]) != words(&composed[..at.start]) {
-        return None;
-    }
+    let at = span_in_same_text(canonical, &composed, span)?;
     if composed == body {
         return Some(at.start + bom..at.end + bom);
     }
@@ -5198,6 +5202,32 @@ mod tests {
 
             let result = apply_suggestion(&store, &second.id, false, AGENT);
             assert_fails(result, ErrorKind::Ambiguous);
+            assert_eq!(store_text(&store), edited);
+        }
+    }
+
+    #[test]
+    fn a_replacement_that_is_not_canonical_does_not_lead_to_another_copy() {
+        for (text, (first, new), second, edited) in [
+            ("b\na\n", ("b", "a\r\rb"), "a", "a\r\rb\na\n"),
+            // Not by this version, but it can be synced.
+            (
+                "- Tea\n- Café\n",
+                ("Tea", "Cafe\u{301}"),
+                "Café",
+                "- Cafe\u{301}\n- Café\n",
+            ),
+        ] {
+            let (_dir, store) = doc(text);
+            let first = suggest(&store, &quote(first, None), new).unwrap().value;
+            let second = suggest(&store, &quote(second, None), "X").unwrap().value;
+            let mut made = store.read_comments().unwrap().remove(0);
+            assert_eq!(made["id"], first.id.as_str());
+            made["replacement"] = json!(new);
+            store.append_comment(&made.to_string()).unwrap();
+            apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+            assert_eq!(store_text(&store), edited);
+            apply_suggestion(&store, &second.id, false, AGENT).unwrap_err();
             assert_eq!(store_text(&store), edited);
         }
     }
