@@ -81,8 +81,10 @@ After each commit or merge, verso re-anchors every open comment and pending
 suggestion against the new text:
 
 - **attached**: the anchored text was found. No tag in `comment list`.
-- **stale** (`[STALE]`): found, but the text changed noticeably. Check that
-  the comment still applies. A stale suggestion cannot be applied.
+- **stale** (`[STALE]`): found, but it may not be the same text any more. The
+  text changed noticeably, it is now part of a longer word or number (`10` in
+  `100`), or the text on both sides of it changed. Check that the comment still
+  applies. A stale suggestion cannot be applied.
 - **orphaned** (`[ORPHANED]`): the text was removed or can't be located. The
   comment keeps its original quote; nothing is deleted. An orphaned
   suggestion cannot be applied.
@@ -90,6 +92,9 @@ suggestion against the new text:
 ```
 verso comment doc.md list
 ```
+
+A change on one side of the text, or to other paragraphs, doesn't make an
+annotation stale. Moving the paragraph it is in doesn't either.
 
 A stale or orphaned suggestion stays pending. Restoring the original text
 and committing can re-attach it; otherwise reject it and make a new one.

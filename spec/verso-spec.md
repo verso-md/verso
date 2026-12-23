@@ -999,11 +999,17 @@ Given an anchor **A** created at revision **R_old**, to re-anchor to revision **
 
 For comment anchors specifically, re-anchoring operates on thread roots only (see Section 15.1); a reply has no anchor state of its own and is never re-anchored independently (see Section 15.2). Suggestion anchors (Section 16) are unaffected by this scoping.
 
+A result of ATTACHED in Steps 2 to 4 is subject to Section 14.7, which makes it STALE if the match may be other text. Section 14.1 says how Step 1 uses that section.
+
 **Precondition:** If R_new content is empty and A.exact is non-empty, the anchor is ORPHANED without executing any steps. If R_new content is empty and A.exact is empty (which should not occur per Section 4.2's constraint that `end > start`), the anchor is ATTACHED at [0, 0).
 
 ## 14.1 Step 1 — Exact Position Match
 
-Extract text at `[A.start, A.end)` in **R_new**. If it byte-equals `A.exact`, the anchor is **ATTACHED** at the original position. Done.
+Extract text at `[A.start, A.end)` in **R_new**. If it byte-equals `A.exact`, compare its surroundings per Section 14.7:
+
+- The prefix or the suffix fits, and the match is not newly inside a word: the anchor is **ATTACHED** at the original position. Done.
+- The prefix or the suffix fits, but the match is newly inside a word: the anchor is **STALE** at the original position. Done.
+- Neither fits: proceed to Step 2, since the text may have moved elsewhere.
 
 ## 14.2 Step 2 — Exact Text Search
 
@@ -1132,7 +1138,9 @@ If `A.prefix` and `A.suffix` are both empty, the anchor is **ATTACHED** to the s
 Otherwise:
 
 - Score >= 0.7: **ATTACHED**.
-- Score < 0.7: **ORPHANED**.
+- Score < 0.7: **ORPHANED**, or **STALE** at the original position if the text at `[A.start, A.end)` equals `A.exact` (Step 1 found it, but nothing around it fits).
+
+**Doubtful selection.** If the selected candidate would be ATTACHED but is doubtful (Section 14.7), look at the candidates that are *unchanged*: not newly inside a word, with both the prefix and the suffix fitting. Of those that score >= 0.7, or of all of them if `A.prefix` and `A.suffix` are both empty, select the highest-scoring one, breaking ties per Section 14.6; the anchor is **ATTACHED** there. If there is none, the anchor is **STALE** at the doubtful candidate.
 
 Conformance cases are in `spec/fixtures/reanchor.json`.
 
@@ -1173,7 +1181,7 @@ Compute `similarity(A.exact, substring)` for each. Select the best match (ties b
 
 | Best similarity | Result |
 |-----------------|--------|
-| >= 0.92 | **ATTACHED** |
+| >= 0.92 | **ATTACHED**, or **STALE** if the match is doubtful (Section 14.7) |
 | >= 0.80 and < 0.92 | **STALE** — flag for user review |
 | < 0.80 | **ORPHANED** |
 
@@ -1207,6 +1215,71 @@ When multiple candidates produce identical scores or similarity values:
 2. If tied, prefer the smallest start offset.
 3. If still tied, prefer the lexicographically smallest matched text (byte-order).
 
+## 14.7 Doubtful Matches
+
+Text that equals `A.exact` can still be other text: `10` is also found in `$100`, and in the next paragraph. A match is **doubtful** if it is *newly inside a word*, or if neither the prefix nor the suffix *fits*. An anchor that Steps 2 to 4 would make ATTACHED at a doubtful match is **STALE** there instead. This section doesn't apply to a result that is already STALE or ORPHANED.
+
+Below, the **old text** is `A.prefix + A.exact + A.suffix`, with the anchored text at `[len(A.prefix), len(A.prefix) + len(A.exact))`, and the **new text** is the content of **R_new**, with the match at its source span. "Whitespace" is as in Section 14.2b, a line ends at U+000A, and `>` is U+003E.
+
+### Newly inside a word
+
+A **word character** is a character that has the Unicode property Alphabetic or the general category Nd, Nl or No, and that is one of:
+
+- a code point below U+2E80, except U+0E00–U+109F (Thai, Lao, Tibetan, Myanmar), U+1100–U+11FF (Hangul Jamo) and U+1780–U+17FF (Khmer);
+- U+FF10–U+FF19, U+FF21–U+FF3A or U+FF41–U+FF5A (fullwidth digits and Latin letters).
+
+In particular, Han characters, kana and Hangul are not word characters: they are written without spaces between words, or with particles attached, so a neighboring character says nothing about whether a word was cut. A **digit** is a word character of category Nd, Nl or No.
+
+A position in a text is **inside a word** if either:
+
+- the characters on both sides of it are word characters; or
+- one of the two is `.` or `,`, and the characters directly before and after that `.` or `,` are both digits.
+
+The start or end of the text is never inside a word. A match is **newly inside a word** if its start is inside a word in the new text and the start of the anchored text isn't in the old text, or if the same is true of the ends.
+
+### Fitting context
+
+Stored context can include text of neighboring blocks, because re-anchoring stores the 64 USVs on each side without regard to blocks. Only the part in the anchored text's own block counts, so that an anchor isn't affected by changes to other blocks. That part is found line by line, without parsing Markdown.
+
+In a line, skip leading whitespace and `>`. The line is **blank** if nothing is left. It is a **one-line block** if what is left:
+
+- begins with 1 to 6 `#` that are followed by whitespace or the end of the line; or
+- begins with three backticks, `~~~` or `<`; or
+- consists only of whitespace and one or more of a single one of the characters `-`, `=`, `*` and `_`.
+
+A line **starts a block** if it is a one-line block, or if what is left begins with a *marker*:
+
+- `-`, `+`, `*`, or 1 to 9 ASCII digits and `.` or `)`, followed by whitespace or the end of the line. If the next thing after that whitespace is `[ ]`, `[x]` or `[X]`, followed by whitespace or the end of the line, it is part of the marker;
+- `[`, one or more characters other than `]`, and `]:`.
+
+To strip the markers of a line that starts a block, repeat: skip whitespace and `>`; stop if the rest is a one-line block that doesn't begin with `#`; otherwise remove a marker, or a run of `#` as above, and stop if there is none.
+
+The **own context before** a span in a text is found as follows. Take the line on which the span begins, cut off where the span ends if that is on the same line.
+
+1. If the line starts a block, the own context begins after its markers, or is empty if they reach into the span.
+2. Otherwise, if there is no line before it, or that line is blank or a one-line block, the own context begins at the start of the line.
+3. Otherwise, repeat from 1 with the line before it.
+
+It ends where the span begins. Remove whitespace and `>` from its start.
+
+The **own context after** a span begins where the span ends. Take the line on which that is. If the whole line is a one-line block, the own context ends with the line. Otherwise it includes each following line, up to the first that is blank or starts a block. Remove whitespace from its end.
+
+The **prefix fits** if:
+
+- the own context before the anchored text in the old text is not empty, and after `normalize_ws` (Section 14.2b) of both, the new text before the match ends with it; or
+- it is empty, and so is the own context before the match in the new text.
+
+The **suffix fits** likewise, with the own context after, and with the new text after the match beginning with it. To find out whether the own context in the new text is empty, only the 64 USVs on each side of the match are used as the text.
+
+Conformance cases are in `spec/fixtures/reanchor.json`.
+
+> **Rationale (doubtful matches).**
+> A suggestion's replacement is spliced over the match, so attaching it to text that only looks the same changes the wrong text: `10` → `20` turns `$100` into `$200`. Making it again costs little. One side is enough to fit, because an edit next to the anchored text is common and leaves the other side alone. This makes some correct matches STALE, when both sides were edited, and can't detect a match with the same text on one side, such as `10 USD` for another amount.
+>
+> An empty own context means that the block began or ended there, so it fits as long as that is still so. An anchor with no context is therefore taken for a whole block.
+>
+> If the text is still at its old offsets but became part of a longer word, it was most likely edited there, even if the same text also occurs elsewhere, so Step 1 decides. Otherwise an unchanged occurrence wins over a doubtful one: a longer word that happens to be nearer shouldn't affect an anchor whose block only moved.
+
 ---
 
 # 15. Comment Thread Semantics
@@ -1222,7 +1295,7 @@ Replies within a thread MUST be displayed in `created_at` order (ascending). If 
 | State | Meaning |
 |-------|---------|
 | ATTACHED | Anchor reliably placed in current revision |
-| STALE | Anchor placed but text has changed; flagged for review |
+| STALE | Anchor placed but the text, or the text on both sides of it, has changed, or it is now part of a longer word or number; flagged for review |
 | ORPHANED | Anchor text removed or unrecoverable |
 
 Threads MUST never be silently deleted. ORPHANED threads retain their original `exact` text for reference.
@@ -1260,7 +1333,7 @@ A change of state records who made it (Section 4.3):
 
 - Implementations MUST NOT apply suggestions with STALE anchors, automatically or on request.
 - A suggestion's `anchor.exact` MUST be the source text at `[start, end)` of the revision `anchor.rev` names, not rendered text: its replacement is spliced over that source span. A server accepting a new suggestion against a revision it holds SHOULD reject one whose `exact` differs.
-- A suggestion's replacement is written for its anchored text, so re-anchoring (Section 14) MUST NOT move a pending suggestion onto changed text. When re-anchoring a pending suggestion, if the source span the algorithm selects differs from `A.exact` after both are passed through `normalize_ws` (Section 14.2b; whitespace runs, including leading and trailing ones, collapse to a single space but are not removed), the suggestion keeps its original anchor unchanged and its anchor state is **STALE**. It remains `pending`, so restoring the text re-attaches it on a later re-anchor; implementations MUST refuse to apply it while it is STALE. Moving the anchor instead would splice the replacement over an approximate range, leaving part of the edited text behind or silently reverting the edit.
+- A suggestion's replacement is written for its anchored text, so re-anchoring (Section 14) MUST NOT move a pending suggestion onto changed text. When re-anchoring a pending suggestion, if the source span the algorithm selects differs from `A.exact` after both are passed through `normalize_ws` (Section 14.2b; whitespace runs, including leading and trailing ones, collapse to a single space but are not removed), or if the algorithm's result is STALE, the suggestion keeps its original anchor unchanged and its anchor state is **STALE**. It remains `pending`, so restoring the text re-attaches it on a later re-anchor; implementations MUST refuse to apply it while it is STALE. Moving the anchor instead would splice the replacement over an approximate range, leaving part of the edited text behind or silently reverting the edit.
 - When applying a suggestion, implementations MUST check all other pending suggestions for anchor overlap. Overlapping suggestions MUST be marked `not_applicable`.
 - Applying a suggestion modifies the working copy but does NOT auto-commit; creating a revision from the result is a separate step (CLI §4, `verso suggest apply`).
 
@@ -1835,6 +1908,20 @@ Base is the 3,000 lines `line 0\n` through `line 2999\n`. Left (revision `aaa`, 
 - New: `The funtcion works correctly\n`
 - Anchor exact: `"function"` (8 chars), candidate: `"funtcion"`, distance=2, similarity=0.75
 - Result: ORPHANED
+
+**Test 6: Part of a longer number — STALE**
+- Old: `Cost: $10\n`
+- New: `Cost: $100\n`
+- Anchor: `{start: 7, end: 9, exact: "10", prefix: "Cost: $", suffix: ""}`
+- Step 1 matches and the prefix fits, but the end of the match is newly inside a word (Section 14.7).
+- Result: STALE at [7, 9)
+
+**Test 7: Both sides changed — STALE**
+- Old: `Total: 10 units.\n\nCost: 20 dollars.\n`
+- New: `Total: 20 units.\n\nCost: 30 dollars.\n`
+- Anchor: `{start: 24, end: 26, exact: "20", prefix: "Cost: ", suffix: " dollars."}`
+- Step 1 fails. Step 2: one occurrence at offset 7. The text before it doesn't end with `Cost: `, and the text after it doesn't begin with ` dollars.`
+- Result: STALE at [7, 9)
 
 ## A.5 Comment ID Computation
 

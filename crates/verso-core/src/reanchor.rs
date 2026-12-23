@@ -8,7 +8,7 @@ use std::cell::OnceCell;
 pub enum AnchorState {
     /// Anchor reliably placed in current revision.
     Attached,
-    /// Anchor placed but text has changed; flagged for review.
+    /// Anchor placed, but its text has changed or may be other text; flagged for review.
     Stale,
     /// Anchor text removed or unrecoverable.
     Orphaned,
@@ -348,6 +348,275 @@ fn reanchor_zero_length(anchor: &Anchor, new_chars: &[char], new_rev: &str) -> R
     }
 }
 
+/// What an anchor's stored context says about a place its text is found (spec
+/// Section 14.7).
+struct StoredContext {
+    /// The part of the prefix that is in the anchored text's own block.
+    before: Vec<char>,
+    /// The part of the suffix that is.
+    after: Vec<char>,
+    /// Whether the anchored text began, and ended, inside a word.
+    in_word: (bool, bool),
+}
+
+/// How a match compares with what the anchor's text had around it.
+#[derive(Clone, Copy)]
+struct Fit {
+    /// It begins or ends inside a word or number, where the anchored text didn't.
+    cut: bool,
+    before: bool,
+    after: bool,
+}
+
+impl Fit {
+    /// The match may be other text: an anchor placed here is STALE.
+    fn is_doubtful(self) -> bool {
+        self.cut || !(self.before || self.after)
+    }
+
+    /// Nothing next to the text has changed.
+    fn is_unchanged(self) -> bool {
+        !self.cut && self.before && self.after
+    }
+}
+
+impl StoredContext {
+    fn new(anchor: &Anchor) -> Self {
+        let mut text: Vec<char> = anchor.prefix.chars().collect();
+        let start = text.len();
+        text.extend(anchor.exact.chars());
+        let end = text.len();
+        text.extend(anchor.suffix.chars());
+        StoredContext {
+            before: own_before(&text, start, end).to_vec(),
+            after: own_after(&text, start, end).to_vec(),
+            in_word: (is_in_word(&text, start), is_in_word(&text, end)),
+        }
+    }
+
+    fn fit(&self, new_chars: &[char], start: usize, end: usize) -> Fit {
+        // Whether the match is at the edge of its block needs no more than the
+        // nearest text, as much as an anchor stores.
+        let from = start.saturating_sub(64);
+        let near = &new_chars[from..new_chars.len().min(end + 64)];
+        let (near_start, near_end) = (start - from, end - from);
+        let before = if self.before.is_empty() {
+            own_before(near, near_start, near_end).is_empty()
+        } else {
+            begins_with_ignoring_ws(new_chars[..start].iter().rev(), self.before.iter().rev())
+        };
+        let after = if self.after.is_empty() {
+            own_after(near, near_start, near_end).is_empty()
+        } else {
+            begins_with_ignoring_ws(new_chars[end..].iter(), self.after.iter())
+        };
+        let cut = (is_in_word(new_chars, start) && !self.in_word.0)
+            || (is_in_word(new_chars, end) && !self.in_word.1);
+        Fit { cut, before, after }
+    }
+}
+
+/// Whether `text` begins with `part`, any run of whitespace matching any other.
+fn begins_with_ignoring_ws<'a>(
+    text: impl Iterator<Item = &'a char>,
+    part: impl Iterator<Item = &'a char>,
+) -> bool {
+    let (mut text, mut part) = (text.peekable(), part.peekable());
+    while let Some(want) = part.next() {
+        let Some(got) = text.next() else {
+            return false;
+        };
+        if want.is_whitespace() && got.is_whitespace() {
+            while part.next_if(|c| c.is_whitespace()).is_some() {}
+            while text.next_if(|c| c.is_whitespace()).is_some() {}
+        } else if want != got {
+            return false;
+        }
+    }
+    true
+}
+
+/// The text before `start..end` in `text` that is in the same block: back to the
+/// line that starts the block, without that line's markers (Section 14.7).
+fn own_before(text: &[char], start: usize, end: usize) -> &[char] {
+    let line_begin = |at: usize| {
+        text[..at]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1)
+    };
+    let mut begin = line_begin(start);
+    // The first line may be a heading or list item because of the match itself.
+    let first_end = text[start..end]
+        .iter()
+        .position(|&c| c == '\n')
+        .map_or(end, |i| start + i);
+    let mut line = &text[begin..first_end];
+    loop {
+        if let Some(markers) = block_start(line) {
+            begin = (begin + markers).min(start);
+            break;
+        }
+        if begin == 0 {
+            break;
+        }
+        let previous = line_begin(begin - 1);
+        line = &text[previous..begin - 1];
+        if is_blank(line) || is_one_line_block(line) {
+            break;
+        }
+        begin = previous;
+    }
+    let own = &text[begin..start];
+    &own[quote_markers(own)..]
+}
+
+/// The text after `start..end` in `text` that is in the same block: up to the next
+/// line that is blank or starts a block (Section 14.7).
+fn own_after(text: &[char], start: usize, end: usize) -> &[char] {
+    let line_end = |at: usize| {
+        text[at..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(text.len(), |i| at + i)
+    };
+    let begin = text[..end]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |i| i + 1);
+    debug_assert!(start <= end);
+    let mut own_end = line_end(end);
+    if !is_one_line_block(&text[begin..own_end]) {
+        while own_end < text.len() {
+            let next_end = line_end(own_end + 1);
+            let next = &text[own_end + 1..next_end];
+            if is_blank(next) || block_start(next).is_some() {
+                break;
+            }
+            own_end = next_end;
+        }
+    }
+    let own = &text[end..own_end];
+    let kept = own.iter().rposition(|c| !c.is_whitespace());
+    &own[..kept.map_or(0, |i| i + 1)]
+}
+
+/// How many characters of whitespace and block quote markers `line` begins with.
+fn quote_markers(line: &[char]) -> usize {
+    line.iter()
+        .take_while(|&&c| c == '>' || c.is_whitespace())
+        .count()
+}
+
+fn is_blank(line: &[char]) -> bool {
+    quote_markers(line) == line.len()
+}
+
+/// Whether `line` is a block, or the edge of one, on its own: a heading, a code
+/// fence, a line of HTML, a thematic break or a setext underline.
+fn is_one_line_block(line: &[char]) -> bool {
+    let line = &line[quote_markers(line)..];
+    heading_marker(line).is_some()
+        || line.starts_with(&['`'; 3])
+        || line.starts_with(&['~'; 3])
+        || line.starts_with(&['<'])
+        || line.first().is_some_and(|&first| {
+            matches!(first, '-' | '=' | '*' | '_')
+                && line.iter().all(|&c| c == first || c.is_whitespace())
+        })
+}
+
+/// If `line` starts a block, how many characters of it are markers: of quotes, list
+/// items, tasks, headings, footnotes and link definitions.
+fn block_start(line: &[char]) -> Option<usize> {
+    let mut at = quote_markers(line);
+    let mut starts = false;
+    loop {
+        let rest = &line[at..];
+        let marker = heading_marker(rest)
+            .or_else(|| list_marker(rest))
+            .or_else(|| label_marker(rest));
+        if is_one_line_block(rest) && heading_marker(rest).is_none() {
+            return Some(at);
+        }
+        let Some(len) = marker else {
+            return starts.then_some(at);
+        };
+        starts = true;
+        at += len;
+        at += quote_markers(&line[at..]);
+    }
+}
+
+/// `len`, if whitespace or the end of `line` follows there.
+fn marker_ending_at(line: &[char], len: usize) -> Option<usize> {
+    line.get(len)
+        .is_none_or(|c| c.is_whitespace())
+        .then_some(len)
+}
+
+fn heading_marker(line: &[char]) -> Option<usize> {
+    let hashes = line.iter().take_while(|&&c| c == '#').count();
+    marker_ending_at(line, hashes).filter(|_| (1..=6).contains(&hashes))
+}
+
+/// The marker of a list item, with its task checkbox if it has one.
+fn list_marker(line: &[char]) -> Option<usize> {
+    let len = match line.first()? {
+        '-' | '+' | '*' => 1,
+        _ => {
+            let digits = line.iter().take_while(|c| c.is_ascii_digit()).count();
+            if !(1..=9).contains(&digits) || !matches!(line.get(digits), Some('.' | ')')) {
+                return None;
+            }
+            digits + 1
+        }
+    };
+    marker_ending_at(line, len)?;
+    let content = len + line[len..].iter().take_while(|c| c.is_whitespace()).count();
+    match line[content..] {
+        ['[', ' ' | 'x' | 'X', ']', ..] => {
+            Some(marker_ending_at(&line[content..], 3).map_or(len, |task| content + task))
+        }
+        _ => Some(len),
+    }
+}
+
+/// The `[label]:` of a footnote or link definition.
+fn label_marker(line: &[char]) -> Option<usize> {
+    if line.first() != Some(&'[') {
+        return None;
+    }
+    let close = line.iter().position(|&c| c == ']')?;
+    (close > 1 && line.get(close + 1) == Some(&':')).then_some(close + 2)
+}
+
+/// An anchor's text found at `start..end`: ATTACHED, or STALE if that may be other
+/// text. `exact` is the text to store.
+fn placed(
+    new_chars: &[char],
+    new_rev: &str,
+    (start, end): (usize, usize),
+    exact: String,
+    is_doubtful: bool,
+) -> ReanchorResult {
+    ReanchorResult {
+        state: if is_doubtful {
+            AnchorState::Stale
+        } else {
+            AnchorState::Attached
+        },
+        anchor: Anchor {
+            rev: new_rev.to_string(),
+            start,
+            end,
+            exact,
+            prefix: extract_prefix(new_chars, start),
+            suffix: extract_suffix(new_chars, end),
+        },
+    }
+}
+
 /// Re-anchor an anchor from its original revision to new content.
 ///
 /// Implements the 4-step algorithm from spec Section 14.
@@ -388,23 +657,29 @@ fn reanchor_with_cache(
         return reanchor_zero_length(anchor, &new_chars, new_rev);
     }
 
+    let context = StoredContext::new(anchor);
+    let place = |start: usize, end: usize| {
+        let doubtful = context.fit(&new_chars, start, end).is_doubtful();
+        placed(
+            &new_chars,
+            new_rev,
+            (start, end),
+            anchor.exact.clone(),
+            doubtful,
+        )
+    };
+
     // Step 1: Exact Position Match (Section 14.1)
-    if anchor.start.saturating_add(exact_len) <= doc_len {
-        let candidate: String = new_chars[anchor.start..anchor.start + exact_len]
-            .iter()
-            .collect();
-        if candidate == anchor.exact {
-            return ReanchorResult {
-                state: AnchorState::Attached,
-                anchor: Anchor {
-                    rev: new_rev.to_string(),
-                    start: anchor.start,
-                    end: anchor.start + exact_len,
-                    exact: anchor.exact.clone(),
-                    prefix: extract_prefix(&new_chars, anchor.start),
-                    suffix: extract_suffix(&new_chars, anchor.start + exact_len),
-                },
-            };
+    let in_place = anchor
+        .start
+        .checked_add(exact_len)
+        .filter(|&end| new_chars.get(anchor.start..end) == Some(&exact_chars[..]));
+    if let Some(end) = in_place {
+        let fit = context.fit(&new_chars, anchor.start, end);
+        // If only a side changed, or the text became part of a word, it was edited
+        // here. If nothing around it fits, the text may have moved elsewhere.
+        if fit.before || fit.after {
+            return place(anchor.start, end);
         }
     }
 
@@ -412,24 +687,17 @@ fn reanchor_with_cache(
     let occurrences = find_all_exact(new_content, &anchor.exact);
 
     match occurrences.len() {
-        1 => {
-            let start = occurrences[0];
-            let end = start + exact_len;
-            return ReanchorResult {
-                state: AnchorState::Attached,
-                anchor: Anchor {
-                    rev: new_rev.to_string(),
-                    start,
-                    end,
-                    exact: anchor.exact.clone(),
-                    prefix: extract_prefix(&new_chars, start),
-                    suffix: extract_suffix(&new_chars, end),
-                },
-            };
-        }
+        1 => return place(occurrences[0], occurrences[0] + exact_len),
         n if n > 1 => {
             // Step 3: Context-Scored Exact Matches (Section 14.3)
-            return step3_context_scored(anchor, &new_chars, new_rev, &occurrences);
+            return step3_context_scored(
+                anchor,
+                &context,
+                &new_chars,
+                new_rev,
+                &occurrences,
+                in_place.is_some(),
+            );
         }
         _ => {
             // Step 2b: Whitespace-Normalized Text Search (Section 14.2b).
@@ -442,17 +710,7 @@ fn reanchor_with_cache(
                 let byte_range = ws_matches[0].clone();
                 let start = new_content[..byte_range.start].chars().count();
                 let end = new_content[..byte_range.end].chars().count();
-                return ReanchorResult {
-                    state: AnchorState::Attached,
-                    anchor: Anchor {
-                        rev: new_rev.to_string(),
-                        start,
-                        end,
-                        exact: anchor.exact.clone(),
-                        prefix: extract_prefix(&new_chars, start),
-                        suffix: extract_suffix(&new_chars, end),
-                    },
-                };
+                return place(start, end);
             }
             // Step 2c: Markdown-Normalized Text Search (Section 14.2c).
             // Anchors captured from rendered DOM text also lose inline Markdown
@@ -482,17 +740,7 @@ fn reanchor_with_cache(
                     let end_byte = plaintext_src_end(map, pos + normalized_exact.len() - trail);
                     let start = new_content[..start_byte].chars().count();
                     let end = new_content[..end_byte].chars().count();
-                    return ReanchorResult {
-                        state: AnchorState::Attached,
-                        anchor: Anchor {
-                            rev: new_rev.to_string(),
-                            start,
-                            end,
-                            exact: anchor.exact.clone(),
-                            prefix: extract_prefix(&new_chars, start),
-                            suffix: extract_suffix(&new_chars, end),
-                        },
-                    };
+                    return place(start, end);
                 }
             }
             // Zero (or ambiguous) normalized matches → proceed to Step 4
@@ -500,7 +748,14 @@ fn reanchor_with_cache(
     }
 
     // Step 4: Fuzzy Search (Section 14.4)
-    step4_fuzzy_search(anchor, &new_chars, new_rev, &exact_chars)
+    let mut result = step4_fuzzy_search(anchor, &new_chars, new_rev, &exact_chars);
+    if result.state == AnchorState::Attached {
+        let (start, end) = (result.anchor.start, result.anchor.end);
+        if context.fit(&new_chars, start, end).is_doubtful() {
+            result.state = AnchorState::Stale;
+        }
+    }
+    result
 }
 
 /// Collapse runs of whitespace (including newlines) to a single space.
@@ -1007,61 +1262,72 @@ fn step3_score(
 }
 
 /// Step 3: Score multiple exact matches by context similarity (Section 14.3).
+/// `in_place` is whether one of them is where the anchor was.
 fn step3_context_scored(
     anchor: &Anchor,
+    context: &StoredContext,
     new_chars: &[char],
     new_rev: &str,
     occurrences: &[usize],
+    in_place: bool,
 ) -> ReanchorResult {
     let exact_len = anchor.exact.chars().count();
     let prefix: Vec<char> = anchor.prefix.chars().collect();
     let suffix: Vec<char> = anchor.suffix.chars().collect();
 
-    let mut best_score = f64::NEG_INFINITY;
-    let mut best_start: usize = 0;
-
-    for &candidate_start in occurrences {
-        let score = step3_score(
-            &prefix,
-            &suffix,
-            anchor.start,
-            new_chars,
-            candidate_start,
-            candidate_start + exact_len,
-        );
-
-        // Tie-breaking per Section 14.6
-        if score > best_score
-            || (score == best_score
-                && is_better_tiebreak(anchor.start, candidate_start, best_start))
-        {
-            best_score = score;
-            best_start = candidate_start;
+    let scored: Vec<(f64, usize)> = occurrences
+        .iter()
+        .map(|&start| {
+            let end = start + exact_len;
+            let score = step3_score(&prefix, &suffix, anchor.start, new_chars, start, end);
+            (score, start)
+        })
+        .collect();
+    // Tie-breaking per Section 14.6
+    let better = |best: (f64, usize), other: (f64, usize)| {
+        let wins = other.0 > best.0
+            || (other.0 == best.0 && is_better_tiebreak(anchor.start, other.1, best.1));
+        if wins {
+            other
+        } else {
+            best
         }
-    }
-
+    };
     // An anchor stored without any context has nothing to fail on: the exact
     // text matched, so the nearest occurrence is accepted without a threshold.
     let has_context = !prefix.is_empty() || !suffix.is_empty();
-    if has_context && best_score < 0.7 {
+    let enough = |&(score, _): &(f64, usize)| !has_context || score >= 0.7;
+    let place = |start: usize, doubtful: bool| {
+        let span = (start, start + exact_len);
+        placed(new_chars, new_rev, span, anchor.exact.clone(), doubtful)
+    };
+
+    let best = scored.iter().copied().reduce(better).filter(enough);
+    let Some((_, start)) = best else {
+        // The text is still where it was, though nothing around it is.
+        if in_place {
+            return place(anchor.start, true);
+        }
         // Per spec Section 14.3: ORPHANED preserves original anchor
         return ReanchorResult {
             state: AnchorState::Orphaned,
             anchor: anchor.clone(),
         };
+    };
+    let fit = |start: usize| context.fit(new_chars, start, start + exact_len);
+    if !fit(start).is_doubtful() {
+        return place(start, false);
     }
-
-    let end = best_start + exact_len;
-    ReanchorResult {
-        state: AnchorState::Attached,
-        anchor: Anchor {
-            rev: new_rev.to_string(),
-            start: best_start,
-            end,
-            exact: anchor.exact.clone(),
-            prefix: extract_prefix(new_chars, best_start),
-            suffix: extract_suffix(new_chars, end),
-        },
+    // Other text may only look like the anchored text, such as part of a longer
+    // word nearby, while that is unchanged elsewhere.
+    let unchanged = scored
+        .iter()
+        .copied()
+        .filter(|candidate| enough(candidate) && fit(candidate.1).is_unchanged())
+        .reduce(better);
+    match unchanged {
+        Some((_, start)) => place(start, false),
+        None => place(start, true),
     }
 }
 
@@ -1468,9 +1734,12 @@ pub fn reanchor_all_comments(
         // pending, so restoring the text re-attaches it on a later pass.
         // Whitespace-only differences (re-wrapping, found by step 2b) don't
         // count as a text change.
+        // Nor can it follow a match that may be other text, which is STALE already:
+        // moving there would make it ATTACHED again on the next commit.
         if obj_type == "suggestion"
             && result.state != AnchorState::Orphaned
-            && !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact)
+            && (result.state == AnchorState::Stale
+                || !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact))
         {
             result = ReanchorResult {
                 state: AnchorState::Stale,
@@ -1772,9 +2041,38 @@ fn cuts_word(content: &str, at: &std::ops::Range<usize>) -> bool {
 }
 
 fn cuts_word_before(content: &str, at: usize) -> bool {
-    // In scripts written without spaces, any character can begin a word.
-    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && is_spaced(c));
-    is_word(content[..at].chars().next_back()) && is_word(content[at..].chars().next())
+    // `is_in_word` looks at two characters on each side.
+    let mut near: Vec<char> = content[..at].chars().rev().take(2).collect();
+    near.reverse();
+    let middle = near.len();
+    near.extend(content[at..].chars().take(2));
+    is_in_word(&near, middle)
+}
+
+/// Whether position `at` of `text` is inside a word or number: between two word
+/// characters, or next to a `.` or `,` that has a digit on both sides (Section 14.7).
+fn is_in_word(text: &[char], at: usize) -> bool {
+    let word = |i: usize| text.get(i).is_some_and(|&c| is_word_char(c));
+    let digit = |i: usize| {
+        text.get(i)
+            .is_some_and(|&c| is_word_char(c) && c.is_numeric())
+    };
+    let point = |i: usize| digit(i - 1) && matches!(text[i], '.' | ',') && digit(i + 1);
+    if at == 0 || at >= text.len() {
+        return false;
+    }
+    (word(at - 1) && word(at)) || point(at) || (at > 1 && point(at - 1))
+}
+
+/// Whether `c` is a letter or digit of a script that has spaces between words. In
+/// other scripts, any character can begin a word.
+fn is_word_char(c: char) -> bool {
+    let unspaced = matches!(c,
+        '\u{0E00}'..='\u{109F}' // Thai, Lao, Tibetan, Myanmar
+        | '\u{1100}'..='\u{11FF}' // Hangul Jamo
+        | '\u{1780}'..='\u{17FF}' // Khmer
+    );
+    c.is_alphanumeric() && is_spaced(c) && !unspaced
 }
 
 /// Whether the anchor's prefix and suffix are around `at`, ignoring differences in
@@ -2143,7 +2441,7 @@ mod tests {
     fn test_step2_single_exact_match() {
         // Text moved from position 7 to position 14
         let anchor = make_anchor("rev1", 7, 12, "world", "Hello, ", "!\n");
-        let new_content = "Some new text world here\n";
+        let new_content = "Some new text, world!\n";
         let result = reanchor(&anchor, new_content, "rev2");
         assert_eq!(result.state, AnchorState::Attached);
         assert_eq!(result.anchor.exact, "world");
@@ -3761,7 +4059,8 @@ mod tests {
         assert!(find_ws_insensitive_matches(new_content, exact).is_empty());
         let anchor = make_anchor("rev1", 0, exact.chars().count(), exact, "", "");
         let result = reanchor(&anchor, new_content, "rev2");
-        assert_eq!(result.state, AnchorState::Attached);
+        // It may be STALE, as an anchor without context is taken for a whole block.
+        assert_ne!(result.state, AnchorState::Orphaned);
         // Step 4 would rewrite `exact` to the source span; step 2c keeps it.
         assert_eq!(result.anchor.exact, exact);
         new_content
@@ -4097,5 +4396,174 @@ mod tests {
         assert_eq!(result.state, AnchorState::Attached);
         let expected_start = shifted[..shifted.rfind("target").unwrap()].chars().count();
         assert_eq!(result.anchor.start, expected_start);
+    }
+
+    /// The state after each of `edits`, committed one after another, of an anchor on
+    /// the only `exact` in `text`.
+    fn states(text: &str, exact: &str, edits: &[&str]) -> Vec<AnchorState> {
+        assert_eq!(text.matches(exact).count(), 1, "{exact:?} in {text:?}");
+        let start = text[..text.find(exact).unwrap()].chars().count();
+        let end = start + exact.chars().count();
+        let mut anchor = crate::anchor::build_anchor(text, "rev0", start, end);
+        let mut states = Vec::new();
+        for edited in edits {
+            let result = reanchor(&anchor, edited, "rev1");
+            states.push(result.state);
+            anchor = result.anchor;
+        }
+        states
+    }
+
+    #[test]
+    fn a_match_that_may_be_other_text_is_stale() {
+        for (text, exact, edited) in [
+            ("Cost: $10\n", "10", "Cost: $100\n"),
+            ("Cost: $10\n", "10", "Cost: $10.50\n"),
+            ("Cost: $10\n", "10", "Cost: $2,10\n"),
+            ("Fox\n", "Fox", "The Foxes ran.\n"),
+            ("Fox\n", "Fox", "The Fox ran.\n"),
+            (
+                "Total: 10 units.\n\nCost: 20 dollars.\n",
+                "20",
+                "Total: 20 units.\n\nCost: 30 dollars.\n",
+            ),
+            // The same, hard-wrapped.
+            (
+                "Total:\n10 units.\n\nCost:\n20 dollars.\n",
+                "20",
+                "Total:\n20 units.\n\nCost:\n30 dollars.\n",
+            ),
+            // Edited where it was, though the same text is elsewhere too.
+            ("- 10\n- 7\n", "10", "- 100\n- 10\n"),
+            // Nothing around it is the same, and other places have the text.
+            ("A cat sat.\n", "cat", "B cat ran.\n\nMy cat is old.\n"),
+        ] {
+            let got = states(text, exact, &[edited]);
+            assert_eq!(got, [AnchorState::Stale], "{exact:?} in {edited:?}");
+        }
+    }
+
+    #[test]
+    fn a_match_with_something_unchanged_next_to_it_stays_attached() {
+        for (text, exact, edits) in [
+            // It moved with its block, twice: the context of a re-anchored anchor
+            // includes text of the blocks around it.
+            (
+                "One.\n\nThe cost is 20 dollars.\n\nTwo.\n",
+                "20",
+                &[
+                    "New.\n\nOne.\n\nThe cost is 20 dollars.\n\nTwo.\n",
+                    "One.\n\nOther.\n\nThe cost is 20 dollars.\n\nMore.\n",
+                ][..],
+            ),
+            (
+                "# A\nText\n```\ncode\n```\nFox ran\n# B\n",
+                "Fox ran",
+                &["# A\n```\ncode\n```\nFox ran\n# B\n", "# C\nFox ran\n- x\n"],
+            ),
+            ("- a\n- b\n- c\n", "b", &["- c\n- a\n- b\n", "- b\n- d\n"]),
+            // Edited on one side only.
+            ("Cost: 20 dollars.\n", "20", &["Price: 20 dollars.\n"]),
+            ("Cost: 20 dollars.\n", "20", &["Cost: 20 euros.\n"]),
+            ("Cost: 20\n", "20", &["Price: 20\n"]),
+            ("- old Fox\n  - sub\n", "Fox", &["- red Fox\n  - sub\n"]),
+            // Wrapped at other places.
+            (
+                "The cost is\n20 dollars now.\n",
+                "20",
+                &["The\ncost is 20\ndollars now.\n"],
+            ),
+            // Only the blocks next to it changed, without a blank line between.
+            ("text\n# Fox\nmore\n", "# Fox", &["other\n# Fox\nlines\n"]),
+            // Part of a word or number before, too.
+            ("The foxes ran.\n", "fox", &["Two foxes ran.\n"]),
+            // A word that only contains it is nearer.
+            (
+                "Fox\n\nEnd.\n",
+                "Fox",
+                &["A\n\nFoxes ran.\n\nFox\n\nEnd.\n"],
+            ),
+            // Any character can begin a word in these.
+            (
+                "\u{732B}\n",
+                "\u{732B}",
+                &["\u{732B}\u{304C}\u{597D}\u{304D}\n"],
+            ),
+            (
+                "\u{ACE0}\u{C591}\n",
+                "\u{ACE0}\u{C591}",
+                &["\u{ACE0}\u{C591}\u{C774}\n"],
+            ),
+            (
+                "\u{0E41}\u{0E21}\u{0E27}\n",
+                "\u{0E41}\u{0E21}\u{0E27}",
+                &["\u{0E41}\u{0E21}\u{0E27}\u{0E01}\u{0E34}\u{0E19}\n"],
+            ),
+            ("10\n", "10", &["10\u{5186}\n"]),
+        ] {
+            let got = states(text, exact, edits);
+            let attached = vec![AnchorState::Attached; edits.len()];
+            assert_eq!(got, attached, "{exact:?} in {text:?}");
+        }
+    }
+
+    /// Every line of a real document, and words in it, as whole or partial anchors:
+    /// moving it doesn't change any of their states.
+    #[test]
+    fn moved_text_stays_attached() {
+        let text: String = SPEC.split_inclusive('\n').take(160).collect();
+        let twice = format!("New.\n\n{text}");
+        let thrice = format!("# Other\n\nMore text.\n\n{twice}\nThe end.\n");
+        let mut checked = 0;
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            let len = line.trim_end().chars().count();
+            let last = line
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| *c != ' ')
+                .count();
+            for (start, end) in [(0, len), (len - last, len), (len / 3, len / 2)] {
+                if start == end {
+                    continue;
+                }
+                let anchor = crate::anchor::build_anchor(&text, "a", at + start, at + end);
+                // Repeated text can be too close to call for other reasons.
+                if text.matches(&anchor.exact).count() > 1 {
+                    continue;
+                }
+                let once = reanchor(&anchor, &text, "b");
+                assert_eq!(once.state, AnchorState::Attached, "{anchor:?}");
+                let moved = reanchor(&once.anchor, &twice, "c");
+                assert_eq!(moved.state, AnchorState::Attached, "{anchor:?}");
+                let moved = reanchor(&moved.anchor, &thrice, "d");
+                assert_eq!(moved.state, AnchorState::Attached, "{anchor:?}");
+                checked += 1;
+            }
+            at += line.chars().count();
+        }
+        assert!(checked > 100, "{checked}");
+    }
+
+    #[test]
+    fn a_stale_suggestion_stays_stale_until_its_text_is_back() {
+        let text = "Cost: $10\n";
+        let mut record = pending_suggestion("10", 7);
+        record["anchor"] =
+            serde_json::to_value(crate::anchor::build_anchor(text, "rev1", 7, 9)).unwrap();
+        let commit = |record: &mut serde_json::Value, text: &str, rev: &str| {
+            if let Some((new, _)) = reanchor_all_comments(&[record.clone()], text, rev).pop() {
+                *record = new;
+            }
+            record["anchor_state"].as_str().unwrap().to_string()
+        };
+        assert_eq!(commit(&mut record, "Cost: $100\n", "rev2"), "stale");
+        assert_eq!(
+            commit(&mut record, "Cost: $100\n\nMore.\n", "rev3"),
+            "stale"
+        );
+        assert_eq!(record["anchor"]["rev"], "rev1");
+        assert_eq!(commit(&mut record, text, "rev4"), "attached");
     }
 }

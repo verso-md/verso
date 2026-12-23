@@ -209,7 +209,7 @@ Create merge revision using sentinel contributor `verso-merge` and message `auto
 
 ## `verso comment [<stem>.md] list [--all]`
 
-List comments. Default: active only. `--all` includes resolved ones. Re-anchor to current HEAD for display.
+List comments. Default: active only. `--all` includes resolved ones. Re-anchor to current HEAD for display. `[STALE]` and `[ORPHANED]` mark comments whose anchored text changed or is gone (spec §14, §15.2).
 
 ## `verso suggest [<stem>.md] list [--all]`
 
@@ -217,7 +217,7 @@ List suggestions. Default: pending only.
 
 ## `verso suggest [<stem>.md] apply <suggestion_id> [--commit]`
 
-Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8). If the anchored text occurs more than once in the HEAD revision, ignoring differences in whitespace and in the text around it, the anchor's position says which one to replace; the suggestion is then refused while the working copy has uncommitted changes, as they may have moved or removed it. If it occurs once, the suggestion is also refused unless it is clear that the match in the working copy is the text it was made for. Changes to other lines are normally fine, and so are changes to one side of the text, unless it is short and nothing else on its line was kept. Changing the text, copying it, or moving it past other text is not. In a large document in which much was changed or moved, the suggestion is refused as well, because comparing the two takes too long. A line that is the same as before, between lines that are the same, counts as the same line, even if it was typed again.
+Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8). A stale or orphaned suggestion is refused (spec §16.2). A suggestion becomes stale when a commit or merge changes the text it replaces, makes that text part of a longer word or number, or changes the text on both sides of it (spec §14.7). If the anchored text occurs more than once in the HEAD revision, ignoring differences in whitespace and in the text around it, the anchor's position says which one to replace; the suggestion is then refused while the working copy has uncommitted changes, as they may have moved or removed it. If it occurs once, the suggestion is also refused unless it is clear that the match in the working copy is the text it was made for. Changes to other lines are normally fine, and so are changes to one side of the text, unless it is short and nothing else on its line was kept. Changing the text, copying it, or moving it past other text is not. In a large document in which much was changed or moved, the suggestion is refused as well, because comparing the two takes too long. A line that is the same as before, between lines that are the same, counts as the same line, even if it was typed again.
 
 ## `verso comment [<stem>.md] add <body> [--line <n> | --anchor <token> | --quote <text> [--occurrence <n>]]`
 
