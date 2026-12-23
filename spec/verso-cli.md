@@ -477,6 +477,14 @@ It listens on `127.0.0.1` only, and answers `403` to:
 
 Its responses, like the daemon's, can't be shown in a frame.
 
+**Revisions of a document.** A document's address on this server or the daemon answers with the document as JSON if `Accept` has `application/json`, else with the web page if it has `text/html`, and else as Markdown. `/index.md`, where `/` is a document, is always Markdown. The JSON and Markdown have the text of the file, with uncommitted changes. With `?rev=<rev_id>` (protocol §3.5), they have that revision instead:
+
+- The text is the one that was committed, also if the revision is `HEAD`.
+- The response header `X-Verso-Revision` has the full ID. The JSON has it as `rev_id`, along with the revision's `parents`, `contributor`, `message`, `created_at`, `content_hash` and `content`. It doesn't have the `head` and `author` of the answer without `rev`, which are not about the revision. `title` is from the revision's text; `local_id`, `path` and `filename` are the document's.
+- The comment at the start of the Markdown, which is left out for `Accept: text/markdown` except at `/index.md`, names the revision, and not where to find comments and suggestions or how to add them, as those go with the latest text.
+- If `rev` is invalid, ambiguous, empty or there more than once, the answer is `400`, and `404` if there is no such revision, with a JSON object that has the message as `error`.
+- A redirect from a document's path to its address keeps `rev`.
+
 `--allow-origin <origin>` (repeatable) also accepts requests from that origin, and sends it CORS headers. They don't allow credentials, so where a token is required, pages of that origin can read responses only by sending the token, not with the session cookie.
 
 No credentials are needed by default. With `--auth`, requests need them as on the daemon; the token is new on each run, and is printed at startup along with a sign-in link that works once.

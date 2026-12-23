@@ -24,7 +24,9 @@ use crate::guard::{self, Guard, ServerKind, Sessions};
 use crate::index;
 use crate::watch::{is_store_noise, DirWatch, DirWatcher};
 use verso_core::canon;
-use verso_core::http_neg::{accept_has, base_url, build_api_hint_comment};
+use verso_core::http_neg::{
+    accept_has, base_url, build_api_hint_comment, build_revision_hint_comment,
+};
 use verso_core::identity::{BodyIdentity, RejectBody, RequestIdentity};
 use verso_core::objects::{self, Anchor, Contributor, Revision};
 use verso_core::store::Store;
@@ -1316,6 +1318,19 @@ struct RevisionDetailResponse {
     #[serde(flatten)]
     revision: RevisionResponse,
     content: String,
+}
+
+/// The JSON answer at a document's address that names a revision (`?rev=`). It
+/// has no `head` and no `author`, as [`DocResponse`] does: those are about the
+/// document now, and could be taken for the revision's.
+#[derive(Serialize)]
+struct NamedRevisionResponse {
+    local_id: LocalDocId,
+    path: String,
+    filename: String,
+    title: String,
+    #[serde(flatten)]
+    revision: RevisionDetailResponse,
 }
 
 #[derive(Deserialize)]
@@ -4699,17 +4714,6 @@ async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
     Some(document_file_response(guess_mime(path), bytes))
 }
 
-/// A redirect to `doc`'s page that keeps the query of `uri`, which can name a
-/// revision: without it, the page would show the latest one (protocol §3.5).
-fn redirect_to_page(doc: &DocRuntime, uri: &axum::http::Uri) -> Response {
-    let page = doc.page_path();
-    let url = match uri.query() {
-        Some(query) => format!("{page}?{query}"),
-        None => page,
-    };
-    Redirect::temporary(&url).into_response()
-}
-
 /// `/d/<local_id>`: a document's page. Browsers get the SPA; other clients
 /// get the document itself, as they do at `/`.
 async fn serve_doc_page(
@@ -4722,7 +4726,7 @@ async fn serve_doc_page(
         return serve_by_path(&local_id, uri, headers, registry).await;
     };
     let base = format!("{}{}", base_url(&headers), doc.page_path());
-    match negotiate_doc(&doc, &base, &headers) {
+    match negotiate_doc(&doc, &base, &uri, &headers) {
         Some(resp) => resp,
         None => serve_spa_files(uri).await,
     }
@@ -4740,17 +4744,55 @@ async fn serve_doc_subpath(
     let Some(doc) = registry.lookup(&local_id).await else {
         return serve_by_path(&format!("{local_id}/{rest}"), uri, headers, registry).await;
     };
-    if let Some(response) = try_serve_linked_file(&doc.store, &rest).await {
-        return response;
-    }
     let target = match doc.path.rsplit_once('/') {
         Some((dir, _)) => format!("{dir}/{rest}"),
-        None => rest,
+        None => rest.clone(),
     };
-    if let Some(target) = registry.find_by_path_refreshing(&target).await {
-        return redirect_to_page(&target, &uri);
+    let file = try_serve_linked_file(&doc.store, &rest).await;
+    // An assets directory can hold documents. Their files have the latest text,
+    // so with `rev` the document goes first.
+    if file.is_none() || !rev_query(&uri).is_empty() {
+        if let Some(target) = registry.find_by_path_refreshing(&target).await {
+            return redirect_to_doc(&target, &uri);
+        }
     }
-    not_found_page(uri, &headers).await
+    match file {
+        Some(response) => response,
+        None => not_found_page(uri, &headers).await,
+    }
+}
+
+/// The `rev` parameters of a query as they are, with a `?` before them, or
+/// nothing if there are none.
+fn rev_query(uri: &axum::http::Uri) -> String {
+    let query = uri.query().unwrap_or_default();
+    let revs: Vec<&str> = query
+        .split('&')
+        // Read each as `named_revision` does, which decodes the name.
+        .filter(|pair| query_pairs(pair).iter().any(|(name, _)| name == "rev"))
+        .collect();
+    if revs.is_empty() {
+        return String::new();
+    }
+    format!("?{}", revs.join("&"))
+}
+
+fn query_pairs(query: &str) -> Vec<(String, String)> {
+    // Not a URL's own, only something to read the query with.
+    let mut url = reqwest::Url::parse("http://localhost").expect("a valid URL");
+    url.set_query(Some(query));
+    url.query_pairs().into_owned().collect()
+}
+
+/// The revision that a document's address names with `?rev=` (protocol §3.5).
+fn named_revision(uri: &axum::http::Uri) -> Result<Option<String>> {
+    crate::ops::revision_parameter(query_pairs(uri.query().unwrap_or_default()))
+        .map_err(|e| BadRequestError(e.to_string()).into())
+}
+
+/// Redirect to a document's page, which must show the same revision.
+fn redirect_to_doc(doc: &DocRuntime, uri: &axum::http::Uri) -> Response {
+    Redirect::temporary(&format!("{}{}", doc.page_path(), rev_query(uri))).into_response()
 }
 
 /// `/d/<path>`, where `path` is relative to the served directory rather than
@@ -4764,7 +4806,7 @@ async fn serve_by_path(
     registry: Arc<DocRegistry>,
 ) -> Response {
     if let Some(doc) = registry.find_by_path_refreshing(path).await {
-        return redirect_to_page(&doc, &uri);
+        return redirect_to_doc(&doc, &uri);
     }
     for doc in registry.list() {
         let rest = match doc.path.rsplit_once('/') {
@@ -5229,7 +5271,7 @@ async fn serve_spa(
 ) -> Response {
     if registry.scope == ServeScope::Daemon {
         return match uri.path() {
-            "/" => daemon_root(uri, registry).await,
+            "/" => daemon_root(registry, &uri).await,
             _ => serve_spa_files(uri).await,
         };
     }
@@ -5255,9 +5297,9 @@ async fn serve_spa(
         // `/index.md` pins the response to Markdown + hint, regardless of
         // Accept — for LLM browsing tools that can't set request headers.
         if uri.path() == "/index.md" {
-            return markdown_response(&doc.store, &base, false);
+            return markdown_response(&doc.store, &base, &uri, false);
         }
-        if let Some(resp) = negotiate_doc(doc, &base, &headers) {
+        if let Some(resp) = negotiate_doc(doc, &base, &uri, &headers) {
             return resp;
         }
     }
@@ -5268,7 +5310,7 @@ async fn serve_spa(
 /// `/` on the daemon: the document list, or the document when the index has
 /// only that one. An archived or missing document still needs the list, where
 /// it can be brought back. With none, say what to do instead.
-async fn daemon_root(uri: axum::http::Uri, registry: Arc<DocRegistry>) -> Response {
+async fn daemon_root(registry: Arc<DocRegistry>, uri: &axum::http::Uri) -> Response {
     let (entries, only) = spawn_blocking(move || {
         registry.refresh_or_warn();
         let entries = registry.indexed();
@@ -5286,42 +5328,85 @@ async fn daemon_root(uri: axum::http::Uri, registry: Arc<DocRegistry>) -> Respon
         _ if entries.is_empty() => {
             "No verso documents yet. Open one with `verso open <file.md>`.\n".into_response()
         }
-        Some(doc) => redirect_to_page(&doc, &uri),
+        Some(doc) => redirect_to_doc(&doc, uri),
         None => Redirect::to("/home").into_response(),
     }
 }
 
 /// The document itself, for a client that isn't a browser: JSON or Markdown,
 /// by `Accept`. `None` when the client wants HTML. `base` is the document's
-/// URL, which the Markdown hint builds API URLs from.
-fn negotiate_doc(doc: &DocRuntime, base: &str, headers: &HeaderMap) -> Option<Response> {
+/// URL, which the Markdown hint builds API URLs from. If `uri` names a revision,
+/// it is that one or an error, never the latest text.
+fn negotiate_doc(
+    doc: &DocRuntime,
+    base: &str,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if accept_has(accept, "application/json") {
-        return Some(match build_doc_response(doc) {
-            Ok(doc) => with_vary(Json(doc).into_response()),
-            Err(e) => with_vary(AppError(e).into_response()),
-        });
+        return Some(with_vary(
+            json_response(doc, uri).unwrap_or_else(|e| AppError(e).into_response()),
+        ));
     }
     if accept_has(accept, "text/html") {
         return None;
     }
     // text/markdown → clean Markdown; anything else (*/* or absent) → Markdown + hint
     let clean = accept_has(accept, "text/markdown");
-    Some(markdown_response(&doc.store, base, clean))
+    Some(markdown_response(&doc.store, base, uri, clean))
 }
 
-fn markdown_response(store: &Store, base: &str, clean: bool) -> Response {
-    match build_markdown_response(store, base, clean) {
-        Ok(body) => Response::builder()
-            .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
-            .header(header::VARY, "Accept")
-            .body(axum::body::Body::from(body))
-            .unwrap(),
-        Err(e) => with_vary(AppError(e).into_response()),
-    }
+/// The response header with the ID of the revision that the address names. Clean
+/// Markdown has no other place for it.
+pub(crate) const REVISION_HEADER: header::HeaderName =
+    header::HeaderName::from_static("x-verso-revision");
+
+fn json_response(doc: &DocRuntime, uri: &axum::http::Uri) -> Result<Response> {
+    let Some(rev) = named_revision(uri)? else {
+        return Ok(Json(build_doc_response(doc)?).into_response());
+    };
+    let revision = build_revision_detail_response(&doc.store, &rev)?;
+    let rev_id = revision.revision.rev_id.clone();
+    let filename = format!("{}.md", doc.store.stem);
+    let response = NamedRevisionResponse {
+        local_id: doc.local_id.clone(),
+        path: doc.path.clone(),
+        title: title_of(&revision.content).unwrap_or_else(|| filename.clone()),
+        filename,
+        revision,
+    };
+    Ok(([(REVISION_HEADER, rev_id)], Json(response)).into_response())
+}
+
+fn markdown_response(store: &Store, base: &str, uri: &axum::http::Uri, clean: bool) -> Response {
+    let build = || -> Result<Response> {
+        let content_type = [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")];
+        let Some(rev) = named_revision(uri)? else {
+            let body = build_markdown_response(store, base, clean)?;
+            return Ok((content_type, body).into_response());
+        };
+        let RevisionDetailResponse { revision, content } =
+            build_revision_detail_response(store, &rev)?;
+        let body = if clean {
+            content
+        } else {
+            // Who asks for `/index.md` may be unable to set `Accept`, and could
+            // get the web page at `base`.
+            let latest = match uri.path() {
+                "/index.md" => format!("{base}/index.md"),
+                _ => base.to_string(),
+            };
+            let comment = build_revision_hint_comment(base, &latest, &revision.rev_id);
+            format!("{comment}\n\n{content}")
+        };
+        let rev_id = [(REVISION_HEADER, revision.rev_id)];
+        Ok((content_type, rev_id, body).into_response())
+    };
+    with_vary(build().unwrap_or_else(|e| AppError(e).into_response()))
 }
 
 /// Adds `Vary: Accept` to any response (used for error paths in the negotiated route).
@@ -7472,6 +7557,195 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         }
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `?rev=` at every address that answers with Markdown or JSON.
+    #[tokio::test]
+    async fn test_addresses_honor_rev() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        let first = init_doc_with_revision(&root, "# First\n", "a <a@x>");
+        let store = Store::open_for_file(&root.join("document.md")).unwrap();
+        // Two more. The messages, found by trying, give IDs with the same first 8
+        // characters.
+        let commit = |message: &str, content: &str| {
+            let content_hash = canon::content_hash(content);
+            store
+                .store_object(&content_hash, content.as_bytes())
+                .unwrap();
+            let rev = Revision {
+                rev_id: Revision::compute_id(&[], "test", Some(message), &content_hash, &[]),
+                parents: vec![],
+                contributor: "test".to_string(),
+                message: Some(message.to_string()),
+                content_hash,
+                assets: vec![],
+                created_at: "2025-01-02T00:00:00.000Z".to_string(),
+                session: None,
+            };
+            store.store_revision(&rev).unwrap();
+            rev.rev_id
+        };
+        let other = commit("278024", "# Other\n");
+        let head = commit("12612", "# Head\n");
+        assert_eq!(other[..8], head[..8]);
+        store.write_head(&head).unwrap();
+        store.overwrite_working_copy("# Uncommitted\n").unwrap();
+
+        let folder = DocRegistry::new(discover_folder(&root).unwrap(), ServeScope::Folder);
+        let page = folder.default_doc().unwrap().page_path();
+        let router = build_router(folder);
+        let get = |uri: String, accept: &'static str| {
+            let router = router.clone();
+            async move {
+                let req = Request::get(&uri)
+                    .header("Accept", accept)
+                    .header("Host", "localhost:3773")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let resp = router.oneshot(req).await.unwrap();
+                let (parts, body) = resp.into_parts();
+                let body = to_bytes(body, usize::MAX).await.unwrap();
+                let body = String::from_utf8_lossy(&body).to_string();
+                (parts.status, parts.headers, body)
+            }
+        };
+
+        for address in ["/".to_string(), page.clone(), format!("{page}/")] {
+            for (rev, id, text) in [
+                (first.as_str(), &first, "# First\n"),
+                (&first[..8], &first, "# First\n"),
+                (&other, &other, "# Other\n"),
+                (&other[..9], &other, "# Other\n"),
+                // HEAD's own text, without the uncommitted edit
+                (&head, &head, "# Head\n"),
+            ] {
+                let uri = format!("{address}?x=1&rev={rev}");
+                let (status, headers, body) = get(uri.clone(), "text/markdown").await;
+                assert_eq!((status, body.as_str()), (StatusCode::OK, text), "{uri}");
+                assert_eq!(headers[REVISION_HEADER], id.as_str(), "{uri}");
+                assert_eq!(headers[header::VARY], "Accept");
+
+                let (status, headers, body) = get(uri.clone(), "*/*").await;
+                assert_eq!(status, StatusCode::OK, "{uri}");
+                assert_eq!(headers[REVISION_HEADER], id.as_str(), "{uri}");
+                assert!(body.ends_with(&format!("-->\n\n{text}")), "{uri}: {body}");
+                assert!(body.contains(&format!("/api/revisions/{id}\n")), "{body}");
+                assert!(!body.contains("/api/comments"), "{body}");
+                assert!(!body.contains("Current head"), "{body}");
+
+                let (status, headers, body) = get(uri.clone(), "application/json").await;
+                assert_eq!(status, StatusCode::OK, "{uri}");
+                assert_eq!(headers[REVISION_HEADER], id.as_str(), "{uri}");
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(json["rev_id"], id.as_str());
+                assert_eq!(json["content"], text);
+                assert_eq!(json["title"], text[2..].trim());
+                assert_eq!(json["filename"], "document.md");
+                assert_eq!(format!("/d/{}", json["local_id"].as_str().unwrap()), page);
+                assert!(json.get("head").is_none() && json.get("author").is_none());
+            }
+
+            let hash = canon::content_hash("# First\n");
+            for (query, expected) in [
+                (format!("rev={}", "f".repeat(64)), StatusCode::NOT_FOUND),
+                ("rev=ffffffff".to_string(), StatusCode::NOT_FOUND),
+                // A content blob isn't a revision.
+                (format!("rev={hash}"), StatusCode::NOT_FOUND),
+                (format!("rev={}", &head[..8]), StatusCode::BAD_REQUEST),
+                (format!("rev={}", &first[..7]), StatusCode::BAD_REQUEST),
+                (format!("rev={first}0"), StatusCode::BAD_REQUEST),
+                ("rev=ABCDEF0123".to_string(), StatusCode::BAD_REQUEST),
+                ("rev=../../HEAD".to_string(), StatusCode::BAD_REQUEST),
+                ("rev=".to_string(), StatusCode::BAD_REQUEST),
+                ("rev".to_string(), StatusCode::BAD_REQUEST),
+                ("%72ev=".to_string(), StatusCode::BAD_REQUEST),
+                (format!("rev={first}&rev={first}"), StatusCode::BAD_REQUEST),
+            ] {
+                for accept in ["text/markdown", "*/*", "application/json"] {
+                    let uri = format!("{address}?{query}");
+                    let (status, headers, body) = get(uri.clone(), accept).await;
+                    assert_eq!(status, expected, "{uri}: {body}");
+                    assert_eq!(headers[header::VARY], "Accept");
+                    assert!(headers.get(REVISION_HEADER).is_none());
+                    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    assert!(json["error"].is_string(), "{uri}: {body}");
+                }
+            }
+
+            // Without `rev`: the working copy, as ever.
+            let (_, headers, body) = get(format!("{address}?x=1"), "text/markdown").await;
+            assert_eq!(body, "# Uncommitted\n");
+            assert!(headers.get(REVISION_HEADER).is_none());
+            let (_, _, body) = get(address.clone(), "application/json").await;
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["head"], head.as_str());
+            assert!(json.get("rev_id").is_none());
+        }
+
+        let (_, _, body) = get(format!("/index.md?rev={first}"), "text/html").await;
+        assert!(body.ends_with("-->\n\n# First\n"), "{body}");
+        // `/` would give this client the web page.
+        let latest = "GET http://localhost:3773/index.md\n";
+        assert!(body.contains(latest), "{body}");
+        let (_, _, body) = get(format!("/?rev={first}"), "*/*").await;
+        assert!(body.contains("GET http://localhost:3773\n"), "{body}");
+        let (status, ..) = get("/index.md?rev=nope".to_string(), "text/html").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // By path: a redirect that keeps `rev`, and nothing else.
+        for uri in ["/d/document", "/d/document.md", &format!("{page}/document")] {
+            for (query, kept) in [
+                (format!("?x=1&rev={first}&y"), format!("?rev={first}")),
+                ("?rev=".to_string(), "?rev=".to_string()),
+                ("?rev=a&%72ev=b".to_string(), "?rev=a&%72ev=b".to_string()),
+                ("?x=1".to_string(), String::new()),
+                (String::new(), String::new()),
+            ] {
+                let (status, headers, _) = get(format!("{uri}{query}"), "*/*").await;
+                assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+                assert_eq!(headers[header::LOCATION], format!("{page}{kept}"));
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A document in another's assets directory is served as a file, which has
+    /// the latest text. With `?rev=` that would be the wrong text.
+    #[tokio::test]
+    async fn test_rev_of_document_in_assets_dir_redirects() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        init_named_doc(&root, "readme", "# Readme\n");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        init_named_doc(&root.join("assets"), "spec", "# Spec\n");
+        fs::write(root.join("assets/a.svg"), "<svg/>").unwrap();
+        let state = DocRegistry::new(discover_workspace(&root).unwrap(), ServeScope::Workspace);
+        let readme = doc_at(&state, "readme").page_path();
+        let spec = doc_at(&state, "assets/spec").page_path();
+        let router = build_router(state);
+        let get = |uri: String| {
+            let req = Request::get(uri).body(axum::body::Body::empty()).unwrap();
+            router.clone().oneshot(req)
+        };
+        let resp = get(format!("{readme}/assets/spec.md?rev=0123456789"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            resp.headers()[header::LOCATION],
+            format!("{spec}?rev=0123456789")
+        );
+        for file in ["spec.md", "a.svg?rev=0123456789"] {
+            let resp = get(format!("{readme}/assets/{file}")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

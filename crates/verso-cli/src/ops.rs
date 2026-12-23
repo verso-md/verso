@@ -465,10 +465,20 @@ fn url_revision(url: &str) -> Result<Option<String>> {
              use `?rev=<id>`, before any `#`"
         );
     }
-    let mut revisions = url.query_pairs().filter(|(name, _)| name == "rev");
+    revision_parameter(url.query_pairs())
+}
+
+/// The revision that `rev` names in the query of a document's address (protocol
+/// §3.5). It is valid as an ID or a prefix of one, but there may be no such
+/// revision, or several.
+pub(crate) fn revision_parameter<K: AsRef<str>, V: AsRef<str>>(
+    query: impl IntoIterator<Item = (K, V)>,
+) -> Result<Option<String>> {
+    let mut revisions = query.into_iter().filter(|(name, _)| name.as_ref() == "rev");
     let Some((_, revision)) = revisions.next() else {
         return Ok(None);
     };
+    let revision = revision.as_ref();
     if revisions.next().is_some() {
         fail!(InvalidInput, "the URL has more than one `rev`");
     }
@@ -482,7 +492,7 @@ fn url_revision(url: &str) -> Result<Option<String>> {
              give an ID, or at least its first 8 characters"
         );
     }
-    Ok(Some(revision.into_owned()))
+    Ok(Some(revision.to_string()))
 }
 
 /// Whether the store has a revision other than `rev_id` whose ID starts with `prefix`.

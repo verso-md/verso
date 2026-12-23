@@ -255,6 +255,7 @@ impl Guard {
                 .allow_origin(origins)
                 .allow_methods(AllowMethods::mirror_request())
                 .allow_headers(AllowHeaders::mirror_request())
+                .expose_headers([crate::serve::REVISION_HEADER])
         })
     }
 
@@ -704,6 +705,12 @@ mod tests {
         assert_eq!(
             response.headers()["access-control-allow-headers"],
             "authorization"
+        );
+        let request = [("origin", extra), ("authorization", "Bearer nope")];
+        let response = send(&app, "GET", "/health", &request).await;
+        assert_eq!(
+            response.headers()["access-control-expose-headers"],
+            "x-verso-revision"
         );
     }
 
