@@ -560,6 +560,7 @@ impl Coordinator {
         if ids.is_empty() {
             return;
         }
+        let since = Instant::now();
         let this = self.clone();
         let docs = spawn_blocking(move || this.local_states(ids)).await;
         let mut by_server: HashMap<String, Vec<(String, LocalState)>> = HashMap::new();
@@ -571,7 +572,7 @@ impl Coordinator {
             let this = self.clone();
             tokio::spawn(async move {
                 for batch in docs.chunks(MAX_BATCH) {
-                    this.check_batch(&server, batch, is_sweep).await;
+                    this.check_batch(&server, batch, since, is_sweep).await;
                 }
             });
         }
@@ -604,6 +605,7 @@ impl Coordinator {
         self: &Arc<Self>,
         server: &str,
         docs: &[(String, LocalState)],
+        since: Instant,
         is_sweep: bool,
     ) {
         let doc_ids: HashSet<&str> = docs.iter().map(|(_, l)| l.target.doc_id.as_str()).collect();
@@ -629,7 +631,7 @@ impl Coordinator {
                         }
                         continue;
                     }
-                    self.catalog.remote_checked(id, Err(error.clone()));
+                    self.catalog.remote_checked(id, since, Err(error.clone()));
                     if let Some(doc) = self.registry.get(id) {
                         doc.note_sync_failure(false).await;
                     }
@@ -646,7 +648,7 @@ impl Coordinator {
             let Some(remote) = states.get(&local.target.doc_id) else {
                 let error = "the server doesn't have this document".to_string();
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
-                self.catalog.remote_checked(id, Err(error));
+                self.catalog.remote_checked(id, since, Err(error));
                 self.failures.lock().unwrap().remove(id);
                 continue;
             };
@@ -661,7 +663,8 @@ impl Coordinator {
                 self.request_sync(id, Some(remote.clone()));
             } else {
                 self.failures.lock().unwrap().remove(id);
-                self.catalog.remote_checked(id, Ok(remote.matches(local)));
+                self.catalog
+                    .remote_checked(id, since, Ok(remote.matches(local)));
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {

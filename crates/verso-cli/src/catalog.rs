@@ -643,6 +643,11 @@ impl Remote {
         }
     }
 
+    /// The URL and document ID, if the config can be read.
+    fn name(&self) -> Option<(String, String)> {
+        self.target().map(|t| (t.url.clone(), t.doc_id.clone()))
+    }
+
     fn target(&self) -> Option<&SyncTarget> {
         self.configured.as_ref()?.as_ref()
     }
@@ -670,7 +675,12 @@ struct Record {
     /// When `details` were read, as a [`Catalog::reads`] number.
     read: u64,
     sync_state: Option<SyncState>,
-    matches_remote: bool,
+    /// The URL and document ID of the remote that was the same as the document
+    /// when last checked or synced with. Kept with the result, so it doesn't
+    /// count for another remote.
+    matched: Option<(String, String)>,
+    /// When the last sync ended.
+    synced_at: Option<Instant>,
     syncing: bool,
     sync_error: Option<String>,
 }
@@ -742,7 +752,7 @@ impl Record {
             pending_suggestion_count: details.and_then(|d| d.pending_suggestions),
             last_activity_at: details.and_then(|d| d.last_activity).map(format_time),
             sync_state: self.sync_state,
-            matches_remote: self.matches_remote,
+            matches_remote: self.matched.is_some() && self.matched == self.remote.name(),
             syncing: self.syncing,
             sync_error: self.sync_error.clone(),
         }
@@ -1022,7 +1032,8 @@ impl Catalog {
             r.syncing = false;
             r.sync_error = None;
             r.sync_state = Some(state);
-            r.matches_remote = matches_remote;
+            r.matched = r.remote.name().filter(|_| matches_remote);
+            r.synced_at = Some(Instant::now());
         });
         self.read(id);
     }
@@ -1033,16 +1044,19 @@ impl Catalog {
         self.update_sync(id, |r| {
             r.syncing = false;
             r.sync_error = Some(error);
+            r.synced_at = Some(Instant::now());
         });
         self.read(id);
     }
 
     /// Record whether the document's remote was found to be the same as the
-    /// document, or why it couldn't be checked.
-    pub(crate) fn remote_checked(&self, id: &str, found: Result<bool, String>) {
+    /// document, or why it couldn't be checked. `since` is when the check
+    /// began: what a sync found after that is newer.
+    pub(crate) fn remote_checked(&self, id: &str, since: Instant, found: Result<bool, String>) {
         self.update_sync(id, |r| match found {
+            _ if r.syncing || r.synced_at.is_some_and(|at| at > since) => {}
             Ok(matches) => {
-                r.matches_remote = matches;
+                r.matched = r.remote.name().filter(|_| matches);
                 r.sync_error = None;
             }
             Err(error) => r.sync_error = Some(error),
@@ -1191,7 +1205,8 @@ impl Catalog {
                         stamp: None,
                         read: 0,
                         sync_state: None,
-                        matches_remote: false,
+                        matched: None,
+                        synced_at: None,
                         syncing: false,
                         sync_error: None,
                     },
@@ -1207,10 +1222,6 @@ impl Catalog {
                 || record.last_seen != doc.last_seen
             {
                 before.insert(doc.id.clone(), record.summary(&doc.id));
-            }
-            let target = |r: &Remote| r.target().map(|t| (t.url.clone(), t.doc_id.clone()));
-            if target(&record.remote) != target(&doc.remote) {
-                record.matches_remote = false;
             }
             record.path = doc.path;
             record.last_seen = doc.last_seen;

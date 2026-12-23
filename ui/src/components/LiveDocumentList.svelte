@@ -1,10 +1,13 @@
 <script lang="ts">
   import type { DaemonDocument } from '../lib/daemonApi';
-  import { reviewCounts, syncStatusOf, timeAgo } from '../lib/liveDocuments';
+  import { reviewCounts, syncStatusOf, timeAgo, type DocSyncStatus } from '../lib/liveDocuments';
   import { docBase } from '../lib/api';
 
   // `showSync`: whether the server syncs documents, so has a status to show.
   let { docs, showSync }: { docs: DaemonDocument[]; showSync: boolean } = $props();
+
+  /** Whether to say in full what the reader has to do. */
+  const needsAction = (sync: DocSyncStatus) => sync.kind === 'conflict' || sync.kind === 'remote-ahead';
 
   let now = $state(Date.now());
 
@@ -24,8 +27,8 @@
   <ul class="doc-list">
     {#each docs as d (d.id)}
       {@const sync = showSync ? syncStatusOf(d) : null}
-      <li>
-        <a href={docBase(d.id)} class="doc-link">
+      <li class="doc-item">
+        <a href={docBase(d.id)} class="doc-link" aria-describedby={sync ? `sync-${d.id}` : undefined}>
           <span class="line">
             <span class="title">{d.title}</span>
             {#if d.lastActivityAt}
@@ -34,7 +37,7 @@
               </time>
             {/if}
           </span>
-          <span class="line">
+          <span class="line below">
             <span class="meta path" title={d.path}>{d.displayPath}</span>
             <span class="facts">
               {#each reviewCounts(d) as count}
@@ -45,7 +48,13 @@
               {/if}
             </span>
           </span>
+          {#if sync && needsAction(sync)}
+            <span class="meta detail" id="sync-{d.id}">{sync.detail}</span>
+          {/if}
         </a>
+        {#if sync && !needsAction(sync)}
+          <span class="sr-only" id="sync-{d.id}">{sync.detail}</span>
+        {/if}
       </li>
     {/each}
   </ul>
@@ -71,6 +80,10 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  .doc-item {
+    position: relative; /* Keeps .sr-only text from adding to the page's height. */
   }
 
   .doc-link {
@@ -126,6 +139,11 @@
     min-width: 0;
   }
 
+  .detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .facts {
     display: flex;
     flex-shrink: 0;
@@ -141,9 +159,19 @@
     color: var(--diff-del-text);
   }
 
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
   @media (max-width: 600px) {
     /* The path gets a line of its own. */
-    .line:last-child {
+    .line.below {
       flex-direction: column;
       align-items: stretch;
     }

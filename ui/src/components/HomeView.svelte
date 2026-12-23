@@ -43,9 +43,13 @@
         if (capabilities?.localDocuments) {
           showSync = capabilities.backgroundSync;
           unfollow = followDocuments(docs => {
-            const isFirst = liveDocs === null;
-            if (show(docs.map(asWorkspaceDoc), isFirst)) liveDocs = docs;
-          }, () => { localState = 'unreadable'; });
+            // Not for an empty list: `/` might send the browser back here.
+            const mayLeave = liveDocs === null && docs.length > 0;
+            if (show(docs.map(asWorkspaceDoc), mayLeave)) liveDocs = docs;
+          }, () => { localState = 'unreadable'; }, () => {
+            // A list on view stays; the top bar says that it isn't live.
+            if (liveDocs === null) localState = 'error';
+          });
           return;
         }
         const docs = await getWorkspaceDocs();
@@ -65,10 +69,10 @@
     };
   }
 
-  /** Show `docs`, or on arriving here (`isFirst`), leave for the only one. */
-  function show(docs: WorkspaceDoc[], isFirst: boolean): boolean {
+  /** Show `docs`, or, on arriving here (`mayLeave`), go to the only one. */
+  function show(docs: WorkspaceDoc[], mayLeave: boolean): boolean {
     // One document has nothing to list: show it.
-    if (isFirst && docs.length <= 1) {
+    if (mayLeave && docs.length <= 1) {
       window.location.replace(docs.length === 1 ? docHref(docs[0]) : '/');
       return false;
     }

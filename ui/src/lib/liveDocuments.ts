@@ -2,6 +2,7 @@
 import { getDocuments, GraphqlError, subscribeDaemonEvents, type DaemonDocument, type DaemonEvent } from './daemonApi';
 import { UnreadableReplyError } from './api';
 import { coalescedRefetch } from './reviewRefetch';
+import { connectionStatus } from './stores';
 import type { WorkspaceDoc } from './types';
 
 /** The list after `event`, which carries the document as it is now. */
@@ -35,12 +36,14 @@ export function asWorkspaceDoc(d: DaemonDocument): WorkspaceDoc {
 /**
  * Call `onChange` with the documents to show, now and whenever they change.
  * Recovers by itself when the connection drops. `onIncompatible`: the daemon
- * is from another version, and no more changes will arrive.
+ * is from another version, and no more changes will arrive. `onProblem`: the
+ * list can't be fetched just now; it is tried again.
  * Returns a function that stops it.
  */
 export function followDocuments(
   onChange: (docs: DaemonDocument[]) => void,
   onIncompatible: () => void,
+  onProblem?: () => void,
 ): () => void {
   let stopped = false;
   let docs: DaemonDocument[] = [];
@@ -52,6 +55,8 @@ export function followDocuments(
   function giveUp() {
     if (stopped) return;
     stop();
+    // Nothing is retried any more, so don't show "offline, still retrying".
+    connectionStatus.set('connecting');
     onIncompatible();
   }
 
@@ -75,7 +80,11 @@ export function followDocuments(
     // Until it works: events alone don't make up for a list that is missing.
     maxErrorRetries: Infinity,
     retryDelayMs: 2000,
-    onError: e => { if (!stopped) console.error('Failed to fetch the documents:', e); },
+    onError: e => {
+      if (stopped) return;
+      console.error('Failed to fetch the documents:', e);
+      onProblem?.();
+    },
   });
 
   const unsubscribe = subscribeDaemonEvents(event => {
@@ -87,7 +96,7 @@ export function followDocuments(
       docs = applyEvent(docs, event);
       onChange(listed(docs));
     }
-  }, giveUp);
+  }, giveUp, onProblem);
 
   function stop() {
     stopped = true;
@@ -126,12 +135,16 @@ export function syncStatusOf(d: DaemonDocument): DocSyncStatus | null {
     }
   }
   if (error) return { kind: 'offline', label: 'offline', detail: error };
-  if (d.matchesRemote) return { kind: 'synced', label: 'synced', detail: `Same as on ${d.remoteUrl}` };
+  if (d.matchesRemote) return { kind: 'synced', label: 'synced', detail: `What is committed here is the same as on ${d.remoteUrl}` };
   if (d.syncState === 'SYNCED') {
     const detail = d.upload === 'HELD'
       ? 'Changes made here stay on this machine until you run: verso daemon allow'
       : 'Changes made here stay on this machine. To send them, run: verso push';
     return { kind: 'not-uploaded', label: 'not uploaded', detail };
+  }
+  // The remote may never be contacted.
+  if (d.upload === 'KEPT_LOCAL') {
+    return { kind: 'not-uploaded', label: 'not uploaded', detail: 'Changes made here stay on this machine, as you chose' };
   }
   return { kind: 'unchecked', label: 'not checked yet', detail: `Not compared with ${d.remoteUrl} yet` };
 }

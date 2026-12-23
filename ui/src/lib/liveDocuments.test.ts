@@ -20,6 +20,7 @@ describe('syncStatusOf', () => {
     ['found the same without a sync', { matchesRemote: true }, 'synced'],
     ['synced', { matchesRemote: true, syncState: 'SYNCED' }, 'synced'],
     ['synced, with changes that stay here', { syncState: 'SYNCED', upload: 'HELD' }, 'not-uploaded'],
+    ['kept local, remote never used', { upload: 'KEPT_LOCAL' }, 'not-uploaded'],
     ['running', { syncing: true, syncState: 'CONFLICT', syncError: 'x' }, 'syncing'],
     ['held back by edits', { syncState: 'REMOTE_AHEAD' }, 'remote-ahead'],
     ['conflict', { syncState: 'CONFLICT' }, 'conflict'],
@@ -129,9 +130,10 @@ describe('followDocuments', () => {
     vi.stubGlobal('fetch', fetchMock);
     const onChange = vi.fn();
     const onIncompatible = vi.fn();
-    const stop = followDocuments(onChange, onIncompatible);
+    const onProblem = vi.fn();
+    const stop = followDocuments(onChange, onIncompatible, onProblem);
     const titles = () => (onChange.mock.lastCall?.[0] as DaemonDocument[] | undefined)?.map(d => d.title);
-    return { stop, onChange, onIncompatible, fetchMock, titles };
+    return { stop, onChange, onIncompatible, onProblem, fetchMock, titles };
   }
   const documents = (...docs: DaemonDocument[]) => async () => reply({ data: { documents: docs } });
   const update = (doc: DaemonDocument) => ({ type: 'DOCUMENT_UPDATED', documentId: doc.id, document: doc }) as const;
@@ -198,6 +200,22 @@ describe('followDocuments', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     expect(f.onChange).not.toHaveBeenCalled();
     isDown = false;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.titles()).toEqual(['Plan']);
+    f.stop();
+  });
+
+  it("keeps trying when the daemon can't answer just now", async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let isBroken = true;
+    const f = follow(async () => isBroken
+      ? reply({ data: null, errors: [{ message: 'failed to read the document index', path: ['documents'] }] })
+      : reply({ data: { documents: [docOf()] } }));
+    FakeSocket.last.subscribe();
+    await flush();
+    expect(f.onProblem).toHaveBeenCalled();
+    expect(f.onIncompatible).not.toHaveBeenCalled();
+    isBroken = false;
     await vi.advanceTimersByTimeAsync(2000);
     expect(f.titles()).toEqual(['Plan']);
     f.stop();

@@ -63,7 +63,10 @@ async function query<T>(text: string): Promise<T> {
     body: JSON.stringify({ query: text }),
   });
   if (!res.ok) throw new HttpError(res.status, `POST /graphql failed: ${res.status}`);
-  const { data, errors } = await readJson<{ data?: T | null; errors?: { message: string }[] }>(res);
+  const { data, errors } = await readJson<{ data?: T | null; errors?: { message: string; path?: unknown[] }[] }>(res);
+  // An error with a path is from answering the query, such as an index that
+  // can't be read just now. One without is about the query itself.
+  if (errors?.[0]?.path?.length) throw new Error(`POST /graphql failed: ${errors[0].message}`);
   if (errors?.length || !data) throw new GraphqlError(errors?.[0]?.message ?? 'no data');
   return data;
 }
@@ -94,12 +97,14 @@ export async function getDocuments(): Promise<DaemonDocument[]> {
 /**
  * Listen for changes to the daemon's documents, reconnecting when the socket
  * drops. Each connection starts with a `SUBSCRIBED` event. `onRefused`: the
- * server doesn't know this subscription; nothing more will arrive.
+ * server doesn't know this subscription; nothing more will arrive. `onDown`:
+ * the connection dropped, or couldn't be made.
  * Returns a function that disconnects.
  */
 export function subscribeDaemonEvents(
   onEvent: (event: DaemonEvent) => void,
   onRefused: (e: GraphqlError) => void,
+  onDown?: () => void,
 ): () => void {
   const subscription = `subscription { daemonEvents { type documentId document { ${DOCUMENT_FIELDS} } } }`;
   const stop = keepSocketOpen({
@@ -132,7 +137,10 @@ export function subscribeDaemonEvents(
     },
     // A refused WebSocket doesn't say why. If it was for want of a session,
     // this request is refused too, and `apiFetch` notes it.
-    onDown: () => { getCapabilities().catch(() => {}); },
+    onDown: () => {
+      getCapabilities().catch(() => {});
+      onDown?.();
+    },
   });
   function refuse(errors?: { message: string }[]) {
     stop();

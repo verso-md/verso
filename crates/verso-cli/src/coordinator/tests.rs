@@ -139,6 +139,23 @@ async fn a_summary_says_whether_the_remote_is_the_same() {
     doc.set_auto_push(true);
     register(&doc.store);
     wait_for("the push", || has("matches_remote: true")).await;
+
+    // A check that began before that sync ended knows less.
+    let catalog = &coordinator.catalog;
+    let begun = Instant::now();
+    catalog.synced(&doc.id, SyncState::Synced, false);
+    catalog.remote_checked(&doc.id, begun, Ok(true));
+    assert!(has("matches_remote: false"));
+    catalog.remote_checked(&doc.id, Instant::now(), Ok(true));
+    assert!(has("matches_remote: true"));
+
+    // What is known of one remote says nothing about another.
+    let real = doc.store.read_config().unwrap();
+    let mut config = real.clone();
+    config.remotes.get_mut("origin").unwrap().doc_id = "another00000".into();
+    doc.store.write_config(&config).unwrap();
+    catalog.refresh().unwrap();
+    assert!(has("matches_remote: false"));
 }
 
 /// Not through the index: `git checkout`, or `verso serve`.
