@@ -2042,6 +2042,42 @@ fn a_moved_document_stays_excluded_whatever_its_remote_was_then() {
 }
 
 #[test]
+fn a_forced_unpack_needs_no_index() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    env.ok(&["pack", &file]);
+    let bundle = Path::new(&file).with_extension("verso");
+    let args = ["unpack", "--force", bundle.to_str().unwrap()];
+    let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+    let is_excluded = || {
+        let config = std::fs::read_to_string(&config).unwrap();
+        config.contains("excluded = true")
+    };
+
+    let mut homeless = env.command(Path::new(VERSO), &args);
+    homeless.env_remove("VERSO_HOME").env_remove("HOME");
+    let out = homeless.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!is_excluded());
+
+    // It could say that the document is excluded.
+    for name in ["state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(env.home().join(name));
+    }
+    std::fs::write(
+        env.home().join("state.db"),
+        "not a database, but longer\n".repeat(200),
+    )
+    .unwrap();
+    let out = env.run(&args);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("can't tell whether"), "{err}");
+    assert!(is_excluded());
+}
+
+#[test]
 fn a_failed_forced_unpack_changes_nothing() {
     let env = Env::new();
     let file = env.doc("a", "plan");

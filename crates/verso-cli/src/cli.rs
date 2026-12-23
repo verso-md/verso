@@ -3764,23 +3764,28 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // The user's own `auto_push = false`, and whether they excluded the document
     // from background sync, outlive the store they were set in.
     let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
-    let old_config = old_store.as_ref().and_then(|s| s.read_config().ok());
+    let old_config = match old_store.as_ref().map(Store::read_config) {
+        // Only busy: it isn't known what the config says.
+        Some(Err(e)) if crate::catalog::is_held(&e) => return Err(e),
+        config => config.and_then(Result::ok),
+    };
     let was_excluded = match (&old_store, &old_config) {
-        (None, _) => None,
-        (Some(_), None) => {
-            if !quiet {
-                eprintln!(
-                    "note: can't tell from the old config.toml whether the document was excluded \
-                     from background sync, so now it is"
-                );
-            }
-            Some(true)
-        }
+        (None, _) => Some(None),
+        (Some(_), None) => None,
         (Some(store), Some(config)) => match config.sync.excluded {
-            None => index::is_excluded(store, Some(config))?.then_some(true),
-            excluded => excluded,
+            None => (index::is_excluded(store, Some(config)).ok()).map(|x| x.then_some(true)),
+            excluded => Some(excluded),
         },
     };
+    let was_excluded = was_excluded.unwrap_or_else(|| {
+        if !quiet {
+            eprintln!(
+                "note: can't tell whether the old document was excluded from background sync, \
+                 so the new one is"
+            );
+        }
+        Some(true)
+    });
     for (path, data) in &mut entries_data {
         if is_store_file(path, "config.toml") {
             if let Some(changed) = set_bundled_exclusion(data, was_excluded)? {

@@ -446,10 +446,9 @@ pub(crate) fn is_excluded(store: &Store, config: Option<&Config>) -> Result<bool
     if let Some(excluded) = config.and_then(|c| c.sync.excluded) {
         return Ok(excluded);
     }
-    let home_dir = require_home()?;
-    if !state::exists(&home_dir) {
+    let Some(home_dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
         return Ok(false);
-    }
+    };
     let path = canonicalize_index_path(&store.working_copy_path())?;
     let entry = find(&state::open_to_read(&home_dir)?, "path", &path)?;
     Ok(entry.is_some_and(|e| e.excluded))
