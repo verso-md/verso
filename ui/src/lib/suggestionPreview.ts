@@ -178,7 +178,9 @@ export function spanInFile(
   const readings: { at: Span; canonicalAt: Span | null }[] = [{ at: committed, canonicalAt: inCanonical }];
   if (content !== canonical) {
     const at = offsetsIn(content);
-    readings.push({ at, canonicalAt: canonicalSpan(content, canonical, at) });
+    if (at.start !== committed.start || at.end !== committed.end) {
+      readings.push({ at, canonicalAt: canonicalSpan(content, canonical, at) });
+    }
   }
   const found = (at: Span, exact = content.slice(at.start, at.end)) => ({ exact, ...at, holds: true });
 
@@ -187,18 +189,20 @@ export function spanInFile(
   if (span && readings.some(r => r.at.start === span.start)) return found(span);
 
   const exact = canonicalize(anchor.exact);
-  let best: { at: Span; exact?: string; context: number } | null = null;
+  const holding: { at: Span; canonicalAt: Span | null; exact?: string }[] = [];
   for (const { at, canonicalAt } of readings) {
     if (at.start >= at.end) continue;
     const isLiteral = canonicalize(content.slice(at.start, at.end)) === exact;
     const asRendered = isLiteral ? undefined : renderedExact(content.slice(at.start, at.end), canonical, canonicalAt, anchor.exact, rendered);
-    if (!isLiteral && asRendered === undefined) continue;
-    const context = canonicalAt ? contextKept(canonical, canonicalAt, anchor) : 0;
-    if (!best || context > best.context) best = { at, exact: asRendered, context };
+    if (isLiteral || asRendered !== undefined) holding.push({ at, canonicalAt, exact: asRendered });
   }
+  // Only when there is a choice: it takes parsing the document.
+  const context = ({ canonicalAt }: { canonicalAt: Span | null }) => (canonicalAt ? contextKept(canonical, canonicalAt, anchor) : 0);
+  let best = holding[0];
+  if (holding.length > 1 && context(holding[1]) > context(best)) best = holding[1];
   // The only copy with the text and context of the anchor, unless rendered text with
   // that context is where the offsets are.
-  if (span && !(best?.exact !== undefined && best.context === 2)) return found(span);
+  if (span && !(best?.exact !== undefined && context(best) === 2)) return found(span);
   return best ? found(best.at, best.exact) : { exact: anchor.exact, ...committed, holds: false };
 }
 
@@ -255,7 +259,15 @@ function renderedBetween(content: string, start: number, end: number): string | 
     // Blocks are apart in the page.
     if (BLOCKS.has(n.type)) text += ' ';
   };
-  visit(parseDoc(content));
+  // The blocks are in order, so start at the one that holds `start`.
+  const blocks: MNode[] = parseDoc(content).children;
+  let low = 0;
+  for (let high = blocks.length; low < high;) {
+    const middle = (low + high) >> 1;
+    if (endOf(blocks[middle]) <= start) low = middle + 1;
+    else high = middle;
+  }
+  for (; low < blocks.length && startOf(blocks[low]) < end; low++) visit(blocks[low]);
   return text;
 }
 
