@@ -1344,13 +1344,44 @@ const EDITS: &[(&str, Edit)] = &[
 /// Tables for each edit and [`Kind`] that it applies to.
 const TABLES: usize = 100;
 
-/// The smallest old and new table, and target, for which a comment is on a wrong cell.
-type Example = (Table, Table, Target);
+/// The smallest old and new table, and target, for which a record is on a wrong cell, and
+/// the index in [`records`] of that record: the comment, if both are.
+type Example = (Table, Table, Target, usize);
+
+/// Where in the old table an anchor is that ends up on a wrong cell: the first of these
+/// that applies.
+const PLACES: [&str; 5] = [
+    "last cell of the table",
+    "last row",
+    "first column",
+    "last column",
+    "elsewhere",
+];
+
+/// The index in [`PLACES`] of `target`. Whole rows are only in the last row or elsewhere.
+fn place(table: &Table, target: Target) -> usize {
+    let in_last_row = table.row_index(target.row()) + 1 == table.rows.len();
+    let col = match target {
+        Target::Cell(_, col) => Some(table.col_index(col)),
+        _ => None,
+    };
+    let in_last_col = col.is_some_and(|col| col + 1 == table.cols.len());
+    let applies = [
+        in_last_row && in_last_col,
+        in_last_row,
+        col == Some(0),
+        in_last_col,
+        true,
+    ];
+    applies.iter().position(|&applies| applies).unwrap()
+}
 
 /// How often each outcome occurs for `edit`, by kind of anchor.
 struct Counts {
     comments: Vec<(Kind, Vec<Outcome>)>,
     suggestions: Vec<(Kind, Vec<Outcome>)>,
+    /// The comments on a wrong cell, by [`PLACES`].
+    wrong_places: [usize; PLACES.len()],
     example: Option<Example>,
 }
 
@@ -1359,9 +1390,10 @@ fn count(name: &str, edit: Edit) -> Counts {
     let mut counts = Counts {
         comments: Vec::new(),
         suggestions: Vec::new(),
+        wrong_places: [0; PLACES.len()],
         example: None,
     };
-    let size = |(old, new, _): &Example| old.render().text.len() + new.render().text.len();
+    let size = |(old, new, ..): &Example| old.render().text.len() + new.render().text.len();
     for kind in KINDS {
         let (mut comments, mut suggestions) = (Vec::new(), Vec::new());
         // Some edits don't apply to every table, or change nothing in it.
@@ -1384,7 +1416,11 @@ fn count(name: &str, edit: Edit) -> Counts {
             comments.push(comment);
             suggestions.push(suggestion);
             if comment == Wrong {
-                let example = (old, new, target);
+                counts.wrong_places[place(&old, target)] += 1;
+            }
+            let wrong = [comment, suggestion].iter().position(|&o| o == Wrong);
+            if let Some(record) = wrong {
+                let example = (old, new, target, record);
                 if counts
                     .example
                     .as_ref()
@@ -1403,12 +1439,12 @@ fn count(name: &str, edit: Edit) -> Counts {
     counts
 }
 
-fn describe((old, new, target): &Example) -> String {
+fn describe((old, new, target, record): &Example) -> String {
     let (old, new) = (old.render(), new.render());
-    let [comment, _] = records(&old, *target);
+    let record = &records(&old, *target)[*record];
     let (was, now) = (
-        anchor_of(&comment),
-        anchor_of(&commit(&comment, &new.text, "rev2")),
+        anchor_of(record),
+        anchor_of(&commit(record, &new.text, "rev2")),
     );
     let mark = |text: &str, at: &Anchor| -> String {
         let chars: Vec<char> = text.chars().collect();
@@ -1417,7 +1453,8 @@ fn describe((old, new, target): &Example) -> String {
         format!("{before}[[{}]]{after}", part(at.start..at.end))
     };
     format!(
-        "{target:?}\n{}\n=>\n\n{}",
+        "A {} on {target:?}\n{}\n=>\n\n{}",
+        record["type"].as_str().unwrap(),
         mark(&old.text, &was),
         mark(&new.text, &now)
     )
@@ -1482,6 +1519,15 @@ const BY_KIND: &str = "\
 | Two adjacent identical rows, anchored one removed | 0/0/1/1/98 | 0/0/0/0/100 | 0/0/0/0/100 | 0/0/0/0/100 | - |
 ";
 
+/// The comments on a wrong cell by [`PLACES`], without the edits of identical rows.
+const WRONG_BY_PLACE: &str = "\
+| last cell of the table | 14 |
+| last row | 5 |
+| first column | 19 |
+| last column | 8 |
+| elsewhere | 7 |
+";
+
 #[test]
 fn counts_on_random_tables() {
     let n = |outcomes: &[(Kind, Vec<Outcome>)], wanted: Outcome| {
@@ -1531,7 +1577,17 @@ fn counts_on_random_tables() {
             );
         }
     }
-    println!("{all}\n{by_kind}");
+    let mut by_place = String::new();
+    for (i, place) in PLACES.iter().enumerate() {
+        let edits = EDITS.iter().zip(&counted);
+        let wrong: usize = edits
+            .filter(|((name, _), _)| !name.contains("identical rows"))
+            .map(|(_, counts)| counts.wrong_places[i])
+            .sum();
+        writeln!(by_place, "| {place} | {wrong} |").unwrap();
+    }
+    println!("{all}\n{by_kind}\n{by_place}");
     assert_eq!(all, OUTCOMES, "the outcomes changed:\n{all}");
     assert_eq!(by_kind, BY_KIND, "the outcomes by kind changed:\n{by_kind}");
+    assert_eq!(by_place, WRONG_BY_PLACE, "the places changed:\n{by_place}");
 }
