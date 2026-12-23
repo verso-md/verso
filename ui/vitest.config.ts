@@ -9,6 +9,8 @@ export default defineConfig({
   server: { fs: { allow: ['.', '../spec/fixtures'] } },
   test: {
     environment: 'jsdom',
+    // Only a test that hangs takes this long; the default of 5 s fails on a loaded machine.
+    testTimeout: 60_000,
     include: ['src/**/*.test.ts'],
     // Restores jsdom's localStorage/sessionStorage, which newer Node versions shadow.
     setupFiles: ['src/test/setup.ts'],

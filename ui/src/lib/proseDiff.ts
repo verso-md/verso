@@ -1195,6 +1195,9 @@ const PAIR_WEAK_SIMILARITY = 0.4;
 /** Above this many removed × added blocks in one run, only nearby candidates are scored. */
 const PAIR_ALL_LIMIT = 4096;
 
+/** How many pairs of blocks `pairBlocks` has scored, for tests to check its cost by. */
+export const pairWork = { scored: 0 };
+
 /**
  * Pair removed blocks with added blocks of the same kind, best match first. A pair is
  * only accepted if it can be word-marked inline, so a weak match never blocks the
@@ -1254,6 +1257,7 @@ function pairBlocks(dels: HNode[], adds: HNode[]): Map<number, number> {
       .map(([ai]) => ai);
     for (const ai of [...nearby, ...far]) {
       if (adds[ai].tagName !== d.tagName) continue;
+      pairWork.scored++;
       const score = overlap(delWords[di], addWords[ai]);
       // Lists, tables and blockquotes are diffed by part, so any shared content is enough.
       // Short paragraphs with a rewritten phrase share few content words, so a weaker

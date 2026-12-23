@@ -89,6 +89,11 @@ impl Changes {
 /// Not on every request: an index can hold many thousands of dead entries.
 const INDEX_RESCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long tests wait for something that must happen. Only a failure waits
+/// this long, so it allows for a heavily loaded machine.
+#[cfg(test)]
+pub(crate) const ARRIVES: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// One served document and everything the server holds for it. Documents share
 /// nothing, so a slow write or a failing sync on one never affects another.
 pub(crate) struct DocRuntime {
@@ -374,6 +379,10 @@ pub(crate) struct DocRegistry {
     changes: Arc<Changes>,
     /// Watches documents' files in the daemon.
     watcher: Arc<DirWatcher>,
+    /// Ignore indexed documents outside this directory: tests in one process
+    /// share the index, and must not sync each other's documents.
+    #[cfg(test)]
+    only_under: Option<PathBuf>,
 }
 
 impl DocRegistry {
@@ -413,6 +422,8 @@ impl DocRegistry {
             index_seen: Mutex::default(),
             changes: Arc::default(),
             watcher: Arc::default(),
+            #[cfg(test)]
+            only_under: None,
         })
     }
 
@@ -427,7 +438,18 @@ impl DocRegistry {
             index_seen: Mutex::default(),
             changes: Arc::default(),
             watcher: Arc::default(),
+            #[cfg(test)]
+            only_under: None,
         })
+    }
+
+    /// [`Self::daemon`], but for the documents under `dir` only.
+    #[cfg(test)]
+    pub(crate) fn daemon_under(dir: &Path) -> Arc<Self> {
+        let mut registry = Arc::into_inner(Self::daemon()).unwrap();
+        // As paths are in the index.
+        registry.only_under = Some(dir.canonicalize().unwrap());
+        Arc::new(registry)
     }
 
     /// Add the document at `index_path`, its path in the index, as `id`.
@@ -474,6 +496,14 @@ impl DocRegistry {
             .context("failed to read the document index")?
         else {
             return Ok(());
+        };
+        #[cfg(test)]
+        let entries: Vec<_> = match &self.only_under {
+            Some(dir) => {
+                let is_ours = |e: &index::IndexEntry| Path::new(&e.path).starts_with(dir);
+                entries.into_iter().filter(is_ours).collect()
+            }
+            None => entries,
         };
         for entry in &entries {
             let id = &entry.local_id;
@@ -5491,7 +5521,7 @@ mod tests {
                 }
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(20), seen)
+        tokio::time::timeout(ARRIVES, seen)
             .await
             .expect("the change reaches the document's clients");
 
@@ -5528,8 +5558,6 @@ mod tests {
         let dir = store.verso_dir();
         registry.add_indexed("abcdefghijkl", &file.to_string_lossy(), store);
         let mut messages = registry.follow("abcdefghijkl").unwrap();
-        // For a message that must come: only a failure waits this long.
-        const ARRIVES: Duration = Duration::from_secs(60);
         // Without a message for this long, no more are expected.
         const QUIET: Duration = Duration::from_secs(3);
         async fn next_review(messages: &mut DocMessages, limit: Duration) -> bool {
@@ -5566,13 +5594,13 @@ mod tests {
         let store = find_store_in_dir(root.path()).unwrap();
         let lock = fs::File::create(store.lock_path()).unwrap();
         lock.lock().unwrap();
+        let started = std::time::Instant::now();
         let reading = tokio::spawn(async move { read_snapshot(&store).await });
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         assert!(!reading.is_finished(), "waits for the lock");
-        let started = std::time::Instant::now();
         reading.abort();
         assert!(reading.await.unwrap_err().is_cancelled());
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < crate::catalog::FULL_LOCK_WAIT);
 
         let store = find_store_in_dir(root.path()).unwrap();
         drop(lock);
@@ -6270,7 +6298,7 @@ mod tests {
         content: &str,
         head: Option<&str>,
     ) -> serde_json::Value {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(ARRIVES, async {
             loop {
                 let msg: serde_json::Value =
                     serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
@@ -6289,7 +6317,7 @@ mod tests {
     /// Wait for a `review` broadcast. One write can produce events in separate
     /// debounce batches, so others are skipped.
     async fn recv_review_msg(rx: &mut broadcast::Receiver<String>) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(ARRIVES, async {
             loop {
                 let msg: serde_json::Value =
                     serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
@@ -6317,7 +6345,7 @@ mod tests {
         // probe with writes until one is broadcast rather than sleeping a
         // fixed time. Later assertions filter on content, so a late probe
         // event can't satisfy them.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(ARRIVES, async {
             for n in 0.. {
                 fs::write(root.join("spec.md"), format!("# probe {n}\n")).unwrap();
                 let probe = tokio::time::timeout(std::time::Duration::from_millis(500), async {
@@ -6368,7 +6396,7 @@ mod tests {
             "spec HEAD must not trigger a push"
         );
         demo.store.write_head("rev-demo").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), push_rx.recv())
+        tokio::time::timeout(ARRIVES, push_rx.recv())
             .await
             .expect("default HEAD change should signal a push");
 
@@ -6812,7 +6840,8 @@ mod tests {
                 let thread = std::thread::spawn(move || {
                     let _guard = store.lock().unwrap();
                     locked.send(()).unwrap();
-                    let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+                    // Until `release` is dropped, also by a failed assertion.
+                    let _ = released.recv();
                 });
                 wait.recv().unwrap();
                 (release, thread)
@@ -6820,7 +6849,7 @@ mod tests {
             .collect();
         let start = std::time::Instant::now();
         assert_eq!(get("assets/x.png").await.status(), StatusCode::OK);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(start.elapsed() < crate::catalog::FULL_LOCK_WAIT);
         for (release, thread) in locks {
             drop(release);
             thread.join().unwrap();
@@ -10492,7 +10521,13 @@ mod tests {
         let doc = serving.registry.default_doc().unwrap();
         start_sync_task(doc, SyncConfig { interval }, rx, tx).await;
 
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let deadline = std::time::Instant::now() + ARRIVES;
+        while remote.pushes() == 0 || remote.head() != a.read_head().unwrap().unwrap() {
+            assert!(std::time::Instant::now() < deadline, "not synced in time");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Long enough for several more, if anything kept it going.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         assert_eq!(remote.pushes(), 1);
         assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
         let mut merges = 0;
@@ -10525,7 +10560,7 @@ mod tests {
             serving.sync().await;
             serving
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + ARRIVES;
         while remote.pulls() == 0 {
             let is_late = std::time::Instant::now() > deadline;
             assert!(!is_late, "fetching doesn't need the lock");
@@ -10547,7 +10582,7 @@ mod tests {
         use crate::sync::tests::*;
 
         async fn wait_for_head(remote: &Remote, head: &str) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + ARRIVES;
             while remote.head() != head {
                 assert!(std::time::Instant::now() < deadline, "not pushed in time");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -10599,8 +10634,7 @@ mod tests {
 
         push_tx.send(()).await.unwrap();
 
-        // Debounce is 500ms; wait up to ~3s for the error state to be reported.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + ARRIVES;
         loop {
             if matches!(
                 &*state.default_doc().unwrap().sync.read().await,

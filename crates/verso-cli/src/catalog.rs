@@ -52,6 +52,10 @@ const INDEX_DEBOUNCE: Duration = Duration::from_millis(50);
 const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 /// How often to try documents again whose lock was held.
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How long `Store::read_lock` waits for a held lock by default. Whatever takes
+/// less, on however slow a machine, didn't wait that way.
+#[cfg(test)]
+pub(crate) const FULL_LOCK_WAIT: Duration = Duration::from_secs(30);
 const EVENT_CAPACITY: usize = 1024;
 /// The most characters of a comment or suggestion shown in activity items.
 const SNIPPET_CHARS: usize = 200;
@@ -551,6 +555,8 @@ pub(crate) fn is_held(error: &anyhow::Error) -> bool {
 fn lock_within(store: &Store, budget: &mut Duration) -> Result<Option<FileLockGuard>> {
     let started = Instant::now();
     let wait = *budget;
+    #[cfg(test)]
+    tests::LOCK_WAITS.with_borrow_mut(|waits| waits.push(wait));
     let result = match store.lock_with_timeout(wait) {
         Ok(guard) => Ok(Some(guard)),
         Err(e) if is_held(&e) => Err(e),
@@ -1601,6 +1607,13 @@ fn watch_index(
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How long each `lock_within` on this thread was allowed to wait, so
+        /// that tests needn't time it.
+        pub(super) static LOCK_WAITS: std::cell::RefCell<Vec<Duration>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     struct Docs {
         dir: tempfile::TempDir,
         catalog: Arc<Catalog>,
@@ -2105,10 +2118,12 @@ mod tests {
             lock.lock().unwrap();
             locks.push(lock);
         }
-        let started = Instant::now();
+        LOCK_WAITS.take();
         docs.load(&entries);
-        // One after another they would take 20 times LOCK_TIMEOUT.
-        assert!(started.elapsed() < LOCK_TIMEOUT * 10);
+        // The first uses up what there is for all of them.
+        let waits = LOCK_WAITS.take();
+        assert!(waits.len() >= 20, "{waits:?}");
+        assert_eq!(waits.iter().sum::<Duration>(), LOCK_TIMEOUT, "{waits:?}");
         assert_eq!(docs.catalog.locked.lock().unwrap().len(), 20);
     }
 
@@ -2135,7 +2150,7 @@ mod tests {
         }
         let started = Instant::now();
         docs.load(&entries);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < FULL_LOCK_WAIT);
         assert_eq!(docs.get("free").title, "Changed");
         assert_eq!(docs.get("stuck").title, "stuck", "as last read");
         assert!(docs.catalog.locked.lock().unwrap().contains("stuck"));
@@ -2159,7 +2174,7 @@ mod tests {
         let started = Instant::now();
         let read = || Details::read(&store, &mut LOCK_TIMEOUT.clone());
         assert!(read().is_err_and(|e| is_held(&e)));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < FULL_LOCK_WAIT);
         drop(lock);
         assert_eq!(read().unwrap().title.unwrap(), "doc");
     }
@@ -2221,7 +2236,7 @@ mod tests {
         conn.execute(write, []).unwrap();
         // As when the process that wrote it exits.
         drop(conn);
-        assert!(signalled(&mut changed, Duration::from_secs(20)).await);
+        assert!(signalled(&mut changed, serve::ARRIVES).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2239,7 +2254,7 @@ mod tests {
         let mut events = docs.catalog.subscribe();
         let reading = tokio::spawn(docs.catalog.clone().read_in_background());
         for _ in 0..5 {
-            let event = tokio::time::timeout(Duration::from_secs(20), events.recv());
+            let event = tokio::time::timeout(serve::ARRIVES, events.recv());
             let event = event.await.unwrap().unwrap();
             let doc = event.document.unwrap();
             assert_eq!(doc.unresolved_comment_count, Some(1));
