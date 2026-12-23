@@ -27,7 +27,7 @@ use crate::time::now_iso8601;
 use verso_core::annotations::{parse_instant, to_storage_json};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
-use verso_core::edit::{accept_span, moved_span, usv_range_to_bytes, MAX_EDITS};
+use verso_core::edit::{accept_span, moved_span, MAX_EDITS};
 use verso_core::objects::{
     self, compute_agent_contributor_id, compute_contributor_id, compute_suggestion_id, Anchor,
     Comment, Contributor, Revision, Suggestion,
@@ -1292,20 +1292,18 @@ pub(crate) struct AppliedSuggestion {
     pub(crate) not_applicable: Vec<String>,
 }
 
-/// `committed`, the text of `HEAD`, with the suggestions in `records` that were
-/// applied to it but not committed, and `anchor` moved to that text. `None` if
-/// there are none, or if it can't be told what they changed.
-fn with_applied(
+/// Where the text of `anchor` is in `text`, if that is exactly `committed`, the
+/// text of `HEAD`, with the suggestions in `records` that were applied to it but
+/// not committed. `None` if it isn't: a record doesn't say that the change is still
+/// in the file, or, if it was synced, that it ever was.
+fn span_after_applied(
     committed: &str,
     records: &[serde_json::Value],
     anchor: &Anchor,
-) -> Option<(String, Anchor)> {
+    text: &str,
+) -> Option<Range<usize>> {
     let span_of = |anchor: &Anchor| {
-        let (start, end) = usv_range_to_bytes(committed, anchor.start, anchor.end)?;
-        let fits = committed[start..end] == anchor.exact
-            && committed[..start].ends_with(&anchor.prefix)
-            && committed[end..].starts_with(&anchor.suffix);
-        fits.then_some(start..end)
+        reanchor::locate_anchored_text(committed, "", Some(committed), anchor).ok()?
     };
     let mut applied: Vec<&serde_json::Value> = records
         .iter()
@@ -1330,12 +1328,12 @@ fn with_applied(
     }
     spans.push(span_of(anchor)?);
 
-    let mut text = committed.to_string();
+    let mut replayed = committed.to_string();
     for (i, record) in applied.iter().enumerate() {
         let replacement = record["replacement"].as_str()?;
         let span = spans[i].clone();
-        let (start, end) = accept_span(&text, span.start, span.end, replacement);
-        text.replace_range(start..end, replacement);
+        let (start, end) = accept_span(&replayed, span.start, span.end, replacement);
+        replayed.replace_range(start..end, replacement);
         for later in &mut spans[i + 1..] {
             if later.start >= end {
                 let shift = |at: usize| at - end + start + replacement.len();
@@ -1345,12 +1343,10 @@ fn with_applied(
             }
         }
     }
-    let canonical = canon::canonicalize(&text);
-    let at = moved_span(&text, &canonical, spans.pop()?)?;
-    let start = canonical[..at.start].chars().count();
-    let end = start + canonical[at].chars().count();
-    let anchor = verso_core::anchor::build_anchor(&canonical, &anchor.rev, start, end);
-    Some((canonical, anchor))
+    if canon::canonicalize(&replayed) != text {
+        return None;
+    }
+    moved_span(&replayed, text, spans.pop()?)
 }
 
 /// Where the text at the byte range `span` of `canonical` is in `raw`, the file it
@@ -1361,7 +1357,12 @@ fn span_in_file(canonical: &str, raw: &str, span: Range<usize>) -> Option<Range<
     let body = raw.trim_start_matches('\u{FEFF}');
     let bom = raw.len() - body.len();
     let composed: String = body.nfc().collect();
-    let at = moved_span(canonical, &composed, span)?;
+    let at = moved_span(canonical, &composed, span.clone())?;
+    // A lone `\r` only ends a line in `canonical`, which can lead to another copy.
+    let words = |text: &str| -> String { text.split_whitespace().collect() };
+    if words(&canonical[..span.start]) != words(&composed[..at.start]) {
+        return None;
+    }
     if composed == body {
         return Some(at.start + bom..at.end + bom);
     }
@@ -1479,10 +1480,8 @@ pub(crate) fn apply_suggestion(
                 reanchor::locate_anchored_text(&canonical, &working, Some(&committed), &typed);
             // Suggestions applied since the commit aren't edits that leave it unclear.
             let found = found.or_else(|unsure| {
-                with_applied(&committed, &all_comments, &typed)
-                    .and_then(|(text, anchor)| {
-                        reanchor::locate_anchored_text(&canonical, "", Some(&text), &anchor).ok()
-                    })
+                span_after_applied(&committed, &all_comments, &typed, &canonical)
+                    .map(Some)
                     .ok_or(unsure)
             });
             let range = match found {
@@ -5081,26 +5080,85 @@ mod tests {
     }
 
     #[test]
-    fn other_edits_after_applying_still_count() {
-        for (edited, expected) in [
-            ("New.\n\nCost was 20.\n", Some("New.\n\nCost was 30.\n")),
-            // Next to it, only what the user changed is new.
-            ("Price was 20.\n", Some("Price was 30.\n")),
-            ("Cost had 20.\n", None),
-            ("Cost was 25.\n\nTax was 20.\n", None),
-            ("Cost was 20.\n\nTax was 20.\n", None),
+    fn applied_suggestions_only_count_while_they_are_in_the_file() {
+        const TWICE: &str = "- Pay 20 now.\n- Pay 20 now.\n";
+        const COSTS: &str = "A costs 10\nB costs 20\n";
+        type Edit<'a> = (&'a str, Option<usize>, &'a str);
+        let cases: [(&str, Edit, Edit, &str, Option<&str>); 6] = [
             // Undone.
-            ("Cost is 20.\n", Some("Cost is 30.\n")),
-        ] {
-            let (_dir, store) = doc("Cost is 20.\n");
-            let first = suggest(&store, &quote("is", None), "was").unwrap().value;
-            let second = suggest(&store, &quote("20", None), "30").unwrap().value;
+            (
+                "Cost is 20.\n",
+                ("is", None, "was"),
+                ("20", None, "30"),
+                "Cost is 20.\n",
+                Some("Cost is 30.\n"),
+            ),
+            // Edited after it.
+            (
+                "Cost is 20.\n",
+                ("is", None, "was"),
+                ("20", None, "30"),
+                "Cost was 25.\n\nTax was 20.\n",
+                None,
+            ),
+            (
+                TWICE,
+                ("Pay 20 now", Some(1), "Fee"),
+                ("20", Some(2), "30"),
+                "- Fee.\n- Rent is due.\n- Pay 20 now.\n",
+                None,
+            ),
+            // Undone, and then the text of the second one was removed.
+            (
+                TWICE,
+                ("Pay 20 now", Some(1), "Fee"),
+                ("20", Some(2), "30"),
+                "- Pay 20 now.\n- Rent is due.\n",
+                None,
+            ),
+            (
+                TWICE,
+                ("Pay 20 now", Some(1), "Fee"),
+                ("20", Some(2), "30"),
+                "- Pay 20 now.\n",
+                None,
+            ),
+            // What was between two texts was removed.
+            (
+                COSTS,
+                ("B", None, "A"),
+                ("20", None, "30"),
+                "A costs 20\n",
+                None,
+            ),
+        ];
+        for (text, first, second, edited, expected) in cases {
+            let (_dir, store) = doc(text);
+            let make = |(text, n, new): Edit| suggest(&store, &quote(text, n), new).unwrap().value;
+            let (first, second) = (make(first), make(second));
             apply_suggestion(&store, &first.id, false, AGENT).unwrap();
             fs::write(store.working_copy_path(), edited).unwrap();
             let result = apply_suggestion(&store, &second.id, false, AGENT);
             assert_eq!(result.is_ok(), expected.is_some(), "{edited}");
             assert_eq!(store_text(&store), expected.unwrap_or(edited));
         }
+    }
+
+    #[test]
+    fn a_suggestion_applied_on_another_machine_is_not_in_the_file() {
+        let (_dir, store) = doc("- Pay 20 now.\n- Pay 20 now.\n");
+        let first = suggest(&store, &quote("Pay 20 now", Some(1)), "Fee").unwrap();
+        let second = suggest(&store, &quote("20", Some(2)), "30").unwrap().value;
+        let mut synced = store.read_comments().unwrap().remove(0);
+        assert_eq!(synced["id"], first.value.id.as_str());
+        synced["status"] = json!("accepted");
+        synced["applied_at"] = json!("2026-01-01T00:00:00.000Z");
+        store.append_comment(&synced.to_string()).unwrap();
+        let edited = "- Pay 20 now.\n";
+        fs::write(store.working_copy_path(), edited).unwrap();
+        let result = apply_suggestion(&store, &second.id, false, AGENT);
+        assert_fails(result, ErrorKind::Ambiguous);
+        assert_eq!(store_text(&store), edited);
     }
 
     #[test]
@@ -5139,6 +5197,11 @@ mod tests {
             apply_suggestion(&store, &made.id, false, AGENT).unwrap();
             assert_eq!(store_text(&store), expected, "{raw:?}");
         }
+        // Lone `\r`s, where comparing lines finds the other `.`.
+        let raw = "\r \r\n a20\r2020\r\n.\r\n\r.";
+        let canonical = canon::canonicalize(raw);
+        let last = canonical.rfind('.').unwrap();
+        assert_eq!(span_in_file(&canonical, raw, last..last + 1), None);
         // Part of a character: there is no such range in the file.
         assert_eq!(span_in_file("\u{915}\u{93c}\n", "\u{958}\n", 0..3), None);
         assert_eq!(
