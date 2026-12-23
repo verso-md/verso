@@ -224,7 +224,7 @@ mutation CreateDocument($input: CreateDocumentInput!) {
 }
 ```
 
-The `initialHead` MUST reference a revision present in the provided `objects` array. Objects carry no separate ID: the server computes each `rev_id` from the text storage format, and `initialHead` MUST match one of them. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference, except any the client knows the server holds; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if it neither receives nor holds a required blob, or if one fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID and returns it.
+The `initialHead` MUST reference a revision present in the provided `objects` array. Objects carry no separate ID: the server computes each `rev_id` from the text storage format, and `initialHead` MUST match one of them. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference, except any the client knows the server holds; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if it neither receives nor holds a required blob, or if one fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID, which MUST be valid (Section 3.1), and returns it. A client MUST reject an invalid one.
 
 Comments, suggestions, and contributors in the input are validated as for `push`: the server MUST apply the same comment and suggestion validation, including the contributor-registration rules (spec §4.2 and §4.3).
 
@@ -378,11 +378,11 @@ A document's link (its share link) is made from the remote's `url`, without a sl
 **Servers.**
 
 - A server that has web pages for documents SHOULD answer `GET {url}/d/{doc_id}` with the document's page or a redirect to it. A server whose pages are elsewhere needs only this redirect for the links clients print to work.
-- It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document.
+- It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document. The one exception to the page: a server MAY serve the document's assets under `{url}/d/{doc_id}/` (Section 5.6), and answer with the asset when `{name}` is the path of one.
 - Where its pages offer a link to copy, that link SHOULD have one of the two forms above, because clients can't read a `doc_id` from any other.
 - A server without web pages for documents still conforms to this protocol. Documents sync as usual, but the links that clients print for them don't open.
 
-**Clients.** A client that accepts a document link reads `url` and `doc_id` from the end of its path, as the CLI Reference describes under `verso remote add`. It MUST reject a link whose `doc_id` does not match `[A-Za-z0-9_-]+` (Section 3.1), and MUST NOT decode or repair it. It sends its requests to `{url}/graphql` and doesn't need to fetch the link itself.
+**Clients.** A client that accepts a document link reads `url` and `doc_id` from the end of its path, as the CLI Reference describes under `verso remote add`. It MUST reject a link whose `doc_id` is not valid (Section 3.1), and MUST NOT decode or repair it. It sends its requests to `{url}/graphql` and doesn't need to fetch the link itself.
 
 ---
 

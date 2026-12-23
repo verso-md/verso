@@ -185,7 +185,7 @@ fn parse_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
 }
 
 /// Reject a document ID that no server may assign (protocol §3.1). IDs go
-/// into URLs and file names unescaped.
+/// into share links and file names as they are.
 fn validate_doc_id(doc_id: &str) -> Result<()> {
     let valid = !doc_id.is_empty()
         && doc_id
@@ -197,10 +197,14 @@ fn validate_doc_id(doc_id: &str) -> Result<()> {
             doc_id
         );
     }
+    // `…/d/d/<name>` reads as the document `<name>` on the server `…/d`.
+    if doc_id == "d" {
+        bail!("invalid document ID \"d\": links to it would be ambiguous");
+    }
     Ok(())
 }
 
-/// `parse_verso_url` without the check of the document ID's characters, for
+/// `parse_verso_url` without the check of the document ID, for
 /// telling a link with a bad ID from a URL that isn't a document link.
 fn split_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -5683,6 +5687,9 @@ async fn cmd_share_inner(
         .get("id")
         .and_then(|v| v.as_str())
         .context("missing id in response")?;
+    validate_doc_id(doc_id).with_context(|| {
+        format!("{server_url} created the document, but with an ID that can't be used")
+    })?;
 
     // Save remote config
     write_remote(
@@ -14979,6 +14986,8 @@ mod tests {
             ("https://host/d/a.b/doc", None),
             ("https://host/d/a.b", Some("a.b")),
             ("https://host", Some("a/b")),
+            ("https://host/d/d", None),
+            ("https://host", Some("d")),
         ] {
             let err = cmd_remote_add(file.clone(), "origin", url, flag, true)
                 .unwrap_err()
