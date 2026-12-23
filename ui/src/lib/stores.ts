@@ -1,6 +1,7 @@
 import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
 import type { Doc, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem, Anchor } from './types';
 import { latestWins } from './latestWins';
+import type { RevisionLinkError } from './revisionLink';
 import type { ModeSwitchAnchor } from './modeSwitchAnchor';
 
 export interface ToastAction {
@@ -72,7 +73,7 @@ function localStorageJson<T>(key: string, defaultValue: T | null): Writable<T | 
 }
 
 export const doc = writable<Doc | null>(null);
-export const loadError = writable<'network' | 'not-found' | 'signed-out' | 'unreadable' | null>(null);
+export const loadError = writable<'network' | 'not-found' | 'signed-out' | 'unreadable' | RevisionLinkError | null>(null);
 export const revisions = writable<Revision[]>([]);
 export const comments = writable<Comment[]>([]);
 export const suggestions = writable<Suggestion[]>([]);
@@ -83,6 +84,8 @@ export const contributorsOrder = latestWins();
 export const viewMode = writable<'doc' | 'diff'>('doc');
 export const sidebarOpen = writable(false);
 export const reviewPanelOpen = writable(false);
+/** The one revision on screen, picked in the sidebar or named by a link, or null for the
+ *  latest text. A linked one can be HEAD. */
 export const selectedRevision = writable<string | null>(null);
 export const diffRevisions = writable<[string, string] | null>(null);
 /** How many revisions are picked in the sidebar's compare mode (0-2), so the

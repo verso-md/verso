@@ -45,7 +45,8 @@
   });
 
   // viewRevision() stores a HEAD selection as null, so resolve it back to HEAD
-  // for aria-current. The visual `selected` style stays off for HEAD.
+  // for aria-current. The visual `selected` style is for one revision being shown,
+  // which is HEAD only if a link names it.
   let viewedRev = $derived($selectedRevision ?? $doc?.head ?? null);
 
   let canCompare = $derived($revisions.length >= 2);

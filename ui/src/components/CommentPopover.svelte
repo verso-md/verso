@@ -9,6 +9,7 @@
   import { tick, untrack } from 'svelte';
   import type { Comment } from '../lib/types';
   import { postComment } from '../lib/api';
+  import { addressOfLatest } from '../lib/revisionAddress';
   import { submitFailureText } from '../lib/draftSubmit';
   import { comments, contributors, effectiveIdentity, currentDocId } from '../lib/stores';
   import { commentAuthorLabel } from '../lib/contributor';
@@ -164,7 +165,8 @@
 
   async function copyLink() {
     const root = threadRoot();
-    const url = new URL(window.location.href);
+    // Comments are on the latest revision.
+    const url = new URL(addressOfLatest());
     url.hash = new URLSearchParams({ comment: root.id }).toString();
     try {
       await navigator.clipboard.writeText(url.toString());

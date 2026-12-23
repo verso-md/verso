@@ -26,7 +26,7 @@ export function visibleControls(readOnly: boolean): { edit: boolean; save: boole
   return { edit: writable, save: writable, history: writable, review: writable };
 }
 
-export const EDIT_BLOCKED_REASON = 'Viewing an older revision. Go back to latest to edit.';
+export const EDIT_BLOCKED_REASON = 'Viewing one revision. Go back to latest to edit.';
 export const EDIT_OFFLINE_REASON = "Offline. Editing is unavailable until the server can be reached.";
 export const SAVE_OFFLINE_REASON = "Offline. Your changes are kept here; save once the connection is back.";
 
@@ -35,9 +35,9 @@ export const SAVE_OFFLINE_REASON = "Offline. Your changes are kept here; save on
  * Leaving edit mode is always allowed, so an edit already open stays usable
  * (and its unsaved text stays put) while offline.
  */
-export function editBlockedReason(opts: { editMode: boolean; viewingOldRevision: boolean; offline: boolean }): string | null {
+export function editBlockedReason(opts: { editMode: boolean; viewingFixedRevision: boolean; offline: boolean }): string | null {
   if (opts.editMode) return null;
-  if (opts.viewingOldRevision) return EDIT_BLOCKED_REASON;
+  if (opts.viewingFixedRevision) return EDIT_BLOCKED_REASON;
   if (opts.offline) return EDIT_OFFLINE_REASON;
   return null;
 }

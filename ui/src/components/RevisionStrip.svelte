@@ -1,18 +1,33 @@
 <script lang="ts">
   import { doc, revisions, selectedRevision, comments, suggestions } from '../lib/stores';
-  import { oldRevisionView, viewRevision } from '../lib/revisionView';
+  import { fixedRevisionView, liveDocument, viewRevision } from '../lib/revisionView';
+  import { canonicalize } from '../lib/canon';
+  import { hasImages, OLD_IMAGES_NOTICE } from '../lib/oldImages';
   // Same formatter as the history rows, so both show the same date.
   import { formatRevisionTime, fullTimestamp } from '../lib/revisionList';
 
-  let view = $derived(oldRevisionView($selectedRevision, $doc?.head, $revisions));
+  let view = $derived(fixedRevisionView($selectedRevision, $revisions));
   // formatRevisionTime echoes unparseable input; show no date instead.
   let date = $derived(
     view?.revision && !Number.isNaN(Date.parse(view.revision.created_at))
       ? formatRevisionTime(view.revision.created_at)
       : ''
   );
-  // Comments and suggestions are hidden on older revisions (their anchors
-  // point into the latest text); say so only when there are some to miss.
+  let isHead = $derived(view !== null && view.revId === $doc?.head);
+  // How it compares with the latest text. A revision that was fetched but not merged
+  // isn't in the list, and may be the newer one.
+  let status = $derived.by(() => {
+    if (!view || !$doc) return '';
+    if (!isHead) return view.revision ? 'There is a newer revision.' : 'This isn’t the latest revision.';
+    // The file can differ from its revision in line endings and the like.
+    const uncommitted = $liveDocument !== null && canonicalize($liveDocument.content) !== canonicalize($doc.content);
+    return uncommitted ? 'There are newer, uncommitted changes.' : 'This is the latest revision.';
+  });
+  // On its own, as every live update replaces `$doc` but not this text: it is parsed once.
+  let shownText = $derived($doc?.content ?? '');
+  let imagesMayBeNewer = $derived(view !== null && !isHead && hasImages(shownText));
+  // Comments and suggestions are hidden while one revision is shown (their
+  // anchors point into the latest text); say so only when there are some to miss.
   let hasReviewItems = $derived(
     $comments.some(c => c.status === 'active') || $suggestions.some(s => s.status === 'pending')
   );
@@ -31,9 +46,11 @@
           <span class="strip-date" title={view.revision ? fullTimestamp(view.revision.created_at) : undefined}>{date}</span>
         {/if}
       {/if}
-      {#if hasReviewItems}
-        <span class="strip-note">Comments and suggestions are shown on the latest revision.</span>
-      {/if}
+      <span class="strip-note">
+        <span class="strip-status">{status}</span>
+        {#if imagesMayBeNewer}{OLD_IMAGES_NOTICE}{/if}
+        {#if hasReviewItems}Go back to latest for comments and suggestions.{/if}
+      </span>
     </span>
     <button class="strip-btn" type="button" onclick={() => viewRevision(null)}>
       Back to latest
@@ -95,6 +112,10 @@
   .strip-note {
     flex-basis: 100%;
     color: var(--ink-faint);
+  }
+
+  .strip-status {
+    color: var(--ink-dim);
   }
 
   .strip-btn {

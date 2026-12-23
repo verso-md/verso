@@ -1,6 +1,7 @@
 import type { Doc, Revision, RevisionWithContent, Comment, Contributor, Anchor, Suggestion, SyncStatus, WsEvent, WorkspaceDoc } from './types';
 import type { LinkBase } from './markdown';
 import { keepSocketOpen } from './liveSocket';
+import { addressOfLatest } from './revisionAddress';
 import { signedOutOf } from './stores';
 import type { ContributorIdentity } from './stores';
 
@@ -206,7 +207,11 @@ export async function getRevisions(docId?: string | null): Promise<Revision[]> {
 export async function getRevision(id: string, docId?: string | null, signal?: AbortSignal): Promise<RevisionWithContent> {
   const path = `${docBase(docId)}/api/revisions/${encodeURIComponent(id)}`;
   const res = await (signal ? apiFetch(path, { signal }) : apiFetch(path));
-  if (!res.ok) throw new Error(`GET ${path} failed: ${res.status}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => null) as { error?: unknown } | null;
+    const reason = typeof body?.error === 'string' && body.error ? body.error : null;
+    throw new HttpError(res.status, `GET ${path} failed: ${res.status}`, reason);
+  }
   return readJson(res);
 }
 
@@ -428,8 +433,9 @@ export async function getShareInfo(docId?: string | null): Promise<ShareInfo | n
  *  A document with no remote throws NoRemoteError without attempting the push. */
 export async function postPush(docId?: string | null): Promise<{ url: string }> {
   // On the remote server (BASE is non-empty) we're already at the share URL —
-  // return the current page URL without making a network request.
-  if (BASE) return { url: window.location.href };
+  // return the current page URL without making a network request. Sharing
+  // means the latest revision, whichever is shown.
+  if (BASE) return { url: addressOfLatest() };
   // Check first, so an unshared document doesn't send a push that fails
   // (and logs a console error) every time Share is opened.
   const info = await getShareInfo(docId);

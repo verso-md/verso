@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { oldRevisionView, shownRevision, viewRevision, clearRevisionSelection, recordLiveDoc } from './revisionView';
+import { applyLatest, cancelRevisionRequest, clearRevisionSelection, fixedRevisionView, latestDocument, showLinkedRevision, shownRevision, showsLinkedRevision, viewRevision } from './revisionView';
 import { currentDocId, doc, selectedRevision } from './stores';
 import type { Doc, Revision } from './types';
 
@@ -15,21 +15,18 @@ function rev(id: string, message: string | null = null): Revision {
 
 const revisions = [rev('head1', 'latest'), rev('old1', 'Initial draft')];
 
-describe('oldRevisionView', () => {
+describe('fixedRevisionView', () => {
   it('is null when nothing is selected', () => {
-    expect(oldRevisionView(null, 'head1', revisions)).toBeNull();
+    expect(fixedRevisionView(null, revisions)).toBeNull();
   });
 
-  it('is null when HEAD itself is selected', () => {
-    expect(oldRevisionView('head1', 'head1', revisions)).toBeNull();
+  it('describes the selected revision, also if it is HEAD', () => {
+    expect(fixedRevisionView('old1', revisions)).toEqual({ revId: 'old1', revision: revisions[1] });
+    expect(fixedRevisionView('head1', revisions)).toEqual({ revId: 'head1', revision: revisions[0] });
   });
 
-  it('describes a selected older revision', () => {
-    expect(oldRevisionView('old1', 'head1', revisions)).toEqual({ revId: 'old1', revision: revisions[1] });
-  });
-
-  it('still reports an old revision missing from the list', () => {
-    expect(oldRevisionView('gone', 'head1', revisions)).toEqual({ revId: 'gone', revision: null });
+  it('still reports a revision missing from the list', () => {
+    expect(fixedRevisionView('gone', revisions)).toEqual({ revId: 'gone', revision: null });
   });
 });
 
@@ -68,13 +65,14 @@ describe('viewRevision', () => {
   it('back to latest includes live updates received while viewing old', async () => {
     await showOld();
     // WS handler's old-revision branch: same HEAD, new working-copy text.
-    recordLiveDoc('edited outside', 'head1');
+    applyLatest('edited outside', 'head1');
+    expect(get(doc)?.content).toBe('old content');
     await viewRevision(null);
     expect(get(doc)?.content).toBe('edited outside');
     // Push: HEAD moved too.
     await showOld();
-    recordLiveDoc('pushed content', 'head2');
-    doc.update(d => (d ? { ...d, head: 'head2' } : d));
+    applyLatest('pushed content', 'head2');
+    expect(get(doc)).toMatchObject({ content: 'old content', head: 'head2' });
     await viewRevision(null);
     expect(get(doc)).toMatchObject({ content: 'pushed content', head: 'head2' });
   });
@@ -171,6 +169,84 @@ describe('viewRevision', () => {
   });
 });
 
+describe('a linked revision', () => {
+  const live = { content: 'uncommitted', head: 'head1' } as Doc;
+  const linked = { ...rev('head1'), content: 'committed' };
+
+  afterEach(() => {
+    vi.mocked(getRevision).mockReset();
+    clearRevisionSelection();
+    doc.set(null);
+    window.history.replaceState(null, '', '/');
+  });
+
+  function open() {
+    window.history.replaceState(null, '', '/d/abc?rev=head1#intro');
+    showLinkedRevision(live, linked, null, 'head1');
+  }
+
+  it('is shown as committed, also if it is HEAD, and stays when the text changes', async () => {
+    open();
+    expect(get(selectedRevision)).toBe('head1');
+    expect(get(doc)?.content).toBe('committed');
+    expect(latestDocument()).toEqual(live);
+    applyLatest('newer', 'head2');
+    expect(get(doc)).toMatchObject({ content: 'committed', head: 'head2' });
+    expect(window.location.search).toBe('?rev=head1');
+  });
+
+  it('back to latest shows the newest text and takes rev out of the address', async () => {
+    open();
+    applyLatest('newer', 'head2');
+    const entries = window.history.length;
+    await viewRevision(null);
+    expect(get(doc)).toMatchObject({ content: 'newer', head: 'head2' });
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe('/d/abc#intro');
+    // A new entry, so Back returns to the link.
+    expect(window.history.length).toBe(entries + 1);
+  });
+
+  it('picking another revision takes rev out of the address, once it is shown', async () => {
+    open();
+    vi.mocked(getRevision).mockRejectedValueOnce(new Error('network'));
+    await expect(viewRevision('old1')).rejects.toThrow();
+    expect(window.location.search).toBe('?rev=head1');
+    expect(showsLinkedRevision(null, ['head1'])).toBe(true);
+    vi.mocked(getRevision).mockResolvedValueOnce({ ...rev('old1'), content: 'old content' });
+    await viewRevision('old1');
+    expect(window.location.search).toBe('');
+    expect(showsLinkedRevision(null, ['head1'])).toBe(false);
+  });
+
+  it('is known by its document and by rev as asked for', () => {
+    expect(showsLinkedRevision(null, ['head1'])).toBe(false);
+    open();
+    expect(showsLinkedRevision(null, ['head1'])).toBe(true);
+    expect(showsLinkedRevision('other', ['head1'])).toBe(false);
+    expect(showsLinkedRevision(null, ['old1'])).toBe(false);
+    expect(showsLinkedRevision(null, ['head1', 'head1'])).toBe(false);
+  });
+
+  it('is not changed by a history click from before', async () => {
+    doc.set(live);
+    let resolve: (v: unknown) => void = () => {};
+    vi.mocked(getRevision).mockImplementationOnce(() => new Promise(r => { resolve = r as typeof resolve; }) as never);
+    const pending = viewRevision('old1');
+    cancelRevisionRequest();
+    open();
+    resolve({ ...rev('old1'), content: 'old content' });
+    expect(await pending).toBe(false);
+    expect(get(doc)?.content).toBe('committed');
+    expect(window.location.search).toBe('?rev=head1');
+  });
+
+  it('leaves the address alone while no document is loaded', async () => {
+    window.history.replaceState(null, '', '/d/abc?rev=nope');
+    expect(await viewRevision(null)).toBe(false);
+    expect(window.location.search).toBe('?rev=nope');
+  });
+});
+
 describe('exitCompare', () => {
   it('returns to the document view and drops the revision pair', async () => {
     const { diffRevisions, viewMode } = await import('./stores');
@@ -185,15 +261,15 @@ describe('exitCompare', () => {
 
 describe('shownRevision', () => {
   it('is HEAD when nothing older is selected', () => {
-    expect(shownRevision(null, 'h2', [])).toBe('h2');
-    expect(shownRevision('h2', 'h2', [])).toBe('h2');
+    expect(shownRevision(null, 'h2')).toBe('h2');
+    expect(shownRevision('h2', 'h2')).toBe('h2');
   });
 
   it('is the selected revision while an old one is on screen', () => {
-    expect(shownRevision('h1', 'h2', [])).toBe('h1');
+    expect(shownRevision('h1', 'h2')).toBe('h1');
   });
 
   it('is null for a document with no HEAD', () => {
-    expect(shownRevision(null, null, [])).toBeNull();
+    expect(shownRevision(null, null)).toBeNull();
   });
 });

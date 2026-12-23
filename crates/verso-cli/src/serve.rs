@@ -4699,6 +4699,17 @@ async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
     Some(document_file_response(guess_mime(path), bytes))
 }
 
+/// A redirect to `doc`'s page that keeps the query of `uri`, which can name a
+/// revision: without it, the page would show the latest one (protocol §3.5).
+fn redirect_to_page(doc: &DocRuntime, uri: &axum::http::Uri) -> Response {
+    let page = doc.page_path();
+    let url = match uri.query() {
+        Some(query) => format!("{page}?{query}"),
+        None => page,
+    };
+    Redirect::temporary(&url).into_response()
+}
+
 /// `/d/<local_id>`: a document's page. Browsers get the SPA; other clients
 /// get the document itself, as they do at `/`.
 async fn serve_doc_page(
@@ -4737,7 +4748,7 @@ async fn serve_doc_subpath(
         None => rest,
     };
     if let Some(target) = registry.find_by_path_refreshing(&target).await {
-        return Redirect::temporary(&target.page_path()).into_response();
+        return redirect_to_page(&target, &uri);
     }
     not_found_page(uri, &headers).await
 }
@@ -4753,7 +4764,7 @@ async fn serve_by_path(
     registry: Arc<DocRegistry>,
 ) -> Response {
     if let Some(doc) = registry.find_by_path_refreshing(path).await {
-        return Redirect::temporary(&doc.page_path()).into_response();
+        return redirect_to_page(&doc, &uri);
     }
     for doc in registry.list() {
         let rest = match doc.path.rsplit_once('/') {
@@ -5218,7 +5229,7 @@ async fn serve_spa(
 ) -> Response {
     if registry.scope == ServeScope::Daemon {
         return match uri.path() {
-            "/" => daemon_root(registry).await,
+            "/" => daemon_root(uri, registry).await,
             _ => serve_spa_files(uri).await,
         };
     }
@@ -5257,7 +5268,7 @@ async fn serve_spa(
 /// `/` on the daemon: the document list, or the document when the index has
 /// only that one. An archived or missing document still needs the list, where
 /// it can be brought back. With none, say what to do instead.
-async fn daemon_root(registry: Arc<DocRegistry>) -> Response {
+async fn daemon_root(uri: axum::http::Uri, registry: Arc<DocRegistry>) -> Response {
     let (entries, only) = spawn_blocking(move || {
         registry.refresh_or_warn();
         let entries = registry.indexed();
@@ -5275,7 +5286,7 @@ async fn daemon_root(registry: Arc<DocRegistry>) -> Response {
         _ if entries.is_empty() => {
             "No verso documents yet. Open one with `verso open <file.md>`.\n".into_response()
         }
-        Some(doc) => Redirect::to(&doc.page_path()).into_response(),
+        Some(doc) => redirect_to_page(&doc, &uri),
         None => Redirect::to("/home").into_response(),
     }
 }
@@ -7436,6 +7447,9 @@ mod tests {
             let (status, _, location, _) = get(&uri, "text/html").await;
             assert!(status.is_redirection(), "{uri}: {status}");
             assert_eq!(&location, target, "{uri}");
+            // A link to one revision mustn't become one to the latest (protocol §3.5).
+            let (_, _, location, _) = get(&format!("{uri}?rev=0123abcd"), "text/html").await;
+            assert_eq!(location, format!("{target}?rev=0123abcd"), "{uri}");
         }
 
         // A file link resolves against the document's directory.
