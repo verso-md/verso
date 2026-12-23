@@ -86,8 +86,10 @@ just notices
   for all release targets, without crates used only for building or testing.
 - **npm packages:** from Vite's own license report on the built UI. Some packages
   contain others that they were built with, such as `langium` in Mermaid's
-  parser. The script finds those by the comments their bundler leaves, and gets
-  their licenses from the npm registry.
+  parser. The script finds those by the comments their bundler leaves, or in its
+  list `BUNDLED_IN`, and gets their licenses from the npm registry.
+- **Code from elsewhere inside a package:** from its other license files, and
+  from the copyright notices in its source code.
 - **The rest:** SQLite, Rust's standard library, musl, and packages without a
   usable license text, from `scripts/notices/texts/`.
 
@@ -99,12 +101,17 @@ It fails, and says what to do, if something needs a decision:
   it allows giving out the binary under MIT, and do what it asks for. The lists
   cover what is in the binary, and crates that run in the compiler. They don't
   cover packages used only for building or testing, which aren't given out.
-- **A license text or its copyright line is missing.** Find it in the project's
-  repository, and add it to `about.toml` or `texts/`.
-- **A crate compiles C code or contains further licenses, or Rust's standard
-  library has a new part.** Check what it is, add its notice, and then add it to
-  the list the message names. A new Rust release can cause the last one without
-  any change in this repository.
+- **A license text is missing,** or is a template without the copyright line.
+  Find it in the project's repository, and add it to `about.toml` or `texts/`.
+- **A package contains something else:** another license file, a mention of a
+  license like the GPL, C code, or other packages. Check whether it is in the
+  binary, add its notice if so, and then add it to the list the message names,
+  with the reason.
+- **The UI has a new font or image.** If it isn't verso's own, add its notice.
+- **Rust's standard library has a new part.** A new Rust release can cause this
+  without any change in this repository. Changed texts, or a new version of
+  musl, aren't noticed; `texts/rust.txt` and `texts/linux.txt` say which versions
+  they are from.
 - **`elkjs` has a new version.** Mermaid uses it to lay out diagrams. It is under
   EPL-2.0, which asks to say where its source code can be found.
   `texts/elkjs.txt` says so for one version, and for the projects it is compiled
