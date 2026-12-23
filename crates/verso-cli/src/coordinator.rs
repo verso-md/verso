@@ -38,7 +38,10 @@ use crate::catalog::{is_held, Catalog, Stamp};
 use crate::cli;
 use crate::index;
 use crate::serve::{redact_url_userinfo, spawn_blocking, DocRegistry, DocRuntime};
-use crate::sync::{needs_sync, LastSync, LocalState, RemoteState, SyncRequest, SyncTarget, Syncer};
+use crate::sync::{
+    describe_discarded, needs_sync, LastSync, LocalState, RemoteState, SyncRequest, SyncTarget,
+    Syncer,
+};
 use crate::watch::{is_store_noise, DirWatch};
 
 /// The most IDs in one `documentSyncStates` query. Servers accept at least
@@ -748,6 +751,8 @@ impl Coordinator {
         let on_applied = |report: &crate::sync::SyncReport| {
             if let Some(summary) = doc.announce_sync(report) {
                 eprintln!("sync: {}: {summary}", self.name(id));
+                let file = doc.store().working_copy_path();
+                eprint!("{}", describe_discarded(&report.discarded, &file));
             }
         };
         let request = SyncRequest {
@@ -863,13 +868,18 @@ fn read_local(store: &Store) -> Result<Option<LocalState>> {
 }
 
 /// `error` in one line, fit to log and show: it can hold whatever the server
-/// answered, such as a whole error page.
+/// answered, such as a whole error page. A long one is cut in the middle: it
+/// can end in how to get back text that the sync discarded.
 fn describe(error: &anyhow::Error) -> String {
     let text = redact_url_userinfo(&format!("{error:#}"));
-    let is_long = text.chars().count() > MAX_ERROR;
-    let line = text.chars().take(MAX_ERROR);
-    let line = line.map(|c| if c.is_control() { ' ' } else { c });
-    line.chain(is_long.then_some('…')).collect()
+    let line = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let line: Vec<char> = line.collect();
+    if line.len() <= MAX_ERROR {
+        return line.into_iter().collect();
+    }
+    let start = &line[..MAX_ERROR / 4];
+    let end = &line[line.len() - (MAX_ERROR - start.len())..];
+    start.iter().chain(&['…']).chain(end).collect()
 }
 
 // ---------------------------------------------------------------------------

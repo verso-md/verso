@@ -3031,39 +3031,7 @@ pub(crate) fn cmd_merge(
     reanchor_comments_to_rev(&store, &canonical, &id, quiet)?;
 
     if !quiet {
-        let auto_count = auto_stats.total();
-        let lww_count = auto_stats.lww;
-        let other_count = auto_count - lww_count;
-        if auto_count > 0 {
-            match (other_count, lww_count) {
-                (0, lww) => println!(
-                    "{} overlapping edit(s) resolved (last-writer-wins)",
-                    lww
-                ),
-                (other, 0) => println!(
-                    "Merged cleanly ({} conflicts auto-resolved)",
-                    other
-                ),
-                (other, lww) => println!(
-                    "Merged cleanly ({} conflicts auto-resolved, {} overlapping edit(s) resolved last-writer-wins)",
-                    other, lww
-                ),
-            }
-            // Per spec Section 8.3.5 point 5 the discarded text stays recoverable,
-            // but a bare count gives the user no way to find it. Name the losing
-            // revision and the exact command that shows it. The file argument is
-            // spelled out rather than relying on `verso show`'s single-document
-            // inference, which does not hold in a directory with several docs.
-            if let Some(loser) = &auto_stats.lww_loser {
-                println!(
-                    "  discarded text from {}, recover with: verso show {} {}",
-                    abbreviate(loser),
-                    shell_quote(&file.display().to_string()),
-                    abbreviate(loser)
-                );
-                println!("  {}", crate::guide::hint("merge"));
-            }
-        }
+        print!("{}", text_merge_report(&auto_stats, &file));
         if asset_stats.conflicts > 0 {
             println!(
                 "{} asset conflict(s) resolved (last-writer-wins)",
@@ -3074,6 +3042,49 @@ pub(crate) fn cmd_merge(
         println!("New revision: {}", abbreviate(&id));
     }
     Ok(())
+}
+
+/// How a merge over the edit distance cap is reported. Spec Section 8.2.1
+/// counts it as one resolution, but "1 overlapping edit" would hide that every
+/// edit on the losing side was dropped. The cap is on each side's distance
+/// from the base, so the two sides may still be nearly the same.
+pub(crate) const WHOLE_DOCUMENT_KEPT: &str =
+    "1 last-writer-wins resolution replaced the whole document: too many lines changed to combine \
+     the two sides, so none of the losing side's edits were kept";
+
+/// What `verso merge` and `verso bundle-pull` print about how a merge settled
+/// the text of `file`. Empty if both sides' edits simply combined.
+fn text_merge_report(stats: &merge::AutoResolveStats, file: &Path) -> String {
+    let lww = stats.lww;
+    let mut out = match (stats.total() - lww, lww) {
+        (0, 0) => return String::new(),
+        _ if stats.whole_document => format!("{WHOLE_DOCUMENT_KEPT}\n"),
+        (0, lww) => format!("{lww} overlapping edit(s) resolved (last-writer-wins)\n"),
+        (other, 0) => format!("Merged cleanly ({other} conflicts auto-resolved)\n"),
+        (other, lww) => format!(
+            "Merged cleanly ({other} conflicts auto-resolved, {lww} overlapping edit(s) resolved last-writer-wins)\n"
+        ),
+    };
+    if let Some(loser) = &stats.lww_loser {
+        out += &recovery_line(loser, file);
+        out += &format!("  {}\n", crate::guide::hint("merge"));
+    }
+    out
+}
+
+/// The line that names `loser`, the revision whose text last-writer-wins
+/// discarded, and the exact command that shows it. Per spec Section 8.3.5
+/// point 5 the text stays recoverable, but a bare count gives the user no way
+/// to find it. The file argument is spelled out rather than relying on `verso
+/// show`'s single-document inference, which does not hold in a directory with
+/// several docs.
+pub(crate) fn recovery_line(loser: &str, file: &Path) -> String {
+    let loser = abbreviate(loser);
+    let file = file.display().to_string();
+    format!(
+        "  discarded text from {loser}, recover with: {}\n",
+        verso_command(&["show"], &[&file, loser], cfg!(windows))
+    )
 }
 
 /// Prune asset blobs not reachable from the retained revision set.
@@ -4696,39 +4707,7 @@ fn cmd_bundle_pull(file: PathBuf, bundle: PathBuf, opts: MergeOptions, quiet: bo
     reanchor_comments_to_rev(&store, &canonical, &id, quiet)?;
 
     if !quiet {
-        let auto_count = auto_stats.total();
-        let lww_count = auto_stats.lww;
-        let other_count = auto_count - lww_count;
-        if auto_count > 0 {
-            match (other_count, lww_count) {
-                (0, lww) => println!(
-                    "{} overlapping edit(s) resolved (last-writer-wins)",
-                    lww
-                ),
-                (other, 0) => println!(
-                    "Merged cleanly ({} conflicts auto-resolved)",
-                    other
-                ),
-                (other, lww) => println!(
-                    "Merged cleanly ({} conflicts auto-resolved, {} overlapping edit(s) resolved last-writer-wins)",
-                    other, lww
-                ),
-            }
-            // Per spec Section 8.3.5 point 5 the discarded text stays recoverable,
-            // but a bare count gives the user no way to find it. Name the losing
-            // revision and the exact command that shows it. The file argument is
-            // spelled out rather than relying on `verso show`'s single-document
-            // inference, which does not hold in a directory with several docs.
-            if let Some(loser) = &auto_stats.lww_loser {
-                println!(
-                    "  discarded text from {}, recover with: verso show {} {}",
-                    abbreviate(loser),
-                    shell_quote(&file.display().to_string()),
-                    abbreviate(loser)
-                );
-                println!("  {}", crate::guide::hint("merge"));
-            }
-        }
+        print!("{}", text_merge_report(&auto_stats, &file));
         if asset_stats.conflicts > 0 {
             println!(
                 "{} asset conflict(s) resolved (last-writer-wins)",
@@ -8696,6 +8675,45 @@ mod tests {
 
         fs::remove_dir_all(&dir_a).unwrap();
         fs::remove_dir_all(&dir_b).unwrap();
+    }
+
+    #[test]
+    fn test_text_merge_report() {
+        let file = Path::new("doc.md");
+        let report = |stats: merge::AutoResolveStats| text_merge_report(&stats, file);
+        let lost = || merge::AutoResolveStats {
+            lww: 1,
+            lww_loser: Some("0123456789abcdef".to_string()),
+            ..Default::default()
+        };
+        let recover =
+            "  discarded text from 0123456789ab, recover with: verso show doc.md 0123456789ab\n";
+
+        assert_eq!(report(Default::default()), "");
+        assert_eq!(
+            report(merge::AutoResolveStats {
+                superset: 2,
+                ..Default::default()
+            }),
+            "Merged cleanly (2 conflicts auto-resolved)\n"
+        );
+        let text = report(lost());
+        let expected = "1 overlapping edit(s) resolved (last-writer-wins)\n";
+        assert!(text.starts_with(&format!("{expected}{recover}")), "{text}");
+        let text = report(merge::AutoResolveStats {
+            keep_both: 2,
+            ..lost()
+        });
+        let expected = "Merged cleanly (2 conflicts auto-resolved, 1 overlapping edit(s) resolved last-writer-wins)\n";
+        assert!(text.starts_with(&format!("{expected}{recover}")), "{text}");
+        // Over the edit distance cap (spec §8.2.1).
+        let text = report(merge::AutoResolveStats {
+            whole_document: true,
+            ..lost()
+        });
+        assert!(text.contains("replaced the whole document"), "{text}");
+        assert!(!text.contains("overlapping"), "{text}");
+        assert!(text.contains(recover), "{text}");
     }
 
     #[test]

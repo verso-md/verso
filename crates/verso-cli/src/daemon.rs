@@ -40,7 +40,7 @@ use crate::guard::{self, Guard, ServerKind, Sessions};
 use crate::home;
 use crate::index;
 use crate::serve::{self, DocRegistry, RegisteredDoc};
-use crate::sync::SyncTarget;
+use crate::sync::{describe_discarded, DiscardedText, SyncTarget};
 
 const DEFAULT_PORT: u16 = 3773;
 const PORT_ENV: &str = "VERSO_DAEMON_PORT";
@@ -1189,8 +1189,9 @@ fn docs_at(path: &Path) -> Result<Vec<String>> {
 
 const SYNC_DOCUMENT: &str = "mutation Sync($id: ID!) {
     syncDocument(docId: $id) {
-        state headChange head remoteHead pushed unpushed held lwwCount assetConflictCount message
+        state headChange head remoteHead pushed unpushed held assetConflictCount message
         heldBackReviewCount assetRestoreError
+        discardedText { revId lwwCount wholeDocument }
     }
 }";
 
@@ -1218,7 +1219,7 @@ pub async fn sync(file: PathBuf, quiet: bool) -> Result<()> {
     // A sync that couldn't finish may have changed something first: a retry
     // that merged before the file was edited, say.
     if !quiet {
-        print!("{}", format_sync_result(result));
+        print!("{}", format_sync_result(result, Path::new(path))?);
     }
     if let Some(error) = result["assetRestoreError"].as_str() {
         eprintln!("warning: {error}; the next sync tries again");
@@ -1287,33 +1288,39 @@ pub(crate) fn commit_notice(store: &Store) -> Option<String> {
     }
 }
 
-/// What a `syncDocument` result says changed.
-fn format_sync_result(result: &serde_json::Value) -> String {
+/// What a `syncDocument` result says changed in the document at `file`.
+fn format_sync_result(result: &serde_json::Value, file: &Path) -> Result<String> {
     let short = |field: &str| {
         let rev = result[field].as_str().unwrap_or("?");
         rev.get(..12).unwrap_or(rev).to_string()
     };
+    let discarded: Vec<DiscardedText> = serde_json::from_value(result["discardedText"].clone())
+        .context("unexpected response from the verso daemon")?;
+    let mut settled = describe_discarded(&discarded, file);
+    let assets = result["assetConflictCount"].as_u64().unwrap_or(0);
+    if assets > 0 {
+        settled += &format!(
+            "  {assets} asset file(s) changed on both sides kept the newer side's bytes; the \
+             others are in the history\n"
+        );
+    }
     let mut out = String::new();
     match result["headChange"].as_str() {
+        // A sync that merged can end in a fast-forward: its push lost a race
+        // to someone who had built on the same merge.
+        Some("FAST_FORWARD") if !settled.is_empty() => {
+            out += &format!(
+                "Merged the remote's changes, then fast-forwarded to {}\n",
+                short("head")
+            );
+        }
         Some("FAST_FORWARD") => out += &format!("Fast-forwarded to {}\n", short("head")),
         Some("MERGE") => {
             out += &format!("Merged the remote's changes as {}\n", short("head"));
-            let lww = result["lwwCount"].as_u64().unwrap_or(0);
-            if lww > 0 {
-                out += &format!(
-                    "  {lww} overlapping edit(s) kept the newer side's text; check the result\n"
-                );
-            }
-            let assets = result["assetConflictCount"].as_u64().unwrap_or(0);
-            if assets > 0 {
-                out += &format!(
-                    "  {assets} asset file(s) changed on both sides kept the newer side's \
-                     bytes; the others are in the history\n"
-                );
-            }
         }
         _ => {}
     }
+    out += &settled;
     if result["pushed"].as_bool() == Some(true) {
         out += &format!("Pushed (remote head: {})\n", short("remoteHead"));
     }
@@ -1323,7 +1330,7 @@ fn format_sync_result(result: &serde_json::Value) -> String {
     if out.is_empty() && result["state"] == "SYNCED" {
         out += "Already up to date.\n";
     }
-    out
+    Ok(out)
 }
 
 /// Whether to ask the user something after starting the daemon.
@@ -1910,5 +1917,58 @@ mod tests {
         assert_eq!(format_uptime(125), "2m 5s");
         assert_eq!(format_uptime(3 * 3600 + 60), "3h 1m");
         assert_eq!(format_uptime(2 * 86400 + 3600), "2d 1h");
+    }
+
+    /// A merge whose push lost a race can be followed by a fast-forward. What
+    /// the merge discarded is still reported.
+    #[test]
+    fn sync_result_reports_discarded_text_after_a_fast_forward() {
+        let result = |discarded: serde_json::Value, assets: usize| {
+            serde_json::json!({
+                "state": "SYNCED", "headChange": "FAST_FORWARD", "pushed": false,
+                "head": "aaaaaaaaaaaaaaaa", "remoteHead": "aaaaaaaaaaaaaaaa",
+                "assetConflictCount": assets, "discardedText": discarded,
+            })
+        };
+        let file = Path::new("/d/plan.md");
+        let lost = serde_json::json!([
+            { "revId": "bbbbbbbbbbbbbbbb", "lwwCount": 1, "wholeDocument": false }
+        ]);
+        let out = format_sync_result(&result(lost, 1), file).unwrap();
+        assert!(out.contains("fast-forwarded to aaaaaaaaaaaa\n"), "{out}");
+        assert!(
+            out.contains("verso show /d/plan.md bbbbbbbbbbbb\n"),
+            "{out}"
+        );
+        assert!(out.contains("1 asset file(s)"), "{out}");
+
+        let out = format_sync_result(&result(serde_json::json!([]), 0), file).unwrap();
+        assert_eq!(out, "Fast-forwarded to aaaaaaaaaaaa\n");
+    }
+
+    #[test]
+    fn sync_result_reports_text_discarded_by_a_merge() {
+        for (whole, says) in [
+            (false, "2 overlapping edit(s) kept the newer side's text"),
+            (true, cli::WHOLE_DOCUMENT_KEPT),
+        ] {
+            let result = serde_json::json!({
+                "state": "SYNCED", "headChange": "MERGE", "pushed": true,
+                "head": "aaaaaaaaaaaaaaaa", "remoteHead": "aaaaaaaaaaaaaaaa",
+                "assetConflictCount": 0, "discardedText": [
+                    { "revId": "bbbbbbbbbbbbbbbb", "lwwCount": 2, "wholeDocument": whole }
+                ],
+            });
+            let out = format_sync_result(&result, Path::new("/d/plan.md")).unwrap();
+            let start = "Merged the remote's changes as aaaaaaaaaaaa\n";
+            assert!(out.starts_with(start), "{out}");
+            assert!(out.contains(says), "{out}");
+            let command = "verso show /d/plan.md bbbbbbbbbbbb\n";
+            assert!(out.contains(command), "{out}");
+            assert!(
+                out.ends_with("Pushed (remote head: aaaaaaaaaaaa)\n"),
+                "{out}"
+            );
+        }
     }
 }

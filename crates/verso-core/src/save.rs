@@ -64,6 +64,9 @@ pub struct MergeSummary {
     pub lww: usize,
     /// Revision whose text LWW discarded, if any.
     pub lww_loser: Option<String>,
+    /// Too many lines changed to combine the two sides, so LWW kept one
+    /// side's whole document (Section 8.2.1). `lww` is then 1.
+    pub whole_document: bool,
 }
 
 impl SaveMerge {
@@ -73,6 +76,7 @@ impl SaveMerge {
             client_rev: self.client_rev.rev_id.clone(),
             lww: self.stats.lww,
             lww_loser: self.stats.lww_loser.clone(),
+            whole_document: self.stats.whole_document,
         }
     }
 }
@@ -292,6 +296,40 @@ mod tests {
         assert_eq!(out.merged_content, client_c);
         assert_eq!(out.stats.lww, 1);
         assert_eq!(out.stats.lww_loser.as_deref(), Some(head.rev_id.as_str()));
+    }
+
+    #[test]
+    fn save_over_the_edit_distance_cap_reports_the_whole_document() {
+        let base_c = canon::canonicalize("one\n\ntwo\n");
+        let base = rev(&[], "a", &base_c, "2026-01-01T00:00:00.000Z");
+        let head_c = canon::canonicalize("ONE\n\ntwo\n");
+        let head = rev(&[&base.rev_id], "a", &head_c, "2026-01-02T00:00:00.000Z");
+        let added: String = (0..=merge::MAX_LINE_EDIT_DISTANCE)
+            .map(|i| format!("- item {i}\n"))
+            .collect();
+        let client_c = canon::canonicalize(&format!("one\n\ntwo\n\n{added}"));
+        let client_hash = canon::content_hash(&client_c);
+
+        let out = merge_save(
+            RevisionContent {
+                rev: &base,
+                content: &base_c,
+            },
+            RevisionContent {
+                rev: &head,
+                content: &head_c,
+            },
+            &client(&base.rev_id, &client_c, &client_hash),
+            &[],
+            true,
+            &[],
+        );
+
+        assert!(out.merged_content == client_c);
+        let summary = out.summary();
+        assert!(summary.whole_document);
+        assert_eq!(summary.lww, 1);
+        assert_eq!(summary.lww_loser.as_deref(), Some(head.rev_id.as_str()));
     }
 
     #[test]

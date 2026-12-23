@@ -224,11 +224,15 @@ impl DocRuntime {
     /// Returns what it did, in a line.
     pub(crate) fn announce_sync(&self, report: &crate::sync::SyncReport) -> Option<String> {
         let summary = head_change_summary(report)?;
+        // The report of a fetch covers one merge, so it has at most one loser.
+        let discarded = report.discarded.first();
         self.broadcast(serde_json::json!({
             "type": "sync:merged",
             "head": report.head,
             "summary": summary,
-            "lwwCount": report.lww_count,
+            "lwwCount": report.lww_count(),
+            "lwwLoser": discarded.map(|d| &d.rev_id),
+            "wholeDocument": discarded.is_some_and(|d| d.whole_document),
             "assetConflictCount": report.asset_conflict_count,
             "at": crate::time::now_iso8601(),
         }));
@@ -1764,11 +1768,14 @@ enum PostDocOutcome {
 }
 
 /// Why a save was refused over a change on disk; the UI words it.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DiskConflictReason {
     /// The disk edit and the save change the same place.
     Overlap,
+    /// The disk edit or the save changes too many lines to merge them (spec
+    /// §8.2.1), wherever the changes are.
+    WholeDocument,
     /// HEAD moved since the client loaded, and the working copy also holds
     /// uncommitted text. Refused whether or not it overlaps: there is no
     /// common base to merge the three of them from.
@@ -1785,7 +1792,7 @@ enum DiskChanges {
     None,
     /// The disk changes and the client's don't overlap; save this instead.
     Merged(String),
-    Conflict,
+    Conflict(DiskConflictReason),
 }
 
 /// Three-way merge the client's `canonical` text with the working copy, both
@@ -1817,8 +1824,10 @@ fn merge_disk_changes(
     // Whitespace resolution keeps the side with the content change and drops
     // the other side's whitespace change, which in Markdown can be meaning
     // (an indented code block, a hard break).
-    if stats.lww > 0 || stats.whitespace > 0 {
-        DiskChanges::Conflict
+    if stats.whole_document {
+        DiskChanges::Conflict(DiskConflictReason::WholeDocument)
+    } else if stats.lww > 0 || stats.whitespace > 0 {
+        DiskChanges::Conflict(DiskConflictReason::Overlap)
     } else {
         DiskChanges::Merged(canon::canonicalize(&merged))
     }
@@ -1950,7 +1959,7 @@ async fn post_doc(
                 if !overwrite {
                     match merge_disk_changes(&base, &working, &canonical, auto_resolve) {
                         DiskChanges::None => {}
-                        DiskChanges::Conflict => return Ok(conflict(DiskConflictReason::Overlap)),
+                        DiskChanges::Conflict(reason) => return Ok(conflict(reason)),
                         DiskChanges::Merged(merged) => {
                             content_hash = canon::content_hash(&merged);
                             canonical = merged;
@@ -1978,7 +1987,7 @@ async fn post_doc(
                 if let Some(rev_content) = rev_content.filter(|_| !overwrite) {
                     match merge_disk_changes(&base, &rev_content, &canonical, auto_resolve) {
                         DiskChanges::None => {}
-                        DiskChanges::Conflict => return Ok(conflict(DiskConflictReason::Overlap)),
+                        DiskChanges::Conflict(reason) => return Ok(conflict(reason)),
                         DiskChanges::Merged(merged) => {
                             content_hash = canon::content_hash(&merged);
                             canonical = merged;
@@ -3762,6 +3771,8 @@ async fn sync_once(
         progress.asset_retry = report.asset_retry.clone();
         if let Some(summary) = doc.announce_sync(report) {
             eprintln!("sync: {summary}");
+            let file = doc.store.working_copy_path();
+            eprint!("{}", sync::describe_discarded(&report.discarded, &file));
             last_event = summary;
         }
     };
@@ -3823,8 +3834,10 @@ fn head_change_summary(report: &crate::sync::SyncReport) -> Option<String> {
         HeadChange::FastForward => Some(format!("fast-forwarded to {head}")),
         HeadChange::Merge => {
             let mut settled = Vec::new();
-            if report.lww_count > 0 {
-                settled.push(format!("{} edit(s)", report.lww_count));
+            if report.discarded.iter().any(|d| d.whole_document) {
+                settled.push("the whole document".to_string());
+            } else if report.lww_count() > 0 {
+                settled.push(format!("{} edit(s)", report.lww_count()));
             }
             if report.asset_conflict_count > 0 {
                 settled.push(format!("{} asset file(s)", report.asset_conflict_count));
@@ -3883,8 +3896,8 @@ pub(crate) struct PreparedMerge {
     pub(crate) revision: verso_core::objects::Revision,
     /// The merged text, canonical. Its object is not stored yet either.
     pub(crate) canonical: String,
-    /// Overlapping edits settled by last-writer-wins.
-    pub(crate) lww: usize,
+    /// What last-writer-wins discarded from the text, if anything.
+    pub(crate) discarded: Option<crate::sync::DiscardedText>,
     /// Asset files both sides changed differently, settled by
     /// last-writer-wins: the later revision's bytes are kept.
     pub(crate) asset_conflicts: usize,
@@ -3969,7 +3982,7 @@ pub(crate) fn prepare_auto_merge(
             session: None,
         },
         canonical,
-        lww: stats.lww,
+        discarded: crate::sync::DiscardedText::from_stats(&stats),
         asset_conflicts: asset_stats.conflicts,
     }))
 }
@@ -9941,7 +9954,57 @@ mod tests {
         );
         let event = serving.merged().unwrap();
         assert_eq!(event["lwwCount"], 1);
+        assert_eq!(event["wholeDocument"], false);
+        let head = a.read_head().unwrap().unwrap();
+        let parents = a.read_revision(&head).unwrap().parents;
+        let loser = event["lwwLoser"].as_str().unwrap().to_string();
+        assert!(parents.contains(&loser), "{loser}");
         assert_eq!(event["head"], a.read_head().unwrap().unwrap().as_str());
+    }
+
+    /// And when finishing the merge fails after HEAD has moved: the next sync
+    /// has nothing to merge, so it wouldn't say.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sync_announces_a_merge_it_could_not_finish() {
+        use crate::sync::tests::*;
+
+        let (_tmp, a, remote) = setup().await;
+        let theirs = push_from_elsewhere(&remote, &BASE.replace("Second line.", "Theirs."));
+        let ours = BASE.replace("Second line.", "Ours.");
+        let ours = commit(&a, &contributor("Ann"), &ours);
+        let mut serving = Serving::new(&a);
+        // Reading the comments to re-anchor them fails.
+        let comments = a.verso_dir().join("comments.jsonl");
+        let _ = fs::remove_file(&comments);
+        fs::create_dir(&comments).unwrap();
+
+        assert_eq!(serving.sync().await.0, "error");
+        let event = serving.merged().unwrap();
+        assert_eq!(event["head"], a.read_head().unwrap().unwrap().as_str());
+        assert_eq!(event["lwwCount"], 1);
+        let loser = event["lwwLoser"].as_str().unwrap();
+        assert!([ours.as_str(), theirs.as_str()].contains(&loser), "{loser}");
+        assert!(serving.merged().is_none());
+    }
+
+    /// Spec §8.2.1: a merge over the edit distance cap isn't "1 edit".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sync_announces_a_whole_document_merge() {
+        use crate::sync::tests::*;
+
+        let (_tmp, a, remote) = setup().await;
+        let added: String = (0..=verso_core::merge::MAX_LINE_EDIT_DISTANCE)
+            .map(|i| format!("- item {i}\n"))
+            .collect();
+        push_from_elsewhere(&remote, &format!("{BASE}\n{added}"));
+        commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+        let mut serving = Serving::new(&a);
+        assert_eq!(serving.sync().await.0, "synced");
+        let event = serving.merged().unwrap();
+        assert_eq!(event["wholeDocument"], true);
+        assert!(event["lwwLoser"].is_string(), "{event}");
+        let summary = event["summary"].as_str().unwrap();
+        assert!(summary.contains("(the whole document settled"), "{summary}");
     }
 
     /// Two replicas whose author has one email but two names each push their
@@ -12579,7 +12642,7 @@ mod tests {
         );
         assert_eq!(
             merge_disk_changes(base, "a\n\nb1\n\nc\n", "a\n\nb2\n\nc\n", false),
-            DiskChanges::Conflict
+            DiskChanges::Conflict(DiskConflictReason::Overlap)
         );
         // Both insert at the same point: a conflict unless auto-resolve is on,
         // which keeps both.
@@ -12587,7 +12650,7 @@ mod tests {
         let (working, client) = ("a\n\nX\n\nc\n", "a\n\nY\n\nc\n");
         assert_eq!(
             merge_disk_changes(base, working, client, false),
-            DiskChanges::Conflict
+            DiskChanges::Conflict(DiskConflictReason::Overlap)
         );
         let DiskChanges::Merged(merged) = merge_disk_changes(base, working, client, true) else {
             panic!("auto-resolve should merge an insertion at the same point");
@@ -12597,8 +12660,24 @@ mod tests {
         // it: whitespace resolution would drop the indent, so it conflicts.
         assert_eq!(
             merge_disk_changes("alpha\n", "    alpha\n", "beta\n", true),
-            DiskChanges::Conflict
+            DiskChanges::Conflict(DiskConflictReason::Overlap)
         );
+    }
+
+    /// Edits in different places still conflict when one side is over the
+    /// edit distance cap (spec §8.2.1), and aren't described as overlapping.
+    #[test]
+    fn test_merge_disk_changes_over_the_cap() {
+        let added: String = (0..=verso_core::merge::MAX_LINE_EDIT_DISTANCE)
+            .map(|i| format!("- item {i}\n"))
+            .collect();
+        let base = "a\n\nb\n";
+        let reason = DiskConflictReason::WholeDocument;
+        assert_eq!(
+            merge_disk_changes(base, &format!("{base}\n{added}"), "A\n\nb\n", true),
+            DiskChanges::Conflict(reason)
+        );
+        assert_eq!(serde_json::json!(reason), "whole_document");
     }
 
     #[tokio::test]

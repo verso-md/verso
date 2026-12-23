@@ -653,3 +653,15 @@ async fn a_cold_document_whose_server_is_gone_waits_between_tries() {
     coordinator.clone().check(ids, false).await;
     wait_for("the next try to be put off", || due(&coordinator) > past).await;
 }
+
+/// An error after a merge ends in how to get the discarded text back.
+#[test]
+fn a_long_error_keeps_its_start_and_its_end() {
+    let command = "recover with: verso show plan.md 0123456789ab";
+    let error = anyhow::anyhow!("server error: {}\n  {command}", "é".repeat(5000));
+    let text = describe(&error);
+    assert!(text.starts_with("server error: é"), "{text}");
+    assert!(text.ends_with(command), "{text}");
+    assert_eq!(text.chars().count(), MAX_ERROR + 1);
+    assert_eq!(describe(&anyhow::anyhow!("a\nb")), "a b");
+}

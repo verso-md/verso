@@ -28,7 +28,7 @@ use crate::coordinator::Coordinator;
 use crate::guard::Sessions;
 use crate::index;
 use crate::serve::{spawn_blocking, DocMessage, DocMessages, DocRegistry};
-use crate::sync::{HeadChange, LastSync, SyncState};
+use crate::sync::{DiscardedText, HeadChange, LastSync, SyncState};
 
 const PROTOCOL: &str = "graphql-transport-ws";
 
@@ -152,8 +152,13 @@ struct DocumentSyncResult {
     /// allowed it (`upload` in `documents`).
     held: bool,
     /// Overlapping edits a merge settled by last-writer-wins, keeping the
-    /// newer revision's text.
+    /// newer revision's text. A `discardedText` entry with `wholeDocument`
+    /// counts as one.
     lww_count: usize,
+    /// The revisions that hold the text those edits lost, oldest merge first.
+    /// Usually at most one: a sync merges again only when its push loses a
+    /// race.
+    discarded_text: Vec<DiscardedText>,
     /// Asset files (images) both sides changed, which a merge settled by
     /// last-writer-wins, keeping the later revision's bytes. The other bytes
     /// stay in history.
@@ -173,6 +178,7 @@ struct DocumentSyncResult {
 impl DocumentSyncResult {
     fn new(id: &str, last: LastSync) -> Self {
         let report = last.report;
+        let lww_count = report.lww_count();
         DocumentSyncResult {
             document_id: ID(id.to_string()),
             state: report.state,
@@ -182,7 +188,8 @@ impl DocumentSyncResult {
             pushed: report.pushed,
             unpushed: report.unpushed,
             held: report.held,
-            lww_count: report.lww_count,
+            lww_count,
+            discarded_text: report.discarded,
             asset_conflict_count: report.asset_conflict_count,
             message: report.message,
             asset_restore_error: report.asset_restore_error,

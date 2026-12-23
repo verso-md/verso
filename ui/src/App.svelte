@@ -17,7 +17,7 @@
   import { isNewerHead, diskChangeNotice } from './lib/committed';
   import { coalescedRefetch } from './lib/reviewRefetch';
   import { latestWins } from './lib/latestWins';
-  import { settledNotice } from './lib/syncNotice';
+  import { settledNotice, type SettledMerge } from './lib/syncNotice';
   import { getDoc, getRevisions, getComments, getContributors, getSuggestions, getSyncStatus, getWorkspaceDocs, connectWS, docBase, HttpError, UnreadableReplyError } from './lib/api';
   import type { WsEvent, Doc, Revision } from './lib/types';
 
@@ -440,7 +440,7 @@
   // is kept (intermediates are silently dropped). This is fine because the server
   // already holds the full history; the post-save WS echo carries the merged result.
   let pendingRemoteDoc: { content: string; head: string | null } | null = null;
-  async function refetchOnSyncMerged(event: { lwwCount: number; assetConflictCount: number }) {
+  async function refetchOnSyncMerged(event: SettledMerge) {
     const docId = get(currentDocId);
 
     // Coalesce overlapping sync:merged events (e.g. buffered WS replays on

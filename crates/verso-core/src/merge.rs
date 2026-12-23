@@ -24,6 +24,10 @@ pub struct AutoResolveStats {
     /// LWW compares the two revisions' timestamps, not individual hunks, so
     /// every LWW hunk in a single merge resolves the same way.
     pub lww_loser: Option<String>,
+    /// The merge was over the edit distance cap (Section 8.2.1): the winner
+    /// supplied the whole document, and none of the loser's edits were
+    /// applied, overlapping or not. `lww` is 1.
+    pub whole_document: bool,
 }
 
 impl AutoResolveStats {
@@ -686,6 +690,7 @@ pub fn three_way_merge_with_auto_resolve(
         let stats = AutoResolveStats {
             lww: 1,
             lww_loser: Some(lww_loser.to_string()),
+            whole_document: true,
             ..Default::default()
         };
         return (winner.to_string(), stats);
@@ -1453,6 +1458,7 @@ mod tests {
             let expected = AutoResolveStats {
                 lww: 1,
                 lww_loser: Some(loser.to_string()),
+                whole_document: true,
                 ..Default::default()
             };
             for auto in [true, false] {
