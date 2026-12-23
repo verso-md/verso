@@ -1,6 +1,6 @@
 # merge: diverged documents and rejected pushes
 
-## "not a fast-forward" on push
+## "push rejected" (not a fast-forward)
 
 The server has a revision you don't, usually because someone else pushed
 while you worked. Nothing is lost. Commit any edits (`verso commit doc.md`),

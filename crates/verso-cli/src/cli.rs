@@ -4994,6 +4994,35 @@ impl std::fmt::Display for PullTooLarge {
 
 impl std::error::Error for PullTooLarge {}
 
+/// The server refused a push because it has revisions this one lacks
+/// (`CONFLICT`, protocol §3.2). Displays like any other server error.
+#[derive(Debug)]
+pub(crate) struct NotFastForward {
+    message: String,
+}
+
+impl NotFastForward {
+    /// Whether one entry of a response's `errors` is this rejection. The text
+    /// is only for servers from before the code: an error with another code
+    /// may quote it.
+    fn matches(error: &serde_json::Value) -> bool {
+        if ErrorCode::is_present(error) {
+            return ErrorCode::of(error) == Some(ErrorCode::Conflict);
+        }
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("not a fast-forward"))
+    }
+}
+
+impl std::fmt::Display for NotFastForward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotFastForward {}
+
 pub(crate) async fn graphql_post(
     url: &str,
     query: &str,
@@ -5053,7 +5082,11 @@ pub(crate) async fn graphql_post(
                     .iter()
                     .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
                     .collect();
-                bail!("server error: {}", msgs.join("; "));
+                let message = format!("server error: {}", msgs.join("; "));
+                if arr.iter().any(NotFastForward::matches) {
+                    return Err(NotFastForward { message }.into());
+                }
+                bail!(message);
             }
         }
     }
@@ -5921,8 +5954,7 @@ pub(crate) async fn push_from_server_head(
 
 /// A push the server rejected as not a fast-forward means someone else pushed
 /// first. Replace the bare server message with the recovery steps, ending with
-/// the guide pointer. Matches the message text the hosted
-/// server sends ("not a fast-forward: ...").
+/// the guide pointer.
 ///
 /// Applied in `cmd_server_push` rather than `push_to_remote`, which
 /// `verso serve` also calls: its Share button reports errors to
@@ -5937,11 +5969,10 @@ fn push_rejection_hint(
     remote: &str,
     windows: bool,
 ) -> anyhow::Error {
-    let msg = format!("{:#}", e);
-    // `graphql_post` reports server errors as "server error: <message>".
-    if !msg.starts_with("server error: not a fast-forward: ") {
+    if !e.is::<NotFastForward>() {
         return e;
     }
+    let msg = format!("{e:#}");
     let file = file.display().to_string();
     let pull = verso_command(&["pull"], &file_and_remote(&file, remote), windows);
     // `<remote-rev>` is a placeholder for the user to fill in, so it stays
@@ -17243,11 +17274,81 @@ mod tests {
     // format_push_result tests
     // ---------------------------------------------------------------------------
 
+    fn not_fast_forward() -> anyhow::Error {
+        let message = "server error: not a fast-forward: 648b4aba72ad is not a descendant of \
+                       1c14f8e8d57b";
+        NotFastForward {
+            message: message.to_string(),
+        }
+        .into()
+    }
+
+    /// What `verso push` fails with when the server answers with `errors`.
+    async fn push_error(errors: serde_json::Value) -> String {
+        let app = axum::Router::new().route(
+            "/graphql",
+            axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| {
+                let push = req["query"].as_str().unwrap().contains("push(");
+                let answer = match push {
+                    true => serde_json::json!({ "data": null, "errors": errors }),
+                    false => serde_json::json!({ "data": { "document": { "head": null } } }),
+                };
+                async move { axum::Json(answer) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = setup_doc("# Hi\n");
+        let doc = dir.join("document.md");
+        let remote = verso_core::store::RemoteConfig {
+            url,
+            doc_id: "doc123456789".to_string(),
+            ..Default::default()
+        };
+        write_remote(&Store::open_for_file(&doc).unwrap(), "origin", &remote).unwrap();
+        let err = cmd_server_push(doc, None, true).await.unwrap_err();
+        fs::remove_dir_all(&dir).unwrap();
+        format!("{err:#}")
+    }
+
+    #[tokio::test]
+    async fn test_push_recognizes_a_conflict_by_code_or_old_text() {
+        let old = "not a fast-forward: a is not a descendant of b";
+        for error in [
+            serde_json::json!({ "message": "Zu spät", "extensions": { "code": "CONFLICT" } }),
+            serde_json::json!({ "message": old }),
+            serde_json::json!({ "message": old, "extensions": { "code": null } }),
+        ] {
+            let msg = push_error(serde_json::json!([error])).await;
+            let text = error["message"].as_str().unwrap();
+            assert!(
+                msg.starts_with(&format!("push rejected: server error: {text}\n")),
+                "{msg}"
+            );
+            assert!(msg.contains("    verso pull "), "{msg}");
+            assert!(msg.ends_with("see: verso guide merge"), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_push_leaves_errors_that_quote_a_conflict_alone() {
+        let old = "not a fast-forward: a is not a descendant of b";
+        for code in ["SOMETHING_NEW", "TOO_MANY_IDS"] {
+            let error = serde_json::json!({ "message": old, "extensions": { "code": code } });
+            let msg = push_error(serde_json::json!([error])).await;
+            assert_eq!(msg, format!("server error: {old}"));
+        }
+        // Without a code, the text counts only at the start.
+        let quoted = "bad file name 'not a fast-forward: notes.md'";
+        let msg = push_error(serde_json::json!([{ "message": quoted }])).await;
+        assert_eq!(msg, format!("server error: {quoted}"));
+    }
+
     #[test]
     fn test_push_rejection_hint_names_recovery_and_guide() {
-        let e = anyhow::anyhow!(
-            "server error: not a fast-forward: 648b4aba72ad is not a descendant of 1c14f8e8d57b"
-        );
+        let e = not_fast_forward();
         let msg = format!(
             "{:#}",
             push_rejection_hint(e, Path::new("my doc.md"), "origin", false)
@@ -17265,7 +17366,7 @@ mod tests {
 
     #[test]
     fn test_push_rejection_hint_keeps_remote_and_guards_hyphens() {
-        let e = anyhow::anyhow!("server error: not a fast-forward: a is not a descendant of b");
+        let e = not_fast_forward();
         let msg = format!(
             "{:#}",
             push_rejection_hint(e, Path::new("-draft.md"), "-r", false)
@@ -17277,7 +17378,7 @@ mod tests {
         );
         assert!(msg.contains("verso push -- -draft.md -r\n"), "{msg}");
 
-        let e = anyhow::anyhow!("server error: not a fast-forward: a is not a descendant of b");
+        let e = not_fast_forward();
         let msg = format!(
             "{:#}",
             push_rejection_hint(e, Path::new("doc.md"), "backup", false)
@@ -17288,7 +17389,7 @@ mod tests {
 
     #[test]
     fn test_push_rejection_hint_uses_powershell_quoting_on_windows() {
-        let e = anyhow::anyhow!("server error: not a fast-forward: a is not a descendant of b");
+        let e = not_fast_forward();
         let msg = format!(
             "{:#}",
             push_rejection_hint(e, Path::new("it's.md"), "origin", true)
@@ -17296,7 +17397,7 @@ mod tests {
         assert!(msg.contains("verso pull 'it''s.md'\n"), "{msg}");
         assert!(msg.contains("verso merge 'it''s.md' <remote-rev>"), "{msg}");
 
-        let e = anyhow::anyhow!("server error: not a fast-forward: a is not a descendant of b");
+        let e = not_fast_forward();
         let msg = format!(
             "{:#}",
             push_rejection_hint(e, Path::new("@draft.md"), "origin", true)
@@ -17305,7 +17406,7 @@ mod tests {
     }
 
     #[test]
-    fn test_push_rejection_hint_needs_the_server_error_prefix() {
+    fn test_push_rejection_hint_needs_a_server_error() {
         // Only the server's rejection counts, not the phrase anywhere.
         let e = anyhow::anyhow!("failed to read 'not a fast-forward: notes.md'");
         let msg = format!(

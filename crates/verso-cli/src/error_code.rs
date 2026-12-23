@@ -32,6 +32,7 @@ error_codes! {
     StorageFull => "STORAGE_FULL",
     RateLimited => "RATE_LIMITED",
     PullTooLarge => "PULL_TOO_LARGE",
+    Conflict => "CONFLICT",
 }
 
 impl ErrorCode {
@@ -39,6 +40,13 @@ impl ErrorCode {
     /// or the CLI doesn't know it: both are ordinary errors.
     pub(crate) fn of(error: &Value) -> Option<ErrorCode> {
         Self::parse(error.pointer("/extensions/code")?.as_str()?)
+    }
+
+    /// Whether an entry of `errors` has a code at all, known to the CLI or not.
+    pub(crate) fn is_present(error: &Value) -> bool {
+        error
+            .pointer("/extensions/code")
+            .is_some_and(|code| !code.is_null())
     }
 }
 
@@ -117,5 +125,12 @@ mod tests {
         assert_eq!(ErrorCode::of(&error("SOMETHING_NEW".into())), None);
         assert_eq!(ErrorCode::of(&error(42.into())), None);
         assert_eq!(ErrorCode::of(&serde_json::json!({ "message": "x" })), None);
+
+        assert!(ErrorCode::is_present(&error("CONFLICT".into())));
+        assert!(ErrorCode::is_present(&error("SOMETHING_NEW".into())));
+        assert!(!ErrorCode::is_present(&error(Value::Null)));
+        assert!(!ErrorCode::is_present(
+            &serde_json::json!({ "message": "x" })
+        ));
     }
 }
