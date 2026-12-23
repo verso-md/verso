@@ -71,7 +71,8 @@ pub struct FileLockGuard {
     _not_send: PhantomData<*const ()>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+// Only where `is_file_at` can tell which file is at a path.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 impl FileLockGuard {
     /// Keep the lock after its file was moved to `path`, for example with its
     /// directory: this thread then holds the lock of `path`, and no longer that
@@ -566,6 +567,25 @@ fn write_atomic_if(dest: &Path, bytes: &[u8], check: impl FnOnce() -> Result<()>
     Ok(())
 }
 
+/// Create a directory in `dir` in which to put a new store together.
+fn create_staging_dir(dir: &Path) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".verso-tmp-init-{}-{n}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            // Left behind by an interrupted process that had the same ID.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create {}", path.display()));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Config types
 // ---------------------------------------------------------------------------
@@ -808,7 +828,15 @@ impl Store {
     /// Creates `.verso.<stem>/` directory structure, initial `config.toml`,
     /// empty `comments.jsonl`, and a HEAD pointing to `null`.
     /// Creates `<stem>.md` as an empty file if it does not already exist.
+    ///
+    /// The store appears complete, in one step. If this fails, it leaves none
+    /// behind, and any that another process created meanwhile is untouched.
     pub fn init(dir: &Path, stem: &str) -> Result<Store> {
+        Self::init_with(dir, stem, || {})
+    }
+
+    /// [`Store::init`], calling `before_move` before the store is moved into place.
+    fn init_with(dir: &Path, stem: &str, before_move: impl FnOnce()) -> Result<Store> {
         // Validate stem using the same rules as stem_from_md_filename.
         if stem.is_empty()
             || stem.contains('/')
@@ -827,10 +855,44 @@ impl Store {
             bail!(".verso.{}/ already exists in {}", stem, dir.display());
         }
 
+        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+        let staged = create_staging_dir(dir)?;
+        let moved = Self::write_new_store(&staged).and_then(|()| {
+            before_move();
+            // Fails if there is a store by now: it isn't empty.
+            fs::rename(&staged, &verso_dir).with_context(|| {
+                if verso_dir.exists() {
+                    format!(".verso.{}/ already exists in {}", stem, dir.display())
+                } else {
+                    format!("failed to create {}", verso_dir.display())
+                }
+            })
+        });
+        if let Err(e) = moved {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+
+        // Create working copy file if it doesn't already exist.
+        let working_copy = dir.join(format!("{}.md", stem));
+        if !working_copy.exists() {
+            if let Err(e) = fs::write(&working_copy, "") {
+                let _ = fs::remove_dir_all(&verso_dir);
+                return Err(e).context("failed to create working copy file");
+            }
+        }
+
+        Ok(Store {
+            root: dir.to_path_buf(),
+            stem: stem.to_string(),
+        })
+    }
+
+    /// Write the files of a new store into the empty directory `verso_dir`.
+    fn write_new_store(verso_dir: &Path) -> Result<()> {
         // Create directory structure.
-        fs::create_dir_all(verso_dir.join("objects")).context("failed to create objects/")?;
-        fs::create_dir_all(verso_dir.join("asset-blobs"))
-            .context("failed to create asset-blobs/")?;
+        fs::create_dir(verso_dir.join("objects")).context("failed to create objects/")?;
+        fs::create_dir(verso_dir.join("asset-blobs")).context("failed to create asset-blobs/")?;
 
         // Write HEAD as "null".
         fs::write(verso_dir.join("HEAD"), "null\n").context("failed to write HEAD")?;
@@ -854,19 +916,7 @@ impl Store {
         };
         let config_str =
             toml::to_string_pretty(&config).context("failed to serialize config.toml")?;
-        fs::write(verso_dir.join("config.toml"), config_str)
-            .context("failed to write config.toml")?;
-
-        // Create working copy file if it doesn't already exist.
-        let working_copy = dir.join(format!("{}.md", stem));
-        if !working_copy.exists() {
-            fs::write(&working_copy, "").context("failed to create working copy file")?;
-        }
-
-        Ok(Store {
-            root: dir.to_path_buf(),
-            stem: stem.to_string(),
-        })
+        fs::write(verso_dir.join("config.toml"), config_str).context("failed to write config.toml")
     }
 
     // -- Paths --------------------------------------------------------------
@@ -1640,6 +1690,24 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Another process creates the store while this one is about to.
+    #[test]
+    fn test_init_leaves_a_store_created_meanwhile_alone() {
+        let dir = tmp_dir();
+        let verso_dir = dir.join(".verso.document");
+        let error = Store::init_with(&dir, "document", || {
+            assert!(!verso_dir.exists(), "visible before it is complete");
+            let other = Store::init(&dir, "document").unwrap();
+            other.write_head("theirs").unwrap();
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let store = Store::open_for_file(&dir.join("document.md")).unwrap();
+        assert_eq!(store.read_head().unwrap().as_deref(), Some("theirs"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn test_init_custom_stem() {
         let dir = tmp_dir();
@@ -2288,6 +2356,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_a_lock_does_not_follow_to_a_path_it_is_not_at() {
         let dir = tmp_dir();
@@ -2296,14 +2365,10 @@ mod tests {
         let is_free = |path: &Path| fs::File::open(path).unwrap().try_lock().is_ok();
         drop(other.lock().unwrap());
 
-        // Windows can't tell that it is another file.
-        #[cfg(unix)]
-        {
-            let guard = store.lock().unwrap();
-            let err = guard.moved_to(&other.lock_path()).unwrap_err();
-            assert!(err.to_string().contains("is not at"), "{err}");
-            assert!(is_free(&store.lock_path()));
-        }
+        let guard = store.lock().unwrap();
+        let err = guard.moved_to(&other.lock_path()).unwrap_err();
+        assert!(err.to_string().contains("is not at"), "{err}");
+        assert!(is_free(&store.lock_path()));
 
         let outer = store.lock().unwrap();
         let nested = store.lock().unwrap();
