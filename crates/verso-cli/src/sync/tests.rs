@@ -380,7 +380,7 @@ fn pull(store: &Store, input: &Value) -> Value {
     let Some(head) = store.read_head().unwrap() else {
         let none: [Value; 0] = [];
         return json!({
-            "head": null, "objects": none, "comments": none, "suggestions": none,
+            "head": "", "objects": none, "comments": none, "suggestions": none,
             "assetBlobs": none, "contributors": none,
         });
     };

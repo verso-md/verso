@@ -17,6 +17,7 @@ use crate::ops::{
     resolve_asset_file, tracked_asset_dirs, write_commit_asset_blobs, AnchorState, AnchorTarget,
     LogEntry, Notice, NoticeKind,
 };
+use crate::remote_api::{self, Operation};
 use crate::search::{self, command::SearchArgs};
 use crate::serve;
 use crate::sync::SyncTarget;
@@ -5034,14 +5035,20 @@ impl std::fmt::Display for NotFastForward {
 
 impl std::error::Error for NotFastForward {}
 
+/// Send `operation` to the sync server whose GraphQL endpoint is `url`, and
+/// return the response's `data`.
 pub(crate) async fn graphql_post(
     url: &str,
-    query: &str,
+    operation: Operation,
     variables: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    #[cfg(test)]
+    if let Err(e) = crate::remote_api::check::request(operation.text(), &variables) {
+        panic!("request doesn't match spec/sync.graphql: {e}\n{operation:?}\n{variables}");
+    }
     let client = http_client()?;
     let body = serde_json::json!({
-        "query": query,
+        "query": operation.text(),
         "variables": variables,
     });
     let resp = client
@@ -5683,15 +5690,6 @@ async fn cmd_share_inner(
         .map(|c| serde_json::to_value(c).expect("Contributor is always serializable"))
         .collect();
 
-    let query = r#"
-        mutation CreateDocument($input: CreateDocumentInput!) {
-            createDocument(input: $input) {
-                id
-                head
-            }
-        }
-    "#;
-
     let input = serde_json::json!({
         "initialHead": head,
         "objects": objects,
@@ -5702,7 +5700,7 @@ async fn cmd_share_inner(
     });
     let variables = serde_json::json!({ "input": input });
 
-    let data = graphql_post(&graphql_url, query, variables).await?;
+    let data = graphql_post(&graphql_url, remote_api::CREATE_DOCUMENT, variables).await?;
     let result = data
         .get("createDocument")
         .context("missing createDocument in response")?;
@@ -5925,15 +5923,6 @@ pub(crate) async fn push_from_server_head(
         });
     }
 
-    let query = r#"
-        mutation Push($id: ID!, $input: PushInput!) {
-            push(id: $id, input: $input) {
-                head
-                revisionCount
-            }
-        }
-    "#;
-
     let filename = format!("{}.md", store.stem);
     let variables = serde_json::json!({
         "id": doc_id,
@@ -5948,7 +5937,7 @@ pub(crate) async fn push_from_server_head(
         }
     });
 
-    let data = graphql_post(&graphql_url, query, variables).await?;
+    let data = graphql_post(&graphql_url, remote_api::PUSH, variables).await?;
     let result = data.get("push").context("missing push in response")?;
     let new_server_head = result
         .get("head")
@@ -6008,15 +5997,8 @@ fn push_rejection_hint(
 }
 
 async fn query_server_head(graphql_url: &str, doc_id: &str) -> Result<Option<String>> {
-    let query = r#"
-        query GetDocument($id: ID!) {
-            document(id: $id) {
-                head
-            }
-        }
-    "#;
     let variables = serde_json::json!({ "id": doc_id });
-    let data = graphql_post(graphql_url, query, variables).await?;
+    let data = graphql_post(graphql_url, remote_api::GET_DOCUMENT, variables).await?;
     Ok(data
         .get("document")
         .and_then(|d| d.get("head"))
@@ -6184,7 +6166,12 @@ async fn pull_in_batches(
     scope: &AssetsMode,
     limit: u64,
 ) -> Result<serde_json::Value> {
-    let data = graphql_post(graphql_url, PULL_WITHOUT_BLOBS_QUERY, variables.clone()).await?;
+    let data = graphql_post(
+        graphql_url,
+        remote_api::PULL_WITHOUT_BLOBS,
+        variables.clone(),
+    )
+    .await?;
     let head = data["pull"]["head"].as_str().context("missing head")?;
 
     // Save the revisions, then list the blobs `scope` selects from them.
@@ -6219,7 +6206,7 @@ async fn pull_in_batches(
                 "assetsScope": "all",
             }
         });
-        let part = match graphql_post(graphql_url, PULL_BLOBS_QUERY, vars).await {
+        let part = match graphql_post(graphql_url, remote_api::PULL_BLOBS, vars).await {
             Ok(part) => part,
             // The recorded sizes were too small.
             Err(e) if e.is::<PullTooLarge>() && batch.len() > 1 => {
@@ -6283,45 +6270,6 @@ pub(crate) fn store_pulled_revisions(store: &Store, pull: &serde_json::Value) ->
     Ok(())
 }
 
-const PULL_QUERY: &str = r#"
-    mutation Pull($id: ID!, $input: PullInput!) {
-        pull(id: $id, input: $input) {
-            head
-            objects {
-                revisionData
-                contentBlob
-            }
-            comments
-            suggestions
-            assetBlobs { hash size content }
-            contributors
-        }
-    }
-"#;
-
-const PULL_WITHOUT_BLOBS_QUERY: &str = r#"
-    mutation Pull($id: ID!, $input: PullInput!) {
-        pull(id: $id, input: $input) {
-            head
-            objects {
-                revisionData
-                contentBlob
-            }
-            comments
-            suggestions
-            contributors
-        }
-    }
-"#;
-
-const PULL_BLOBS_QUERY: &str = r#"
-    mutation Pull($id: ID!, $input: PullInput!) {
-        pull(id: $id, input: $input) {
-            assetBlobs { hash size content }
-        }
-    }
-"#;
-
 /// Fetch everything the remote has that `store` lacks: its `pull` result.
 /// Takes the store's lock only briefly, to list what is already here (and to
 /// save revisions and blobs as they arrive, for a pull fetched in batches), so
@@ -6383,7 +6331,7 @@ pub(crate) async fn fetch_pull(
         }
     });
 
-    let mut data = match graphql_post(&graphql_url, PULL_QUERY, variables.clone()).await {
+    let mut data = match graphql_post(&graphql_url, remote_api::PULL, variables.clone()).await {
         Err(e) => match e.downcast_ref::<PullTooLarge>().and_then(|t| t.limit) {
             Some(limit) => pull_in_batches(store, &graphql_url, variables, scope, limit).await?,
             None => return Err(e),
@@ -17688,8 +17636,8 @@ mod tests {
     }
 
     /// Mock server: answers `document` queries with `server_head` (null when
-    /// None), anything else with `{"push": {...}}` / `pull`; records each
-    /// request's JSON body.
+    /// None), `pull` with `pull`, and the other operations with fixed results;
+    /// records each request's JSON body.
     async fn recording_remote(
         store: &Store,
         server_head: Option<String>,
@@ -17710,6 +17658,12 @@ mod tests {
                         serde_json::json!({ "document": { "head": server_head } })
                     } else if q.contains("push(") {
                         serde_json::json!({ "push": { "head": "h", "revisionCount": 1 } })
+                    } else if q.contains("createDocument(") {
+                        serde_json::json!({ "createDocument": { "id": "new123456789", "head": "h" } })
+                    } else if q.contains("documentSyncStates(") {
+                        serde_json::json!({ "documentSyncStates": [
+                            { "docId": "doc123456789", "head": null, "commentsDigest": "d" },
+                        ] })
                     } else {
                         serde_json::json!({ "pull": pull })
                     };
@@ -17932,6 +17886,65 @@ mod tests {
         let outcome = pull_from_remote(&store, "origin").await.unwrap();
         assert!(matches!(outcome, PullOutcome::FastForwarded { .. }));
         assert_eq!(cached(&store), blob_hashes(&[b"v1", b"v2", b"v3"]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sends every operation in `remote_api`, with every kind of input object.
+    /// `graphql_post` checks each request against `spec/sync.graphql`.
+    #[tokio::test]
+    async fn test_every_operation_sends_valid_input() {
+        let dir = setup_doc("# Title\n\nA line.\n");
+        let doc = dir.join("document.md");
+        cmd_comment_add(doc.clone(), "Hm", None, None, None, None, true).unwrap();
+        cmd_suggest_create(doc.clone(), 3, "Another line.", true).unwrap();
+        let (src, revs) = three_asset_revs(&dir);
+        src.write_head(&revs[2]).unwrap();
+        src.append_contributor(&Contributor {
+            id: verso_core::objects::compute_agent_contributor_id("test@test.com", "claude"),
+            name: "Test".to_string(),
+            email: "test@test.com".to_string(),
+            agent: Some("claude".to_string()),
+        })
+        .unwrap();
+
+        let log = recording_remote(&src, None, serde_json::json!({})).await;
+        let url = read_remote(&src, "origin").unwrap().url;
+        let mut opts = share_opts(Some((url.clone(), ServerSource::Flag)));
+        opts.remote_name = "new";
+        cmd_share_inner(doc, opts, &mut std::io::empty())
+            .await
+            .unwrap();
+        push_to_remote(&src, "origin").await.unwrap();
+        let ids = std::collections::HashSet::from(["doc123456789"]);
+        let states = crate::coordinator::fetch_states(&url, &ids).await.unwrap();
+        assert_eq!(states["doc123456789"].head, None);
+        let mut sent = log.lock().unwrap().clone();
+
+        // A pull over the server's cap, so that it is repeated in batches.
+        let (_tmp, store, log) = capped_remote(src, vec![revs[2].clone()], 4).await;
+        pull_from_remote(&store, "origin").await.unwrap();
+        sent.extend(log.lock().unwrap().iter().cloned());
+
+        let texts: std::collections::BTreeSet<&str> =
+            sent.iter().map(|r| r["query"].as_str().unwrap()).collect();
+        for operation in remote_api::ALL {
+            assert!(texts.contains(operation.text()), "not sent: {operation:?}");
+        }
+        // An empty list would hide a mistake in its items.
+        for operation in [remote_api::CREATE_DOCUMENT, remote_api::PUSH] {
+            let request = sent.iter().find(|r| r["query"] == operation.text());
+            let input = &request.unwrap()["variables"]["input"];
+            for list in [
+                "objects",
+                "comments",
+                "suggestions",
+                "assetBlobs",
+                "contributors",
+            ] {
+                let items = input[list].as_array().unwrap();
+                assert!(!items.is_empty(), "{list} in {operation:?}");
+            }
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

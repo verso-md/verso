@@ -10,7 +10,6 @@ This draft is enough to build a server for the `verso` CLI only together with th
 
 - **What a server needs.** `createDocument`, `document`, `push` and `pull`. The local daemon also calls `documentSyncStates`. Without it, the daemon syncs only recently used documents in the background, and asks for each of them in full. It recognizes such a server by an error that names `documentSyncStates`, or a response without that field. It asks about up to 100 documents at a time, and does not yet handle a lower limit.
 - **Change notifications.** The daemon opens a WebSocket at `{url}/d/{doc_id}/api/ws` for each recently used document. It takes any text message to mean that the document may have changed, and ignores the content. It reconnects after 100 seconds without any message, so a server should send pings more often than that. The endpoint is optional and not otherwise specified: without it, the daemon asks for changes about once a minute.
-- **Contributors.** The rules for merging contributor records on a server are not specified. The CLI expects the incoming record to replace a stored one with the same ID, except that a stored `agent` is kept when the incoming record has none.
 - **Sign-in.** Section 6 is not implemented. The CLI sends no `Authorization` header, so a server for it has to accept requests without one.
 - **Comment IDs.** Whether a server should recompute the IDs of comments and suggestions is not specified. Re-anchoring changes an anchor but not the ID made from the original, so an ID can't always be recomputed.
 
@@ -92,6 +91,13 @@ The `url` field is the base server URL. The `doc_id` field is the server-assigne
 
 The wire protocol uses GraphQL over HTTP. All operations are sent as POST requests to the `/graphql` endpoint. All revision IDs are lowercase hex strings.
 
+The schema below is also in [`sync.graphql`](sync.graphql); the two are identical. It covers only the operations in this section.
+
+- An operation that is valid against this schema MUST also be valid against the server's, with one exception: a server MAY leave out `documentSyncStates` (see "What a server needs" in Known gaps).
+- The names of the input types are part of the protocol, because operations name them (`$input: PushInput!`). The names of the output types are not.
+- A server MAY have more types, fields and arguments. An argument or input field it adds MUST be optional.
+- A server MUST NOT return `null` for a field that is non-null here.
+
 ### Schema Overview
 
 ```graphql
@@ -133,7 +139,7 @@ input CreateDocumentInput {
   comments: [JSON!]
   suggestions: [JSON!]
   assetBlobs: [AssetBlobInput!]
-  "Contributor records (spec §5.1.2) that the comments and suggestions refer to."
+  "Contributor records (spec §5.1.2): at least those the comments and suggestions refer to."
   contributors: [JSON!]
 }
 
@@ -143,7 +149,7 @@ input PushInput {
   comments: [JSON!]
   suggestions: [JSON!]
   assetBlobs: [AssetBlobInput!]
-  "Contributor records (spec §5.1.2) that the comments and suggestions refer to."
+  "Contributor records (spec §5.1.2): at least those the comments and suggestions refer to."
   contributors: [JSON!]
   "The document's file name. A server MAY ignore it."
   filename: String
@@ -207,6 +213,8 @@ type AssetBlobOutput {
 ```
 
 `haveAssetHashes` on `PullInput` lists asset blob hashes the client already holds, so the server's `PullResult.assetBlobs` omits them. `wantAssetHashes` limits `assetBlobs` to the listed hashes (Section 5.2). There is no equivalent field on `PushInput`: `push` has no result-side `assetBlobs` for a server to trim, and v1.0 defines no query the client could use beforehand to learn which hashes the server already has, so a client-declared "what I have" on push would have no consumer. A pushing client MUST send `assetBlobs` for every new or changed asset referenced by the pushed revisions, except blobs it knows the server holds (see "push" below); the server MUST deduplicate by hash on receipt (an already-known hash is a no-op, not an error) rather than relying on the client to have skipped it. `assetBlobs` carries the binary content itself; the server MUST NOT merge asset blobs by path or by timestamp — blobs are immutable and content-addressed, so a hash either is or is not already present.
+
+A document made with `createDocument` always has a head. If a server also has documents with no revisions, their `head` MUST be an empty string in `document` and `pull`, and `null` in `documentSyncStates`. The daemon's background sync supports such documents; `verso pull` does not.
 
 Subscriptions are reserved for future live editing sessions (Section 7).
 
@@ -291,7 +299,7 @@ For each object, the server MUST verify that the SHA256 of the decoded `contentB
 
 For every asset entry newly introduced by the pushed revisions, `assetBlobs` MUST include the corresponding blob; the server MUST verify each blob's SHA256 against its declared `hash` and reject the push if any required blob is missing or fails verification (Section 5.3). A blob whose hash the server already holds MAY be omitted by the client and MUST be treated as a no-op by the server if sent again. The server MUST check an omitted blob against the ones it holds. It MAY reject a blob that no revision in the request references.
 
-Comments and suggestions are JSON values matching the schemas defined in spec §4.2 and §4.3. The server MUST merge them into its stored set as defined in Section 4.2. It MUST store the request's `contributors` before checking that comments and suggestions name known ones.
+Comments and suggestions are JSON values matching the schemas defined in spec §4.2 and §4.3. The server MUST merge them into its stored set as defined in Section 4.2, and the request's `contributors` as defined in Section 4.5. It MUST merge the `contributors` before checking that comments and suggestions name known ones.
 
 ### pull
 
@@ -317,7 +325,7 @@ mutation Pull($id: ID!, $input: PullInput!) {
 }
 ```
 
-The `have` array SHOULD contain all known revision IDs. The server returns all revisions reachable from its head that are not in the `have` set. `clientHead` is informational: it is empty when the client has no HEAD, and a server MUST NOT reject that. `contributors` MUST include every contributor that the returned comments and suggestions name, except reserved ones (spec §5.5); the CLI fails the pull if one is missing. Clients MUST validate each received revision by recomputing its `rev_id`.
+The `have` array SHOULD contain all known revision IDs. The server returns all revisions reachable from its head that are not in the `have` set. `clientHead` is informational: it is empty when the client has no HEAD, and a server MUST NOT reject that. `contributors` MUST include every contributor that the returned comments and suggestions name, except reserved ones (spec §5.5); the CLI fails the pull if one is missing. It SHOULD include every record the server has (Section 4.5). Clients MUST validate each received revision by recomputing its `rev_id`.
 
 `assetsScope` selects which asset blobs `assetBlobs` includes, using the transfer scopes of spec §23.5: `"all"` (default, or if omitted) returns every blob referenced by any revision reachable from the server's head, whether or not that revision is in `have`, that is not already listed in `haveAssetHashes`; `"recent:<N>"` and `"head"` narrow that set as spec §23.5 defines for those modes. `haveAssetHashes` applies within whatever scope `assetsScope` selects — it never causes the server to return blobs outside that scope. Clients MUST verify each received blob's SHA256 against its declared `hash` before writing it to the local cache (Section 5.3).
 
@@ -457,6 +465,25 @@ To compute the digest:
 4. The digest is the lowercase hex SHA-256 of those UTF-8 bytes.
 
 `anchor`, `anchor_state`, `contributor_name`, and `contributor_email` are left out because they are local or display-only. The fields set at creation are left out because the `id` commits to them (spec §4.4).
+
+## 4.5 Contributors
+
+A server MUST merge the `contributors` of a `push` or `createDocument` into the document's stored records (spec §5.1.2) by `id`, one at a time in the order given:
+
+1. **New ID:** add the record.
+2. **Known ID:** the incoming record replaces the stored one, except that if the incoming record has no `agent` and the stored one does, the result keeps the stored `agent`.
+
+An `agent` that is `null` or breaks the rules of spec §5.1.2 counts as absent, and the server MUST NOT store it. This makes spec §5.1.4, which lets an implementation keep either record, stricter for servers.
+
+- Contributor records have no timestamp: the last record the server receives wins. The server MUST NOT merge `name` and `email` separately.
+- A stored record that the request does not include is unchanged. Clients cannot delete one.
+- The server MUST reject a request with a record whose `id`, `name` or `email` is missing or not a string, or whose `agent` is neither a string nor `null`. The CLI fails every pull that returns such a record.
+- The server MUST NOT reject a record because its `id` differs from the one computed from its `email` and `agent` (spec §5.1.1). An existing ID is used as stored.
+- When the server rejects a request, it MUST NOT store any of its contributor records.
+
+`pull` SHOULD return every stored record, not only those that comments and suggestions name. Revisions name contributors too, and the CLI's background sync pushes when the server's `contributors` lack a record it has.
+
+Clients MUST merge the records a pull returns by rules 1 and 2, except for the replica's own author in a background sync (Section 2.2, rule 2).
 
 ---
 

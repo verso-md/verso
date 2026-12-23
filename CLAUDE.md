@@ -9,6 +9,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `spec/verso-spec.md` — document format specification
 - `spec/CHANGES.md` — change history of the format specification
 - `spec/verso-protocol.md` — sync protocol (GraphQL wire protocol, authorization, live sessions)
+- `spec/sync.graphql` — the sync schema, identical to the block in protocol §3.2 (tests check both, and the CLI's requests against it)
 - `spec/verso-cli.md` — CLI reference (commands, config, exit codes)
 - `crates/verso-core/` — shared library (canon, objects, store, merge, reanchor, blocks)
 - `crates/verso-cli/` — CLI binary (`verso` command)
@@ -42,6 +43,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/index.rs` — The index of documents used on this machine: lookups and updates in `state.db`
 - `src/state.rs` — Opens `~/.verso/state.db` (SQLite): schema migrations, `index.jsonl` import, change detection for the daemon
 - `src/error_code.rs` — The sync server error codes the CLI acts on; each must be listed in protocol §3.4
+- `src/remote_api.rs` — Every GraphQL operation the CLI sends to a sync server; tests check them, and the variables sent, against `spec/sync.graphql`
 - `src/graphql.rs` — The daemon's `/graphql` schema and WebSocket transport
 - `src/main.rs` — Entry point
 
