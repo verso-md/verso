@@ -2112,22 +2112,43 @@
     {
       "id": "table/only-row-of-another-table",
       "section": "14.8",
-      "description": "the header row of both tables is the same, and nothing but the delimiter row of it is stored",
+      "description": "the header row of both tables is the same, and only the end of the delimiter row is stored",
       "anchor": {
         "rev": "rev1",
-        "start": 107,
-        "end": 109,
+        "start": 116,
+        "end": 118,
         "exact": "20",
-        "prefix": " |\n| --- | --- | --- | --- | --- |\n| id | string | yes | none | ",
+        "prefix": ": | ---: |\n| max_connections_per_hos | an integer number | 10 | ",
         "suffix": " |"
       },
-      "content": "| Field | Type | Required | Default | Limit |\n| --- | --- | --- | --- | --- |\n| name | string | no | none | 20 |\n",
+      "content": "| Field | Type | Default | Limit |\n| --- | --- | ---: | ---: |\n| timeout | an integer number | 10 | 20 |\n",
       "expected": {
         "state": "STALE",
-        "start": 108,
-        "end": 110,
-        "prefix": "|\n| --- | --- | --- | --- | --- |\n| name | string | no | none | ",
+        "start": 100,
+        "end": 102,
+        "prefix": " --- | --- | ---: | ---: |\n| timeout | an integer number | 10 | ",
         "suffix": " |\n"
+      }
+    },
+    {
+      "id": "table/only-rows",
+      "section": "14.8",
+      "description": "text in several rows, which are the only ones: the first is directly below the delimiter row",
+      "anchor": {
+        "rev": "rev1",
+        "start": 45,
+        "end": 67,
+        "exact": "a | 10 | mm |\n| b | 20",
+        "prefix": "| Name | Size | Unit |\n| --- | --- | --- |\n| ",
+        "suffix": " | mm |"
+      },
+      "content": "| Name | Size | Unit |\n| --- | --- | --- |\n| a | 10 | mm |\n| b | 20 | kg |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 45,
+        "end": 67,
+        "prefix": "| Name | Size | Unit |\n| --- | --- | --- |\n| ",
+        "suffix": " | kg |\n"
       }
     },
     {
