@@ -488,7 +488,7 @@ fn begins_with_ignoring_ws<'a>(
 }
 
 /// Where the line that `at` is on begins.
-pub(crate) fn line_begin(text: &[char], at: usize) -> usize {
+fn line_begin(text: &[char], at: usize) -> usize {
     text[..at]
         .iter()
         .rposition(|&c| c == '\n')
@@ -534,7 +534,7 @@ fn begins_block(text: &[char], start: usize, end: usize) -> bool {
 
 /// The end of the line that the match `start..end` begins on, or of the match if
 /// that is first. That line may be a heading or list item because of the match.
-pub(crate) fn first_line_end(text: &[char], start: usize, end: usize) -> usize {
+fn first_line_end(text: &[char], start: usize, end: usize) -> usize {
     line_end(&text[..end], start)
 }
 
@@ -564,12 +564,7 @@ fn ends_block(text: &[char], end: usize) -> bool {
 
 /// If the line `begin..end` of `text` is the first of its block, how many characters
 /// of it are markers. `is_whole` is as in [`is_split`].
-pub(crate) fn first_line_markers(
-    text: &[char],
-    begin: usize,
-    end: usize,
-    is_whole: bool,
-) -> Option<usize> {
+fn first_line_markers(text: &[char], begin: usize, end: usize, is_whole: bool) -> Option<usize> {
     let line = &text[begin..end];
     if let Some(markers) = block_start(line) {
         return Some(markers);
@@ -583,7 +578,7 @@ pub(crate) fn first_line_markers(
 }
 
 /// Whether the line `begin..end` of `text` is the last of its block.
-pub(crate) fn is_last_line(text: &[char], begin: usize, end: usize, is_whole: bool) -> bool {
+fn is_last_line(text: &[char], begin: usize, end: usize, is_whole: bool) -> bool {
     if end == text.len() || is_closed(&text[begin..end]) {
         return true;
     }
@@ -666,8 +661,9 @@ fn is_one_line_block(line: &[char]) -> bool {
         || line.starts_with(&['~'; 3])
         || line.starts_with(&['<'])
         || line.first().is_some_and(|&first| {
+            // From the end: a line can have many list markers, and each is tried.
             matches!(first, '-' | '=' | '*' | '_')
-                && line.iter().all(|&c| c == first || c.is_whitespace())
+                && line.iter().rev().all(|&c| c == first || c.is_whitespace())
         })
 }
 
@@ -843,8 +839,8 @@ fn reanchor_to(anchor: &Anchor, new: &NewText, new_rev: &str) -> ReanchorResult 
     if let Some(stored) = &context.in_table {
         let is_cut = |start, end| context.is_cut(new_chars, start, end);
         let found = new.tables().find(stored, anchor.start, new_chars, is_cut);
-        if let Some(at) = found {
-            return place_as(at.start, at.end, false);
+        if let Some((at, is_unsure)) = found {
+            return place_as(at.start, at.end, is_unsure);
         }
     }
 

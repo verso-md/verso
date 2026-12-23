@@ -1085,7 +1085,7 @@ Markdown-normalized search before proceeding to Step 4:
   may differ in Markdown syntax and/or whitespace).
 - **Zero or multiple** occurrences: proceed to Step 4.
 
-For a pending suggestion, a Step 2c or Step 4 match whose source span differs from `A.exact` beyond whitespace does not move the anchor; see Section 16.2.
+For a pending suggestion, a Step 1b (Section 14.8), Step 2c or Step 4 match whose source span differs from `A.exact` beyond whitespace does not move the anchor; see Section 16.2.
 
 > **Rationale (Markdown-normalized fallback).**
 > Anchors captured from rendered DOM text lose inline Markdown syntax in
@@ -1297,63 +1297,59 @@ Many cells of a table can have the same text, and each has a `|` next to it. So 
 
 ### Tables
 
-A **border** is a `|` that is not directly after a `\`. The **markers** of a line are what Section 14.7 strips if the line starts a block, and otherwise the whitespace and `>` that it begins with. The **cells** of a line are the parts into which borders divide the line without its markers and without whitespace at its ends. A border at the start or the end of that adds no empty cell. Whitespace at the ends of a cell isn't part of it. A cell is **dashes** if it has at least one `-` and no characters other than `-` and `:`.
+A **border** is a `|` that is not directly after a `\`. The **markers** of a line are what Section 14.7 strips if the line starts a block, and otherwise the whitespace and `>` that it begins with. The **cells** of a line are the parts into which borders divide the line without its markers and without whitespace at its ends. A border at the start or the end of that adds no empty cell, but every line has at least one cell. Whitespace at the ends of a cell isn't part of it. A cell is **dashes** if it has at least one `-` and no characters other than `-` and `:`.
 
 Two consecutive lines are the **header row** and the **delimiter row** of a table if all of these are true:
 
 - the second line has a border, all its cells are dashes, and it doesn't start a block;
 - the first line isn't closed, and has as many cells as the second;
-- the markers of both lines have the same number of `>`. The first line of the old text may lack some, so that line can also have fewer.
+- the markers of both lines have the same number of `>`.
 
-The table continues with each following line, up to the first that is closed, starts a block, or has another number of `>` in its markers. Tables are found from the start of the text, and a line is in one table at most. Lines in code blocks are not excluded.
+The table continues with each following line, up to the first that is closed, starts a block, or has another number of `>` in its markers than the delimiter row. Tables are found from the start of the text, and a line is in one table at most, so a header row that is repeated within a table doesn't start another one. Lines in code blocks are not excluded.
+
+The old text can begin and end within a table. So there, tables are found with these differences:
+
+- The first line may lack its markers. If it is a header row, it can have fewer `>` than the second.
+- If `A.prefix` has 64 USVs or more, a table may have begun before the old text. The first line, whatever it is, and the following ones, up to where a table would end, are then the rows of a table that is **cut** at its start. The number of `>` that counts is that of the second line. If one of them is a header row and the line before it has no border, the cut table ends before that header row, and another one begins there. If no row of the cut table has a border, it isn't a table.
+- If `A.suffix` has 64 USVs or more, a table may go on after the old text. A last line that is blank then doesn't end a table, and a table that includes the last line is **cut** at its end. The delimiter row may also be stored only in part: a line that has a border and isn't closed is a header row too if it is the last line, or if it is the one before that and the last line has only `|`, `-`, `:`, `>` and whitespace.
 
 ### When this section applies
 
-It applies to an anchor if:
+This section applies to an anchor if its text begins and ends in the same table of the old text. It then applies to each match that begins and ends in the same table of the new text. Whitespace at the ends of the anchored text and of a match counts as context here, and so do the markers of a line if the text begins or ends in them: text that ends in the markers of a line ends with the line before it. If nothing else is left, this section doesn't apply. For every other match, Section 14.7 applies unchanged.
 
-- no line of `A.exact` is blank, not counting whitespace at the ends of `A.exact`; and
-- the old text has a border; and
-- its own context before is cut (see below), or it begins on a header row. It is also enough that it begins on a line whose delimiter row may not be stored completely: `A.suffix` has 64 USVs or more, the old text ends on that line or on the next one, and the next one has only `|`, `-`, `:`, `>` and whitespace so far.
+The context is the rest of that table, without the markers of its lines. (In a table that is cut at its start, the markers of the first line are the whitespace and `>` that it begins with.) It has four parts: the **rows above** the line on which the text begins, the **cells before** the text on that line, the **cells after** it on the line on which it ends, and the **rows below** that line. Each part is compared in *normal form*:
 
-It then applies to each match that begins and ends in the same table. For every other match, Section 14.7 applies unchanged.
+1. Replace each cell that is dashes with one `-`.
+2. Remove whitespace next to borders and line breaks, and replace every other run of whitespace with one U+0020.
+3. Remove whitespace, `-` and `:` from both ends of the part. At the end of what is stored, a part of a delimiter row can't be told from other text.
 
-Whitespace at the ends of the anchored text and of a match counts as context here. The **own context** of the anchored text is found in the old text as in Section 14.7, with these differences:
+### What fits
 
-- The own context before also begins at a header row, after its markers. This is checked before rule 1 for each line, and both lines are compared whole, even if the anchored text begins or ends on them.
-- If `A.prefix` has 64 USVs or more, the first line of the old text may lack its beginning. If the search gets to that line, the own context begins where the old text does, whatever the line is, and is **cut**. Rule 2 isn't applied to the line after it.
-- If `A.suffix` has 64 USVs or more, the own context after doesn't stop before the last line of the old text because that is blank, and it is **cut** if it ends where the old text does.
-- Whitespace at the end of the own context after isn't removed.
+A part of the match **continues** a stored part if it ends with it, for the rows above and the cells before, or begins with it, for the cells after and the rows below. If a word is known to end at the outer end of the stored part, the end that is farther from the anchored text, then it also has to end there in the match: the next character is whitespace, a border or a line break, or there is none. A word is known to end there if both of these are true:
 
-The own context of a match is the rest of its table: from after the markers of the header row to the end of the last row.
-
-### Four parts
-
-The own context before is divided at its last line break into the **rows above** and the **cells before**, and the own context after at its first line break into the **cells after** and the **rows below**. Each part is compared in *normal form*:
-
-1. Remove whitespace and `>` from the start of each line. The cells after begin within a line, so nothing is removed from their start.
-2. Replace each cell that is dashes with one `-`.
-3. Remove whitespace next to borders and line breaks, and replace every other run of whitespace with one U+0020.
-4. Remove whitespace, `-` and `:` from both ends of the part. At the end of what is stored, a part of a delimiter row can't be told from other text.
+- before rule 3, the last character there that isn't whitespace is not `|`, `-` or `:`;
+- in the old text, there is whitespace directly beyond it, or the table isn't cut there.
 
 Each of the four parts then *fits*, has *changed*, or *says nothing*:
 
-- **Cells before**, and likewise **cells after**: they have changed if they are not equal to those of the match. If the own context is cut and has no line break on that side, it is enough that the cells before the match end with them, or that the cells after it begin with them. If they haven't changed, they fit if they have a character other than `|`, `-` and whitespace, and otherwise say nothing.
-- **Rows above**, and likewise **rows below**: if the normal form of the part is not empty in the old text, it fits if the rows above the match end with it, or if the rows below it begin with it, and otherwise has changed. If it is empty and the own context is not cut, it fits if it is empty for the match too, and otherwise has changed. If it is empty and the own context is cut, it fits if the cells on the same side fit, and otherwise says nothing.
+- **Cells before**, and likewise **cells after**: they have changed if they are not equal to those of the match. If the row itself is cut on that side, because it is the first or the last line of a cut table, it is enough that those of the match continue them. If they haven't changed, they fit if they have a character other than `|`, `-` and whitespace, and otherwise say nothing.
+- **Rows above**, and likewise **rows below**: they fit if those of the match continue them, and otherwise have changed. If they are empty, they fit if those of the match are empty too. But if the table is cut on that side, and they are empty or have nothing but `|` and line breaks, it is not known what was there: they fit if the cells on the same side fit, and otherwise say nothing.
 
 The match is **doubtful** if it is newly inside a word, or if not more parts fit than have changed. For this comparison:
 
-- If the anchored text was all the text of its row or rows, that is one more part that fits. It was if the cells before and the cells after both have no character other than `|`, `-` and whitespace in the old text, neither is cut there with no line break on its side, and neither has changed.
-- If the rows above are empty and not cut in the old text, and are empty for the match, rows below that have changed don't count: the match is still in the header row, and adding a column changes every row.
+- If the anchored text was all the text of its row or rows, that is one more part that fits. It was if the cells before and the cells after both have no character other than `|`, `-` and whitespace in the old text, the row is not cut on either side, and neither has changed.
+- If there are no rows above, neither in the old text nor for the match, and the table is not cut there, rows below that have changed don't count: the match is still in the header row, and adding a column changes every row.
+- If all cells of the line directly above were dashes, there were no rows below, and both the rows above and the rows below fit, they are one part that fits, not two: many tables have the same header.
 
 Where other sections ask whether the prefix fits, it does if neither the rows above nor the cells before have changed. The suffix fits if neither the cells after nor the rows below have.
 
 ### Step 1b — Table Search
 
-If this section applies to the anchor, Step 1b comes after Step 1. Bring `A.exact`, without the whitespace at its ends, into normal form with rules 1 to 3, except that nothing is removed from its start, and that the text before its first and after its last border or line break stays as it is in rule 2. Bring the rows of each table of the new text into normal form in the same way, but without their markers, and with rule 2 for all cells. Find all occurrences of the former in the latter. They may overlap.
+If this section applies to the anchor, Step 1b comes after Step 1. Bring `A.exact`, without the whitespace and markers at its ends that count as context, into normal form with rules 1 and 2, and without the whitespace and `>` that each line after the first begins with. The text before its first and after its last border or line break stays as it is in rule 1. Bring the rows of each table of the new text, without their markers, into normal form with rules 1 and 2. Find all occurrences of the former in the latter. They may overlap.
 
-The span of an occurrence in the new text goes from the source of its first character to the source of its last. If `A.exact` begins with whitespace, the span also includes the same whitespace before it, or if that isn't there, all whitespace directly before it on its line. The same applies to whitespace at the end.
+The span of an occurrence in the new text goes from the source of its first character to the source of its last. If `A.exact` begins with whitespace or markers that count as context, the span also includes the same characters before it, or if those aren't there, all whitespace directly before it on its line. The same applies to its end.
 
-If any occurrences are not doubtful, select the one for which the fewest parts have changed, breaking ties per Section 14.6. Here, rows below a header row that have changed count. The anchor is **ATTACHED** there. If there is none, proceed to Step 2.
+If any occurrences are not doubtful, select the one for which the fewest parts have changed, breaking ties per Section 14.6. Here, rows below a header row that have changed count. The anchor is placed there, and as in Step 2b, `A.exact` stays as it is. It is **ATTACHED**, or **STALE** if the anchored row is cut on both sides and as few parts have changed for another occurrence that isn't doubtful: such a row is longer than the stored context, so the distance doesn't show which one it is. If all occurrences are doubtful, or there are none, proceed to Step 2.
 
 Conformance cases are in `spec/fixtures/reanchor.json`.
 
@@ -1362,7 +1358,7 @@ Conformance cases are in `spec/fixtures/reanchor.json`.
 >
 > Counting parts tolerates an edit nearby, such as another cell of the row or a new row next to it, as long as more of the context is as it was. But nothing tells a cell of a row that was moved from a cell of another row with the same values, so an anchor there is STALE unless one of the rows next to it is still the same. The edges of the table count like rows, so the first and the last row are not treated differently from others.
 >
-> Some matches can still be wrong, because the text around them doesn't show it. If one of two equal rows next to each other is removed, the other one is taken for it. And if a row is longer than the stored context, a row that begins or ends in the same way can be taken for it.
+> Some matches can still be wrong, because the text around them doesn't show it. If one of two equal rows next to each other is removed, the other one is taken for it. In a table with few rows, or in rows that are longer than the stored context, another place can have enough of the same context by chance.
 
 ---
 

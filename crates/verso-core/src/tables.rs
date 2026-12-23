@@ -7,10 +7,7 @@
 //! the padding of cells. Tables are found line by line, like the blocks of Section 14.7.
 
 use crate::edit::occurrences;
-use crate::reanchor::{
-    block_start, first_line_end, first_line_markers, is_blank, is_closed, is_last_line, line_begin,
-    line_end, quote_markers,
-};
+use crate::reanchor::{block_start, is_blank, is_closed, line_end, quote_markers};
 use std::ops::Range;
 
 /// How many USVs of context an anchor has on each side at most (Section 13.2). If it has
@@ -38,42 +35,31 @@ struct Row {
 
 impl Tables {
     pub(crate) fn new(text: &[char]) -> Self {
+        let lines = lines(text);
         let mut tables = Tables {
             text: String::new(),
             chars: Vec::new(),
             source: Vec::new(),
             rows: Vec::new(),
         };
-        let mut previous: Option<Range<usize>> = None;
         let mut begin = 0;
-        while begin < text.len() {
-            let line = begin..line_end(text, begin);
-            begin = line.end + 1;
-            let Some(header) = previous
-                .replace(line.clone())
-                .filter(|header| is_table(&text[header.clone()], &text[line.clone()], true))
-            else {
+        while begin + 1 < lines.len() {
+            let delimiters = &text[lines[begin + 1].clone()];
+            if !is_table(&text[lines[begin].clone()], delimiters, true) {
+                begin += 1;
                 continue;
-            };
-            previous = None;
-            let depth = quote_depth(&text[line.clone()]);
-            let mut lines = vec![header, line];
-            while begin < text.len() {
-                let line = begin..line_end(text, begin);
-                let row = &text[line.clone()];
-                if is_closed(row) || block_start(row).is_some() || quote_depth(row) != depth {
-                    break;
-                }
-                begin = line.end + 1;
-                lines.push(line);
             }
-            tables.push(text, lines);
+            let depth = quote_depth(delimiters);
+            let is_row = |line: &&Range<usize>| goes_on(&text[(*line).clone()], depth);
+            let end = begin + 2 + lines[begin + 2..].iter().take_while(is_row).count();
+            tables.push(text, &lines[begin..end]);
+            begin = end;
         }
         tables.text = tables.chars.iter().collect();
         tables
     }
 
-    fn push(&mut self, text: &[char], lines: Vec<Range<usize>>) {
+    fn push(&mut self, text: &[char], lines: &[Range<usize>]) {
         let first_row = self.rows.len();
         let start = self.chars.len();
         for line in lines {
@@ -100,7 +86,7 @@ impl Tables {
     }
 
     /// Where the span `at` of the source `text` is in the normal form, without
-    /// whitespace at its ends. `None` if it isn't in one table.
+    /// whitespace and markers at its ends. `None` if it isn't in one table.
     pub(crate) fn locate(&self, text: &[char], at: Range<usize>) -> Option<Range<usize>> {
         let at = trim_span(text, at);
         let row = |at: usize| {
@@ -113,8 +99,12 @@ impl Tables {
         }
         let sources = |row: &Row| &self.source[row.at.clone()];
         let start = first.at.start + sources(first).partition_point(|s| s.end <= at.start);
-        let end = last.at.start + sources(last).partition_point(|s| s.start < at.end);
-        Some(start..end.max(start))
+        let mut end = last.at.start + sources(last).partition_point(|s| s.start < at.end);
+        // It may end in the markers of a row, so with the one before that.
+        if end == last.at.start && end > start {
+            end -= 1;
+        }
+        (start < end).then_some(start..end)
     }
 
     /// How the text around `at`, a place in the normal form, compares with what the
@@ -125,27 +115,20 @@ impl Tables {
         let part = |at: Range<usize>| trim_dashes(&self.chars[at]);
         let rows_below = (last.at.end + 1).min(last.table.end)..last.table.end;
 
-        let before = stored
-            .before
-            .compare(part(first.at.start..at.start), <[char]>::ends_with);
-        let after = stored
-            .after
-            .compare(part(at.end..last.at.end), <[char]>::starts_with);
-        let above = stored.above.compare(
-            part(first.table.start..first.at.start),
-            <[char]>::ends_with,
-            before,
-        );
-        let below = stored
-            .below
-            .compare(part(rows_below), <[char]>::starts_with, after);
+        let before = stored.before.compare(part(first.at.start..at.start));
+        let after = stored.after.compare(part(at.end..last.at.end));
+        let rows_above = first.table.start..first.at.start;
+        let above = stored.above.compare(part(rows_above), before);
+        let below = stored.below.compare(part(rows_below), after);
 
         let parts = [above, before, after, below];
         let count = |wanted: Part| parts.iter().filter(|&&part| part == wanted).count();
         let changed = count(Part::Changed);
         // The anchored text says itself which row it is, if it is all the text of one.
         let is_whole_row = stored.is_whole_row && before != Part::Changed && after != Part::Changed;
-        let fitting = count(Part::Fits) + usize::from(is_whole_row);
+        // Many tables have the same header, so that and the end of the table aren't much.
+        let is_only_row = stored.is_only_row && above == Part::Fits && below == Part::Fits;
+        let fitting = count(Part::Fits) + usize::from(is_whole_row) - usize::from(is_only_row);
         // A table has only one header row, and a new column changes all rows below it.
         let is_header = matches!(stored.above, Rows::None) && above == Part::Fits;
         let excused = usize::from(is_header && below == Part::Changed);
@@ -159,17 +142,18 @@ impl Tables {
 
     /// Where the anchored text is in a table of the source `text`: of the matches that
     /// aren't doubtful, the one around which the least changed, then the closest to
-    /// `start`. `is_in_new_word` is whether a span is doubtful for that reason.
+    /// `start`. `is_in_new_word` is whether a span is doubtful for that reason. Also
+    /// returns whether it may as well be another one.
     pub(crate) fn find(
         &self,
         stored: &TableContext,
         start: usize,
         text: &[char],
         is_in_new_word: impl Fn(usize, usize) -> bool,
-    ) -> Option<Range<usize>> {
+    ) -> Option<(Range<usize>, bool)> {
         let (leading, trailing) = (&stored.leading[..], &stored.trailing[..]);
         let len = stored.exact.chars().count();
-        occurrences(&self.text, &stored.exact)
+        let mut matches: Vec<_> = occurrences(&self.text, &stored.exact)
             .filter_map(|(_, at)| {
                 let at = at..at + len;
                 let changes = self.compare(stored, &at);
@@ -200,8 +184,14 @@ impl Tables {
                     to,
                 ))
             })
-            .min()
-            .map(|(_, _, from, to)| from..to)
+            .collect();
+        matches.sort_unstable();
+        let &(changed, _, from, to) = matches.first()?;
+        // If all that is stored is in its row, the rows next to it can't tell it from
+        // others, and the distance doesn't either: the row is longer than what is stored.
+        let is_all_in_row = stored.before.is_cut && stored.after.is_cut;
+        let is_tie = matches.get(1).is_some_and(|other| other.0 == changed);
+        Some((from..to, is_all_in_row && is_tie))
     }
 }
 
@@ -233,40 +223,83 @@ pub(crate) struct TableContext {
     below: Rows,
     /// The anchored text is all the text of its row, or rows.
     is_whole_row: bool,
-    /// The normal form of the anchored text, and the whitespace that it had at its ends.
+    /// Nothing is around its row but the header row and the delimiter row.
+    is_only_row: bool,
+    /// The normal form of the anchored text, and what it had at its ends besides that:
+    /// whitespace and markers.
     exact: String,
     leading: Vec<char>,
     trailing: Vec<char>,
 }
 
-/// The stored cells on one side of the anchored text, in normal form.
-struct Cells {
+/// A part of the stored context, in normal form.
+struct Stored {
     text: Vec<char>,
+    is_before: bool,
+    /// The word at the end that is farther from the anchored text is whole.
+    ends_with_word: bool,
+}
+
+impl Stored {
+    /// `is_cut` is whether more can have followed at the end that is farther from the
+    /// anchored text.
+    fn new(old: &[char], at: Range<usize>, is_before: bool, is_cut: bool) -> Self {
+        let part = &old[at.clone()];
+        // What is before the anchored text begins at the start of a line.
+        let start = if is_before { quote_markers(part) } else { 0 };
+        let (last, beyond) = if is_before {
+            (part.get(start), part[..start].last())
+        } else {
+            let end = trim_span(part, 0..part.len()).end;
+            (part[..end].last(), part.get(end))
+        };
+        // Next to a border or in dashes, whitespace says nothing.
+        let is_in_word = last.is_some_and(|c| !matches!(c, '|' | '-' | ':'));
+        Stored {
+            text: normal_part(old, at.start + start..at.end),
+            is_before,
+            ends_with_word: is_in_word && beyond.map_or(!is_cut, |c| c.is_whitespace()),
+        }
+    }
+
+    /// Whether `new` has this next to the match, if it is what is on that side of it.
+    fn fits(&self, new: &[char]) -> bool {
+        let next = if self.is_before {
+            new.strip_suffix(&self.text[..]).map(<[char]>::last)
+        } else {
+            new.strip_prefix(&self.text[..]).map(<[char]>::first)
+        };
+        next.is_some_and(|next| {
+            !self.ends_with_word || next.is_none_or(|c| matches!(c, ' ' | '|' | '\n'))
+        })
+    }
+}
+
+/// The stored cells on one side of the anchored text.
+struct Cells {
+    stored: Stored,
     /// The row goes on beyond what is stored.
     is_cut: bool,
 }
 
 impl Cells {
-    fn new(old: &[char], at: Range<usize>, is_cut: bool) -> Self {
+    fn new(old: &[char], at: Range<usize>, is_before: bool, is_cut: bool) -> Self {
         Cells {
-            text: normal_part(old, at),
+            stored: Stored::new(old, at, is_before, is_cut),
             is_cut,
         }
     }
 
     fn has_text(&self) -> bool {
-        self.text
-            .iter()
-            .any(|c| !matches!(c, '|' | '-') && !c.is_whitespace())
+        let is_syntax = |c: &char| matches!(c, '|' | '-') || c.is_whitespace();
+        !self.stored.text.iter().all(is_syntax)
     }
 
-    /// `is_next_to` is whether its first argument has the second one on the side next to
-    /// the anchored text.
-    fn compare(&self, new: &[char], is_next_to: fn(&[char], &[char]) -> bool) -> Part {
+    fn compare(&self, new: &[char]) -> Part {
         let is_same = if self.is_cut {
-            is_next_to(new, &self.text)
+            self.stored.fits(new)
         } else {
-            new == self.text
+            new == self.stored.text
         };
         match is_same {
             false => Part::Changed,
@@ -280,27 +313,29 @@ impl Cells {
 enum Rows {
     /// There are none: its row is the first or the last one of the table.
     None,
-    /// The stored context ends in the anchored text's own row, or just after it.
+    /// Nothing that is stored says what they are.
     Unknown,
-    /// Their normal form, as far as they are stored.
-    Stored(Vec<char>),
+    Stored(Stored),
 }
 
 impl Rows {
-    fn new(old: &[char], at: Option<Range<usize>>, is_cut: bool) -> Self {
-        let text = at.map_or(Vec::new(), |at| normal_part(old, unquoted(old, at)));
-        match (text.is_empty(), is_cut) {
-            (false, _) => Rows::Stored(text),
-            (true, true) => Rows::Unknown,
-            (true, false) => Rows::None,
+    /// `at` is `None` if there is no line break on this side.
+    fn new(old: &[char], at: Option<Range<usize>>, is_before: bool, is_cut: bool) -> Self {
+        let stored = at.map(|at| Stored::new(old, at, is_before, is_cut));
+        // A `|` alone may be all that is stored of a row.
+        let is_nothing = |c: &char| is_cut && matches!(c, '|' | '\n');
+        match stored.filter(|stored| !stored.text.iter().all(is_nothing)) {
+            Some(stored) => Rows::Stored(stored),
+            None if is_cut => Rows::Unknown,
+            None => Rows::None,
         }
     }
 
-    /// Like [`Cells::compare`]. `cells` is the result for the cells on this side.
-    fn compare(&self, new: &[char], is_next_to: fn(&[char], &[char]) -> bool, cells: Part) -> Part {
+    /// `cells` is the result for the cells on this side.
+    fn compare(&self, new: &[char], cells: Part) -> Part {
         let fits = match self {
             Rows::None => new.is_empty(),
-            Rows::Stored(text) => is_next_to(new, text),
+            Rows::Stored(stored) => stored.fits(new),
             // All that is stored is in the row. If that fits, it is as good as more rows.
             Rows::Unknown if cells == Part::Fits => true,
             Rows::Unknown => return Part::Neither,
@@ -315,41 +350,69 @@ impl Rows {
 
 impl TableContext {
     /// `old` is an anchor's prefix, its text at `at`, and its suffix. `None` if the
-    /// anchored text isn't from one table. A blank line in it ends a table.
+    /// anchored text isn't from one table.
     pub(crate) fn new(old: &[char], at: Range<usize>) -> Option<Self> {
-        let is_start_cut = at.start >= MAX_CONTEXT;
-        let is_end_cut = old.len() - at.end >= MAX_CONTEXT;
+        if !has_border(old) {
+            return None;
+        }
+        let is_cut = (at.start >= MAX_CONTEXT, old.len() - at.end >= MAX_CONTEXT);
         let anchored = at.clone();
         let at = trim_span(old, at);
-        let has_blank_line = old[at.clone()].split(|&c| c == '\n').any(is_blank);
-        if has_blank_line || !(0..old.len()).any(|at| is_border(old, at)) {
+        if at.is_empty() {
             return None;
         }
+        let StoredRows { lines, is_cut } = StoredRows::find(old, &at, is_cut)?;
 
-        let start = rows_start(old, &at, is_start_cut);
-        let is_cut = is_start_cut && start == 0;
-        if !is_cut && !can_begin_table(old, start, is_end_cut) {
+        let begin = |row: usize| {
+            let line = &old[lines[row].clone()];
+            lines[row].start
+                + if row > 0 {
+                    quote_markers(line)
+                } else if is_cut.0 {
+                    0
+                } else {
+                    markers(line)
+                }
+        };
+        // The markers of its first and last line are no part of the table.
+        let row_of = |at: usize| lines.partition_point(|line| line.start <= at) - 1;
+        let (first, mut last) = (row_of(at.start), row_of(at.end));
+        let mut end = at.end;
+        while first < last && end <= begin(last) {
+            last -= 1;
+            end = lines[last].end;
+        }
+        let start = begin(first).max(at.start);
+        if start >= end {
             return None;
         }
-        let line_break = old[start..at.start].iter().rposition(|&c| c == '\n');
-        let row_start = line_break.map_or(start, |i| start + i + 1);
-        let before = unquoted(old, row_start..at.start);
-        let before = Cells::new(old, before, is_cut && line_break.is_none());
-        let above = Rows::new(old, line_break.map(|i| start..start + i), is_cut);
+        let at = trim_span(old, start..end);
+        let is_first = first == 0;
+        let is_last = last + 1 == lines.len();
+        let end = lines[lines.len() - 1].end;
 
-        let end = rows_end(old, at.end, is_end_cut);
-        let is_cut = is_end_cut && end == old.len();
-        let line_break = old[at.end..end].iter().position(|&c| c == '\n');
-        let row_end = line_break.map_or(end, |i| at.end + i);
-        let after = Cells::new(old, at.end..row_end, is_cut && line_break.is_none());
-        let below = Rows::new(old, line_break.map(|_| row_end + 1..end), is_cut);
+        let before = begin(first)..at.start;
+        let before = Cells::new(old, before, true, is_cut.0 && is_first);
+        let above = (!is_first).then(|| begin(0)..lines[first - 1].end);
+        let above = Rows::new(old, above, true, is_cut.0);
+        let after = at.end..lines[last].end;
+        let after = Cells::new(old, after, false, is_cut.1 && is_last);
+        let below = (!is_last).then(|| begin(last + 1)..end);
+        let below = Rows::new(old, below, false, is_cut.1);
 
         let is_whole_row = [&before, &after]
             .iter()
             .all(|cells| !cells.is_cut && !cells.has_text());
+        let is_below_dashes = !is_first && {
+            let line = &old[lines[first - 1].clone()];
+            cells(&line[markers(line)..])
+                .iter()
+                .all(|cell| is_dashes(cell))
+        };
         let mut exact = String::new();
         normalize(old, at.clone(), false, |c, _| exact.push(c));
         Some(TableContext {
+            is_only_row: is_below_dashes && matches!(below, Rows::None),
             above,
             before,
             after,
@@ -362,64 +425,82 @@ impl TableContext {
     }
 }
 
-/// Where the table with the anchored text `at` begins in the old text `old`, or the block
-/// if there is no header row. If `is_cut`, the first line may lack its beginning, so
-/// nothing shows that a block begins or ends with it.
-fn rows_start(old: &[char], at: &Range<usize>, is_cut: bool) -> usize {
-    let mut begin = line_begin(old, at.start);
-    let mut end = first_line_end(old, at.start, at.end);
-    loop {
-        if is_cut && begin == 0 {
-            return 0;
-        }
-        let line = &old[begin..end];
-        let whole_line = begin..line_end(old, begin);
-        let next = (whole_line.end + 1).min(old.len());
-        let next = next..line_end(old, next);
-        let start = if is_table(&old[whole_line], &old[next], begin > 0) {
-            Some(markers(line))
-        } else if is_cut && line_begin(old, begin - 1) == 0 {
-            block_start(line)
-        } else {
-            first_line_markers(old, begin, end, false)
+/// The table in the old text that the anchored text is from, as far as it is stored.
+struct StoredRows {
+    lines: Vec<Range<usize>>,
+    /// Whether more rows, or more of its first and last row, can have been there before
+    /// and after what is stored.
+    is_cut: (bool, bool),
+}
+
+impl StoredRows {
+    /// `is_cut` is whether more text can have been before and after `old`. Then the first
+    /// line may be a row of a table that begins before it, and the last one may be the
+    /// beginning of another one.
+    fn find(old: &[char], at: &Range<usize>, is_cut: (bool, bool)) -> Option<Self> {
+        let lines = lines(old);
+        let line = |i: usize| &old[lines[i].clone()];
+        let is_header = |i: usize| match lines.get(i + 1) {
+            Some(next) if is_table(line(i), &old[next.clone()], i > 0) => true,
+            _ if !is_cut.1 || i + 2 < lines.len() => false,
+            // The delimiter row may only be stored in part.
+            next => {
+                let next = next.map_or(&[][..], |next| &old[next.clone()]);
+                let is_syntax = |c: &char| matches!(c, '|' | '-' | ':' | '>') || c.is_whitespace();
+                has_border(line(i)) && !is_closed(line(i)) && next.iter().all(is_syntax)
+            }
         };
-        if let Some(markers) = start {
-            return (begin + markers).min(at.start);
+        let is_row = |i: usize, depth: usize| {
+            (is_cut.1 && i + 1 == lines.len() && is_blank(line(i))) || goes_on(line(i), depth)
+        };
+        let mut begin = 0;
+        while begin < lines.len() && lines[begin].start <= at.start {
+            let is_start_cut = is_cut.0 && begin == 0;
+            if !is_start_cut && !is_header(begin) {
+                begin += 1;
+                continue;
+            }
+            // The first line of a table that is cut may lack its markers.
+            let depth = lines
+                .get(begin + 1)
+                .map_or(0, |_| quote_depth(line(begin + 1)));
+            let mut end = (begin + if is_start_cut { 1 } else { 2 }).min(lines.len());
+            while end < lines.len() && is_row(end, depth) {
+                // Text can be directly above a table. A row above a header has a border.
+                if is_start_cut && !has_border(line(end - 1)) && is_header(end) {
+                    break;
+                }
+                end += 1;
+            }
+            if at.end <= lines[end - 1].end {
+                let is_cut = (is_start_cut, is_cut.1 && end == lines.len());
+                let lines = lines[begin..end].to_vec();
+                let has_border = lines.iter().any(|line| has_border(&old[line.clone()]));
+                return has_border.then_some(StoredRows { lines, is_cut });
+            }
+            begin = end;
         }
-        end = begin - 1;
-        begin = line_begin(old, end);
+        None
     }
 }
 
-/// Whether the block that begins at `start` in the old text `old` is a table. If the end
-/// `is_cut`, the delimiter row may be too.
-fn can_begin_table(old: &[char], start: usize, is_cut: bool) -> bool {
-    let header = line_begin(old, start)..line_end(old, start);
-    let next = (header.end + 1).min(old.len());
-    let next = next..line_end(old, next);
-    let delimiters = &old[next.clone()];
-    is_table(&old[header.clone()], delimiters, header.start > 0)
-        || (is_cut
-            && next.end == old.len()
-            && (delimiters.iter()).all(|c| matches!(c, '|' | '-' | ':' | '>') || c.is_whitespace()))
+/// The lines of `text`, without their line breaks.
+fn lines(text: &[char]) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut begin = 0;
+    loop {
+        let end = line_end(text, begin);
+        lines.push(begin..end);
+        if end == text.len() {
+            return lines;
+        }
+        begin = end + 1;
+    }
 }
 
-/// Where the block with the end `at` of the anchored text ends in the old text `old`. If
-/// `is_cut`, the last line may lack its end, so it isn't known to be blank.
-fn rows_end(old: &[char], at: usize, is_cut: bool) -> usize {
-    let mut line = line_begin(old, at)..line_end(old, at);
-    while line.end < old.len() {
-        let next = line.end + 1..line_end(old, line.end + 1);
-        let is_unsure = is_cut
-            && next.end == old.len()
-            && is_blank(&old[next.clone()])
-            && !is_closed(&old[line.clone()]);
-        if !is_unsure && is_last_line(old, line.start, line.end, false) {
-            break;
-        }
-        line = next;
-    }
-    line.end
+/// Whether `line` is one more row of a table whose rows have `depth` quote markers.
+fn goes_on(line: &[char], depth: usize) -> bool {
+    !is_closed(line) && block_start(line).is_none() && quote_depth(line) == depth
 }
 
 /// Whether `header` and `delimiters`, two lines in a row, are the header row and the
@@ -462,6 +543,10 @@ fn is_border(text: &[char], at: usize) -> bool {
     text[at] == '|' && (at == 0 || text[at - 1] != '\\')
 }
 
+fn has_border(text: &[char]) -> bool {
+    (0..text.len()).any(|at| is_border(text, at))
+}
+
 /// Whether `cell` can be in a delimiter row.
 fn is_dashes(cell: &[char]) -> bool {
     cell.contains(&'-') && cell.iter().all(|c| matches!(c, '-' | ':'))
@@ -470,12 +555,6 @@ fn is_dashes(cell: &[char]) -> bool {
 /// How many characters of `line` are markers of the blocks that it is in or starts.
 fn markers(line: &[char]) -> usize {
     block_start(line).unwrap_or_else(|| quote_markers(line))
-}
-
-/// `part` of `text`, which begins at the start of a line, without the block quote markers
-/// there.
-fn unquoted(text: &[char], part: Range<usize>) -> Range<usize> {
-    part.start + quote_markers(&text[part.clone()])..part.end
 }
 
 /// How many `>` the markers of `line` have.
@@ -654,6 +733,8 @@ mod tests {
             assert_eq!(found(text), parsed(text), "{text:?}");
             assert_eq!(found(text).len(), tables, "{text:?}");
         }
+        // By Section 14.7, a list item begins here, though the parser takes it for a table.
+        assert!(found("a | b\n- | -\n").is_empty());
     }
 
     fn normal(text: &str) -> String {
@@ -688,18 +769,31 @@ mod tests {
         let text = "👋\n\n> | é  é |  b | - |\n> |:--|---|-|\n> | |c\\|d|  👋 |\n\n| x |\n| - |\n";
         let chars: Vec<char> = text.chars().collect();
         let tables = Tables::new(&chars);
-        for cell in ["é  é", "b", ":--", "c\\|d", "👋 ", " x "] {
-            let from = text[..text.rfind(cell).unwrap()].chars().count();
-            let at = tables.locate(&chars, from..from + cell.chars().count());
-            let at = at.unwrap_or_else(|| panic!("{cell:?} isn't in a table"));
+        let locate = |part: &str| {
+            let from = text[..text.rfind(part).unwrap()].chars().count();
+            tables.locate(&chars, from..from + part.chars().count())
+        };
+        for (part, expected) in [
+            ("é  é", "é  é"),
+            ("b", "b"),
+            (":--", ":--"),
+            ("c\\|d", "c\\|d"),
+            ("👋 ", "👋"),
+            (" x ", "x"),
+            // The markers of a line are no part of its row.
+            ("-|\n>", "-|"),
+            ("> | |c", "| |c"),
+        ] {
+            let at = locate(part).unwrap_or_else(|| panic!("{part:?} isn't in a table"));
+            assert_ne!(tables.chars[at.end - 1], '\n', "{part:?}");
             let source = tables.source[at.start].start..tables.source[at.end - 1].end;
             let source: String = chars[source].iter().collect();
-            assert_eq!(source, cell.trim());
+            assert_eq!(source, expected);
         }
-        // Not in a table, or not in one.
-        assert!(tables.locate(&chars, 0..1).is_none());
-        let from_one_to_the_other = 5..chars.len() - 3;
-        assert!(tables.locate(&chars, from_one_to_the_other).is_none());
+        // Not in a table, only in markers, or not in one table.
+        for part in ["👋\n", "> ", "👋 |\n\n| x"] {
+            assert!(locate(part).is_none(), "{part:?}");
+        }
     }
 
     /// What is stored has the markers of each line, but none of the parts do.
@@ -711,12 +805,55 @@ mod tests {
         let stored = TableContext::new(&old, at..at + 1).unwrap();
         let text = |chars: &[char]| chars.iter().collect::<String>();
         let rows = |rows: &Rows| match rows {
-            Rows::Stored(chars) => text(chars),
+            Rows::Stored(stored) => text(&stored.text),
             _ => panic!("the rows are stored"),
         };
         assert_eq!(rows(&stored.above), "|a|b|\n|-|-|");
-        assert_eq!(text(&stored.before.text), "|c|");
-        assert_eq!(text(&stored.after.text), "|");
+        assert_eq!(text(&stored.before.stored.text), "|c|");
+        assert_eq!(text(&stored.after.stored.text), "|");
         assert_eq!(rows(&stored.below), "|d|e|");
+    }
+
+    /// Only anchored text that is in one table gets the rules for tables.
+    #[test]
+    fn stored_context_is_from_one_table() {
+        let is_from_table = |old: &str| {
+            let (before, rest) = old.split_once("[[").unwrap();
+            let (exact, after) = rest.split_once("]]").unwrap();
+            let old: Vec<char> = format!("{before}{exact}{after}").chars().collect();
+            let start = before.chars().count();
+            TableContext::new(&old, start..start + exact.chars().count()).is_some()
+        };
+        let long = "x".repeat(64);
+        for (old, expected) in [
+            ("| a |\n| - |\n| [[b]] |".to_string(), true),
+            ("[[| a |\n| - |\n| b |\n]]".to_string(), true),
+            // The first line can lack its `>`, but no other one can.
+            ("| a |\n> | - |\n> | [[b]] |".to_string(), true),
+            ("> | a |\n| - |\n| [[b]] |".to_string(), false),
+            ("| a |\n| - |\n[[| b |\n\n| c |]]\n| - |".to_string(), false),
+            ("| a |\n| - |\n[[| b |\n>]] | c |".to_string(), false),
+            ("[[Text.\n| a |]]\n| - |".to_string(), false),
+            ("Text.\n[[| a |]]\n| - |".to_string(), true),
+            ("| a |\n| [[b]] |".to_string(), false),
+            ("| a |\n| - |\n| b |\n\n| [[c]] |".to_string(), false),
+            // More text can have been before or after it.
+            (format!("{long} | a |\n| [[b]] |"), true),
+            (format!("{long} |\n\n| [[b]] |"), false),
+            (format!("{long}\n[[b]]"), false),
+            (format!("| [[a]] | {long} |\n| -"), true),
+            (format!("| [[a]] | {long} |\n| -\n"), false),
+            (format!("| [[a]] | {long} |\n| - b"), false),
+            (format!("[[a]] {long}"), false),
+            // What is anchored ends in the markers of the next line.
+            ("> | a |\n> | - |\n> [[| b |\n>]] | c |".to_string(), true),
+            // Nothing but markers or whitespace is.
+            ("> | a |\n> | - |\n[[>]] | b |".to_string(), false),
+            ("[[-]] | a |\n  | - |".to_string(), false),
+            ("| a |\n| - |\n|[[ ]]|".to_string(), false),
+            ("| a |\n| - |\n[[>]]".to_string(), false),
+        ] {
+            assert_eq!(is_from_table(&old), expected, "{old:?}");
+        }
     }
 }

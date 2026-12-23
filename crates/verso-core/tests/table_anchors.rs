@@ -1040,7 +1040,7 @@ fn cells_with_nothing_but_empty_ones_around_them() {
 fn wrong_today_long_row_before_a_similar_one_is_removed() {
     let rows = &[
         "Public | Limit | Notes | Days",
-        "No | 20 | moved to the other team in the middle of May | 30",
+        "No | 20 | moved to the other team in the middle, May | 30",
         "No | 10 | owned by two teams, but only one is on call | 10",
         "No | 50 | to be replaced | 1",
     ];
@@ -1190,6 +1190,29 @@ fn cells_with_code() {
     check_marked(old, edited, "attached");
 }
 
+/// A table can have its header again further down, or another row of dashes. That isn't
+/// the start of a new table.
+#[test]
+fn tables_with_a_row_of_dashes_in_the_middle() {
+    let start = "| Service | Status |\n| --- | --- |\n| auth | Yes |\n";
+    let old = format!("{start}| Service | [[Status]] |\n| --- | --- |\n| cache | No |\n");
+    for moved in [
+        "Text.\n\n",
+        "A longer paragraph that is directly above the table.\n\n",
+    ] {
+        check_marked(&old, &format!("{moved}{old}"), "attached");
+    }
+    let last = "| --- | --- | --- |\n| c | No | you |\n";
+    let old = format!(
+        "| Task | Done | Who |\n| - | - | - |\n| a | Yes | me |\n| [[b]] | Yes | me |\n{last}"
+    );
+    check_marked(&old, &old.replace("[[b]] | Yes", "[[b]] | No"), "attached");
+    // With so much before it that the header isn't stored.
+    let row = "| another task | Yes | somebody else |\n";
+    let old = old.replacen("| a |", &format!("{row}{row}| a |"), 1);
+    check_marked(&old, &old.replace("[[b]] | Yes", "[[b]] | No"), "attached");
+}
+
 /// Text with a `|` that isn't in a table is compared by the rules for other text: what is
 /// after `Yes` in the last line fits after the other one too.
 #[test]
@@ -1319,21 +1342,138 @@ fn only_padding_is_stored_before_the_cell() {
     assert_eq!(reanchor_both(&old, &new, target), [Right; 2]);
 }
 
+/// What is stored can end in the padding of a cell. The text of the cell ended there, so
+/// one that is longer isn't the same.
+#[test]
+fn context_ends_in_the_padding_of_a_cell() {
+    let long = "x".repeat(70);
+    for (rows, col) in [
+        (
+            [
+                "Task | Done | Cost | Notes",
+                "a | Yes | 100 |",
+                "b | Yes | 10 |",
+            ],
+            1,
+        ),
+        (
+            [
+                "Notes | Cost | Done | Task",
+                " | 100 | Yes | a",
+                " | 10 | Yes | b",
+            ],
+            2,
+        ),
+    ] {
+        let mut old = Table::parse(&rows);
+        old.padded = true;
+        // This makes the other columns wide.
+        let mut wide = vec![long.clone(); 4];
+        wide[col] = "No".to_string();
+        old.insert_row(3, wide);
+        let mut new = old.clone();
+        new.remove_row(2);
+        let outcomes = reanchor_both(&old, &new, Target::Cell(2, col));
+        assert_eq!(outcomes, STALE, "{}", new.render().text);
+    }
+}
+
 /// A cell between two long ones: all that is stored is in its own row. If that is still
 /// next to it on one side, the other side can change.
 #[test]
 fn a_cell_between_long_ones_when_one_of_them_is_edited() {
     let long = "a long note that goes on for more than sixty-four characters, so nothing else";
-    let rows = [
-        "Before | Done | After".to_string(),
-        format!("{long} | Yes | {long} 1"),
-        format!("{long} 2 | Yes | {long} 3"),
-    ];
-    let rows: Vec<&str> = rows.iter().map(|row| row.as_str()).collect();
+    let edit = |col: usize| move |t: &mut Table| *t.cell(2, col) = "new".to_string();
+    let rows = |after: &str| {
+        [
+            "Before | Done | After".to_string(),
+            format!("{long} 1 | Yes | {long}"),
+            format!("{long} 2 | Yes | {after}{long}"),
+        ]
+    };
+    let different = rows("different: ");
+    let different = different.each_ref().map(|row| row.as_str());
     for col in [0, 2] {
-        let edit = |t: &mut Table| *t.cell(2, col) = "new".to_string();
-        check_small(&rows, edit, Target::Cell(2, 1), [Right; 2]);
+        check_small(&different, edit(col), Target::Cell(2, 1), [Right; 2]);
     }
+    // The row above now has as much of what was around it: only the distance differs, and
+    // that depends on how long the rows are.
+    let same = rows("");
+    let same = same.each_ref().map(|row| row.as_str());
+    check_small(&same, edit(0), Target::Cell(2, 1), [Stale; 2]);
+}
+
+/// The same with cells that are short, but in columns that are wide.
+#[test]
+fn a_cell_between_wide_columns_when_they_get_narrower() {
+    let long = "a long note that goes on for more than sixty-four characters, so nothing else";
+    let rows = [
+        "Note | Ready | Comment".to_string(),
+        format!("{long} | No | none"),
+        "cache | Yes | none".to_string(),
+        format!("proxy | No | {long}"),
+        "queue | Yes | none".to_string(),
+        "search | Yes | none".to_string(),
+    ];
+    let mut old = Table::parse(&rows.each_ref().map(|row| row.as_str()));
+    old.padded = true;
+    let mut new = old.clone();
+    *new.cell(3, 2) = "short".to_string();
+    let [comment, suggestion] = reanchor_both(&old, &new, Target::Cell(2, 1));
+    assert!(matches!(comment, Stale | StaleElsewhere), "{comment:?}");
+    assert_eq!(suggestion, Stale);
+}
+
+/// Of the next row, only the `|` that it begins with is stored. All rows have that.
+#[test]
+fn only_a_pipe_of_the_next_row_is_stored() {
+    for len in 45..64 {
+        let note = "x".repeat(len);
+        let rows = [
+            "Team | Note".to_string(),
+            format!("red | {note}"),
+            "red | not reviewed".to_string(),
+            "blue | z".to_string(),
+        ];
+        let rows = rows.each_ref().map(|row| row.as_str());
+        check_small(&rows, |t| t.remove_row(1), Target::Cell(1, 0), STALE);
+    }
+}
+
+/// Many tables have the same header, so in the only row of one, nothing but the other cells
+/// tells which table it is.
+#[test]
+fn only_row_of_a_table_when_another_table_has_the_same_header() {
+    let header = "| Field | Type | Required |\n| --- | --- | --- |\n";
+    let other = format!("## Create\n\n{header}| name | string | yes |\n");
+    let other_marked = other.replace("yes", "[[yes]]");
+    let old = format!("## Delete\n\n{header}| id | string | [[yes]] |\n\n{other}");
+    let edited = format!("## Delete\n\n{header}| id | string | no |\n\n{other_marked}");
+    check_marked(&old, &edited, "stale");
+    check_marked(&old, &other_marked, "stale");
+    // As long as the other cells are the same, the table can move or get more rows.
+    check_marked(&old, &format!("New.\n\n{old}"), "attached");
+    let row_added = old.replace("| id |", "| key | string | yes |\n| id |");
+    check_marked(&old, &row_added, "attached");
+}
+
+/// If the header row is anchored as a whole, a new cell in it is a change of that row.
+#[test]
+fn whole_header_when_a_column_is_added() {
+    let header = Target::Selection(HEADER);
+    let rows = &["Task | Done", "a | Yes"];
+    let after = |t: &mut Table| t.insert_row(2, cells("b | No"));
+    check_small(rows, after, header, [Right; 2]);
+    let column = |t: &mut Table| t.insert_col(0, cells("No | 1"));
+    check_small(rows, column, header, [Stale; 2]);
+}
+
+/// Text directly after a table in a block quote isn't part of the table.
+#[test]
+fn text_directly_after_a_quoted_table() {
+    let table = "> | Task | Done |\n> | --- | --- |\n> | a | Yes |\n";
+    let old = format!("{table}> | b | [[Yes]] |\nText right after it.\n");
+    check_marked(&old, &old.replace("| b |", "| c |"), "attached");
 }
 
 // ---------------------------------------------------------------------------
@@ -1849,15 +1989,15 @@ const OUTCOMES: &str = "\
 | Another row above removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
 | Another row below removed | 600 | 600 | 0 | 0 | 0 | 0 | 600 | 0 | 0 | 0 |
 | Anchored row removed | 400 | 0 | 0 | 103 | 296 | 1 | 0 | 103 | 296 | 1 |
-| Rows sorted by a column | 400 | 124 | 248 | 15 | 13 | 0 | 124 | 263 | 13 | 0 |
+| Rows sorted by a column | 400 | 123 | 249 | 15 | 13 | 0 | 123 | 264 | 13 | 0 |
 | Rows shuffled | 400 | 71 | 279 | 22 | 27 | 1 | 71 | 301 | 27 | 1 |
-| Anchored row moved | 400 | 6 | 322 | 39 | 31 | 2 | 6 | 361 | 31 | 2 |
-| Column added | 600 | 163 | 407 | 1 | 29 | 0 | 163 | 408 | 29 | 0 |
-| Another column removed | 600 | 131 | 341 | 3 | 125 | 0 | 131 | 344 | 125 | 0 |
+| Anchored row moved | 400 | 7 | 321 | 39 | 31 | 2 | 7 | 360 | 31 | 2 |
+| Column added | 600 | 155 | 415 | 1 | 29 | 0 | 155 | 416 | 29 | 0 |
+| Another column removed | 600 | 127 | 345 | 3 | 125 | 0 | 127 | 348 | 125 | 0 |
 | Anchored column removed | 400 | 0 | 0 | 7 | 393 | 0 | 0 | 7 | 393 | 0 |
-| Column moved | 600 | 52 | 405 | 1 | 141 | 1 | 52 | 406 | 141 | 1 |
+| Column moved | 600 | 50 | 407 | 1 | 141 | 1 | 50 | 408 | 141 | 1 |
 | Column widths changed | 600 | 600 | 0 | 0 | 0 | 0 | 600 | 0 | 0 | 0 |
-| Another cell of the row edited | 600 | 477 | 83 | 6 | 34 | 0 | 396 | 170 | 34 | 0 |
+| Another cell of the row edited | 600 | 469 | 91 | 6 | 34 | 0 | 388 | 178 | 34 | 0 |
 | Anchored cell edited | 400 | 0 | 116 | 60 | 224 | 0 | 0 | 176 | 224 | 0 |
 | Two identical rows apart, other one removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
 | Two identical rows apart, anchored one removed | 400 | 0 | 0 | 365 | 30 | 5 | 0 | 365 | 30 | 5 |
@@ -1880,15 +2020,15 @@ const BY_KIND: &str = "\
 | Another row above removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
 | Another row below removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
 | Anchored row removed | 0/0/69/30/1 | 0/0/6/94/0 | 0/0/18/82/0 | 0/0/10/90/0 | - | - |
-| Rows sorted by a column | 43/29/15/13/0 | 30/70/0/0/0 | 24/76/0/0/0 | 27/73/0/0/0 | - | - |
+| Rows sorted by a column | 43/29/15/13/0 | 30/70/0/0/0 | 23/77/0/0/0 | 27/73/0/0/0 | - | - |
 | Rows shuffled | 18/34/21/26/1 | 21/77/1/1/0 | 16/84/0/0/0 | 16/84/0/0/0 | - | - |
-| Anchored row moved | 2/27/38/31/2 | 4/95/1/0/0 | 0/100/0/0/0 | 0/100/0/0/0 | - | - |
-| Column added | 5/80/0/15/0 | 9/91/0/0/0 | 0/98/1/1/0 | 0/87/0/13/0 | 73/27/0/0/0 | 76/24/0/0/0 |
-| Another column removed | 4/50/2/44/0 | 3/97/0/0/0 | 0/65/0/35/0 | 0/53/1/46/0 | 60/40/0/0/0 | 64/36/0/0/0 |
+| Anchored row moved | 2/27/38/31/2 | 5/94/1/0/0 | 0/100/0/0/0 | 0/100/0/0/0 | - | - |
+| Column added | 5/80/0/15/0 | 9/91/0/0/0 | 0/98/1/1/0 | 0/87/0/13/0 | 68/32/0/0/0 | 73/27/0/0/0 |
+| Another column removed | 3/51/2/44/0 | 3/97/0/0/0 | 0/65/0/35/0 | 0/53/1/46/0 | 58/42/0/0/0 | 63/37/0/0/0 |
 | Anchored column removed | 0/0/7/93/0 | 0/0/0/100/0 | - | - | 0/0/0/100/0 | 0/0/0/100/0 |
-| Column moved | 0/63/1/35/1 | 1/99/0/0/0 | 0/51/0/49/0 | 0/43/0/57/0 | 24/76/0/0/0 | 27/73/0/0/0 |
+| Column moved | 0/63/1/35/1 | 1/99/0/0/0 | 0/51/0/49/0 | 0/43/0/57/0 | 22/78/0/0/0 | 27/73/0/0/0 |
 | Column widths changed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Another cell of the row edited | 98/2/0/0/0 | 98/2/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Another cell of the row edited | 97/3/0/0/0 | 96/4/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 98/2/0/0/0 | 97/3/0/0/0 |
 | Anchored cell edited | 0/5/57/38/0 | 0/0/3/97/0 | - | - | 0/91/0/9/0 | 0/20/0/80/0 |
 | Two identical rows apart, other one removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
 | Two identical rows apart, anchored one removed | 0/0/68/30/2 | 0/0/97/0/3 | 0/0/100/0/0 | 0/0/100/0/0 | - | - |
