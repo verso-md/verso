@@ -490,14 +490,16 @@ pub fn accept_span(content: &str, start: usize, end: usize, replacement: &str) -
 }
 
 /// Where the text at the non-empty byte range `span` of `old` is in `new`, an
-/// edited version of it. The text may differ in whitespace there.
+/// edited version of it. The text may differ in whitespace there, but the range
+/// isn't empty.
 ///
 /// `None` if the text was changed or removed, or if it isn't clear that it is the
 /// same text. On a line that changed, a word next to it must have been kept too,
 /// unless it is alone in its paragraph or at least four words long. And what is
 /// kept before or after it must not have been joined to it by removing what was
 /// between, or come from another line that changed, as when `A costs 10` and
-/// `B costs 20` become `A costs 20`.
+/// `B costs 20` become `A costs 20`. Nor may any two parts of its line have been
+/// joined that way, even if they aren't next to it.
 ///
 /// Also `None` for text that moved past other text, and for large documents that
 /// were mostly rewritten, as comparing those takes long.
@@ -534,6 +536,11 @@ impl<'a> LineEdits<'a> {
     }
 
     pub(crate) fn moved_span(&self, span: Range<usize>) -> Option<Range<usize>> {
+        // Whitespace at the end of a line can be gone though the line counts as the same.
+        self.find_moved(span).filter(|at| !at.is_empty())
+    }
+
+    fn find_moved(&self, span: Range<usize>) -> Option<Range<usize>> {
         let LineEdits {
             old,
             new,
@@ -666,12 +673,25 @@ impl<'a> LineEdits<'a> {
             .collect();
         let line_before = (0..c).rev().take_while(|n| !new_tokens[*n].breaks_line());
         let line_after = (d + 1..new_tokens.len()).take_while(|n| !new_tokens[*n].breaks_line());
-        for n in line_before.chain(line_after) {
+        for n in line_before.clone().chain(line_after.clone()) {
             let text = new_tokens[n].text;
             let rewrapped = origin[n].is_some_and(|o| !removed_between(o.min(b), o.max(a)));
             if !rewrapped && !here.contains(text) && elsewhere.contains(text) {
                 return None;
             }
+        }
+        // Two parts of the line that were joined can be from different sentences, and
+        // the text from the one that was removed.
+        let line_start = line_before.clone().last().unwrap_or(c);
+        let line_end = line_after.clone().last().unwrap_or(d);
+        let mut previous = None;
+        for n in (line_start..=line_end).filter(|n| new_tokens[*n].is_word()) {
+            if let (Some(from), Some(to)) = (previous, origin[n]) {
+                if removed_between(from, to) {
+                    return None;
+                }
+            }
+            previous = origin[n];
         }
         let words = old_tokens[a..=b].iter().filter(|t| t.is_word()).count();
         if kept_words == 0 && same_sides < 2 && words < 4 {
@@ -729,7 +749,8 @@ fn lines_with_starts(text: &str) -> (Vec<&str>, Vec<usize>) {
 }
 
 /// A word, a run of whitespace, or any other character. In scripts written
-/// without spaces, such as Chinese, each character is a word.
+/// without spaces, such as Chinese, each character is a word, but digits of any
+/// kind form one number.
 struct Token<'a> {
     start: usize,
     text: &'a str,
@@ -754,21 +775,23 @@ impl Token<'_> {
 }
 
 /// Whether `c` is of a script that has spaces between words: it is before the
-/// CJK blocks, or a fullwidth digit or Latin letter.
+/// CJK blocks, or a fullwidth digit or Latin letter. Spec Section 14.7 defines word
+/// characters by this.
 pub(crate) fn is_spaced(c: char) -> bool {
     c < '\u{2E80}' || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
 }
 
 fn tokens(text: &str) -> Vec<Token<'_>> {
     let mut out: Vec<Token> = Vec::new();
+    let is_joined = |c: char| is_spaced(c) || c.is_numeric();
     for (at, c) in text.char_indices() {
         let end = at + c.len_utf8();
         match out.last_mut() {
             Some(last)
                 if (last.is_word()
                     && c.is_alphanumeric()
-                    && is_spaced(c)
-                    && last.text.starts_with(is_spaced))
+                    && is_joined(c)
+                    && last.text.starts_with(is_joined))
                     || (last.is_space() && c.is_whitespace()) =>
             {
                 last.text = &text[last.start..end];
@@ -971,6 +994,55 @@ mod tests {
         assert_eq!(moved("Fox\n\nCat\n", "The Fox ran.\n\nCat\n", "Fox"), None);
         assert_eq!(moved("a foxes b\n", "a boxes b\n", "ox"), None);
         assert_eq!(moved("a\n", "", "a"), None);
+    }
+
+    /// Where `text` of `old` is in `new`.
+    fn moved_to(old: &str, new: &str, text: &str) -> Option<usize> {
+        let start = old.find(text).unwrap();
+        moved_span(old, new, start..start + text.len()).map(|at| at.start)
+    }
+
+    #[test]
+    fn moved_span_refuses_a_line_joined_from_two_parts() {
+        for (old, new) in [
+            ("A bills 10; B costs 20.\n", "A costs 20.\n"),
+            ("20 costs B; 10 bills A.\n", "20 costs A.\n"),
+            ("A bills 10; B costs 20.\n", "New: A costs 20 now.\n"),
+        ] {
+            assert_eq!(moved_to(old, new, "20"), None, "{new}");
+        }
+        // Nothing was joined: words were removed at the edge of the line, replaced,
+        // added, or removed from another line.
+        let old = "A bills 10; B costs 20.\n";
+        assert_eq!(moved_to(old, "B costs 20.\n", "20"), Some(8));
+        assert_eq!(moved_to(old, "A bills 15; B costs 20.\n", "20"), Some(20));
+        assert_eq!(
+            moved_to(old, "A bills 10; B now costs 20.\n", "20"),
+            Some(24)
+        );
+        let old = "One two three\nB costs 20.\n";
+        assert_eq!(
+            moved_to(old, "One three\nB costs 20 now.\n", "20"),
+            Some(18)
+        );
+    }
+
+    #[test]
+    fn moved_span_takes_digits_of_any_kind_as_one_number() {
+        for (old, new, text) in [
+            ("Cost: $𝟏𝟐\n", "Cost: $𝟏𝟐𝟑\n", "𝟏𝟐"),
+            ("Cost: $𝟏𝟐 now\n", "Cost: $𝟑𝟏𝟐 now\n", "𝟏𝟐"),
+        ] {
+            assert_eq!(moved_to(old, new, text), None, "{new}");
+        }
+        let now = moved_to("Cost: $𝟏𝟐 now\n", "Cost: $𝟏𝟐 then\n", "𝟏𝟐");
+        assert_eq!(now, Some(7));
+    }
+
+    #[test]
+    fn moved_span_is_never_empty() {
+        assert_eq!(moved_to("\t\n", "\n", "\t"), None);
+        assert_eq!(moved_to("a\t\nb\n", "a\nb\n", "\t"), None);
     }
 
     #[test]

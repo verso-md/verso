@@ -2502,6 +2502,13 @@ mod tests {
     }
 
     #[test]
+    fn locating_whitespace_that_is_not_in_canonical_text_finds_nothing() {
+        let a = spot("\t\n", "\t", 0, ("", ""));
+        let found = locate_anchored_text("\n", "\t\n", Some("\n"), &a);
+        assert_eq!(found, Err(UnsureAnchor::Edited));
+    }
+
+    #[test]
     fn locating_keeps_to_the_spaces_that_were_anchored() {
         let head = "a  b\n";
         for (exact, start, context) in [

@@ -12,7 +12,7 @@ use axum::{
 };
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2814,7 +2814,7 @@ async fn get_suggestions(Doc(doc): Doc) -> Result<Json<Vec<serde_json::Value>>, 
 /// Whether `rev` is a well-formed revision ID (64 lowercase hex characters). An
 /// anchor's `rev` is client input and names an object file, so only look it up
 /// if this is true.
-fn is_well_formed_rev(rev: &str) -> bool {
+pub(crate) fn is_well_formed_rev(rev: &str) -> bool {
     rev.len() == 64 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -3032,103 +3032,37 @@ async fn accept_suggestion(
     accept_suggestion_as(&doc, &id, &request_identity(&headers, &body)?).await
 }
 
-/// The text of the revision an anchor names, if it is here.
-fn revision_text(store: &Store, rev: &str) -> Option<String> {
-    if !is_well_formed_rev(rev) {
-        return None;
-    }
-    let hash = store.read_revision(rev).ok()?.content_hash;
-    String::from_utf8(store.read_object(&hash).ok()?).ok()
-}
-
-/// The file an accepted suggestion changes, to find anchors in.
-struct AcceptTarget<'a> {
-    store: &'a Store,
-    /// `HEAD` and its text, if there is one.
-    head: Option<(&'a str, &'a str)>,
-    /// The file as it is.
-    content: &'a str,
-    /// The file, for anchors on `HEAD`.
-    file: verso_core::reanchor::AnchoredText<'a>,
-    /// The file, for offsets that can only be for the text of `HEAD`.
-    from_head: verso_core::reanchor::AnchoredText<'a>,
-}
-
-type Located = Result<Option<std::ops::Range<usize>>, verso_core::reanchor::UnsureAnchor>;
-
-impl<'a> AcceptTarget<'a> {
-    /// `text` is `content`, the file, canonicalized.
-    fn new(
-        store: &'a Store,
-        text: &'a str,
-        content: &'a str,
-        head: Option<(&'a str, &'a str)>,
-    ) -> Self {
-        use verso_core::reanchor::AnchoredText;
-        let committed = head.map(|(_, text)| text);
-        AcceptTarget {
-            store,
-            head,
-            content,
-            file: AnchoredText::new(text, content, committed),
-            from_head: AnchoredText::new(text, "", committed),
+/// Why a suggestion can't be accepted, and what to do about it. `is_dirty` is
+/// whether the file differs from `HEAD`.
+fn not_located_message(not_located: &crate::ops::NotLocated, is_dirty: bool) -> String {
+    use verso_core::reanchor::UnsureAnchor;
+    let reason = match not_located.unsure {
+        Some(unsure) => format!("cannot tell what to replace: {unsure}"),
+        None if not_located.in_head => {
+            "the text the suggestion replaces is not in the current revision".to_string()
         }
-    }
-
-    /// Where the text of each of `anchors`, all on revision `rev`, is in the
-    /// canonicalized file. `None` if `rev` isn't here.
-    ///
-    /// It needn't be `HEAD`: a browser can make an anchor just after another
-    /// commit. The text is then followed to `HEAD` first, as that can have other
-    /// copies of it.
-    fn locate(&self, rev: &str, anchors: &[&Anchor]) -> Option<Vec<Located>> {
-        let (head, head_text) = match self.head {
-            Some(head) if head.0 != rev => head,
-            _ => return Some(anchors.iter().map(|a| self.file.locate(a)).collect()),
-        };
-        let older = revision_text(self.store, rev)?;
-        let to_head = verso_core::reanchor::AnchoredText::new(head_text, "", Some(&older));
-        let locate = |anchor: &&Anchor| {
-            let Some(at) = to_head.locate(anchor)? else {
-                return Ok(None);
-            };
-            let start = head_text[..at.start].chars().count();
-            let end = start + head_text[at].chars().count();
-            let anchor = verso_core::anchor::build_anchor(head_text, head, start, end);
-            self.from_head.locate(&anchor)
-        };
-        Some(anchors.iter().map(locate).collect())
-    }
-
-    /// Which of `others` overlap `accepted`, all on revision `rev`, going by their
-    /// offsets alone. Those can be for the text of `rev` or, if that is `HEAD`, for
-    /// the file. Only if every text that one fits has both do they overlap for
-    /// certain.
-    fn overlap_by_offsets(&self, rev: &str, accepted: &Anchor, others: &[&Anchor]) -> Vec<bool> {
-        use verso_core::reanchor::anchor_fits;
-        let older;
-        let texts = match self.head {
-            Some((head, text)) if head == rev => vec![text, self.content],
-            _ => {
-                older = revision_text(self.store, rev);
-                older.as_deref().into_iter().collect()
-            }
-        };
-        let accepted_fits: Vec<bool> = texts.iter().map(|t| anchor_fits(t, accepted)).collect();
-        let overlaps = |other: &&Anchor| {
-            let mut fitting = texts
-                .iter()
-                .zip(&accepted_fits)
-                .filter(|(text, _)| anchor_fits(text, other))
-                .map(|(_, accepted_fits)| *accepted_fits)
-                .peekable();
-            accepted.start < other.end
-                && other.start < accepted.end
-                && fitting.peek().is_some()
-                && fitting.all(|accepted_fits| accepted_fits)
-        };
-        others.iter().map(overlaps).collect()
-    }
+        None => "the text the suggestion replaces is no longer in the document".to_string(),
+    };
+    // Committing would attach the suggestion to the text that is there now,
+    // which is only right if that is the same text.
+    let hint = match not_located.unsure {
+        // Nothing done to the file brings back what a commit changed.
+        _ if not_located.in_head => "; reject it and make it again",
+        Some(UnsureAnchor::Repeated) if !is_dirty => "",
+        Some(UnsureAnchor::Repeated) => {
+            "; commit the changes to the file first, \
+             and check which one the suggestion is on"
+        }
+        _ if !is_dirty => {
+            ", or the suggestion was made on uncommitted text that is gone; \
+             reject it and make it again"
+        }
+        _ => {
+            "; undo the changes to it, or reject the suggestion and make it again. \
+             If it was made on uncommitted text that is gone, only the latter helps"
+        }
+    };
+    format!("{reason}{hint}")
 }
 
 async fn accept_suggestion_as(
@@ -3191,7 +3125,6 @@ async fn accept_suggestion_as(
                 .ok_or_else(|| anyhow::anyhow!("missing replacement"))?
                 .to_string();
 
-            use verso_core::reanchor::UnsureAnchor;
             let content = store.read_working_copy()?;
 
             // The result is canonicalized anyway, and anchors are for canonical text.
@@ -3203,33 +3136,15 @@ async fn accept_suggestion_as(
             let head = head
                 .as_ref()
                 .map(|(rev, text)| (rev.as_str(), text.as_str()));
-            let target = AcceptTarget::new(store, &text, &content, head);
+            let target = crate::ops::AcceptTarget::new(store, &text, &content, head);
             let is_dirty = head.is_some_and(|(_, head)| head != text);
-            // Committing would attach the suggestion to the text that is there now,
-            // which is only right if that is the same text.
-            let hint = |e| match e {
-                UnsureAnchor::Edited if !is_dirty => {
-                    ", or the suggestion was made on uncommitted text that is gone; \
-                     reject it and make it again"
-                }
-                _ if !is_dirty => "",
-                UnsureAnchor::Repeated => {
-                    "; commit the changes to the file first, \
-                     and check which one the suggestion is on"
-                }
-                UnsureAnchor::Edited => {
-                    "; undo the changes to it, or reject the suggestion and make it again. \
-                     If it was made on uncommitted text that is gone, only the latter helps"
-                }
-            };
             let found = target
                 .locate(&typed_anchor.rev, &[&typed_anchor])
                 .and_then(|mut found| found.pop())
                 .ok_or_else(|| {
                     ConflictError("the suggestion is for a revision that isn't here".into())
                 })?
-                .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}{}", hint(e))))?
-                .ok_or_else(|| anyhow::anyhow!("could not locate anchor text in document"))?;
+                .map_err(|e| ConflictError(not_located_message(&e, is_dirty)))?;
             // A deletion that empties its line removes the line too, as `verso suggest
             // apply` does. The overlap pass below uses this widened span.
             let (found_start, found_end) =
@@ -3347,60 +3262,17 @@ async fn accept_suggestion_as(
             store.append_comment(&line)?;
 
             // Mark overlapping pending suggestions as not_applicable.
-            // Use `locate` for byte-position comparison (consistent with
-            // found_start/found_end) rather than the stored USV offsets in oa.start/oa.end.
-            // Grouped by revision, to hold the text of only one at a time.
-            let mut others: BTreeMap<String, Vec<(&serde_json::Value, Anchor)>> = BTreeMap::new();
-            for other in &all {
-                if other.get("id").and_then(|i| i.as_str()) == Some(id) {
-                    continue;
-                }
-                if other.get("type").and_then(|t| t.as_str()) != Some("suggestion") {
-                    continue;
-                }
-                if other.get("status").and_then(|s| s.as_str()) != Some("pending") {
-                    continue;
-                }
-                let other_anchor: Option<Anchor> = other
-                    .get("anchor")
-                    .and_then(|a| serde_json::from_value(a.clone()).ok());
-                if let Some(oa) = other_anchor {
-                    others.entry(oa.rev.clone()).or_default().push((other, oa));
-                }
-            }
-            for (rev, others) in others {
-                // Locate the other suggestions' text in the pre-edit content using
-                // byte positions so the overlap test is in a consistent coordinate space.
-                // One that can't be located for certain stays pending, unless its
-                // offsets say that it overlaps.
-                let anchors: Vec<&Anchor> = others.iter().map(|(_, oa)| oa).collect();
-                let Some(found) = target.locate(&rev, &anchors) else {
-                    continue;
-                };
-                let is_sure = found.iter().all(|at| matches!(at, Ok(Some(_))));
-                let by_offsets = if rev == typed_anchor.rev && !is_sure {
-                    target.overlap_by_offsets(&rev, &typed_anchor, &anchors)
-                } else {
-                    vec![false; anchors.len()]
-                };
-                for (((other, _), at), by_offsets) in others.iter().zip(found).zip(by_offsets) {
-                    let overlaps = match at {
-                        Ok(Some(at)) => at.start < found_end && at.end > found_start,
-                        _ => by_offsets,
-                    };
-                    if overlaps {
-                        let mut na = (*other).clone();
-                        na["status"] = serde_json::json!("not_applicable");
-                        na["last_modified"] = serde_json::json!(crate::time::next_last_modified(
-                            other["last_modified"].as_str(),
-                            &now
-                        ));
-                        let na_line = serde_json::to_string(&na)?;
-                        store.append_comment(&na_line)?;
-                        let ws_msg = serde_json::json!({"type": "suggestion", "suggestion": na});
-                        doc.broadcast(ws_msg);
-                    }
-                }
+            for other in target.overlapping(&all, id, &typed_anchor, &(found_start..found_end)) {
+                let mut na = other.clone();
+                na["status"] = serde_json::json!("not_applicable");
+                na["last_modified"] = serde_json::json!(crate::time::next_last_modified(
+                    other["last_modified"].as_str(),
+                    &now
+                ));
+                let na_line = serde_json::to_string(&na)?;
+                store.append_comment(&na_line)?;
+                let ws_msg = serde_json::json!({"type": "suggestion", "suggestion": na});
+                doc.broadcast(ws_msg);
             }
 
             // Re-anchor remaining active comments and pending suggestions to the new revision.
@@ -8526,6 +8398,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_revision_text_opens_only_revision_ids() {
+        use crate::ops::revision_text;
         let root = tmp_dir();
         let rev = init_doc_with_revision(&root, "Text.\n", "test-contributor");
         let store = Store::open_for_file(&root.join("document.md")).unwrap();
@@ -8588,6 +8461,33 @@ mod tests {
                 "New.\n\nPlan B\n\nCost: $100\n",
                 TEN,
                 Err("; undo the changes to it, or reject"),
+            ),
+            // Changed in HEAD, so undoing the edit of the file doesn't help.
+            (
+                true,
+                plan_b,
+                "Plan B\n\nCost: $100\n",
+                "Plan B\n\nCost: $100\n\nMore.\n",
+                TEN,
+                Err("may be other text; reject it and make it again"),
+            ),
+            // Removed in HEAD, and in the file again.
+            (
+                true,
+                plan_b,
+                "Plan B\n",
+                plan_b,
+                TEN,
+                Err("not in the current revision; reject it and make it again"),
+            ),
+            // Removed from the file.
+            (
+                true,
+                plan_b,
+                "New.\n\nPlan B\n\nCost: $10\n",
+                "New.\n\nPlan B\n",
+                TEN,
+                Err("no longer in the document; undo the changes to it, or reject"),
             ),
             // Kept, both in HEAD and in the file.
             (
