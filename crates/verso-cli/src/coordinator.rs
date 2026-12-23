@@ -37,6 +37,7 @@ use verso_core::store::Store;
 use crate::catalog::{is_held, Catalog, Stamp};
 use crate::cli;
 use crate::index;
+use crate::remote_api;
 use crate::serve::{redact_url_userinfo, spawn_blocking, DocRegistry, DocRuntime};
 use crate::sync::{
     describe_discarded, needs_sync, LastSync, LocalState, RemoteState, SyncRequest, SyncTarget,
@@ -891,18 +892,14 @@ fn describe(error: &anyhow::Error) -> String {
 // Talking to remotes
 // ---------------------------------------------------------------------------
 
-const SYNC_STATES: &str = "query GetSyncStates($ids: [ID!]!) {
-    documentSyncStates(ids: $ids) { docId head commentsDigest }
-}";
-
 /// The state of each of `doc_ids` that the server has.
-async fn fetch_states(
+pub(crate) async fn fetch_states(
     server: &str,
     doc_ids: &HashSet<&str>,
 ) -> Result<HashMap<String, RemoteState>> {
     let url = format!("{server}/graphql");
     let variables = serde_json::json!({ "ids": doc_ids });
-    let answer = cli::graphql_post(&url, SYNC_STATES, variables);
+    let answer = cli::graphql_post(&url, remote_api::GET_SYNC_STATES, variables);
     let data = in_time(answer).await?;
     let states = data["documentSyncStates"]
         .as_array()

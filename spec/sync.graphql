@@ -1,0 +1,109 @@
+scalar JSON
+
+schema {
+  query: QueryRoot
+  mutation: MutationRoot
+}
+
+type QueryRoot {
+  document(id: ID!): Document
+  documentSyncStates(ids: [ID!]!): [DocumentSyncState!]!
+}
+
+type MutationRoot {
+  createDocument(input: CreateDocumentInput!): CreateDocumentResult!
+  push(id: ID!, input: PushInput!): PushResult!
+  pull(id: ID!, input: PullInput!): PullResult!
+}
+
+type Document {
+  id: ID!
+  head: String!
+  revisionCount: Int!
+}
+
+type DocumentSyncState {
+  docId: ID!
+  head: String
+  "Digest over the synced state of comments and suggestions (Section 4.4)."
+  commentsDigest: String!
+  updatedAt: String
+}
+
+input CreateDocumentInput {
+  initialHead: String!
+  objects: [RevisionObjectInput!]!
+  comments: [JSON!]
+  suggestions: [JSON!]
+  assetBlobs: [AssetBlobInput!]
+  "Contributor records (spec §5.1.2): at least those the comments and suggestions refer to."
+  contributors: [JSON!]
+}
+
+input PushInput {
+  newHead: String!
+  objects: [RevisionObjectInput!]!
+  comments: [JSON!]
+  suggestions: [JSON!]
+  assetBlobs: [AssetBlobInput!]
+  "Contributor records (spec §5.1.2): at least those the comments and suggestions refer to."
+  contributors: [JSON!]
+  "The document's file name. A server MAY ignore it."
+  filename: String
+}
+
+input PullInput {
+  "The client's HEAD, or an empty string if it has none."
+  clientHead: String!
+  have: [String!]
+  haveAssetHashes: [String!]
+  "When given, assetBlobs includes only these hashes, within assetsScope."
+  wantAssetHashes: [String!]
+  "Asset transfer scope: \"all\" (default), \"recent:<N>\", or \"head\" (spec §23.5)."
+  assetsScope: String
+}
+
+input RevisionObjectInput {
+  "The revision in verso's text storage format."
+  revisionData: String!
+  "Base64-encoded content blob."
+  contentBlob: String!
+}
+
+input AssetBlobInput {
+  "Lowercase hex SHA256 of the asset's contents."
+  hash: String!
+  size: Int!
+  "Base64-encoded asset bytes."
+  content: String!
+}
+
+type CreateDocumentResult {
+  id: ID!
+  head: String!
+}
+
+type PushResult {
+  head: String!
+  revisionCount: Int!
+}
+
+type PullResult {
+  head: String!
+  objects: [RevisionObjectOutput!]!
+  comments: [JSON!]!
+  suggestions: [JSON!]!
+  contributors: [JSON!]!
+  assetBlobs: [AssetBlobOutput!]!
+}
+
+type RevisionObjectOutput {
+  revisionData: String!
+  contentBlob: String!
+}
+
+type AssetBlobOutput {
+  hash: String!
+  size: Int!
+  content: String!
+}

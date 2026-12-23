@@ -791,10 +791,10 @@ fn contributors_differ(store: &Store, pulled: &Value) -> Result<bool> {
             r["id"] == c.id.as_str()
                 && r["name"] == c.name.as_str()
                 && r["email"] == c.email.as_str()
-                && r["agent"].as_str() == c.agent.as_deref()
+                && r["agent"].as_str().filter(|a| cli::is_valid_agent(a)) == c.agent.as_deref()
         })
     };
-    Ok(!store.read_contributors()?.iter().all(known))
+    Ok(!cli::contributors_to_send(store)?.iter().all(known))
 }
 
 /// The command that merges `remote_head` by hand. Names the file without its
