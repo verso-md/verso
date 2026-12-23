@@ -172,6 +172,9 @@ export const openThreadRequest = writable<string | null>(null);
  */
 export const reviewPanelScrollToThread = writable<string | null>(null);
 
+/** Set to a suggestion ID to request ReviewPanel to scroll to its card. ReviewPanel resets this to null after handling the request. */
+export const reviewPanelScrollToSuggestion = writable<string | null>(null);
+
 /** Latest /api/sync-status snapshot, null while not yet fetched or when sync is unavailable. */
 export const syncStatus = writable<SyncStatus | null>(null);
 

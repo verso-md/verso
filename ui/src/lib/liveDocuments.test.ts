@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { applyEvent, asWorkspaceDoc, followDocuments, listed, reviewCounts, syncStatusOf, timeAgo } from './liveDocuments';
-import { getCapabilities, type DaemonDocument, type DaemonEvent } from './daemonApi';
+import { applyEvent, asWorkspaceDoc, followDocuments, listed, listOf, openItemHref, reviewCounts, syncStatusOf, timeAgo } from './liveDocuments';
+import { getCapabilities, relocateDocument, type DaemonDocument, type DaemonEvent, type OpenItem } from './daemonApi';
 
 const REMOTE = 'https://vso.example';
 
 function docOf(over: Partial<DaemonDocument> = {}): DaemonDocument {
   return {
     id: 'a', path: '/Users/ann/notes/plan.md', displayPath: '~/notes/plan.md', shellPath: '/Users/ann/notes/plan.md', title: 'Plan', state: 'ACTIVE',
-    excluded: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
+    excluded: false, pinned: false, archived: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
     unresolvedCommentCount: 0, pendingSuggestionCount: 0, lastActivityAt: null,
     syncState: null, syncMessage: null, matchesRemote: false, syncing: false, syncError: null, ...over,
   };
@@ -16,6 +16,8 @@ function docOf(over: Partial<DaemonDocument> = {}): DaemonDocument {
 describe('syncStatusOf', () => {
   it.each<[string, Partial<DaemonDocument>, string | undefined]>([
     ['no remote', { remoteUrl: null, upload: null }, undefined],
+    ['archived', { archived: true, state: 'ARCHIVED' }, undefined],
+    ['missing', { state: 'MISSING' }, undefined],
     ['never checked', {}, 'unchecked'],
     ['found the same without a sync', { matchesRemote: true }, 'synced'],
     ['synced', { matchesRemote: true, syncState: 'SYNCED' }, 'synced'],
@@ -56,15 +58,31 @@ describe('syncStatusOf', () => {
   });
 });
 
-it('lists documents on disk, latest first, as the daemon does', () => {
+it('lists documents latest first, as the daemon does', () => {
   const docs = [
     docOf({ id: 'never', lastUsedAt: null }),
     docOf({ id: 'old' }),
-    docOf({ id: 'gone', state: 'MISSING' }),
     docOf({ id: 'z', lastUsedAt: '2026-01-03T00:00:00.000Z' }),
     docOf({ id: 'b', lastUsedAt: '2026-01-03T00:00:00.000Z' }),
   ];
   expect(listed(docs).map(d => d.id)).toEqual(['b', 'z', 'old', 'never']);
+});
+
+it('keeps archived and missing documents in lists of their own', () => {
+  expect(listOf(docOf({ state: 'EXCLUDED', excluded: true }))).toBe('documents');
+  expect(listOf(docOf({ state: 'ARCHIVED', archived: true }))).toBe('archived');
+  expect(listOf(docOf({ state: 'MISSING' }))).toBe('missing');
+  expect(listOf(docOf({ state: 'MISSING', archived: true }))).toBe('archived');
+});
+
+const itemOf = (over: Partial<OpenItem> = {}): OpenItem => ({
+  __typename: 'CommentActivity', id: 'c1', documentId: 'a', documentTitle: 'Plan', author: 'Ann',
+  createdAt: '2026-01-02T00:00:00.000Z', snippet: 'Why?', isReply: false, ...over,
+});
+
+it('links to the comment or suggestion', () => {
+  expect(openItemHref(itemOf())).toBe('/d/a#comment=c1');
+  expect(openItemHref(itemOf({ __typename: 'SuggestionActivity', id: 's/1' }))).toBe('/d/a#suggestion=s%2F1');
 });
 
 it('applies events', () => {
@@ -187,6 +205,30 @@ describe('followDocuments', () => {
     expect(f.onChange).toHaveBeenCalledTimes(1);
   });
 
+  it('fetches the open items at first, and once after a burst of events', async () => {
+    let open = [itemOf()];
+    const fetchMock = vi.fn(async (_: string, init: RequestInit) => (init.body as string).includes('recentActivity')
+      ? reply({ data: { recentActivity: open } })
+      : reply({ data: { documents: [docOf()] } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const onOpenItems = vi.fn();
+    const stop = followDocuments(() => {}, () => {}, () => {}, onOpenItems);
+    FakeSocket.last.subscribe();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(onOpenItems.mock.calls).toEqual([[open]]);
+
+    // Resolved elsewhere.
+    open = [];
+    for (let i = 0; i < 10; i++) FakeSocket.last.event(update(docOf()));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(onOpenItems.mock.calls.slice(1)).toEqual([[[]]]);
+
+    FakeSocket.last.event(update(docOf()));
+    stop();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(onOpenItems).toHaveBeenCalledTimes(2);
+  });
+
   it("doesn't lose an event that arrives while the list is fetched", async () => {
     let answer!: (r: Response) => void;
     const f = follow(() => new Promise(resolve => { answer = resolve; }));
@@ -279,12 +321,20 @@ describe('followDocuments', () => {
   });
 });
 
+it("passes on the daemon's reason for refusing a change", async () => {
+  const fetchMock = vi.fn(async (_: string, _init: RequestInit) => reply({ data: null, errors: [{ message: 'no store found', path: ['relocateDocument'] }] }));
+  vi.stubGlobal('fetch', fetchMock);
+  await expect(relocateDocument('a', '~/"x".md')).rejects.toThrow(/^no store found$/);
+  expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).variables).toEqual({ id: 'a', path: '~/"x".md' });
+  vi.unstubAllGlobals();
+});
+
 describe('getCapabilities', () => {
   afterEach(() => vi.unstubAllGlobals());
   const answering = (res: () => Response) => { vi.stubGlobal('fetch', async () => res()); return getCapabilities(); };
 
   it('returns what the daemon offers', async () => {
-    const capabilities = { localDocuments: true, backgroundSync: true };
+    const capabilities = { localDocuments: true, backgroundSync: true, documentControls: true };
     expect(await answering(() => reply({ data: { capabilities } }))).toEqual(capabilities);
   });
 

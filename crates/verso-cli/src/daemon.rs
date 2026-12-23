@@ -1274,7 +1274,8 @@ pub(crate) fn commit_notice(store: &Store) -> Option<String> {
     let syncs = target.auto_push
         && home.is_locked().ok()?
         && home.read_info()?.background_sync
-        && !index::is_path_excluded(&store.working_copy_path()).ok()?;
+        && !index::is_path_excluded(&store.working_copy_path()).ok()?
+        && !index::is_archived(store).ok()?;
     let consent = consent::of(&target.url, &target.doc_id).ok()?;
     match consent.upload {
         _ if !syncs => None,

@@ -331,7 +331,7 @@ pub(crate) async fn sync_document_with(
             let config = store.read_config()?;
             ensure_same_remote(&config, remote_name, &remote)?;
             if options.local_id.is_some() {
-                ensure_not_excluded(store, &config)?;
+                ensure_still_synced(store, &config)?;
             }
             apply(store, &pulled, options.asset_retry.as_ref())
         })?;
@@ -403,10 +403,14 @@ fn ensure_same_remote(
     Ok(())
 }
 
-fn ensure_not_excluded(store: &Store, config: &verso_core::store::Config) -> Result<()> {
+fn ensure_still_synced(store: &Store, config: &verso_core::store::Config) -> Result<()> {
     anyhow::ensure!(
         !crate::index::is_excluded(store, Some(config))?,
         "the document was excluded from syncing during the sync"
+    );
+    anyhow::ensure!(
+        !crate::index::is_archived(store)?,
+        "the document was archived during the sync"
     );
     Ok(())
 }
@@ -427,7 +431,7 @@ pub(crate) fn ensure_may_push(
         "auto_push was turned off during the sync"
     );
     if local_id.is_some() {
-        ensure_not_excluded(store, &config)?;
+        ensure_still_synced(store, &config)?;
         anyhow::ensure!(
             consent::of(&remote.url, &remote.doc_id)?.may_upload(),
             "uploading was turned off during the sync"

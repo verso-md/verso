@@ -63,14 +63,17 @@ const SNIPPET_CHARS: usize = 200;
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DocumentLifecycleState {
     /// One of the most recently used documents that have a remote (50, or
-    /// `[daemon] max_active_sync`), or pinned in `[daemon] pinned`. Synced as
-    /// soon as either side changes.
+    /// `[daemon] max_active_sync`), or pinned, with `setDocumentPinned` or in
+    /// `[daemon] pinned`. Synced as soon as either side changes.
     Active,
     /// Any other document. If it has a remote, that is checked every 12 to 15
     /// minutes.
     Cold,
     /// Never synced in the background (`setDocumentSyncExcluded`).
     Excluded,
+    /// Put away by the user (`setDocumentArchived`). Never synced in the
+    /// background, whether or not it is also excluded.
+    Archived,
     /// The file or its `.verso.<stem>/` directory is gone.
     Missing,
 }
@@ -120,8 +123,14 @@ pub(crate) struct DocumentSummary {
     title: String,
     state: DocumentLifecycleState,
     /// Whether it is excluded from syncing. `state` says so too, unless the
-    /// document is Missing.
+    /// document is Missing or Archived.
     excluded: bool,
+    /// Whether it was pinned with `setDocumentPinned`. Doesn't tell about
+    /// `[daemon] pinned` in the user's config, which has the same effect.
+    pinned: bool,
+    /// Whether the user archived it. `state` says so too, unless the document
+    /// is Missing.
+    archived: bool,
     /// Whether commits, comments and suggestions are sent to the remote as
     /// they are made. Null without a remote.
     upload: Option<UploadState>,
@@ -167,6 +176,10 @@ impl DocumentSummary {
 
     pub(crate) fn is_excluded(&self) -> bool {
         self.excluded
+    }
+
+    pub(crate) fn is_archived(&self) -> bool {
+        self.archived
     }
 }
 
@@ -625,6 +638,8 @@ struct Listed {
     path: String,
     last_seen: Option<DateTime<Utc>>,
     excluded: bool,
+    pinned: bool,
+    archived: bool,
     remote: Remote,
     consent: Consent,
     /// `None` if the document isn't on disk.
@@ -695,6 +710,8 @@ struct Record {
     /// When it was last written by a command, or opened.
     last_seen: Option<DateTime<Utc>>,
     excluded: bool,
+    pinned: bool,
+    archived: bool,
     remote: Remote,
     /// What the daemon may do with the remote in the document's config.
     consent: Consent,
@@ -724,7 +741,11 @@ impl Record {
     fn is_syncable(&self) -> bool {
         // With a config that can't be read, only for the error to be shown.
         let may_contact = self.remote.target().is_none() || self.consent.may_contact();
-        !self.is_missing() && !self.excluded && self.remote.url().is_some() && may_contact
+        !self.is_missing()
+            && !self.excluded
+            && !self.archived
+            && self.remote.url().is_some()
+            && may_contact
     }
 
     fn upload(&self) -> Option<UploadState> {
@@ -789,6 +810,8 @@ impl Record {
             title: self.title(),
             state: self.state,
             excluded: self.excluded,
+            pinned: self.pinned,
+            archived: self.archived,
             upload: self.upload(),
             head: details.and_then(|d| d.head.clone()),
             dirty: details.and_then(|d| d.dirty),
@@ -829,11 +852,7 @@ impl Limits {
     fn new(config: &crate::cli::UserDaemonConfig) -> Self {
         let mut pinned = HashSet::new();
         for path in &config.pinned {
-            let home = crate::home::user_home_dir();
-            let path = match (path.strip_prefix("~/"), home) {
-                (Some(rest), Some(home)) => home.join(rest),
-                _ => PathBuf::from(path),
-            };
+            let path = crate::home::expand_tilde(path);
             if path.is_absolute() {
                 pinned.insert(crate::index::canonical_entry_path(&path.to_string_lossy()));
             } else {
@@ -865,7 +884,7 @@ fn update_states(records: &mut Records, limits: &Limits) -> Vec<String> {
     // Pinned ones come on top of the limit.
     let (pinned, others): (Vec<_>, Vec<_>) = shared
         .into_iter()
-        .partition(|(_, id)| limits.pinned.contains(&records[*id].path));
+        .partition(|(_, id)| records[*id].pinned || limits.pinned.contains(&records[*id].path));
     let active: HashSet<String> = pinned
         .into_iter()
         .chain(others.into_iter().take(limits.max_active))
@@ -875,6 +894,7 @@ fn update_states(records: &mut Records, limits: &Limits) -> Vec<String> {
     let mut changed = Vec::new();
     for (id, record) in records.iter_mut().filter(|(_, r)| !r.is_missing()) {
         let state = match active.contains(id) {
+            _ if record.archived => DocumentLifecycleState::Archived,
             _ if record.excluded => DocumentLifecycleState::Excluded,
             true => DocumentLifecycleState::Active,
             false => DocumentLifecycleState::Cold,
@@ -964,11 +984,12 @@ impl Catalog {
     }
 
     /// The last `limit` revisions, comments and suggestions, newest first,
-    /// among the documents read so far.
+    /// among the documents read so far that aren't archived.
     pub(crate) fn recent_activity(&self, limit: usize, open_only: bool) -> Vec<ActivityItem> {
         let records = self.records.lock().unwrap();
         let mut found: Vec<(&String, &Record, &Activity)> = records
             .iter()
+            .filter(|(_, r)| !r.archived)
             .filter_map(|(id, r)| Some((id, r, r.details.as_ref()?)))
             .flat_map(|(id, r, d)| d.activity.iter().map(move |a| (id, r, a)))
             .filter(|(_, _, a)| a.open || !open_only)
@@ -1008,13 +1029,28 @@ impl Catalog {
         );
         let docs = self.registry.register(&[path.to_path_buf()])?;
         let id = &docs.first().context("nothing was registered")?.local_id;
+        self.reread(id)
+    }
+
+    /// The Missing document `id` is now at `path`, which may start with `~/`:
+    /// see [`crate::index::relocate`].
+    pub(crate) fn relocate(&self, id: &str, path: &str) -> Result<DocumentSummary> {
+        let path = crate::home::expand_tilde(path);
+        // Relative to the daemon's directory, which the caller doesn't know.
+        anyhow::ensure!(
+            path.is_absolute(),
+            "path is not absolute: {}",
+            path.display()
+        );
+        crate::index::relocate(id, &path)?.context("document not found")?;
+        self.reread(id)
+    }
+
+    /// The document `id`, after a change to its row in the index.
+    fn reread(&self, id: &str) -> Result<DocumentSummary> {
         self.refresh()?;
         self.read(id);
-        let records = self.records.lock().unwrap();
-        let record = records
-            .get(id)
-            .context("the document is not in the index")?;
-        Ok(record.summary(id))
+        self.summary(id).context("the document is not in the index")
     }
 
     /// The documents that wait for the user to allow uploads, most recently
@@ -1025,7 +1061,7 @@ impl Catalog {
             let upload = r.upload();
             let is_undecided =
                 matches!(upload, Some(UploadState::Held | UploadState::UnknownRemote));
-            is_undecided && !r.is_missing() && !r.excluded
+            is_undecided && !r.is_missing() && !r.excluded && !r.archived
         };
         let mut held: Vec<_> = records.iter().filter(|(_, r)| waits(r)).collect();
         let now = Utc::now();
@@ -1044,7 +1080,7 @@ impl Catalog {
     }
 
     /// The documents that background sync may sync: those on disk that have
-    /// a remote it may contact, and aren't excluded.
+    /// a remote it may contact, and aren't excluded or archived.
     pub(crate) fn syncable(&self) -> Vec<Syncable> {
         let records = self.records.lock().unwrap();
         let syncable = records.iter().filter(|(_, r)| r.is_syncable());
@@ -1249,6 +1285,8 @@ impl Catalog {
                         path: doc.path,
                         last_seen: doc.last_seen,
                         excluded: doc.excluded,
+                        pinned: doc.pinned,
+                        archived: doc.archived,
                         remote: doc.remote,
                         consent: doc.consent,
                         state,
@@ -1271,6 +1309,8 @@ impl Catalog {
                 || record.remote != doc.remote
                 || record.consent != doc.consent
                 || record.excluded != doc.excluded
+                || record.pinned != doc.pinned
+                || record.archived != doc.archived
                 || record.last_seen != doc.last_seen
             {
                 before.insert(doc.id.clone(), record.summary(&doc.id));
@@ -1278,6 +1318,8 @@ impl Catalog {
             record.path = doc.path;
             record.last_seen = doc.last_seen;
             record.excluded = doc.excluded;
+            record.pinned = doc.pinned;
+            record.archived = doc.archived;
             record.remote = doc.remote;
             record.consent = doc.consent;
             if moved || missing {
@@ -1558,6 +1600,8 @@ fn list(entries: &[IndexEntry]) -> Vec<Listed> {
                 last_seen: parse_time(&entry.last_seen)
                     .max(entry.last_opened.as_deref().and_then(parse_time)),
                 excluded: entry.excluded,
+                pinned: entry.pinned,
+                archived: entry.archived,
                 remote: Remote {
                     indexed: entry.remote_url.clone(),
                     ..Remote::default()
@@ -1646,6 +1690,8 @@ mod tests {
                 remote_url: remote.then_some(url),
                 last_opened: None,
                 excluded: false,
+                pinned: false,
+                archived: false,
             }
         }
 
@@ -1810,6 +1856,39 @@ mod tests {
         entries[3].last_seen = at_day(6);
         docs.load(&entries);
         assert_eq!(docs.get("newest").state, DocumentLifecycleState::Active);
+    }
+
+    #[test]
+    fn test_a_document_can_be_pinned_and_archived_in_the_index() {
+        let docs = Docs::new();
+        let mut entries = vec![docs.entry("old", 1, true), docs.entry("new", 2, true)];
+        for entry in &entries {
+            comment(&docs.store(&entry.slug), &entry.slug, 1, "active", None);
+        }
+        docs.catalog.set_max_active(1);
+        docs.load(&entries);
+        let mut events = docs.catalog.subscribe();
+        entries[0].pinned = true;
+        docs.load(&entries);
+        assert!(docs.get("old").is_active() && docs.get("old").pinned);
+        assert!(docs.get("new").is_active(), "doesn't count to the limit");
+
+        entries[0].archived = true;
+        docs.load(&entries);
+        assert_eq!(docs.get("old").state, DocumentLifecycleState::Archived);
+        let syncable = docs.catalog.syncable();
+        assert_eq!(syncable.len(), 1);
+        assert_eq!(syncable[0].id, "new");
+        let open = docs.catalog.recent_activity(9, true);
+        assert_eq!(open.len(), 1, "{open:?}");
+        let changes = std::iter::from_fn(|| events.try_recv().ok());
+        let of_old = changes.filter(|e| e.document_id == Some("old".into()));
+        let last = of_old.last().unwrap().document.unwrap();
+        assert!(last.pinned && last.is_archived());
+
+        entries[0].archived = false;
+        docs.load(&entries);
+        assert!(docs.get("old").is_active(), "still pinned");
     }
 
     #[test]

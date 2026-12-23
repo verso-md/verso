@@ -8,6 +8,8 @@ export interface ServerCapabilities {
   localDocuments: boolean;
   /** It syncs documents with their remotes by itself. */
   backgroundSync: boolean;
+  /** Documents can be pinned, archived, relocated and forgotten. */
+  documentControls: boolean;
 }
 
 /** A document on this machine, as the daemon knows it. */
@@ -20,8 +22,10 @@ export interface DaemonDocument {
   /** `path` as one word of a command, quoted where the shell needs it. */
   shellPath: string;
   title: string;
-  state: 'ACTIVE' | 'COLD' | 'EXCLUDED' | 'MISSING';
+  state: 'ACTIVE' | 'COLD' | 'EXCLUDED' | 'ARCHIVED' | 'MISSING';
   excluded: boolean;
+  pinned: boolean;
+  archived: boolean;
   /** Null without a remote. */
   upload: 'ALLOWED' | 'HELD' | 'UNKNOWN_REMOTE' | 'KEPT_LOCAL' | 'OFF' | null;
   lastUsedAt: string | null;
@@ -41,13 +45,28 @@ export interface DaemonDocument {
   syncError: string | null;
 }
 
+/** An unresolved comment or a pending suggestion. */
+export interface OpenItem {
+  __typename: 'CommentActivity' | 'SuggestionActivity';
+  id: string;
+  documentId: string;
+  documentTitle: string;
+  /** Who wrote it, such as "Ann", or "claude for Ann" for an agent. */
+  author: string;
+  createdAt: string;
+  /** The start of the comment, or of the suggested text. */
+  snippet: string;
+  /** For a comment. */
+  isReply?: boolean;
+}
+
 export interface DaemonEvent {
   type: 'SUBSCRIBED' | 'DOCUMENT_ADDED' | 'DOCUMENT_UPDATED' | 'DOCUMENT_REMOVED' | 'EVENTS_MISSED';
   documentId: string | null;
   document: DaemonDocument | null;
 }
 
-const DOCUMENT_FIELDS = `id path displayPath shellPath title state excluded upload lastUsedAt remoteUrl
+const DOCUMENT_FIELDS = `id path displayPath shellPath title state excluded pinned archived upload lastUsedAt remoteUrl
   unresolvedCommentCount pendingSuggestionCount lastActivityAt
   syncState syncMessage matchesRemote syncing syncError`;
 
@@ -60,17 +79,25 @@ export class GraphqlError extends Error {
   }
 }
 
-async function query<T>(text: string): Promise<T> {
+/** The daemon understood a request, but couldn't do it. The message is its own. */
+export class RefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RefusedError';
+  }
+}
+
+async function query<T>(text: string, variables?: Record<string, unknown>): Promise<T> {
   const res = await apiFetch('/graphql', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query: text }),
+    body: JSON.stringify({ query: text, variables }),
   });
   if (!res.ok) throw new HttpError(res.status, `POST /graphql failed: ${res.status}`);
   const { data, errors } = await readJson<{ data?: T | null; errors?: { message: string; path?: unknown[] }[] }>(res);
   // An error with a path is from answering the query, such as an index that
   // can't be read just now. One without is about the query itself.
-  if (errors?.[0]?.path?.length) throw new Error(`POST /graphql failed: ${errors[0].message}`);
+  if (errors?.[0]?.path?.length) throw new RefusedError(errors[0].message);
   if (errors?.length || !data) throw new GraphqlError(errors?.[0]?.message ?? 'no data');
   return data;
 }
@@ -79,7 +106,7 @@ async function query<T>(text: string): Promise<T> {
 export async function getCapabilities(): Promise<ServerCapabilities | null> {
   try {
     const { capabilities } = await query<{ capabilities: ServerCapabilities }>(
-      '{ capabilities { localDocuments backgroundSync } }',
+      '{ capabilities { localDocuments backgroundSync documentControls } }',
     );
     return capabilities;
   } catch (e) {
@@ -90,12 +117,53 @@ export async function getCapabilities(): Promise<ServerCapabilities | null> {
   }
 }
 
-/** Every document the daemon knows, including those no longer on disk. */
+/** Every document the daemon knows, including archived ones and those no
+ *  longer on disk. */
 export async function getDocuments(): Promise<DaemonDocument[]> {
   const { documents } = await query<{ documents: DaemonDocument[] }>(
-    `{ documents(includeExcluded: true) { ${DOCUMENT_FIELDS} } }`,
+    `{ documents(includeExcluded: true, includeArchived: true) { ${DOCUMENT_FIELDS} } }`,
   );
   return documents;
+}
+
+/** The most items `getOpenItems` returns. */
+export const MAX_OPEN_ITEMS = 50;
+
+/** The latest unresolved comments and pending suggestions in all documents
+ *  that aren't archived, newest first. */
+export async function getOpenItems(): Promise<OpenItem[]> {
+  const fields = 'id documentId documentTitle author createdAt snippet';
+  const { recentActivity } = await query<{ recentActivity: OpenItem[] }>(
+    `{ recentActivity(limit: ${MAX_OPEN_ITEMS}, unresolvedOnly: true) {
+      __typename ... on CommentActivity { ${fields} isReply } ... on SuggestionActivity { ${fields} }
+    } }`,
+  );
+  return recentActivity;
+}
+
+// Changes to the daemon's list. `daemonEvents` then reports them.
+
+export async function setDocumentPinned(id: string, pinned: boolean): Promise<void> {
+  await query('mutation($id: ID!, $on: Boolean!) { setDocumentPinned(docId: $id, pinned: $on) { id } }', { id, on: pinned });
+}
+
+export async function setDocumentArchived(id: string, archived: boolean): Promise<void> {
+  await query('mutation($id: ID!, $on: Boolean!) { setDocumentArchived(docId: $id, archived: $on) { id } }', { id, on: archived });
+}
+
+export async function setSyncPaused(id: string, paused: boolean): Promise<void> {
+  await query('mutation($id: ID!, $on: Boolean!) { setDocumentSyncExcluded(docId: $id, excluded: $on) { id } }', { id, on: paused });
+}
+
+/** Say that a document no longer on disk is at `path` now, which is absolute
+ *  or starts with `~/`. */
+export async function relocateDocument(id: string, path: string): Promise<void> {
+  await query('mutation($id: ID!, $path: String!) { relocateDocument(docId: $id, path: $path) { id } }', { id, path });
+}
+
+/** Take a document off the list. Its files stay. */
+export async function forgetDocument(id: string): Promise<void> {
+  await query('mutation($id: ID!) { forgetDocument(docId: $id) }', { id });
 }
 
 /**

@@ -278,6 +278,28 @@ async fn an_excluded_document_never_syncs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_archived_document_stops_syncing_until_it_is_back() {
+    let doc = Shared::new().await;
+    let coordinator = start(50, TIMING);
+    wait_for("the socket", || doc.remote.sockets() > 0).await;
+    index::set_archived(&doc.id, true).unwrap();
+    wait_for("the socket to close", || {
+        coordinator.followed_count() == 0 && doc.remote.sockets() == 0
+    })
+    .await;
+    let before = (doc.remote.pulls(), doc.remote.pushes());
+    let head = doc.commit(&BASE.replace("Third", "3rd"));
+    coordinator.sync_all();
+    let error = coordinator.sync_now(&doc.id).await.unwrap_err();
+    assert!(error.to_string().contains("archived"), "{error}");
+    tokio::time::sleep(A_WHILE).await;
+    assert_eq!((doc.remote.pulls(), doc.remote.pushes()), before);
+
+    index::set_archived(&doc.id, false).unwrap();
+    wait_for("the push", || doc.remote.head() == head).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn auto_push_off_keeps_commits_local_but_brings_in_the_remotes() {
     let doc = Shared::new().await;
     doc.set_auto_push(false);

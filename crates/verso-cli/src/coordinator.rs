@@ -19,7 +19,7 @@
 //! is uploaded before the user agreed to it ([`crate::consent`]).
 //!
 //! A sync that fails is tried again by [`Timing::poll`], less and less often.
-//! A document that is excluded, or no longer on disk, isn't.
+//! A document that is excluded or archived, or no longer on disk, isn't.
 
 use anyhow::{Context, Result};
 use futures_util::{Stream, StreamExt};
@@ -746,10 +746,17 @@ impl Coordinator {
         // As it is now: the catalog may not know yet. A config that can't be
         // read makes the sync fail, below.
         let store = doc.store().clone();
-        let is_excluded = spawn_blocking(move || {
-            index::is_excluded(&store, crate::catalog::read_config_now(&store).as_ref())
+        let (is_excluded, is_archived) = spawn_blocking(move || -> Result<_> {
+            let config = crate::catalog::read_config_now(&store);
+            let is_excluded = index::is_excluded(&store, config.as_ref())?;
+            Ok((is_excluded, index::is_archived(&store)?))
         })
         .await?;
+        anyhow::ensure!(
+            !is_archived,
+            "the document is archived, so it isn't synced\n  hint: unarchive it on verso's home \
+             page first (run `verso open` without a file)"
+        );
         anyhow::ensure!(
             !is_excluded,
             "the document is excluded from syncing\n  hint: run `verso daemon include` on it first"

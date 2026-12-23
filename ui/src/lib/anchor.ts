@@ -805,6 +805,12 @@ export function parseCommentFragment(hash: string): string | null {
   return params.get('comment');
 }
 
+/** Parse a #suggestion=<id> URL hash, returning the suggestion ID or null. */
+export function parseSuggestionFragment(hash: string): string | null {
+  if (!hash || !hash.startsWith('#')) return null;
+  return new URLSearchParams(hash.slice(1)).get('suggestion');
+}
+
 /** Parse a URL hash into a TextAnchor, or null if it's not an anchor fragment. */
 export function parseAnchorFragment(hash: string): TextAnchor | null {
   if (!hash || !hash.startsWith('#')) return null;

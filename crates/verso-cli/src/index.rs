@@ -30,10 +30,16 @@ pub struct IndexEntry {
     pub last_opened: Option<String>,
     /// Never synced in the background.
     pub excluded: bool,
+    /// Always among the documents synced as soon as either side changes.
+    pub pinned: bool,
+    /// Left out of lists and searches, and never synced in the background.
+    pub archived: bool,
 }
 
 /// The columns [`IndexEntry::from_row`] reads.
-const COLUMNS: &str = "path, slug, last_seen, local_id, doc_id, remote_url, last_opened, excluded";
+const COLUMNS: &str =
+    "path, slug, last_seen, local_id, doc_id, remote_url, last_opened, excluded, \
+                       pinned, archived";
 
 impl IndexEntry {
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -46,6 +52,8 @@ impl IndexEntry {
             remote_url: row.get(5)?,
             last_opened: row.get(6)?,
             excluded: row.get(7)?,
+            pinned: row.get(8)?,
+            archived: row.get(9)?,
         })
     }
 }
@@ -354,8 +362,7 @@ fn config_at(path: &str) -> Option<Config> {
     crate::catalog::read_config_now(&store)
 }
 
-/// [`upsert_row`], and note the remote that the document syncs with according
-/// to its `config`, unless one of its remotes is noted already.
+/// [`upsert_row`] and [`note_remote`].
 fn record(
     tx: &Transaction,
     path: &str,
@@ -368,6 +375,13 @@ fn record(
     if let (Some(doc_id), Some(url)) = (doc_id.filter(|id| !id.is_empty()), remote_url) {
         consent::note_set_up(tx, url, doc_id)?;
     }
+    note_remote(tx, entry, config)
+}
+
+/// Note the remote that the document `entry` syncs with according to its
+/// `config`, unless one of its remotes is noted already. Returns the entry as
+/// it is then.
+fn note_remote(tx: &Transaction, entry: IndexEntry, config: Option<&Config>) -> Result<IndexEntry> {
     let is_noted = |c: &Config| {
         let mut remotes = c.remotes.values();
         remotes.any(|r| is_for(&entry, &r.url, &r.doc_id))
@@ -478,6 +492,17 @@ pub(crate) fn is_excluded(store: &Store, config: Option<&Config>) -> Result<bool
     Ok(entry.is_some_and(|e| e.excluded))
 }
 
+/// Whether the document in `store` is archived, which stops background sync
+/// too.
+pub(crate) fn is_archived(store: &Store) -> Result<bool> {
+    let Some(home_dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
+        return Ok(false);
+    };
+    let path = canonicalize_index_path(&store.working_copy_path())?;
+    let entry = find(&state::open_to_read(&home_dir)?, "path", &path)?;
+    Ok(entry.is_some_and(|e| e.archived))
+}
+
 /// [`is_excluded`], for the document at `file_path`, as it is now.
 pub(crate) fn is_path_excluded(file_path: &Path) -> Result<bool> {
     let store = Store::open_for_file(file_path)?;
@@ -497,73 +522,60 @@ fn mark_opened_in(home_dir: &Path, local_id: &str) -> Result<()> {
     })
 }
 
-// The functions below have no callers until the UI can manage documents.
-
-/// Record that the document `local_id` is now at `file_path`, keeping its ID
-/// and flags. Returns its new entry, or `None` if there is no such document.
-///
-/// Commands may already have recorded the document at its new path, as another
-/// one. That entry is merged into this one, and its ID goes away. The result
-/// is pinned or excluded if either was, so an opt-out of syncing isn't lost.
-#[allow(dead_code)]
+/// Record that the document `local_id`, whose files are no longer where the
+/// index says, is now at `file_path`, keeping its ID and flags. Returns its new
+/// entry, or `None` if there is no such document. Fails, changing nothing, if
+/// there is no document at `file_path`, or it is in the index already.
 pub(crate) fn relocate(local_id: &str, file_path: &Path) -> Result<Option<IndexEntry>> {
     relocate_in(&require_home()?, local_id, file_path)
 }
 
 fn relocate_in(home_dir: &Path, local_id: &str, file_path: &Path) -> Result<Option<IndexEntry>> {
-    let path = canonicalize_index_path(file_path)?;
-    let slug = Path::new(&path)
-        .file_stem()
-        .with_context(|| format!("not a file: {path}"))?
-        .to_string_lossy()
-        .into_owned();
+    let store = Store::open_for_file(file_path)?;
+    // A store can outlive its working copy, which has nothing to show.
+    anyhow::ensure!(
+        store.working_copy_path().exists(),
+        "file not found: {}",
+        file_path.display()
+    );
+    let path = canonicalize_index_path(&store.working_copy_path())?;
+    let config = crate::catalog::read_config_now(&store);
     write(home_dir, |tx| {
-        if find(tx, "local_id", local_id)?.is_none() {
+        let Some(known) = find(tx, "local_id", local_id)? else {
             return Ok(None);
+        };
+        anyhow::ensure!(
+            !is_on_disk(Path::new(&known.path)),
+            "the document is still at {}",
+            home::display_path(&known.path)
+        );
+        if let Some(other) = find(tx, "path", &path)?.filter(|e| e.local_id != local_id) {
+            anyhow::bail!(
+                "{} is already in the list, as another document\n  hint: forget that one first",
+                home::display_path(&other.path)
+            );
         }
-        // MAX is NULL if either value is.
-        tx.execute(
-            "UPDATE documents SET
-                 -- An ID means nothing on another server, so a URL is only
-                 -- taken with its ID, or for the same one.
-                 doc_id = COALESCE(documents.doc_id, other.doc_id),
-                 remote_url = CASE
-                     WHEN documents.doc_id IS other.doc_id
-                         THEN COALESCE(documents.remote_url, other.remote_url)
-                     WHEN documents.doc_id IS NULL THEN other.remote_url
-                     ELSE documents.remote_url
-                 END,
-                 pinned = MAX(documents.pinned, other.pinned),
-                 excluded = MAX(documents.excluded, other.excluded),
-                 last_seen = MAX(documents.last_seen, other.last_seen),
-                 last_opened = COALESCE(MAX(documents.last_opened, other.last_opened),
-                     documents.last_opened, other.last_opened),
-                 last_local_commit = COALESCE(
-                     MAX(documents.last_local_commit, other.last_local_commit),
-                     documents.last_local_commit, other.last_local_commit),
-                 last_remote_activity = COALESCE(
-                     MAX(documents.last_remote_activity, other.last_remote_activity),
-                     documents.last_remote_activity, other.last_remote_activity)
-             FROM documents AS other
-             WHERE documents.local_id = ?1 AND other.path = ?2 AND other.local_id <> ?1",
-            (local_id, &path),
-        )?;
-        tx.execute(
-            "DELETE FROM documents WHERE path = ?2 AND local_id <> ?1",
-            (local_id, &path),
-        )?;
         tx.execute(
             "UPDATE documents SET path = ?2, slug = ?3 WHERE local_id = ?1",
-            (local_id, &path, &slug),
+            (local_id, &path, &store.stem),
         )?;
-        Ok(find(tx, "local_id", local_id)?)
+        let moved = IndexEntry {
+            path: path.clone(),
+            slug: store.stem.clone(),
+            ..known
+        };
+        note_remote(tx, moved, config.as_ref()).map(Some)
     })
+}
+
+/// Whether the document at `path` has both its file and its store.
+pub(crate) fn is_on_disk(path: &Path) -> bool {
+    Store::open_for_file(path).is_ok_and(|s| s.working_copy_path().exists())
 }
 
 /// Remove the document `local_id` from the index. Its files are left alone,
 /// and the next command that writes to it adds it again, with a new ID.
 /// Returns whether it was there.
-#[allow(dead_code)]
 pub(crate) fn forget(local_id: &str) -> Result<bool> {
     forget_in(&require_home()?, local_id)
 }
@@ -576,12 +588,10 @@ fn forget_in(home_dir: &Path, local_id: &str) -> Result<bool> {
 }
 
 /// Each returns whether there is such a document.
-#[allow(dead_code)]
 pub(crate) fn set_pinned(local_id: &str, pinned: bool) -> Result<bool> {
     set_flag_in(&require_home()?, local_id, "pinned", pinned)
 }
 
-#[allow(dead_code)]
 pub(crate) fn set_archived(local_id: &str, archived: bool) -> Result<bool> {
     set_flag_in(&require_home()?, local_id, "archived", archived)
 }
@@ -660,6 +670,13 @@ mod tests {
             path
         }
 
+        /// [`Self::doc`], with a store.
+        fn stored(&self, name: &str) -> PathBuf {
+            let path = self.doc(name);
+            Store::init(path.parent().unwrap(), name.trim_end_matches(".md")).unwrap();
+            path
+        }
+
         fn add(&self, path: &Path) -> IndexEntry {
             upsert_in(&self.home(), path, "doc", None, None).unwrap()
         }
@@ -691,6 +708,8 @@ mod tests {
             slug: "b".into(),
             last_seen: again.last_seen.clone(),
             excluded: true,
+            pinned: true,
+            archived: true,
             ..first.clone()
         };
         assert_eq!(again, expected);
@@ -832,51 +851,80 @@ mod tests {
     #[test]
     fn test_relocate_keeps_the_id_and_flags() {
         let env = Env::new();
-        let (old, new) = (env.doc("old.md"), env.doc("new.md"));
+        let old = env.doc("old.md");
         let entry = upsert_in(&env.home(), &old, "old", Some("d"), None).unwrap();
-        set_flag_in(&env.home(), &entry.local_id, "pinned", true).unwrap();
+        for flag in ["pinned", "archived"] {
+            set_flag_in(&env.home(), &entry.local_id, flag, true).unwrap();
+        }
+        let new = env.stored("new.md");
+        std::fs::remove_file(&old).unwrap();
 
         let moved = relocate_in(&env.home(), &entry.local_id, &new).unwrap();
         let expected = IndexEntry {
             path: new.to_string_lossy().into_owned(),
             slug: "new".into(),
-            ..entry.clone()
+            pinned: true,
+            archived: true,
+            ..entry
         };
         assert_eq!(moved, Some(expected.clone()));
-        assert_eq!(env.flags(&entry.local_id), (true, false, false));
-        // To where it already is.
-        let again = relocate_in(&env.home(), &entry.local_id, &new).unwrap();
-        assert_eq!(again, Some(expected.clone()));
         assert_eq!(read_index_in(&env.home()).unwrap(), [expected]);
-        assert_eq!(relocate_in(&env.home(), "unknown", &old).unwrap(), None);
+        assert_eq!(relocate_in(&env.home(), "unknown", &new).unwrap(), None);
     }
 
     #[test]
-    fn test_relocate_takes_over_the_entry_at_the_new_path() {
+    fn test_relocate_refuses_what_is_no_free_document() {
         let env = Env::new();
-        let (old, new) = (env.doc("old.md"), env.doc("new.md"));
+        let old = env.stored("old.md");
         let entry = env.add(&old);
-        // Moved by hand, then committed and shared there.
-        let other = upsert_in(&env.home(), &new, "new", Some("d"), Some("https://one")).unwrap();
-        set_flag_in(&env.home(), &other.local_id, "excluded", true).unwrap();
-        let sql = "UPDATE documents SET last_opened = '5' WHERE local_id = ?1";
-        let conn = state::open(&env.home()).unwrap();
-        conn.execute(sql, [&other.local_id]).unwrap();
-
-        let moved = relocate_in(&env.home(), &entry.local_id, &new).unwrap();
-        let expected = IndexEntry {
-            local_id: entry.local_id,
-            excluded: true,
-            last_opened: Some("5".into()),
-            ..other
+        let refused = |path: &Path| {
+            let result = relocate_in(&env.home(), &entry.local_id, path);
+            let error = format!("{:#}", result.unwrap_err());
+            let unchanged = read_index_in(&env.home()).unwrap();
+            assert!(unchanged.iter().any(|e| e.path == entry.path), "{error}");
+            error
         };
-        assert_eq!(moved, Some(expected.clone()));
-        assert_eq!(env.flags(&expected.local_id), (false, true, false));
-        assert_eq!(read_index_in(&env.home()).unwrap(), [expected]);
-        let opened: String = conn
-            .query_row("SELECT last_opened FROM documents", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(opened, "5");
+        let new = env.stored("new.md");
+        let error = refused(&new);
+        assert!(error.contains("still at"), "{error}");
+
+        std::fs::remove_file(&old).unwrap();
+        let error = refused(&env.doc("plain.md"));
+        assert!(error.contains("no store found"), "{error}");
+        let error = refused(new.parent().unwrap());
+        assert!(error.contains("expected a .md file"), "{error}");
+        let empty = env.stored("empty.md");
+        std::fs::remove_file(&empty).unwrap();
+        let error = refused(&empty);
+        assert!(error.contains("file not found"), "{error}");
+        let other = env.add(&new);
+        // Another spelling of its path.
+        let error = refused(&new.parent().unwrap().join("./new.md"));
+        assert!(error.contains("already in the list"), "{error}");
+        assert!(read_index_in(&env.home()).unwrap().contains(&other));
+    }
+
+    #[test]
+    fn test_relocate_notes_the_remote_of_the_document_there() {
+        let env = Env::new();
+        let old = env.doc("old.md");
+        let id = upsert_in(&env.home(), &old, "old", Some("d1"), Some("https://one"))
+            .unwrap()
+            .local_id;
+        std::fs::remove_file(&old).unwrap();
+        let new = env.stored("new.md");
+        let store = Store::open_for_file(&new).unwrap();
+        let mut config = store.read_config().unwrap();
+        let remote = verso_core::store::RemoteConfig {
+            url: "https://two".into(),
+            doc_id: "d2".into(),
+            ..Default::default()
+        };
+        config.remotes.insert("origin".into(), remote);
+        store.write_config(&config).unwrap();
+        let moved = relocate_in(&env.home(), &id, &new).unwrap().unwrap();
+        assert_eq!(moved.doc_id.as_deref(), Some("d2"));
+        assert_eq!(moved.remote_url.as_deref(), Some("https://two"));
     }
 
     #[test]
@@ -954,30 +1002,6 @@ mod tests {
             .read_if_changed_in(&env.home(), Some(stamp))
             .unwrap()
             .is_none());
-    }
-
-    #[test]
-    fn test_relocate_takes_a_url_only_with_its_id() {
-        type Remote = (Option<&'static str>, Option<&'static str>);
-        let (one, two) = (Some("https://one"), Some("https://two"));
-        let cases: [(Remote, Remote, Remote); 5] = [
-            ((None, None), (Some("d"), two), (Some("d"), two)),
-            ((Some("d"), None), (Some("d"), two), (Some("d"), two)),
-            ((Some("d"), None), (Some("other"), two), (Some("d"), None)),
-            ((Some("d"), one), (Some("d"), two), (Some("d"), one)),
-            ((Some("d"), one), (None, None), (Some("d"), one)),
-        ];
-        for (own, other, expected) in cases {
-            let env = Env::new();
-            let (old, new) = (env.doc("old.md"), env.doc("new.md"));
-            let id = upsert_in(&env.home(), &old, "old", own.0, own.1)
-                .unwrap()
-                .local_id;
-            upsert_in(&env.home(), &new, "new", other.0, other.1).unwrap();
-            let moved = relocate_in(&env.home(), &id, &new).unwrap().unwrap();
-            let remote = (moved.doc_id.as_deref(), moved.remote_url.as_deref());
-            assert_eq!(remote, expected, "{own:?} onto {other:?}");
-        }
     }
 
     #[test]

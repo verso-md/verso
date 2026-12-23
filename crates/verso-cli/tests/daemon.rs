@@ -1253,6 +1253,171 @@ fn local_changes_reach_graphql_subscribers() {
     assert!(unknown.next().to_string().contains("document not found"));
 }
 
+/// Every file under `dir` with its content, except the lock.
+fn files_in(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_in(&path));
+        } else if path.file_name().unwrap() != "lock" {
+            found.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+#[test]
+fn documents_are_pinned_archived_and_forgotten_without_touching_their_files() {
+    let env = Env::new();
+    let (doc, _other) = (env.doc("a", "doc"), env.doc("b", "other"));
+    env.ok(&["commit", "-m", "write", &doc]);
+    env.ok(&["comment", &doc, "add", "Why?"]);
+    env.ok(&["daemon", "start"]);
+    let id = |env: &Env| {
+        let index = env.index();
+        index
+            .iter()
+            .find(|e| e.0.ends_with("doc.md"))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let old = id(&env);
+    let before = files_in(&env.tmp.path().join("a"));
+    let run = |query: &str| graphql(env.port(), &env.bearer(), query);
+    let set = |what: &str, id: &str, arg: &str| {
+        run(&format!(
+            "mutation {{ {what}(docId: \"{id}\", {arg}) {{ state pinned archived }} }}"
+        ))[what]
+            .take()
+    };
+    let capabilities = run("{ capabilities { documentControls } }");
+    assert_eq!(capabilities["capabilities"]["documentControls"], true);
+    assert_eq!(
+        set("setDocumentPinned", &old, "pinned: true")["pinned"],
+        true
+    );
+    let archived = set("setDocumentArchived", &old, "archived: true");
+    let expected = serde_json::json!({"state": "ARCHIVED", "pinned": true, "archived": true});
+    assert_eq!(archived, expected);
+
+    env.ok(&["daemon", "restart"]);
+    let count = |args: &str| {
+        let docs = run(&format!("{{ documents{args} {{ id }} }}"));
+        docs["documents"].as_array().unwrap().len()
+    };
+    assert_eq!((count(""), count("(includeArchived: true)")), (1, 2));
+    let listed = run("{ documents(includeArchived: true) { id state pinned archived } }");
+    let listed = listed["documents"].as_array().unwrap();
+    let kept = listed.iter().find(|d| d["id"] == old.as_str()).unwrap();
+    assert_eq!(
+        (&kept["state"], &kept["pinned"]),
+        (&"ARCHIVED".into(), &true.into())
+    );
+    let activity = "{ recentActivity(unresolvedOnly: true) { __typename } }";
+    assert_eq!(run(activity)["recentActivity"], serde_json::json!([]));
+    let err = env.fails(&["daemon", "sync", &doc]);
+    assert!(err.contains("archived"), "{err}");
+    // Its page still opens, and writing to it doesn't bring it back.
+    let page = |id: &str| {
+        http(
+            env.port(),
+            "GET",
+            &format!("/d/{id}/api/doc"),
+            &env.bearer(),
+        )
+        .0
+    };
+    assert_eq!(page(&old), 200);
+
+    set("setDocumentArchived", &old, "archived: false");
+    wait_for("the comment", || {
+        run(activity)["recentActivity"].as_array().unwrap().len() == 1
+    });
+
+    let forget = format!("mutation {{ forgetDocument(docId: \"{old}\") }}");
+    assert_eq!(run(&forget)["forgetDocument"], true);
+    assert_eq!((count("(includeArchived: true)"), page(&old)), (1, 404));
+    let again = post_graphql(env.port(), &env.bearer(), &forget).1;
+    assert!(again.contains("document not found"), "{again}");
+    assert_eq!(files_in(&env.tmp.path().join("a")), before);
+
+    env.ok(&["comment", &doc, "add", "Listed again"]);
+    let new = id(&env);
+    assert_ne!(new, old);
+    assert_eq!((page(&new), page(&old)), (200, 404));
+}
+
+#[test]
+fn a_relocated_document_keeps_its_page() {
+    let env = Env::new();
+    let (doc, other) = (env.doc("a", "doc"), env.doc("b", "other"));
+    let (port, page) = split_url(&env.ok(&["open", "--no-open", &doc]));
+    let auth = env.bearer();
+    let id = page.strip_prefix("/d/").unwrap();
+    let relocate = |path: &str| {
+        let path = Value::from(path);
+        let query = format!(
+            "mutation {{ relocateDocument(docId: \"{id}\", path: {path}) {{ id title state }} }}"
+        );
+        let body = post_graphql(port, &auth, &query).1;
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let refused = |path: &str| relocate(path)["errors"][0]["message"].to_string();
+    assert!(refused(&other).contains("still at"));
+
+    let dir = env.tmp.path();
+    let new = dir.join("moved/renamed.md");
+    std::fs::create_dir(dir.join("moved")).unwrap();
+    std::fs::rename(&doc, &new).unwrap();
+    std::fs::rename(dir.join("a/.verso.doc"), dir.join("moved/.verso.renamed")).unwrap();
+    assert!(refused(&other).contains("already in the list"));
+    assert!(refused("moved/renamed.md").contains("not absolute"));
+    std::fs::write(dir.join("plain.md"), "# Plain\n").unwrap();
+    let error = refused(dir.join("plain.md").to_str().unwrap());
+    assert!(error.contains("no store found"), "{error}");
+
+    let moved = relocate(new.to_str().unwrap());
+    let moved = &moved["data"]["relocateDocument"];
+    assert_eq!(
+        (&moved["id"], &moved["title"]),
+        (&id.into(), &"Title of doc".into())
+    );
+    let shown = get_json(port, &format!("{page}/api/doc"), &auth);
+    assert_eq!(shown["filename"], "renamed.md");
+    env.ok(&["daemon", "restart"]);
+    let shown = get_json(env.port(), &format!("{page}/api/doc"), &env.bearer());
+    assert_eq!(shown["filename"], "renamed.md");
+}
+
+/// The list is where an archived or missing document can be brought back.
+#[test]
+fn the_daemons_root_is_the_list_unless_there_is_one_document_to_show() {
+    let env = Env::new();
+    let doc = env.doc("a", "doc");
+    let (port, page) = split_url(&env.ok(&["open", "--no-open", &doc]));
+    let auth = env.bearer();
+    let id = page.strip_prefix("/d/").unwrap();
+    let root = || {
+        let (_, head, _) = http_full(port, "GET", "/", &auth);
+        let location = head.lines().find_map(|l| l.strip_prefix("location: "));
+        location.unwrap_or_default().to_string()
+    };
+    assert_eq!(root(), page);
+    let archive = |on: bool| {
+        let query =
+            format!("mutation {{ setDocumentArchived(docId: \"{id}\", archived: {on}) {{ id }} }}");
+        graphql(port, &auth, &query);
+    };
+    archive(true);
+    assert_eq!(root(), "/home");
+    archive(false);
+    assert_eq!(root(), page);
+    std::fs::remove_file(&doc).unwrap();
+    assert_eq!(root(), "/home");
+}
+
 /// The `documents` query counts what the CLI adds while the daemon runs.
 #[test]
 fn documents_count_comments_and_suggestions_made_elsewhere() {

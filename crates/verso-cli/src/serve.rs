@@ -455,10 +455,11 @@ impl DocRegistry {
     }
 
     /// Add every document in the global index that isn't registered yet and
-    /// still exists, so documents created by other commands show up. Does
-    /// nothing when the index hasn't changed since the last call, unless that
-    /// was [`INDEX_RESCAN_INTERVAL`] ago: documents that were missing then (an
-    /// unmounted drive, another git branch) may be back.
+    /// still exists, so documents created by other commands show up, and drop
+    /// those that are no longer in it. The index is only read again if it has
+    /// changed since the last call, or that was [`INDEX_RESCAN_INTERVAL`] ago:
+    /// documents that were missing then (an unmounted drive, another git
+    /// branch) may be back.
     ///
     /// Reads the database, so async code must call it (and what does, such as
     /// [`Self::follow`]) under [`spawn_blocking`].
@@ -473,6 +474,9 @@ impl DocRegistry {
             .read_if_changed(last)
             .context("failed to read the document index")?
         else {
+            // Also without a change: whoever still had older entries may have
+            // added a document back since.
+            self.retain_indexed(&seen.entries);
             return Ok(());
         };
         for entry in &entries {
@@ -488,10 +492,25 @@ impl DocRegistry {
                 self.add_indexed(id, &entry.path, store);
             }
         }
+        self.retain_indexed(&entries);
         seen.entries = Arc::new(entries);
         seen.consents = Arc::new(consents);
         seen.at = Some((stamp, std::time::Instant::now()));
         Ok(())
+    }
+
+    /// Drop the documents that aren't in `entries`: the user had them
+    /// forgotten, and the file may be listed again with another ID.
+    fn retain_indexed(&self, entries: &[index::IndexEntry]) {
+        let ids: HashSet<&str> = entries.iter().map(|e| e.local_id.as_str()).collect();
+        let mut docs = self.docs.write().unwrap();
+        docs.retain(|id, doc| {
+            let keep = ids.contains(id.as_str());
+            if !keep {
+                let _ = doc.tx.send(WS_CLOSE.to_string());
+            }
+            keep
+        });
     }
 
     /// The index entries as of the last [`Self::refresh`], including those of
@@ -4952,19 +4971,26 @@ async fn serve_spa(
     serve_spa_files(uri).await
 }
 
-/// `/` on the daemon: the document list, or the document when there is only
-/// one. With none, the list page would send the browser straight back here, so
-/// answer with what to do instead.
+/// `/` on the daemon: the document list, or the document when the index has
+/// only that one. An archived or missing document still needs the list, where
+/// it can be brought back. With none, say what to do instead.
 async fn daemon_root(registry: Arc<DocRegistry>) -> Response {
-    let docs = spawn_blocking(move || {
+    let (entries, only) = spawn_blocking(move || {
         registry.refresh_or_warn();
-        registry.listed()
+        let entries = registry.indexed();
+        let only = match entries.as_slice() {
+            [entry] if !entry.archived => registry.listed().pop(),
+            _ => None,
+        };
+        (entries, only)
     })
     .await;
-    match docs.as_slice() {
-        [] => "No verso documents yet. Open one with `verso open <file.md>`.\n".into_response(),
-        [doc] => Redirect::to(&doc.page_path()).into_response(),
-        _ => Redirect::to("/home").into_response(),
+    match only {
+        _ if entries.is_empty() => {
+            "No verso documents yet. Open one with `verso open <file.md>`.\n".into_response()
+        }
+        Some(doc) => Redirect::to(&doc.page_path()).into_response(),
+        None => Redirect::to("/home").into_response(),
     }
 }
 

@@ -131,6 +131,9 @@ struct ServerCapabilities {
     local_documents: bool,
     /// Syncs documents with their servers in the background.
     background_sync: bool,
+    /// Can change its list of documents: `setDocumentPinned`,
+    /// `setDocumentArchived`, `relocateDocument` and `forgetDocument`.
+    document_controls: bool,
 }
 
 /// The outcome of a document's sync with its remote.
@@ -222,6 +225,7 @@ impl Query {
         ServerCapabilities {
             local_documents: true,
             background_sync: true,
+            document_controls: true,
         }
     }
 
@@ -236,6 +240,11 @@ impl Query {
         include_cold: bool,
         #[graphql(default = false, desc = "Include documents that are Excluded.")]
         include_excluded: bool,
+        #[graphql(
+            default = false,
+            desc = "Include documents that are archived. An excluded one needs `includeExcluded` too."
+        )]
+        include_archived: bool,
     ) -> async_graphql::Result<Vec<DocumentSummary>> {
         let mut documents = refreshed(ctx).await?.summaries();
         documents.retain(|d| {
@@ -244,13 +253,14 @@ impl Query {
             } else {
                 include_cold
             };
-            d.is_active() || is_wanted
+            (include_archived || !d.is_archived()) && (d.is_active() || is_wanted)
         });
         Ok(documents)
     }
 
     /// The latest revisions, comments and suggestions in all documents,
-    /// newest first. Leaves out documents that haven't been read yet.
+    /// newest first. Leaves out documents that are archived or haven't been
+    /// read yet.
     async fn recent_activity(
         &self,
         ctx: &Context<'_>,
@@ -289,6 +299,17 @@ impl Query {
             unread_document_count: totals.unread,
         })
     }
+}
+
+/// The document `id` after a change to it in the index, unless that found no
+/// such document (`is_known`).
+async fn changed_document(
+    ctx: &Context<'_>,
+    id: &ID,
+    is_known: bool,
+) -> async_graphql::Result<DocumentSummary> {
+    let summary = refreshed(ctx).await?.summary(id);
+    Ok(summary.filter(|_| is_known).ok_or("document not found")?)
 }
 
 /// The catalog, brought up to date.
@@ -369,8 +390,73 @@ impl Mutation {
         let is_known = spawn_blocking(move || index::set_excluded(&id, excluded))
             .await
             .map_err(to_error)?;
-        let summary = refreshed(ctx).await?.summary(&doc_id);
-        Ok(summary.filter(|_| is_known).ok_or("document not found")?)
+        changed_document(ctx, &doc_id, is_known).await
+    }
+
+    /// Keep a document with a remote among the Active ones however long ago it
+    /// was used, or don't. Kept across restarts.
+    async fn set_document_pinned(
+        &self,
+        ctx: &Context<'_>,
+        doc_id: ID,
+        pinned: bool,
+    ) -> async_graphql::Result<DocumentSummary> {
+        let id = doc_id.to_string();
+        let is_known = spawn_blocking(move || index::set_pinned(&id, pinned))
+            .await
+            .map_err(to_error)?;
+        changed_document(ctx, &doc_id, is_known).await
+    }
+
+    /// Archive a document, or bring it back. An archived one is left out of
+    /// `documents` (unless `includeArchived`), `recentActivity` and `verso
+    /// search`, and isn't synced. Its files stay as they are. Kept across
+    /// restarts. A running sync stops as with `setDocumentSyncExcluded`.
+    async fn set_document_archived(
+        &self,
+        ctx: &Context<'_>,
+        doc_id: ID,
+        archived: bool,
+    ) -> async_graphql::Result<DocumentSummary> {
+        let id = doc_id.to_string();
+        let is_known = spawn_blocking(move || index::set_archived(&id, archived))
+            .await
+            .map_err(to_error)?;
+        changed_document(ctx, &doc_id, is_known).await
+    }
+
+    /// Say where a Missing document's files are now. It keeps its `id`. Fails
+    /// if the document isn't Missing, or `path` isn't a verso document or is in
+    /// the index already.
+    //
+    // A browser session is enough, unlike for `registerDocument`, as Home has
+    // nothing else. So another local server that is sent the session cookie can
+    // use this, but only on a document that is Missing, and to reach one other
+    // verso document whose path it knows.
+    async fn relocate_document(
+        &self,
+        ctx: &Context<'_>,
+        doc_id: ID,
+        #[graphql(desc = "Path of the `.md` file, absolute or starting with `~/`.")] path: String,
+    ) -> async_graphql::Result<DocumentSummary> {
+        let catalog = ctx.data_unchecked::<Arc<Catalog>>().clone();
+        spawn_blocking(move || catalog.relocate(&doc_id, &path))
+            .await
+            .map_err(to_error)
+    }
+
+    /// Remove a document from the index. Its files stay as they are, and the
+    /// next command that writes to it, or `verso open`, adds it again with a
+    /// new `id`. Returns true.
+    async fn forget_document(&self, ctx: &Context<'_>, doc_id: ID) -> async_graphql::Result<bool> {
+        let is_known = spawn_blocking(move || index::forget(&doc_id))
+            .await
+            .map_err(to_error)?;
+        refreshed(ctx).await?;
+        if !is_known {
+            return Err("document not found".into());
+        }
+        Ok(true)
     }
 }
 

@@ -40,6 +40,14 @@ pub fn display_path(path: &str) -> String {
     abbreviate_home(path, home.as_deref())
 }
 
+/// `path` with a leading `~/` replaced by the user's home directory.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), user_home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
 fn abbreviate_home(path: &str, home: Option<&Path>) -> String {
     match home.and_then(|home| Path::new(path).strip_prefix(home).ok()) {
         Some(rest) => Path::new("~").join(rest).to_string_lossy().into_owned(),
