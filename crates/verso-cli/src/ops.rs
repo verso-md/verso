@@ -1773,8 +1773,9 @@ pub(crate) fn apply_edits(
                 return e;
             }
             // Take the edits back out of the file, if they got there.
-            match store.replace_working_copy(Some(&text), &working) {
-                Err(undo) if !is_working_copy_changed(&undo) => {
+            // If another program changed it since, they may be part of its text.
+            match replace_working_copy(store, Some(&text), &working) {
+                Err(undo) if *changed || !is_working_copy_changed(&undo) => {
                     e.context("the edits may still be in the file, uncommitted")
                 }
                 _ => e,
@@ -1837,9 +1838,10 @@ fn resolve_edits(content: &str, edits: &[BatchEdit]) -> Result<Vec<(Range<usize>
 /// Make all `edits`, which don't overlap, to `content`. Returns the new text,
 /// not canonicalized, and where in it each replacement is.
 ///
-/// Deletions that leave a line empty take the line with them, as
-/// [`accept_span`] does for one deletion, also when it takes several. At the end
-/// of a line they take the spaces before them.
+/// Deletions with only spaces between them count as one, which includes those
+/// spaces: enough of them would make what follows a code block. One that leaves
+/// its line empty takes the line with it, as in [`accept_span`], and one at the
+/// end of a line takes the spaces before it.
 fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec<Range<usize>>) {
     let mut order: Vec<usize> = (0..edits.len()).collect();
     order.sort_by_key(|&i| edits[i].0.start);
@@ -1860,22 +1862,22 @@ fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec
                 last += 1;
             }
             let (from, to) = (spans[first].start, spans[last].end);
-            let (mut start, end) = accept_span(content, from, to, "");
+            let (mut start, mut end) = accept_span(content, from, to, "");
+            // Not the whole line if another edit is on what is left of it.
+            let previous = first.checked_sub(1).map_or(0, |k| spans[k].end);
+            if start < previous || spans.get(last + 1).is_some_and(|next| next.start < end) {
+                (start, end) = (from, to);
+            }
             if (start, end) == (from, to) && content[to..].starts_with('\n') {
                 // Don't leave spaces at the end of the line: two are a line break.
                 let before = content[..from].trim_end_matches([' ', '\t']).len();
-                start = before.max(first.checked_sub(1).map_or(0, |k| spans[k].end));
+                start = before.max(previous);
             }
-            // Not if another edit is on what is left of the line.
-            let free = (first == 0 || spans[first - 1].end <= start)
-                && spans.get(last + 1).is_none_or(|next| end <= next.start);
-            if free && (start, end) != (from, to) {
-                spans[first].start = start;
-                for k in first..last {
-                    spans[k].end = spans[k + 1].start;
-                }
-                spans[last].end = end;
+            spans[first].start = start;
+            for k in first..last {
+                spans[k].end = spans[k + 1].start;
             }
+            spans[last].end = end;
         }
         first = last + 1;
     }
@@ -4369,7 +4371,7 @@ mod tests {
             (
                 "a\nb c d\ne\n",
                 json!([edit("d", "D"), edit("b", ""), edit("c", "")]),
-                "a\n  D\ne\n",
+                "a\n D\ne\n",
                 vec![(2, 2); 3],
             ),
             (
@@ -4405,6 +4407,15 @@ mod tests {
     }
 
     #[test]
+    fn deletions_next_to_each_other_do_not_leave_an_indent() {
+        for (before, after) in [("", " F\n"), ("- ", "-  F\n"), ("x ", "x  F\n")] {
+            let batch = ["a", "b", "c", "d", "e"].map(|w| json!({ "exact": w, "replacement": "" }));
+            let (text, _) = applied(&format!("{before}a b c d e F\n"), json!(batch));
+            assert_eq!(text, after);
+        }
+    }
+
+    #[test]
     fn deleting_a_block_keeps_its_marker() {
         let (_dir, store) = doc("- a\n- b\n");
         let AnchorTarget::Token(b) = token(&store, 1) else {
@@ -4435,18 +4446,35 @@ mod tests {
     #[test]
     fn a_batch_that_cannot_be_committed_is_taken_back() {
         use std::os::unix::fs::PermissionsExt as _;
-        let (_dir, store) = doc("one\n");
-        let before = state(&store);
-        let set_mode = |store: &Store, mode| {
-            fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap();
-        };
-        // From when the file is written, HEAD can't be.
-        let edit = outside_edit::before_each_write(move |store| set_mode(store, 0o500));
-        let result = apply(&store, json!([{ "exact": "one", "replacement": "1" }]));
-        set_mode(&store, 0o700);
-        drop(edit);
-        result.unwrap_err();
-        assert_eq!(state(&store), before);
+        // Whether another program changes the file before it is put back.
+        for meddle in [false, true] {
+            let (_dir, store) = doc("one\n");
+            let before = state(&store);
+            let set_mode = |store: &Store, mode| {
+                fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let mut writes = 0;
+            let edit = outside_edit::before_each_write(move |store| {
+                writes += 1;
+                // From when the file is written, HEAD can't be.
+                set_mode(store, 0o500);
+                if writes == 2 && meddle {
+                    fs::write(store.working_copy_path(), "1\n\nmine\n").unwrap();
+                }
+            });
+            let result = apply(&store, json!([{ "exact": "one", "replacement": "1" }]));
+            set_mode(&store, 0o700);
+            drop(edit);
+            let message = format!("{:#}", result.unwrap_err().cause);
+            assert_eq!(
+                message.contains("may still be in the file"),
+                meddle,
+                "{message}"
+            );
+            let after = state(&store);
+            assert_eq!((after.1, after.2), (before.1, before.2));
+            assert_eq!(after.0, if meddle { "1\n\nmine\n" } else { "one\n" });
+        }
     }
 
     #[test]
@@ -4504,7 +4532,8 @@ mod tests {
 
         // The file changes while it is written.
         let edit = outside_edit::before_next_write("one\n\nmine\n");
-        assert_fails(apply(&store, batch()), ErrorKind::WorkingCopyChanged);
+        let message = assert_fails(apply(&store, batch()), ErrorKind::WorkingCopyChanged);
+        assert!(!message.contains("may still be in the file"), "{message}");
         drop(edit);
         let mine = ("one\n\nmine\n".to_string(), before.1, before.2);
         assert_eq!(state(&store), mine);
