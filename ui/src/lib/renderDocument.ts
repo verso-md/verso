@@ -47,25 +47,11 @@ export function renderDocument(md: string, render: (md: string) => string): Rend
   }
 }
 
-/** UTF-16 offsets into `source` of the USV (Unicode scalar) offsets `start` and `end`. */
-function usvToUtf16(source: string, start: number, end: number): [number, number] {
-  let usv = 0;
-  let utf16 = 0;
-  let start16 = start === 0 ? 0 : -1;
-  for (const ch of source) {
-    if (usv === end) return [start16, utf16];
-    usv++;
-    utf16 += ch.length;
-    if (usv === start) start16 = utf16;
-  }
-  return usv === end ? [start16, utf16] : [-1, -1];
-}
-
 /**
- * The DOM range of an anchor in the source fallback, from its source offsets (USVs, per
- * the spec). The fallback's text is the source exactly, so the offsets locate the anchor
- * directly. Returns null when there is no fallback or the offsets don't hold `exact`
- * (the document changed under the anchor); callers then match on prefix and suffix.
+ * The DOM range of an anchor in the source fallback, from its UTF-16 offsets into
+ * `source`. The fallback's text is the source, except that parsing HTML makes every
+ * line ending a \n. Returns null when there is no fallback or the offsets don't hold
+ * `exact` (the document changed under the anchor); callers then match on prefix and suffix.
  */
 export function findInSourceFallback(
   root: Element,
@@ -76,8 +62,9 @@ export function findInSourceFallback(
 ): Range | null {
   const pre = root.querySelector('pre.source-fallback');
   if (!pre || !exact || start < 0 || end < start) return null;
-  const [start16, end16] = usvToUtf16(source, start, end);
-  if (start16 < 0 || source.slice(start16, end16) !== exact) return null;
+  if (source.slice(start, end) !== exact) return null;
+  const shown = (at: number) => source.slice(0, at).replace(/\r\n/g, '\n').length;
+  const [shownStart, shownEnd] = [shown(start), shown(end)];
 
   const range = document.createRange();
   const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
@@ -85,12 +72,12 @@ export function findInSourceFallback(
   let startSet = false;
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     const nodeEnd = offset + node.length;
-    if (!startSet && nodeEnd > start16) {
-      range.setStart(node, start16 - offset);
+    if (!startSet && nodeEnd > shownStart) {
+      range.setStart(node, shownStart - offset);
       startSet = true;
     }
-    if (startSet && nodeEnd >= end16) {
-      range.setEnd(node, end16 - offset);
+    if (startSet && nodeEnd >= shownEnd) {
+      range.setEnd(node, shownEnd - offset);
       return range;
     }
     offset = nodeEnd;

@@ -70,7 +70,6 @@ describe('findInSourceFallback', () => {
     root.innerHTML = sourceFallbackHtml(md);
     return root;
   }
-  const usv = (s: string) => Array.from(s).length;
 
   it('finds the occurrence the offsets point at, not the first match', () => {
     // Whitespace runs shift a normalized match position away from the raw offset.
@@ -81,12 +80,12 @@ describe('findInSourceFallback', () => {
     expect(range.startOffset).toBe(start);
   });
 
-  it('converts USV offsets to UTF-16 past astral characters', () => {
-    const md = '😀😀 x x\n';
-    const second = md.lastIndexOf('x');
-    const start = usv(md.slice(0, second));
+  it('counts a CRLF line ending as the one character shown', () => {
+    const md = 'a\r\nb\r\nx\r\nx x\r\n';
+    const start = md.lastIndexOf('x');
     const range = findInSourceFallback(mount(md), md, 'x', start, start + 1)!;
-    expect(range.startOffset).toBe(second);
+    expect(range.toString()).toBe('x');
+    expect(range.startOffset).toBe(md.replaceAll('\r\n', '\n').lastIndexOf('x'));
   });
 
   it('maps across text nodes split by existing highlights', () => {

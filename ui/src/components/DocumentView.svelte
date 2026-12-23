@@ -43,15 +43,16 @@
     stackedStop,
     unmergeStackedStops,
   } from '../lib/nestedHighlights';
-  import type { Comment, Suggestion } from '../lib/types';
-  import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, findTextBySourcePosition, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
+  import type { Anchor, Comment, Suggestion } from '../lib/types';
+  import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
   import { linkBase } from '../lib/api';
   import { addDirAuto, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
   import { clickedMarker, onTaskBox, renderedMarkers, retargetToNearestBox, syncTaskBoxes } from '../lib/taskBoxes';
   import { sameExceptTicks } from '../lib/taskList';
   import { taskToggles } from '../lib/taskSaving';
   import { EDIT_BLOCKED_REASON } from '../lib/docControls';
-  import { findInSourceFallback, renderDocument } from '../lib/renderDocument';
+  import { renderDocument } from '../lib/renderDocument';
+  import { locateInDocument } from '../lib/locateInDocument';
   import { handleWorkspaceLinkClick } from '../lib/workspaceLinks';
   import { scrollIntoViewWithOffset } from '../lib/scroll';
   import { brokenImagePlaceholders } from '../lib/brokenImages';
@@ -72,21 +73,15 @@
   // that nests too deeply to render would overflow the stack here too.
   const docDefinitions = () => (renderFallback ? '' : referenceDefinitionsSource(get(doc)?.content ?? ''));
 
-  /**
-   * Where an anchor's text is in the rendered document: by source position, then by
-   * prefix and suffix. In the source fallback the offsets index the shown text directly.
-   */
+  /** Where an anchor's text is in the rendered document. */
   function locateAnchor(
     article: Element,
-    anchor: { exact: string; start: number; end: number; prefix?: string | null; suffix?: string | null },
+    anchor: Anchor,
     definitions: string,
     sourceIndex?: SourceElementBounds[],
     index?: TextIndex,
   ): Range | null {
-    const byPosition = renderFallback
-      ? findInSourceFallback(article, get(doc)?.content ?? '', anchor.exact, anchor.start, anchor.end)
-      : findTextBySourcePosition(article, anchor.exact, anchor.start, anchor.end, sourceIndex, definitions);
-    return byPosition ?? findTextInDom(article, anchor.exact, anchor.prefix || undefined, anchor.suffix || undefined, index, definitions);
+    return locateInDocument(article, get(doc)?.content ?? '', anchor, definitions, sourceIndex, index);
   }
 
   // Comments and suggestions are anchored to the latest text. Drawn over an

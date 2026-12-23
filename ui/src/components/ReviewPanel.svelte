@@ -6,7 +6,8 @@
   import { contributorLabel as labelFor, commentAuthorLabel, type AuthorLabel } from '../lib/contributor';
   import AuthorName from './AuthorName.svelte';
   import type { Comment, Suggestion } from '../lib/types';
-  import { findTextInDom, findTextBySourcePosition, referenceDefinitionsSource, buildTextIndex, buildSourceElementIndex } from '../lib/anchor';
+  import { referenceDefinitionsSource, buildTextIndex, buildSourceElementIndex } from '../lib/anchor';
+  import { locateInDocument } from '../lib/locateInDocument';
   import { acceptSuggestion, rejectSuggestion, writeErrorMessage } from '../lib/api';
   import { detachedAnchor, focusDropped, watchLeave, keepHeldRows, patchIfUnreplaced, refusalPatch, suggestionActionErrorMessage, undoErrorMessage } from '../lib/suggestionState';
   import { resolveThread } from '../lib/resolve';
@@ -169,12 +170,10 @@
       const index = buildTextIndex(article);
       const newStale = new Set<string>();
       const definitions = docDefinitions();
+      const content = get(doc)?.content ?? '';
       for (const { root } of currentThreads) {
         if (!root.anchor) continue;
-        const range =
-          findTextBySourcePosition(article, root.anchor.exact, root.anchor.start, root.anchor.end, sourceIndex, definitions) ??
-          findTextInDom(article, root.anchor.exact, root.anchor.prefix || undefined, root.anchor.suffix || undefined, index, definitions);
-        if (!range) {
+        if (!locateInDocument(article, content, root.anchor, definitions, sourceIndex, index)) {
           newStale.add(root.id);
         }
       }

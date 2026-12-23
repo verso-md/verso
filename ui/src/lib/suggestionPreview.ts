@@ -8,7 +8,8 @@ import remarkParse from 'remark-parse';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkGfm from 'remark-gfm';
 import type { Anchor } from './types';
-import { canonicalize, canonicalSpan } from './canon';
+import { normalizeWhitespace } from './anchor';
+import { canonicalize, canonicalSpan, fileSpan } from './canon';
 import { MEDIA, nestingTooDeep, renderPassage, renderPassageDiff } from './proseDiff';
 
 export type SuggestionKind = 'replace' | 'delete' | 'insert';
@@ -154,6 +155,124 @@ export function certainSpan(content: string, anchor: Locatable): { start: number
   return all.length === 1 ? spanAt(all[0]) : null;
 }
 
+interface Span { start: number; end: number }
+
+/**
+ * Where `anchor` is in `content`, the file as it is. `holds` says whether its text is
+ * there, and `exact` is that text with the characters of the file: as in the source,
+ * or as rendered if that is what the anchor has (`rendered` renders a part of the source).
+ *
+ * Its offsets are for the committed text or for the file (see certainSpan). When its
+ * context is gone, or it has rendered text, they count if its text is there, best with
+ * the context. Otherwise they are taken to be for the committed text.
+ */
+export function spanInFile(
+  content: string,
+  anchor: Anchor,
+  rendered: (source: string) => string,
+): Span & { exact: string; holds: boolean } {
+  const canonical = canonicalText(content);
+  const offsetsIn = (text: string) => ({ start: usvToUtf16(text, anchor.start), end: usvToUtf16(text, anchor.end) });
+  const inCanonical = offsetsIn(canonical);
+  const committed = fileSpan(content, canonical, inCanonical);
+  const readings: { at: Span; canonicalAt: Span | null }[] = [{ at: committed, canonicalAt: inCanonical }];
+  if (content !== canonical) {
+    const at = offsetsIn(content);
+    if (at.start !== committed.start || at.end !== committed.end) {
+      readings.push({ at, canonicalAt: canonicalSpan(content, canonical, at) });
+    }
+  }
+  const found = (at: Span, exact = content.slice(at.start, at.end)) => ({ exact, ...at, holds: true });
+
+  const certain = certainSpan(content, anchor);
+  const span = certain && fileSpan(content, canonical, certain);
+  if (span && readings.some(r => r.at.start === span.start)) return found(span);
+
+  const exact = canonicalize(anchor.exact);
+  const holding: { at: Span; canonicalAt: Span | null; exact?: string }[] = [];
+  for (const { at, canonicalAt } of readings) {
+    if (at.start >= at.end) continue;
+    const isLiteral = canonicalize(content.slice(at.start, at.end)) === exact;
+    const asRendered = isLiteral ? undefined : renderedExact(content.slice(at.start, at.end), canonical, canonicalAt, anchor.exact, rendered);
+    if (isLiteral || asRendered !== undefined) holding.push({ at, canonicalAt, exact: asRendered });
+  }
+  // Only when there is a choice: it takes parsing the document.
+  const context = ({ canonicalAt }: { canonicalAt: Span | null }) => (canonicalAt ? contextKept(canonical, canonicalAt, anchor) : 0);
+  let best = holding[0];
+  if (holding.length > 1 && context(holding[1]) > context(best)) best = holding[1];
+  // The only copy with the text and context of the anchor, unless rendered text with
+  // that context is where the offsets are.
+  if (span && !(best?.exact !== undefined && context(best) === 2)) return found(span);
+  return best ? found(best.at, best.exact) : { exact: anchor.exact, ...committed, holds: false };
+}
+
+/** `exact` with the characters of `source`, a part of the file, if that renders to it. `at` is where it is in `canonical`. */
+function renderedExact(
+  source: string,
+  canonical: string,
+  at: Span | null,
+  exact: string,
+  rendered: (source: string) => string,
+): string | undefined {
+  const composed = exact.normalize('NFC');
+  const plain = normalizeWhitespace(composed);
+  const text = normalizeWhitespace(rendered(source));
+  if (text.normalize('NFC') === plain) return text;
+  // A part that begins or ends within a link or bold text doesn't render on its own.
+  if (!at || normalizeWhitespace(renderedBetween(canonical, at.start, at.end) ?? '') !== plain) return undefined;
+  return source.normalize('NFC') === source ? composed : composed.normalize('NFD');
+}
+
+/** How many of the anchor's prefix and suffix are around `at` in `canonical`, in the source or as rendered. */
+function contextKept(canonical: string, { start, end }: Span, anchor: Locatable): number {
+  const [prefix, suffix] = [composedText(anchor.prefix), composedText(anchor.suffix)];
+  // Markdown makes the source longer than what it renders to.
+  const reach = (text: string) => text.length * 4 + 64;
+  const before = () => normalizeWhitespace(renderedBetween(canonical, Math.max(0, start - reach(prefix)), start) ?? '');
+  const after = () => normalizeWhitespace(renderedBetween(canonical, end, end + reach(suffix)) ?? '');
+  return Number(canonical.slice(0, start).endsWith(prefix) || before().endsWith(normalizeWhitespace(prefix)))
+    + Number(canonical.startsWith(suffix, end) || after().startsWith(normalizeWhitespace(suffix)));
+}
+
+let renderable: { content: string; yes: boolean } | null = null;
+
+/** The text that [start, end) of `content` renders to. Null if it nests too deeply to parse. */
+function renderedBetween(content: string, start: number, end: number): string | null {
+  if (renderable?.content !== content) renderable = { content, yes: !nestingTooDeep(content) };
+  if (!renderable.yes) return null;
+  let text = '';
+  const visit = (n: MNode) => {
+    if (n.position && (endOf(n) <= start || startOf(n) >= end)) return;
+    if (n.type === 'break') text += ' ';
+    if (n.type === 'text' || n.type === 'inlineCode' || n.type === 'code') {
+      const source = content.slice(startOf(n), endOf(n));
+      const lead = source.indexOf(n.value);
+      if (lead >= 0) {
+        const from = startOf(n) + lead;
+        text += n.value.slice(Math.max(0, start - from), Math.max(0, end - from));
+      } else {
+        // Escapes, entities or quote marks: offsets within it can't be told apart.
+        text += startOf(n) >= start && endOf(n) <= end ? n.value : content.slice(Math.max(start, startOf(n)), Math.min(end, endOf(n)));
+      }
+    }
+    n.children?.forEach(visit);
+    // Blocks are apart in the page.
+    if (BLOCKS.has(n.type)) text += ' ';
+  };
+  // The blocks are in order, so start at the one that holds `start`.
+  const blocks: MNode[] = parseDoc(content).children;
+  let low = 0;
+  for (let high = blocks.length; low < high;) {
+    const middle = (low + high) >> 1;
+    if (endOf(blocks[middle]) <= start) low = middle + 1;
+    else high = middle;
+  }
+  for (; low < blocks.length && startOf(blocks[low]) < end; low++) visit(blocks[low]);
+  return text;
+}
+
+const BLOCKS = new Set(['paragraph', 'heading', 'code', 'tableCell']);
+
 /** The anchored span, if `anchor` fits `content` at code point `usv`. */
 function spanAtOffset(content: string, { exact, prefix, suffix }: Locatable, usv: number): { start: number; end: number } | null {
   const start = usvToUtf16(content, usv);
@@ -168,7 +287,11 @@ const composedText = (text: string) => text.replace(/\r\n?/g, '\n').normalize('N
 let canonicalCache: { content: string; canonical: string } | null = null;
 
 function canonicalText(content: string): string {
-  if (canonicalCache?.content !== content) canonicalCache = { content, canonical: canonicalize(content) };
+  if (canonicalCache?.content !== content) {
+    const canonical = canonicalize(content);
+    // The same string when they are equal, so that comparing them is immediate.
+    canonicalCache = { content, canonical: canonical === content ? content : canonical };
+  }
   return canonicalCache.canonical;
 }
 
@@ -270,11 +393,28 @@ export function approximateAnchor(
 
 /** The UTF-16 offset of code point `usv` in `content` (anchor offsets count code points). */
 function usvToUtf16(content: string, usv: number): number {
-  let i = 0;
-  for (let n = 0; n < usv && i < content.length; n++) {
-    i += (content.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+  const wide = wideCodePoints(content);
+  // How many of them are before `usv`.
+  let low = 0;
+  for (let high = wide.length; low < high;) {
+    const middle = (low + high) >> 1;
+    if (wide[middle] < usv) low = middle + 1;
+    else high = middle;
   }
-  return i;
+  return Math.min(usv + low, content.length);
+}
+
+// The file and its canonical text: every anchor asks about both.
+let wideCache: { content: string; wide: number[] }[] = [];
+
+/** Which code points of `content` take two UTF-16 units, ascending. */
+function wideCodePoints(content: string): number[] {
+  const cached = wideCache.find(c => c.content === content);
+  if (cached) return cached.wide;
+  const wide: number[] = [];
+  for (const match of content.matchAll(/[\u{10000}-\u{10FFFF}]/gu)) wide.push(match.index - wide.length);
+  wideCache = [{ content, wide }, ...wideCache.slice(0, 1)];
+  return wide;
 }
 
 /**

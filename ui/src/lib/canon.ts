@@ -54,19 +54,25 @@ function lineMapOf(content: string): LineMap {
   return lineMap;
 }
 
-/** Where offset `at` of `content` is in `canonical`. Null if what is before it on its line changes there. */
-function canonicalOffset({ content, starts, canonicalStarts }: LineMap, canonical: string, at: number): number | null {
+/** The last of the ascending `starts` that is at or before `at`. */
+function lineAt(starts: number[], at: number): number {
   let low = 0;
   for (let high = starts.length; high - low > 1;) {
     const middle = (low + high) >> 1;
     if (starts[middle] <= at) low = middle;
     else high = middle;
   }
+  return low;
+}
+
+/** Where offset `at` of `content` is in `canonical`. Null if what is before it on its line changes there. */
+function canonicalOffset({ content, starts, canonicalStarts }: LineMap, canonical: string, at: number): number | null {
+  const line = lineAt(starts, at);
   // Between the \r and the \n of a line ending counts as after it.
-  const before = content.slice(starts[low], at);
-  if (before.endsWith('\r')) return canonicalStarts[low + 1] ?? null;
+  const before = content.slice(starts[line], at);
+  if (before.endsWith('\r')) return canonicalStarts[line + 1] ?? null;
   const composed = before.normalize('NFC');
-  const start = canonicalStarts[low];
+  const start = canonicalStarts[line];
   return canonical.startsWith(composed, start) ? start + composed.length : null;
 }
 
@@ -84,4 +90,45 @@ export function canonicalSpan(
   const from = canonicalOffset(map, canonical, start);
   const to = canonicalOffset(map, canonical, end);
   return from !== null && to !== null && from < to && to <= canonical.length ? { start: from, end: to } : null;
+}
+
+// A character and what can compose or reorder with it: combining marks, and the
+// letters that Hangul and Kirat Rai compose. Parts split here normalize on their own.
+const CLUSTER = /[\s\S][\p{M}\u1160-\u11FF\u{16D67}]*/gu;
+
+/**
+ * Where offset `at` of the canonical form of `content` is in `content`. If no offset
+ * there has the same text before it, because combining marks were reordered, the start
+ * of that character and its marks, or their end if `isEnd`.
+ */
+function fileOffset({ content, starts, canonicalStarts }: LineMap, at: number, isEnd: boolean): number {
+  const line = lineAt(canonicalStarts, at);
+  const text = content.slice(starts[line], starts[line + 1]).replace(/[\r\n]+$/, '');
+  let column = at - canonicalStarts[line];
+  if (text.normalize('NFC') === text) return starts[line] + Math.min(column, text.length);
+  for (const { 0: cluster, index } of text.matchAll(CLUSTER)) {
+    const composed = cluster.normalize('NFC');
+    const start = starts[line] + index;
+    if (column === 0) return start;
+    if (column < composed.length) {
+      const before = composed.slice(0, column);
+      for (let length = cluster.length - 1; length > 0; length--) {
+        if (cluster.slice(0, length).normalize('NFC') === before) return start + length;
+      }
+      return isEnd ? start + cluster.length : start;
+    }
+    column -= composed.length;
+  }
+  return starts[line] + text.length;
+}
+
+/** Where [start, end) of `canonical`, the canonical form of `content`, is in `content`. */
+export function fileSpan(
+  content: string,
+  canonical: string,
+  { start, end }: { start: number; end: number },
+): { start: number; end: number } {
+  if (content === canonical) return { start, end };
+  const map = lineMapOf(content);
+  return { start: fileOffset(map, start, false), end: fileOffset(map, end, true) };
 }
