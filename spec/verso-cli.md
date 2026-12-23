@@ -449,16 +449,17 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `status` | `path` | `head`, `modified` (whether there are uncommitted changes), `open_comments` (unresolved threads) and `pending_suggestions` |
 | `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
 | `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
-| `list_annotations` | `path`, `include_closed?` | `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
+| `list_annotations` | `path`, `include_closed?` | `head`, `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
 
-- No tool changes the `.md` file or creates a revision.
+- No tool changes the `.md` file or creates a revision. Only `comment` and `suggest` write to the document's store or the document index.
 - `path` is absolute, or relative to the server's working directory.
 - `read` returns at most 50 blocks, of at most 2000 characters each, unless `limit` (at least 1) and `max_block_chars` say otherwise.
 - `text` must not be blank.
 - `anchor`, and `exact` with `occurrence?`, are the targets `--anchor`, and `--quote` with `--occurrence`, of `comment add` and `suggest create`, with the same rules.
 - A comment has `id`, `status`, `author`, `text` and `created_at`, and a reply also `reply_to`. A suggestion has `replacement` instead of `text`, and `rejection_reason` if one was given. If they are on some text, `exact` is that text, `prefix` and `suffix` are the text around it, and `anchor_state` is `attached`, `stale` or `orphaned` (only while open or pending).
+- In `list_annotations`, a thread or suggestion whose anchor is for `head` also has `line`, the line it starts on in the text of `head` (1-based), and `token`, the token of the block it starts in (`null` outside of any block).
 
-Results are given as structured content, and as the same JSON in a text block; `guide` returns only text. A failed call is a tool error (`isError`) with an object `error`, and the server keeps running. The object has a `code`, a `message`, sometimes a `hint`, and, where `comment add` or `suggest create` would list places in the document (see **Targets** above), `candidates`: those places, each with `token` (`null` outside of any block), `line` and `text`, which may be cut. The codes are:
+Results are given as structured content, and as the same JSON in a text block; `guide` returns only text. A failed call is a tool error (`isError`) with an object `error`, and the server keeps running. The object has a `code`, a `message`, sometimes a `hint`, and, where `comment add` or `suggest create` would list places in the document (see **Targets** above), `candidates`: those places, each with `token` (`null` outside of any block), `line` and `text`, which may be cut. Each match of an ambiguous `exact` also has the `occurrence` that picks it; its `token` is for the whole block. The codes are:
 
 | Code | Meaning |
 |------|---------|

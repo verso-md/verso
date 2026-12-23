@@ -23,7 +23,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::index;
 use crate::time::now_iso8601;
-use verso_core::annotations::to_storage_json;
+use verso_core::annotations::{parse_instant, to_storage_json};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
 use verso_core::edit::moved_span;
@@ -102,6 +102,10 @@ pub(crate) struct Candidate {
     /// The token of the block it is in or, if it spans several, starts in.
     /// `None` outside of any block, such as in a link reference definition.
     pub(crate) token: Option<String>,
+    /// For one of several matches of a quote, the `occurrence` that picks it. The
+    /// token doesn't: it is for the whole block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) occurrence: Option<usize>,
     /// The line it starts on (1-based).
     pub(crate) line: usize,
     /// The text of the block. For one of several matches of a quote, the match
@@ -113,6 +117,7 @@ impl Candidate {
     fn block(block: &Block, content: &str) -> Self {
         Candidate {
             token: Some(block.token.clone()),
+            occurrence: None,
             line: block.start_line,
             text: block.text(content).to_string(),
         }
@@ -173,7 +178,10 @@ impl Failure {
 
     /// A failure to find one block, listing `candidates` after `message`.
     fn with_blocks(kind: ErrorKind, mut message: String, candidates: Vec<Candidate>) -> Self {
-        for Candidate { token, line, text } in &candidates {
+        for Candidate {
+            token, line, text, ..
+        } in &candidates
+        {
             let token = token.as_deref().unwrap_or_default();
             let text = escape_for_display(text, 100);
             message.push_str(&format!("\n  [{token}] line {line}: {text}"));
@@ -335,8 +343,13 @@ fn anchor_of(obj: &serde_json::Value) -> Option<serde_json::Value> {
     obj.get("anchor").filter(|a| !a.is_null()).cloned()
 }
 
+/// Whether a stored object is a `comment` or a `suggestion`. One without a type
+/// is a comment (protocol §4.2).
 fn is_type(obj: &serde_json::Value, obj_type: &str) -> bool {
-    obj.get("type").and_then(|v| v.as_str()) == Some(obj_type)
+    match obj.get("type") {
+        None | Some(serde_json::Value::Null) => obj_type == "comment",
+        Some(value) => value.as_str() == Some(obj_type),
+    }
 }
 
 /// The contributor of a stored object, for showing to people.
@@ -464,8 +477,6 @@ pub(crate) struct Status {
     pub(crate) modified: bool,
     /// Replies included.
     pub(crate) active_comments: usize,
-    /// How many threads [`list_annotations`] lists.
-    pub(crate) open_threads: usize,
     pub(crate) resolved_comments: usize,
     pub(crate) pending_suggestions: usize,
     pub(crate) accepted_suggestions: usize,
@@ -516,7 +527,6 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             author: format_contributor_display(store, &head_rev.contributor),
             modified,
             active_comments: count("comment", "active"),
-            open_threads: threads(&comments, &[], false).len(),
             resolved_comments: count("comment", "resolved"),
             pending_suggestions: count("suggestion", "pending"),
             accepted_suggestions: count("suggestion", "accepted"),
@@ -819,14 +829,69 @@ pub(crate) struct Thread {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Annotations {
+    pub(crate) head: String,
     pub(crate) threads: Vec<Thread>,
     pub(crate) suggestions: Vec<SuggestionInfo>,
+    /// By the ID of a thread's first comment or a suggestion, where in the text
+    /// of `head` it is, if that is known.
+    pub(crate) locations: HashMap<String, Location>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Location {
+    /// The token of the block it is in or, if it spans several, starts in.
+    /// `None` outside of any block.
+    pub(crate) token: Option<String>,
+    /// The line it starts on (1-based).
+    pub(crate) line: usize,
+}
+
+/// The first comment of the thread that the comment `id` is in: itself, if it
+/// isn't a reply. `None` if that comment is missing. `comments` has each
+/// comment's `parent_comment_id` and `thread_id`, by ID.
+///
+/// `thread_id` is only trusted if it names a comment that isn't a reply. Old
+/// records have none, and replies to those can have the ID of another reply.
+fn thread_root<'a>(
+    comments: &HashMap<&'a str, (Option<&'a str>, Option<&'a str>)>,
+    id: &'a str,
+) -> Option<&'a str> {
+    let mut id = id;
+    // At most as many steps as there are comments, if replies go in a circle.
+    for _ in 0..comments.len() {
+        let (parent, thread) = *comments.get(id)?;
+        let Some(parent) = parent else {
+            return Some(id);
+        };
+        let is_root = |id: &&str| comments.get(id).is_some_and(|(parent, _)| parent.is_none());
+        if let Some(root) = thread.filter(is_root) {
+            return Some(root);
+        }
+        id = parent;
+    }
+    None
+}
+
+/// What [`thread_root`] needs to know about the comments in `records`.
+fn thread_links(records: &[serde_json::Value]) -> HashMap<&str, (Option<&str>, Option<&str>)> {
+    fn field<'a>(obj: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+        obj.get(name).and_then(|v| v.as_str())
+    }
+    records
+        .iter()
+        .filter(|obj| is_type(obj, "comment"))
+        .filter_map(|obj| {
+            let links = (field(obj, "parent_comment_id"), field(obj, "thread_id"));
+            Some((field(obj, "id")?, links))
+        })
+        .collect()
 }
 
 /// The comments in `records` by thread: the open threads with their active
 /// replies or, with `all`, everything there is. Resolving a thread only changes
 /// its first comment, so that says whether the thread is open.
 fn threads(records: &[serde_json::Value], contributors: &[Contributor], all: bool) -> Vec<Thread> {
+    let links = thread_links(records);
     let (replies, roots): (Vec<CommentInfo>, Vec<CommentInfo>) = records
         .iter()
         .filter(|obj| is_type(obj, "comment"))
@@ -845,12 +910,7 @@ fn threads(records: &[serde_json::Value], contributors: &[Contributor], all: boo
         .map(|(i, thread)| (thread.comment.id.clone(), i))
         .collect();
     for reply in replies {
-        // From before replies had a `thread_id`, if it has none.
-        let root = reply
-            .thread_id
-            .as_ref()
-            .or(reply.parent_comment_id.as_ref());
-        match root.and_then(|id| by_id.get(id)) {
+        match thread_root(&links, &reply.id).and_then(|root| by_id.get(root)) {
             Some(&i) => threads[i].replies.push(reply),
             // Its thread is missing. Listed by itself rather than left out.
             None => threads.push(Thread {
@@ -866,7 +926,11 @@ fn threads(records: &[serde_json::Value], contributors: &[Contributor], all: boo
         if !all {
             replies.retain(|reply| reply.status == "active");
         }
-        replies.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+        // By time rather than as text, as the precision and offset can differ.
+        replies.sort_by_cached_key(|reply| {
+            let at = reply.created_at.as_deref().and_then(parse_instant);
+            (at, reply.id.clone())
+        });
     }
     threads
 }
@@ -876,19 +940,99 @@ fn threads(records: &[serde_json::Value], contributors: &[Contributor], all: boo
 pub(crate) fn list_annotations(store: &Store, all: bool) -> OpResult<Annotations> {
     run(|_| {
         let _guard = store.read_lock()?;
+        let head = store.read_head()?.context("no HEAD revision")?;
+        let content = head_text(store)?;
         let records = store.read_comments()?;
         let contributors = store.read_contributors().unwrap_or_default();
 
         let threads = threads(&records, &contributors, all);
-        let suggestions = records
+        let suggestions: Vec<SuggestionInfo> = records
             .iter()
             .filter(|obj| is_type(obj, "suggestion"))
             .map(|obj| SuggestionInfo::read(obj, &contributors))
             .filter(|suggestion| all || suggestion.status == "pending")
             .collect();
+
+        let comments = threads.iter().map(|t| (&t.comment.id, &t.comment.anchor));
+        let anchors = comments.chain(suggestions.iter().map(|s| (&s.id, &s.anchor)));
+        let locations = locate(&head, &content, anchors);
         Ok(Annotations {
+            head,
             threads,
             suggestions,
+            locations,
+        })
+    })
+}
+
+/// Where each of the `anchors` is in `content`, the text of revision `head`, by
+/// the ID given with it. Leaves out those for another revision, such as those of
+/// orphaned and closed ones: their offsets say nothing about this text.
+fn locate<'a>(
+    head: &str,
+    content: &str,
+    anchors: impl Iterator<Item = (&'a String, &'a Option<serde_json::Value>)>,
+) -> HashMap<String, Location> {
+    let blocks = blocks::split(content);
+    // In characters, as anchors count.
+    let mut at = 0;
+    let line_starts: Vec<usize> = content
+        .split_inclusive('\n')
+        .map(|line| {
+            let start = at;
+            at += line.chars().count();
+            start
+        })
+        .collect();
+    anchors
+        .filter_map(|(id, anchor)| {
+            let anchor = anchor.as_ref()?;
+            if anchor.get("rev")?.as_str()? != head {
+                return None;
+            }
+            let offset = |name| usize::try_from(anchor.get(name)?.as_u64()?).ok();
+            let (start, end) = (offset("start")?, offset("end")?);
+            // The first block that some of the text is in. Blocks are in order.
+            let block = blocks.get(blocks.partition_point(|block| block.end <= start));
+            let location = Location {
+                token: block
+                    .filter(|block| block.start < end)
+                    .map(|block| block.token.clone()),
+                line: line_starts.partition_point(|&line| line <= start),
+            };
+            Some((id.clone(), location))
+        })
+        .collect()
+}
+
+/// What there is to review in a document.
+#[derive(Debug, Serialize)]
+pub(crate) struct ReviewStatus {
+    pub(crate) head: String,
+    /// Whether the text differs from `head`.
+    pub(crate) modified: bool,
+    /// How many threads [`list_annotations`] lists.
+    pub(crate) open_threads: usize,
+    pub(crate) pending_suggestions: usize,
+}
+
+/// A part of [`status`] that writes nothing, not even to the index, and doesn't
+/// read the assets, which can be large.
+pub(crate) fn review_status(store: &Store) -> OpResult<ReviewStatus> {
+    run(|_| {
+        let _guard = store.read_lock()?;
+        let head = store.read_head()?.context("no HEAD revision")?;
+        let head_rev = store.read_revision(&head)?;
+        let canonical = canon::canonicalize(&store.read_working_copy()?);
+        let records = store.read_comments()?;
+        let pending = |obj: &&serde_json::Value| {
+            is_type(obj, "suggestion") && text(obj, "status").as_deref() == Some("pending")
+        };
+        Ok(ReviewStatus {
+            head,
+            modified: head_rev.content_hash != canon::content_hash(&canonical),
+            open_threads: threads(&records, &[], false).len(),
+            pending_suggestions: records.iter().filter(pending).count(),
         })
     })
 }
@@ -927,6 +1071,8 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
             }
             None => now_iso8601(),
         };
+        // Spec §4.2
+        let body: String = new.body.nfc().collect();
 
         let anchor = match &new.target {
             Some(target) => Some(comment_anchor(store, target)?),
@@ -941,8 +1087,12 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
         let (parent_comment_id, thread_id_for_reply) = if let Some(reply_to) = new.reply_to {
             let parent = resolve_comment_by_id(&existing, reply_to)?;
             let parent_id = text(parent, "id").context("parent comment has no id")?;
-            // Inherit thread root; fall back to parent's own id for pre-thread_id comments
-            let thread = text(parent, "thread_id").unwrap_or_else(|| parent_id.clone());
+            // Inherit thread root; fall back to parent's own thread, or its own id,
+            // or for a thread whose first comment is missing.
+            let thread = thread_root(&thread_links(&existing), &parent_id)
+                .map(String::from)
+                .or_else(|| text(parent, "thread_id"))
+                .unwrap_or_else(|| parent_id.clone());
             (Some(parent_id), Some(thread))
         } else {
             (None, None)
@@ -957,7 +1107,7 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
         let id = objects::compute_comment_id(
             &contributor_id,
             &created_at,
-            new.body,
+            &body,
             parent_comment_id.as_deref(),
             anchor.as_ref(),
         );
@@ -980,7 +1130,7 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
             contributor: contributor_id,
             contributor_name: Some(contributor_name),
             contributor_email: Some(contributor_email),
-            body: new.body.to_string(),
+            body,
             created_at: created_at.clone(),
             last_modified: created_at,
             anchor,
@@ -1014,8 +1164,11 @@ pub(crate) fn resolve_comment(
         let comments = store.read_comments()?;
 
         let matched = resolve_comment_by_id(&comments, comment_id)?;
+        let mut matched = matched.clone();
+        // It may have none, see `is_type`.
+        matched["type"] = "comment".into();
         let mut comment: Comment =
-            serde_json::from_value(matched.clone()).context("failed to deserialize comment")?;
+            serde_json::from_value(matched).context("failed to deserialize comment")?;
 
         if comment.status == "resolved" {
             fail!(NotActive, "comment {} is already resolved", comment.id);
@@ -2610,7 +2763,9 @@ fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<R
             let candidates: Vec<Candidate> = matches
                 .iter()
                 .take(MAX_MATCHES)
-                .map(|bytes| Candidate {
+                .enumerate()
+                .map(|(i, bytes)| Candidate {
+                    occurrence: Some(i + 1),
                     token: blocks
                         .iter()
                         .find(|block| block.bytes.contains(&bytes.start))
@@ -2839,7 +2994,7 @@ fn resolve_comment_by_id<'a>(
     let matches: Vec<&serde_json::Value> = comments
         .iter()
         .filter(|c| {
-            c.get("type").and_then(|v| v.as_str()) == Some("comment")
+            is_type(c, "comment")
                 && c.get("id")
                     .and_then(|v| v.as_str())
                     .map(|id| id == comment_id || id.starts_with(comment_id))
@@ -3051,8 +3206,147 @@ mod tests {
                 thread("lost", &[]),
             ]
         );
-        let status = status(&store).unwrap().value;
-        assert_eq!((status.open_threads, status.active_comments), (2, 6));
+        assert_eq!(review_status(&store).unwrap().value.open_threads, 2);
+    }
+
+    /// Records from before `type` and `thread_id`, and from other programs.
+    #[test]
+    fn list_annotations_reads_old_records() {
+        let (_dir, store) = doc("One\n");
+        let add = |record: serde_json::Value| store.append_comment(&record.to_string()).unwrap();
+        let old = |id: &str, status: &str, parent: Option<&str>, at: &str| {
+            json!({
+                "id": id, "status": status, "contributor": "c", "body": id,
+                "parent_comment_id": parent, "created_at": at,
+            })
+        };
+        let at = "2026-01-01T00:00:00Z";
+        add(old("aa-done", "resolved", None, at));
+        add(old("bb-reply", "active", Some("aa-done"), at));
+        add(old("cc-reply", "active", Some("bb-reply"), at));
+        // As `comment add --reply-to` once made for a reply without a `thread_id`.
+        let mut inherited = old("dd-reply", "active", Some("cc-reply"), at);
+        inherited["thread_id"] = json!("cc-reply");
+        add(inherited);
+        // Replies to each other, in no thread.
+        add(old("ee-loop", "active", Some("ff-loop"), at));
+        add(old("ff-loop", "deleted", Some("ee-loop"), at));
+
+        let new = NewComment {
+            body: "new",
+            reply_to: Some("dd"),
+            ..Default::default()
+        };
+        let new = comment(&store, new).unwrap().value;
+        assert_eq!(new.thread_id.as_deref(), Some("aa-done"));
+
+        let open = list_annotations(&store, false).unwrap().value.threads;
+        let open: Vec<&str> = open.iter().map(|t| t.comment.id.as_str()).collect();
+        assert_eq!(open, ["ee-loop"]);
+        assert_eq!(review_status(&store).unwrap().value.open_threads, 1);
+        let all = list_annotations(&store, true).unwrap().value.threads;
+        assert_eq!(all[0].comment.id, "aa-done");
+        assert_eq!(all[0].replies.len(), 4);
+    }
+
+    #[test]
+    fn an_untyped_comment_can_be_resolved() {
+        let (_dir, store) = doc("One\n");
+        let made = comment(&store, on_line(1)).unwrap().value;
+        let mut record = store.read_comments().unwrap().remove(0);
+        record.as_object_mut().unwrap().remove("type");
+        store.append_comment(&record.to_string()).unwrap();
+        assert_eq!(review_status(&store).unwrap().value.open_threads, 1);
+        assert_eq!(list_comments(&store, false).unwrap().value.len(), 1);
+        resolve_comment(&store, &made.id, AGENT).unwrap();
+        assert_eq!(review_status(&store).unwrap().value.open_threads, 0);
+    }
+
+    #[test]
+    fn replies_are_in_order_of_time() {
+        let (_dir, store) = doc("One\n");
+        let add = |id: &str, parent: Option<&str>, at: &str| {
+            let record = json!({
+                "id": id, "type": "comment", "status": "active", "contributor": "c",
+                "body": id, "thread_id": "root", "parent_comment_id": parent, "created_at": at,
+            });
+            store.append_comment(&record.to_string()).unwrap();
+        };
+        add("root", None, "2026-01-01T00:00:00Z");
+        add("d", Some("root"), "2026-01-01T00:00:01.500Z");
+        // The same time, written in three ways.
+        add("c", Some("root"), "2026-01-01T00:00:01.000Z");
+        add("b", Some("root"), "2026-01-01T00:00:01Z");
+        add("a", Some("root"), "2026-01-01T02:00:01+02:00");
+        let threads = list_annotations(&store, false).unwrap().value.threads;
+        let ids: Vec<&str> = threads[0].replies.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn comment_bodies_are_normalized() {
+        let (_dir, store) = doc("One\n");
+        let new = NewComment {
+            body: "cafe\u{301}",
+            timestamp: Some("2026-01-01T00:00:00Z"),
+            ..Default::default()
+        };
+        let made = comment(&store, new).unwrap().value;
+        assert_eq!(made.body, "caf\u{e9}");
+        let at = "2026-01-01T00:00:00.000Z";
+        let id = objects::compute_comment_id(&made.contributor, at, "caf\u{e9}", None, None);
+        assert_eq!(made.id, id);
+    }
+
+    #[test]
+    fn annotations_have_a_location_at_head() {
+        // `é` is one character but two bytes.
+        let (_dir, store) = doc("Café é\n\nSame\n\n- [ ] Same\n\n---\n\nLast one\n");
+        let on = |target| {
+            let new = NewComment {
+                body: "Hm",
+                target: Some(target),
+                ..Default::default()
+            };
+            comment(&store, new).unwrap().value.id
+        };
+        let quote = |text: &str, occurrence| AnchorTarget::Quote {
+            text: text.to_string(),
+            occurrence,
+        };
+        let second = on(quote("Same", Some(2)));
+        let first = on(quote("Same", Some(1)));
+        // From the list marker on, so it starts before the block's text.
+        let item = on(AnchorTarget::Line(5));
+        let rule = on(AnchorTarget::Line(7));
+        let last = on(quote("one", None));
+        let suggested = suggest(&store, &quote("é é", None), "x").unwrap().value.id;
+
+        let tokens: Vec<String> = read(&store, &ReadOptions::default())
+            .unwrap()
+            .value
+            .blocks
+            .into_iter()
+            .map(|block| block.token)
+            .collect();
+        let found = list_annotations(&store, false).unwrap().value;
+        assert_eq!(Some(&found.head), store.read_head().unwrap().as_ref());
+        let at = |id: &String| {
+            let Location { token, line } = found.locations[id].clone();
+            (token, line)
+        };
+        assert_eq!(at(&suggested), (Some(tokens[0].clone()), 1));
+        assert_eq!(at(&first), (Some(tokens[1].clone()), 3));
+        assert_eq!(at(&second), (Some(tokens[2].clone()), 5));
+        assert_eq!(at(&item), (Some(tokens[2].clone()), 5));
+        assert_eq!(at(&rule), (None, 7));
+        assert_eq!(at(&last), (Some(tokens[3].clone()), 9));
+
+        // Moved by a commit, and gone by it.
+        commit_text(&store, "New\n\nCafé é\n\nLast one\n");
+        let found = list_annotations(&store, false).unwrap().value;
+        assert_eq!(found.locations[&last].line, 5);
+        assert!(!found.locations.contains_key(&rule));
     }
 
     fn on_line(line: usize) -> NewComment<'static> {

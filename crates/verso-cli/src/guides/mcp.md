@@ -27,7 +27,8 @@ directory the server was started in. No tool changes the document's text.
 
 ## Reviewing a document
 
-1. `list_annotations`, so as not to repeat what has been said.
+1. `list_annotations`, so as not to repeat what has been said. `token` is the
+   block a comment or suggestion is on, as in `read`.
 2. `read`. It returns the first 50 blocks. While the result has a
    `next_offset`, pass that as `offset` for more. `grep` finds text.
 3. `suggest` where you know the better text, `comment` where you don't. Pass
@@ -47,8 +48,9 @@ are any, with their tokens.
 
 - `no_match`: the text or block isn't there. Read again; the document may have
   changed.
-- `ambiguous`: `exact` occurs more than once. Pass `occurrence`, or a longer
-  `exact`.
+- `ambiguous`: `exact` occurs more than once. Pass the `occurrence` of the
+  candidate you mean, or a longer `exact`. Don't pass its token instead: that is
+  for the whole block.
 - `dirty_working_copy`: comments can't be anchored while there are uncommitted
   changes. The user has to run `verso commit doc.md`.
 - `not_a_document`: the file isn't tracked by verso. The user can run

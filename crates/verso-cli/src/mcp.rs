@@ -214,6 +214,8 @@ const TOOLS: &[ToolDef] = &[
         title: "List comments and suggestions",
         description: "List a document's open comment threads and pending suggestions, with their \
             IDs. `exact` is the text one is on; a thread without it is on the whole document. \
+            `token` is that of the block it starts in, as in `read`, and `line` its line, both \
+            in the committed text (`head`); they are left out if it isn't known where it is now. \
             `anchor_state` is `attached`, `stale` (the text has changed since) or `orphaned` (it \
             can't be found any more).",
         writes: false,
@@ -428,7 +430,7 @@ impl Server {
 
     fn status(&self, args: StatusArgs) -> ToolResult {
         let store = self.open(&args.path)?;
-        let status = self.finish(ops::status(&store))?;
+        let status = self.finish(ops::review_status(&store))?;
         reply(&json!({
             "head": status.head,
             "modified": status.modified,
@@ -484,26 +486,45 @@ impl Server {
         struct ThreadView {
             #[serde(flatten)]
             comment: CommentView,
+            #[serde(flatten)]
+            location: Option<ops::Location>,
             replies: Vec<CommentView>,
+        }
+
+        #[derive(Serialize)]
+        struct LocatedSuggestion {
+            #[serde(flatten)]
+            suggestion: SuggestionView,
+            #[serde(flatten)]
+            location: Option<ops::Location>,
         }
 
         let store = self.open(&args.path)?;
         let all = args.include_closed.unwrap_or(false);
         let annotations = self.finish(ops::list_annotations(&store, all))?;
+        let mut locations = annotations.locations;
         let threads: Vec<ThreadView> = annotations
             .threads
             .into_iter()
             .map(|thread| ThreadView {
+                location: locations.remove(&thread.comment.id),
                 comment: CommentView::new(thread.comment),
                 replies: thread.replies.into_iter().map(CommentView::new).collect(),
             })
             .collect();
-        let suggestions: Vec<SuggestionView> = annotations
+        let suggestions: Vec<LocatedSuggestion> = annotations
             .suggestions
             .into_iter()
-            .map(SuggestionView::new)
+            .map(|suggestion| LocatedSuggestion {
+                location: locations.remove(&suggestion.id),
+                suggestion: SuggestionView::new(suggestion),
+            })
             .collect();
-        reply(&json!({ "threads": threads, "suggestions": suggestions }))
+        reply(&json!({
+            "head": annotations.head,
+            "threads": threads,
+            "suggestions": suggestions,
+        }))
     }
 }
 
@@ -630,10 +651,21 @@ impl ToolError {
             ErrorKind::NoMatch => {
                 "Call `read` for the current text and tokens, or `list_annotations` for comment IDs."
             }
-            ErrorKind::Ambiguous => {
-                "Pass `occurrence`, a longer `exact`, a token from `candidates` as `anchor`, or \
-                 a longer comment ID."
-            }
+            ErrorKind::Ambiguous => match self.candidates.first() {
+                Some(ops::Candidate {
+                    occurrence: Some(_),
+                    ..
+                }) => {
+                    "Call again with the same `exact` and the `occurrence` of the match you mean, \
+                     or with a longer `exact`. A candidate's `token` is for its whole block, not \
+                     just the match."
+                }
+                Some(_) => {
+                    "The number of identical blocks has changed. Pass the token of the one you \
+                     mean, from `candidates`, as `anchor`."
+                }
+                None => "Pass a longer comment ID.",
+            },
             ErrorKind::NoAuthor => {
                 "The user can also start the server with `--author \"Name <email>\"`."
             }
@@ -699,6 +731,7 @@ mod tests {
         let mut error = ToolError::new(ErrorKind::NoMatch, "no");
         error.candidates.push(ops::Candidate {
             token: Some("3f9a12cd".to_string()),
+            occurrence: None,
             line: 1,
             text: "é".repeat(MAX_CANDIDATE_CHARS + 1),
         });

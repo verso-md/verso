@@ -306,9 +306,16 @@ fn lists_and_calls_every_tool() {
     assert_eq!(list["threads"][0]["id"], comment["id"]);
     assert_eq!(list["threads"][0]["exact"], "Second");
     assert_eq!(list["threads"][0]["anchor_state"], "attached");
+    assert_eq!(list["threads"][0]["token"], token(&document, "Second"));
+    assert_eq!(list["threads"][0]["line"], 6);
+    assert_eq!(list["head"], head.trim());
     assert_eq!(list["threads"][0]["replies"], json!([reply]));
     assert_eq!(list["threads"][1]["id"], general["id"]);
-    assert_eq!(list["suggestions"], json!([suggestion]));
+    assert!(list["threads"][1].get("line").is_none());
+    let mut located = suggestion.clone();
+    located["token"] = json!(token(&document, sales));
+    located["line"] = json!(3);
+    assert_eq!(list["suggestions"], json!([located]));
 
     // Resolved in the terminal meanwhile.
     env.cli(&[
@@ -342,8 +349,10 @@ fn quotes_occurrences_and_deletions() {
     let error = client.err("suggest", args);
     assert_eq!(error["code"], "ambiguous");
     assert_eq!(error["candidates"].as_array().unwrap().len(), 2);
+    assert!(error["hint"].as_str().unwrap().contains("`occurrence`"));
+    let second = &error["candidates"][1]["occurrence"];
 
-    let args = json!({ "path": "doc.md", "exact": "one", "occurrence": 2, "replacement": "" });
+    let args = json!({ "path": "doc.md", "exact": "one", "occurrence": second, "replacement": "" });
     let suggestion = client.ok("suggest", args);
     assert_eq!(suggestion["prefix"], "one two ");
     assert_eq!(suggestion["replacement"], "");
@@ -503,6 +512,34 @@ fn the_git_identity_is_that_of_the_documents_repository() {
     assert!(config.contains("work@example.com"), "{config}");
 }
 
+/// They are advertised as such, so that clients may run them without asking.
+#[test]
+fn read_only_tools_write_nothing() {
+    let env = Env::new();
+    let store = env.tmp.path().join(".verso.doc");
+    // Without the state directory, writing to the index would create it.
+    let home = env.tmp.path().join("home");
+    std::fs::remove_dir_all(&home).unwrap();
+    let files = || {
+        let mut files: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&store)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    let mut client = env.serve(&[]);
+    for tool in ["read", "status", "list_annotations"] {
+        client.ok(tool, json!({ "path": "doc.md" }));
+    }
+    client.close();
+    assert_eq!(files(), before);
+    assert!(!home.exists());
+}
+
 #[test]
 fn reading_uncommitted_changes_writes_nothing_to_stderr() {
     let env = Env::new();
@@ -519,11 +556,11 @@ fn a_client_that_does_not_read_stderr_blocks_nothing() {
     // Too long to be a path, so each call warns that the index can't be updated,
     // with the path. Together that is more than a pipe holds.
     let long = "x".repeat(10_000);
-    let mut command = env.command(&["mcp"]);
+    let mut command = env.command(&["mcp", "--author", "Bot <bot@example.com>"]);
     command.env("VERSO_HOME", env.tmp.path().join(&long));
     let mut client = env.serve_command(command);
     for _ in 0..50 {
-        client.ok("status", json!({ "path": "doc.md" }));
+        client.ok("comment", json!({ "path": "doc.md", "text": "Hi" }));
     }
     let stderr = client.close();
     assert!(stderr.matches(&long).count() > 10, "{} bytes", stderr.len());
