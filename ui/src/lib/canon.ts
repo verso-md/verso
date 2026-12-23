@@ -19,6 +19,57 @@ export function canonicalize(content: string): string {
   return `${lines.join('\n')}\n`.replace(/\n{4,}/g, '\n\n\n').normalize('NFC');
 }
 
+/** Where each line of `content` starts, there and in its canonical form. */
+interface LineMap {
+  content: string;
+  starts: number[];
+  canonicalStarts: number[];
+}
+
+// Every card in the review panel asks about the same document.
+let lineMap: LineMap | null = null;
+
+function lineMapOf(content: string): LineMap {
+  if (lineMap?.content === content) return lineMap;
+  const starts: number[] = [];
+  const canonicalStarts: number[] = [];
+  let start = /^\uFEFF*/.exec(content)![0].length;
+  let canonicalStart = 0;
+  let lineEnds = 0;
+  for (const line of content.slice(start).split(/(?<=\r\n|\r(?!\n)|\n)/)) {
+    starts.push(start);
+    canonicalStarts.push(canonicalStart);
+    const text = line.replace(/[\r\n]+$/, '');
+    const kept = text.endsWith('  ') ? `${trimEnd(text)}  ` : trimEnd(text);
+    // More than two blank lines in a row become two.
+    lineEnds = kept ? 1 : lineEnds + 1;
+    canonicalStart += kept.normalize('NFC').length + (lineEnds <= 3 ? 1 : 0);
+    start += line.length;
+  }
+  if (/[\r\n]$/.test(content)) {
+    starts.push(start);
+    canonicalStarts.push(canonicalStart);
+  }
+  lineMap = { content, starts, canonicalStarts };
+  return lineMap;
+}
+
+/** Where offset `at` of `content` is in `canonical`. Null if what is before it on its line changes there. */
+function canonicalOffset({ content, starts, canonicalStarts }: LineMap, canonical: string, at: number): number | null {
+  let low = 0;
+  for (let high = starts.length; high - low > 1;) {
+    const middle = (low + high) >> 1;
+    if (starts[middle] <= at) low = middle;
+    else high = middle;
+  }
+  // Between the \r and the \n of a line ending counts as after it.
+  const before = content.slice(starts[low], at);
+  if (before.endsWith('\r')) return canonicalStarts[low + 1] ?? null;
+  const composed = before.normalize('NFC');
+  const start = canonicalStarts[low];
+  return canonical.startsWith(composed, start) ? start + composed.length : null;
+}
+
 /**
  * Where [start, end) of `content` is in `canonical`, its canonical form. Null if it
  * begins or ends within what canonicalization changes, such as a decomposed `é`.
@@ -29,10 +80,8 @@ export function canonicalSpan(
   { start, end }: { start: number; end: number },
 ): { start: number; end: number } | null {
   if (content === canonical) return { start, end };
-  // The end of a text is canonicalized differently, so don't let it be the end.
-  const upTo = (at: number) => canonicalize(`${content.slice(0, at)}x`).slice(0, -2);
-  const before = upTo(start);
-  const through = upTo(end);
-  if (!canonical.startsWith(through) || !through.startsWith(before) || before === through) return null;
-  return { start: before.length, end: through.length };
+  const map = lineMapOf(content);
+  const from = canonicalOffset(map, canonical, start);
+  const to = canonicalOffset(map, canonical, end);
+  return from !== null && to !== null && from < to && to <= canonical.length ? { start: from, end: to } : null;
 }

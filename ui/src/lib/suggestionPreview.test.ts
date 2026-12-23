@@ -139,6 +139,18 @@ describe('certainSpan', () => {
     expect(certainSpan('x\n\nSame.\n', { ...same, start: 20 })).toEqual({ start: 3, end: 8 });
   });
 
+  it('is null for a copy that may be gone, but follows text that a commit moved', () => {
+    // Made on an uncommitted copy of the paragraph.
+    const text = 'Intro.\n\nThe cost is 10.\n';
+    const anchor = { exact: '10', prefix: 'The cost is ', suffix: '.', start: 37, rev: 'r1' };
+    expect(certainSpan(text, anchor, 'r1')).toBeNull();
+    expect(certainSpan(text, anchor, 'r2')).toEqual({ start: 20, end: 22 });
+    expect(certainSpan(text, { ...anchor, start: 20 }, 'r1')).toEqual({ start: 20, end: 22 });
+    const results = ['r1', 'r2'].map(head => suggestionPreview(text, anchor, '20', '', true, head).resultHtml);
+    expect(results[0]).toBeNull();
+    expect(results[1]).toContain('20');
+  });
+
   it('follows decomposed text and a selection of several lines', () => {
     expect(certainSpan('Un Cafe\u0301 noir.\n', { exact: 'Cafe\u0301', prefix: 'Un ', suffix: ' noir.', start: 3 }))
       .toEqual({ start: 3, end: 7 });

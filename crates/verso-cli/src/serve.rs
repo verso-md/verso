@@ -13,6 +13,7 @@ use axum::{
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -1567,26 +1568,51 @@ fn make_head(store: &Store, rev_id: &str, canonical: &str, seen: Option<&str>) -
     crate::cli::reanchor_comments_to_rev(store, canonical, rev_id, true)
 }
 
-/// Re-anchor `records`, made on `working`, a working copy that differed from HEAD
-/// `head`, in `canonical`, HEAD's text that has just replaced it.
+/// The bytes of `text` that replacing `at` with `replacement` changes, leaving out what
+/// the two begin or end with alike. That can be done in two ways: in deleting one of
+/// two equal paragraphs, either could be the one that is gone. Both are returned.
+fn changed_ranges(text: &str, at: Range<usize>, replacement: &str) -> Vec<Range<usize>> {
+    let (old, new) = (&text.as_bytes()[at.clone()], replacement.as_bytes());
+    if old == new {
+        return Vec::new();
+    }
+    let shorter = old.len().min(new.len());
+    let same =
+        |pairs: &mut dyn Iterator<Item = (&u8, &u8)>| pairs.take_while(|(a, b)| a == b).count();
+    let before = same(&mut old.iter().zip(new));
+    let after = same(&mut old.iter().rev().zip(new.iter().rev()));
+    vec![
+        at.start + before..at.end - after.min(shorter - before),
+        at.start + before.min(shorter - after)..at.end - after,
+    ]
+}
+
+/// Re-anchor `records`, made on a working copy that differed from HEAD `head`, in
+/// `canonical`, HEAD's text that has just replaced it. `working` is that copy, with the
+/// ranges of it that were changed to get there.
 fn reanchor_from_working_copy(
     store: &Store,
     records: Vec<serde_json::Value>,
-    working: &str,
+    (working, changed): (&str, &[Range<usize>]),
     canonical: &str,
     head: &str,
 ) -> Result<()> {
     use verso_core::reanchor::{anchor_fits, AnchoredText};
     // A suggestion on a copy of a paragraph must not move to the original when the
-    // copy is removed.
+    // copy is removed. Nor may it stay where it is, if that has the original now.
     let from_working = AnchoredText::new(canonical, "", Some(working));
     let is_gone = |record: &serde_json::Value| {
         record["type"] == "suggestion"
             && record["status"] == "pending"
             && serde_json::from_value::<Anchor>(record["anchor"].clone()).is_ok_and(|anchor| {
+                let at = verso_core::edit::usv_range_to_bytes(working, anchor.start, anchor.end);
+                let is_changed = at.is_some_and(|(start, end)| {
+                    changed.iter().any(|c| c.start < end && start < c.end)
+                });
                 anchor_fits(working, &anchor)
-                    && !anchor_fits(canonical, &anchor)
-                    && !matches!(from_working.locate(&anchor), Ok(Some(_)))
+                    && (is_changed
+                        || (!anchor_fits(canonical, &anchor)
+                            && !matches!(from_working.locate(&anchor), Ok(Some(_)))))
             })
     };
     let (gone, mut records): (Vec<_>, Vec<_>) = records.into_iter().partition(is_gone);
@@ -2392,7 +2418,20 @@ async fn post_doc_edits(
                 .filter(|c| c.pointer("/anchor/rev").and_then(|v| v.as_str()) == Some(&head))
                 .collect();
             make_head(store, &head, &canonical, Some(&working))?;
-            reanchor_from_working_copy(store, on_working_copy, &working, &canonical, &head)?;
+            let changed: Vec<Range<usize>> = req
+                .edits
+                .iter()
+                .zip(&outcomes)
+                .filter_map(|(edit, outcome)| match *outcome {
+                    verso_core::edit::EditOutcome::Applied { start, end } => {
+                        Some(changed_ranges(&working, start..end, &edit.replacement))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let working = (working.as_str(), changed.as_slice());
+            reanchor_from_working_copy(store, on_working_copy, working, &canonical, &head)?;
             return Ok(DocEditsOutcome::Committed(DocEditsResponse {
                 rev_id: head,
                 content_hash,
@@ -8758,16 +8797,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_changed_ranges_leaves_out_what_stays() {
+        let text = "- [ ] a\n- [ ] a\n";
+        let changed = |at, new| changed_ranges(text, at, new);
+        assert_eq!(changed(0..8, "- [x] a\n"), [3..4, 3..4]);
+        assert_eq!(changed(0..8, ""), [0..8, 0..8]);
+        assert_eq!(changed(0..16, "- [ ] a\n"), [8..16, 0..8]);
+        assert_eq!(changed(6..7, "a b"), [7..7, 6..6]);
+        assert_eq!(changed(0..8, "- [ ] a\n"), []);
+    }
+
     /// As above, when an edit in the browser removes the copy.
     #[tokio::test]
     async fn test_edit_that_removes_a_copy_leaves_its_suggestion_behind() {
+        // The second paragraph, then the first, whose offsets the second one gets.
+        for (start, exact, prefix, gone) in [
+            (14, "\nSame.\n", "Same.\n", "second"),
+            (8, "Same.\n\n", "Intro.\n\n", "first"),
+        ] {
+            assert_edit_leaves_suggestion_behind(start, exact, prefix, gone).await;
+        }
+    }
+
+    async fn assert_edit_leaves_suggestion_behind(
+        start: usize,
+        exact: &str,
+        prefix: &str,
+        gone: &str,
+    ) {
         let root = tmp_dir();
         let head = "Intro.\n\nSame.\n";
         let rev = init_doc_with_revision(&root, head, "test-contributor");
         let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
         let copied = "Intro.\n\nSame.\n\nSame.\n";
         store.overwrite_working_copy(copied).unwrap();
-        for (id, start) in [("original", 8), ("copy", 15)] {
+        for (id, start) in [("first", 8), ("second", 15)] {
             let s = serde_json::json!({
                 "id": id, "type": "suggestion", "contributor": "test-contributor",
                 "created_at": "2025-01-01T00:00:00.000Z",
@@ -8783,8 +8848,8 @@ mod tests {
             serde_json::json!({
                 "base_rev": rev,
                 "edits": [{"anchor": {
-                    "rev": rev, "start": 14, "end": 21, "exact": "\nSame.\n",
-                    "prefix": "Same.\n", "suffix": "",
+                    "rev": rev, "start": start, "end": start + exact.len(), "exact": exact,
+                    "prefix": prefix, "suffix": "",
                 }, "replacement": ""}],
             }),
         )
@@ -8792,12 +8857,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{resp}");
         assert_eq!(store.read_working_copy().unwrap(), head);
         for record in store.read_comments().unwrap() {
-            let (state, start) = match record["id"].as_str() {
-                Some("copy") => ("stale", 15),
-                _ => ("attached", 8),
-            };
-            assert_eq!(record["anchor_state"], state, "{record}");
-            assert_eq!(record["anchor"]["start"], start);
+            let start = if record["id"] == "first" { 8 } else { 15 };
+            if record["id"] == gone {
+                assert_eq!(record["anchor_state"], "stale", "{record}");
+                assert_eq!(record["anchor"]["start"], start);
+            } else if gone == "second" {
+                assert_eq!(record["anchor_state"], "attached", "{record}");
+                assert_eq!(record["anchor"]["start"], start);
+            }
             assert_eq!(record["anchor"]["rev"], rev.as_str());
         }
         fs::remove_dir_all(&root).unwrap();
