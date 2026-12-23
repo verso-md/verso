@@ -103,7 +103,7 @@
   const suggestionStamp = new DraftStamp();
   let commentAnchor: Anchor | null = null;
   let suggestionAnchor: Anchor | null = null;
-  // The last attempt was refused until the document is committed, so nothing was stored.
+  // An attempt with this anchor was refused until the document is committed.
   let awaitingCommit = false;
 
   // The content and revision the selection's source offsets refer to, captured when
@@ -256,10 +256,14 @@
     // Once it is committed, the same text is in a revision that the anchor can name.
     const latest = get(doc);
     if (awaitingCommit && latest?.head && latest.head !== suggestionAnchor.rev) {
-      suggestionAnchor = anchorAfterCommit(suggestionAnchor, shownDoc.content, latest.content, latest.head)
-        ?? suggestionAnchor;
+      const committed = anchorAfterCommit(suggestionAnchor, shownDoc.content, latest.content, latest.head);
+      if (committed) {
+        suggestionAnchor = committed;
+        awaitingCommit = false;
+      }
     }
     const anchor = suggestionAnchor;
+    const mayLackCommit = awaitingCommit && latest?.head === anchor.rev;
 
     try {
       const identity = get(effectiveIdentity) ?? undefined;
@@ -278,7 +282,11 @@
       onClose();
     } catch (e) {
       console.error('Failed to post suggestion:', e);
-      awaitingCommit = e instanceof UncommittedCopyError;
+      if (e instanceof UncommittedCopyError) awaitingCommit = true;
+      if (e instanceof StaleRevisionError && mayLackCommit) {
+        submitError = { message: "Couldn't post suggestion. This page is still loading the commit. Try again in a moment.", retryable: true };
+        return;
+      }
       if (e instanceof StaleRevisionError) anchorStale = true;
       const info = describeSubmitError(e);
       submitError = { message: `Couldn't post suggestion. ${info.message}`, retryable: info.retryable };
