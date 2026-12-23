@@ -3262,7 +3262,13 @@ async fn accept_suggestion_as(
             store.append_comment(&line)?;
 
             // Mark overlapping pending suggestions as not_applicable.
-            for other in target.overlapping(&all, id, &typed_anchor, &(found_start..found_end)) {
+            let accepted = crate::ops::Accepted {
+                id,
+                anchor: &typed_anchor,
+                replacement: &replacement,
+                replaced: found_start..found_end,
+            };
+            for other in target.overlapping(&all, &accepted) {
                 let mut na = other.clone();
                 na["status"] = serde_json::json!("not_applicable");
                 na["last_modified"] = serde_json::json!(crate::time::next_last_modified(

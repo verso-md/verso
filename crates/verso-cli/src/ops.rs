@@ -1292,11 +1292,30 @@ pub(crate) fn revision_text(store: &Store, rev: &str) -> Option<String> {
     String::from_utf8(store.read_object(&hash).ok()?).ok()
 }
 
-/// Where byte `at` of `raw` is in its canonical form.
-fn canonical_offset(raw: &str, at: usize) -> usize {
+/// Where byte `at` of `raw` is in `canonical`, its canonical form. Where that has less
+/// whitespace, it is the end of what is left.
+fn canonical_offset(raw: &str, canonical: &str, at: usize) -> usize {
     // The end of a text is canonicalized differently, so don't let it be the end.
     let before = canon::canonicalize(&format!("{}x", &raw[..at]));
-    before.len() - "x\n".len()
+    let before = &before[..before.len() - "x\n".len()];
+    let same = before.chars().zip(canonical.chars());
+    same.take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum()
+}
+
+/// Whether two ranges have text in common, or an empty one is inside the other.
+fn ranges_overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// A suggestion that is being accepted.
+pub(crate) struct Accepted<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) anchor: &'a Anchor,
+    pub(crate) replacement: &'a str,
+    /// The range of the canonicalized file that is replaced.
+    pub(crate) replaced: Range<usize>,
 }
 
 /// The file an accepted suggestion changes, to find anchors in.
@@ -1304,6 +1323,8 @@ pub(crate) struct AcceptTarget<'a> {
     store: &'a Store,
     /// `HEAD` and its text, if there is one.
     head: Option<(&'a str, &'a str)>,
+    /// The file, canonicalized.
+    text: &'a str,
     /// The file as it is.
     content: &'a str,
     /// The file, for anchors on `HEAD`.
@@ -1335,6 +1356,7 @@ impl<'a> AcceptTarget<'a> {
         AcceptTarget {
             store,
             head,
+            text,
             content,
             file: AnchoredText::new(text, content, committed),
             from_head: AnchoredText::new(text, "", committed),
@@ -1382,16 +1404,9 @@ impl<'a> AcceptTarget<'a> {
     }
 
     /// Which of `others` overlap `accepted`, all on revision `rev`, going by their
-    /// offsets alone. `replaced` is the range of the canonicalized file that accepting
-    /// it replaces. The offsets can be for the text of `rev` or, if that is `HEAD`, for
-    /// the file. If one fits both, it must overlap in both to do so for certain.
-    fn overlap_by_offsets(
-        &self,
-        rev: &str,
-        accepted: &Anchor,
-        replaced: &Range<usize>,
-        others: &[&Anchor],
-    ) -> Vec<bool> {
+    /// offsets alone. Those can be for the text of `rev` or, if that is `HEAD`, for the
+    /// file. If they fit both, the two must overlap in both to do so for certain.
+    fn overlap_by_offsets(&self, rev: &str, accepted: &Accepted, others: &[&Anchor]) -> Vec<bool> {
         let older;
         let (committed, file) = match self.head {
             Some((head, text)) if head == rev => (Some(text), Some(self.content)),
@@ -1402,69 +1417,110 @@ impl<'a> AcceptTarget<'a> {
         };
         // Unlike `anchor_fits`, also for the empty anchors of older versions.
         let fitting = |text: &str, anchor: &Anchor| {
-            usv_range_to_bytes(text, anchor.start, anchor.end).filter(|&(start, end)| {
-                text[start..end] == anchor.exact
-                    && text[..start].ends_with(&anchor.prefix)
-                    && text[end..].starts_with(&anchor.suffix)
-            })
+            let (start, end) = usv_range_to_bytes(text, anchor.start, anchor.end)?;
+            let fits = text[start..end] == anchor.exact
+                && text[..start].ends_with(&anchor.prefix)
+                && text[end..].starts_with(&anchor.suffix);
+            fits.then_some(start..end)
         };
         let is_only_one = |text: &str, anchor: &Anchor| {
             let in_context = [&*anchor.prefix, &*anchor.exact, &*anchor.suffix].concat();
             occurrences(text, in_context).take(2).count() == 1
         };
-        let fits_committed = committed.is_some_and(|text| fitting(text, accepted).is_some());
+        // What is replaced, in the text of `rev`. If it is a deleted line, that must be
+        // the whole line there too.
+        let replaced = &accepted.replaced;
+        let committed_replaced = committed.and_then(|text| {
+            let at = fitting(text, accepted.anchor)?;
+            let (start, end) = accept_span(text, at.start, at.end, accepted.replacement);
+            let is_same = text[start..end] == self.text[replaced.clone()];
+            Some(if is_same { start..end } else { at })
+        });
         let overlaps = |other: &&Anchor| {
-            let offsets_overlap = accepted.start < other.end && other.start < accepted.end;
-            let in_committed = committed.and_then(|text| Some((text, fitting(text, other)?)));
-            let in_file = file.and_then(|text| Some((text, fitting(text, other)?)));
-            let is_replaced = |(file, (start, end)): (&str, (usize, usize))| {
-                canonical_offset(file, start) < replaced.end
-                    && canonical_offset(file, end) > replaced.start
+            let in_committed = committed.and_then(|text| fitting(text, other));
+            let in_file = file.and_then(|text| {
+                let at = fitting(text, other)?;
+                let offset = |at| canonical_offset(text, self.text, at);
+                Some(offset(at.start)..offset(at.end))
+            });
+            let in_committed_overlaps = |at: &Range<usize>| {
+                let replaced = committed_replaced.as_ref();
+                replaced.map(|replaced| ranges_overlap(at, replaced))
             };
             match (in_committed, in_file) {
                 (None, None) => false,
-                (Some(_), None) => offsets_overlap && fits_committed,
-                (None, Some(at)) => is_replaced(at),
-                (Some((committed, (was, _))), Some((file, (now, _)))) => {
-                    // `accepted` may only fit the file, if there is an edit in its
-                    // context. The other one is then in the same place in both if only
-                    // the text on one side of it was edited. But that can also be a
-                    // similar text that was inserted there, unless it is the only one.
-                    let is_same_place = || {
-                        (committed[..was] == file[..now]
-                            || (was == now && committed[was..] == file[now..]))
-                            && is_only_one(committed, other)
-                            && is_only_one(file, other)
+                (Some(at), None) => in_committed_overlaps(&at) == Some(true),
+                (None, Some(at)) => ranges_overlap(&at, replaced),
+                (Some(was), Some(now)) => {
+                    // `accepted` may only fit the file. The other one must then be on
+                    // the same text in both, and not on similar text that was inserted
+                    // where that was.
+                    let is_same_text = || match self.file.moved_from_committed(was.clone()) {
+                        Some(at) => at == now,
+                        None => [committed, file]
+                            .iter()
+                            .flatten()
+                            .all(|text| is_only_one(text, other)),
                     };
-                    offsets_overlap
-                        && (fits_committed || is_same_place())
-                        && is_replaced((file, (now, now + other.exact.len())))
+                    ranges_overlap(&now, replaced)
+                        && in_committed_overlaps(&was).unwrap_or_else(is_same_text)
                 }
             }
         };
         others.iter().map(overlaps).collect()
     }
 
-    /// The pending suggestions in `records`, other than `id`, whose text overlaps
-    /// `replaced`: the range of the canonicalized file that accepting `id`, with the
-    /// anchor `accepted`, replaces. One that can't be located for certain isn't
-    /// included, unless its offsets say that it overlaps.
+    /// Whether `other` can overlap `accepted`: if not, there is no need to look for it
+    /// in the whole text, which takes long for many suggestions. It can if its text is
+    /// where the replaced text is, ignoring whitespace, or if its offsets are there.
+    fn may_overlap(&self, accepted: &Accepted, other: &Anchor) -> bool {
+        let words = |text: &str| -> String { text.nfc().filter(|c| !c.is_whitespace()).collect() };
+        let exact = words(&other.exact);
+        let Range { start, end } = accepted.replaced;
+        // The replaced range can be longer than the anchor, by the rest of the line.
+        let anchor = accepted.anchor;
+        let anchored = anchor.end.saturating_sub(anchor.start);
+        let longer = self.text[start..end]
+            .chars()
+            .count()
+            .saturating_sub(anchored);
+        let near = anchor.start.saturating_sub(longer)..anchor.end.saturating_add(longer);
+        if exact.is_empty() || (other.start <= near.end && other.end >= near.start) {
+            return true;
+        }
+        // As much text on each side as an overlapping one can have.
+        let count = exact.chars().count();
+        let mut before = self.text[..start].char_indices().rev();
+        let from = before.by_ref().filter(|(_, c)| !c.is_whitespace());
+        let from = from.take(count).last().map_or(start, |(at, _)| at);
+        let after = self.text[end..].char_indices();
+        let to = after.filter(|(_, c)| !c.is_whitespace()).take(count).last();
+        let to = to.map_or(end, |(at, c)| end + at + c.len_utf8());
+        words(&self.text[from..to]).contains(&exact)
+    }
+
+    /// The pending suggestions in `records` whose text overlaps what `accepted`
+    /// replaces. One that can't be located for certain isn't included, unless its
+    /// offsets say that it overlaps.
     pub(crate) fn overlapping<'r>(
         &self,
         records: &'r [serde_json::Value],
-        id: &str,
-        accepted: &Anchor,
-        replaced: &Range<usize>,
+        accepted: &Accepted,
     ) -> Vec<&'r serde_json::Value> {
         // Grouped by revision, to hold the text of only one at a time.
         let mut others: BTreeMap<String, Vec<(&serde_json::Value, Anchor)>> = BTreeMap::new();
         for other in records {
-            if other["type"] != "suggestion" || other["status"] != "pending" || other["id"] == id {
+            if other["type"] != "suggestion"
+                || other["status"] != "pending"
+                || other["id"] == accepted.id
+            {
                 continue;
             }
             if let Ok(anchor) = serde_json::from_value::<Anchor>(other["anchor"].clone()) {
-                let same_rev = others.entry(anchor.rev.clone()).or_default();
-                same_rev.push((other, anchor));
+                if self.may_overlap(accepted, &anchor) {
+                    let same_rev = others.entry(anchor.rev.clone()).or_default();
+                    same_rev.push((other, anchor));
+                }
             }
         }
         let mut overlapping = Vec::new();
@@ -1473,14 +1529,14 @@ impl<'a> AcceptTarget<'a> {
             let Some(found) = self.locate(&rev, &anchors) else {
                 continue;
             };
-            let by_offsets = if rev == accepted.rev && found.iter().any(|at| at.is_err()) {
-                self.overlap_by_offsets(&rev, accepted, replaced, &anchors)
+            let by_offsets = if rev == accepted.anchor.rev && found.iter().any(|at| at.is_err()) {
+                self.overlap_by_offsets(&rev, accepted, &anchors)
             } else {
                 vec![false; anchors.len()]
             };
             for (((other, _), at), by_offsets) in others.iter().zip(found).zip(by_offsets) {
                 let overlaps = match at {
-                    Ok(at) => at.start < replaced.end && at.end > replaced.start,
+                    Ok(at) => ranges_overlap(&at, &accepted.replaced),
                     Err(_) => by_offsets,
                 };
                 if overlaps {
@@ -1662,6 +1718,25 @@ fn span_in_file(canonical: &str, raw: &str, span: Range<usize>) -> Option<Range<
     same.then_some(start + bom..end + bom)
 }
 
+/// [`span_in_file`] for `replaced`, which is `span` or, if the rest of its line is
+/// deleted too, that line. The line can have other whitespace and another line ending
+/// in the file, or no line ending.
+fn widened_in_file(
+    canonical: &str,
+    raw: &str,
+    span: &Range<usize>,
+    replaced: &Range<usize>,
+) -> Option<Range<usize>> {
+    let mut at = span_in_file(canonical, raw, replaced.start..span.end)?;
+    if replaced.end > span.end {
+        let rest = &raw[at.end..];
+        let line = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
+        let line_ending = ["\r\n", "\n", "\r"].iter().find(|e| line.starts_with(**e));
+        at.end += rest.len() - line.len() + line_ending.map_or(0, |e| e.len());
+    }
+    Some(at)
+}
+
 /// Apply the suggestion with this ID prefix to the working copy, and commit
 /// the working copy if `and_commit`.
 pub(crate) fn apply_suggestion(
@@ -1814,23 +1889,16 @@ pub(crate) fn apply_suggestion(
                     }
                 ),
             };
+            // A deletion that empties its line removes the line too.
             let (start, end) = accept_span(&canonical, range.start, range.end, replacement);
             let replaced = start..end;
             // Keep the rest of the file as it is, such as its line endings.
-            let range = match span_in_file(&canonical, &working, range.clone()) {
-                Some(range) => range,
-                None => {
-                    content = canonical.clone();
-                    range
-                }
-            };
-            // A deletion that empties its line removes the line too. A byte order mark
-            // isn't part of the line.
-            let body = content.trim_start_matches('\u{FEFF}');
-            let bom = content.len() - body.len();
-            let (start, end) = accept_span(body, range.start - bom, range.end - bom, replacement);
-            let (start, end) = (start + bom, end + bom);
-            content.replace_range(start..end, replacement);
+            let in_file = widened_in_file(&canonical, &working, &range, &replaced);
+            let in_file = in_file.unwrap_or_else(|| {
+                content = canonical.clone();
+                replaced.clone()
+            });
+            content.replace_range(in_file, replacement);
             replaced
         } else {
             // Empty exact: use prefix/suffix to locate the insertion point
@@ -1865,7 +1933,7 @@ pub(crate) fn apply_suggestion(
                 ),
                 1 => {
                     content.insert_str(positions[0], replacement);
-                    let at = canonical_offset(&working, positions[0]);
+                    let at = canonical_offset(&working, &canonical, positions[0]);
                     at..at
                 }
                 n => fail!(Ambiguous,
@@ -1914,7 +1982,13 @@ pub(crate) fn apply_suggestion(
 
         let mut not_applicable = Vec::new();
         // Mark overlapping pending suggestions as not_applicable (spec Section 16.2)
-        for other in target.overlapping(&all_comments, &id, &typed, &replaced) {
+        let accepted = Accepted {
+            id: &id,
+            anchor: &typed,
+            replacement,
+            replaced,
+        };
+        for other in target.overlapping(&all_comments, &accepted) {
             let other_id = other["id"].as_str().unwrap_or("");
             let mut invalidated = other.clone();
             invalidated["status"] = serde_json::Value::String("not_applicable".to_string());
@@ -6152,6 +6226,125 @@ mod tests {
         let applied = apply_suggestion(&store, &whole.unwrap().value.id, false, AGENT).unwrap();
         assert_eq!(store_text(&store), format!("{line} yesterday.\nX\n"));
         assert_eq!(applied.value.not_applicable, Vec::<String>::new());
+    }
+
+    /// `suggest_at`, with the context that the browser adds.
+    fn suggest_in_context(store: &Store, id: &str, text: &str, (exact, new): (&str, &str)) {
+        suggest_at(store, id, text, (exact, new));
+        let mut made = store.read_comments().unwrap().pop().unwrap();
+        assert_eq!(made["id"], id);
+        let offset = |name: &str| made["anchor"][name].as_u64().unwrap() as usize;
+        let rev = store.read_head().unwrap().unwrap();
+        let anchor = build_anchor(text, &rev, offset("start"), offset("end"));
+        made["anchor"] = serde_json::to_value(anchor).unwrap();
+        store.append_comment(&made.to_string()).unwrap();
+    }
+
+    /// The applied one was made on the file, and the other one's offsets fit both texts.
+    #[test]
+    fn overlaps_are_found_between_uncommitted_edits() {
+        let head = "A note.\n\nFix teh big cat, and then make sure that all the other things \
+                    are done. The very old plan stays.\n\nAlso teh dog.\n";
+        for (note, plan) in [("A", "quite"), ("B", "quite"), ("é", "quite"), ("é", "")] {
+            let file = head.replacen('A', note, 1).replace("very", plan);
+            let (_dir, store) = doc(head);
+            store.overwrite_working_copy(&file).unwrap();
+            suggest_in_context(&store, "aaaaaaaa", &file, ("teh big cat", "the big cat"));
+            suggest_in_context(&store, "bbbbbbbb", head, ("teh", "the"));
+            let applied = apply_suggestion(&store, "aaaaaaaa", false, AGENT).unwrap();
+            assert_eq!(applied.value.not_applicable, ["bbbbbbbb"], "{note} {plan}");
+        }
+    }
+
+    /// The space can only be found by its offsets, as there are others.
+    #[test]
+    fn a_deleted_line_overlaps_its_indentation() {
+        let head = "a\n b c d e\nsome text\n";
+        for (file, after, overlaps) in [
+            ("A\n b c d e\nsome text\n", "A\nsome text\n", true),
+            // The line isn't deleted, as it has more text now.
+            (
+                "a\n b c d e more\nsome text\n",
+                "a\n  more\nsome text\n",
+                false,
+            ),
+        ] {
+            let (_dir, store) = doc(head);
+            store.overwrite_working_copy(file).unwrap();
+            suggest_in_context(&store, "aaaaaaaa", head, ("b c d e", ""));
+            suggest_at(&store, "bbbbbbbb", head, (" ", "- "));
+            let applied = apply_suggestion(&store, "aaaaaaaa", false, AGENT).unwrap();
+            assert_eq!(store_text(&store), after);
+            let expected: &[&str] = if overlaps { &["bbbbbbbb"] } else { &[] };
+            assert_eq!(applied.value.not_applicable, expected, "{file}");
+        }
+    }
+
+    /// What is deleted from the file is what is compared with the other suggestions.
+    #[test]
+    fn a_deleted_line_is_the_same_in_the_file_and_in_canonical_text() {
+        for (head, file, other, after) in [
+            ("b\nc\n", "b\u{a0}\nc\n", "\nc", "c\n"),
+            ("b\nc\n", "b\rc\n", "\nc", "c\n"),
+            ("b\nc\n", "\u{feff}b \t\r\nc\r\n", "\nc", "\u{feff}c\r\n"),
+            ("a\n  b\n", "a\r\n  b", "  ", "a\r\n"),
+            ("a\nb\n", "a\r\nb\r\n\r\n", "b\n", "a\r\n\r\n"),
+        ] {
+            let (_dir, store) = doc(head);
+            store.overwrite_working_copy(file).unwrap();
+            suggest_at(&store, "aaaaaaaa", head, ("b", ""));
+            suggest_at(&store, "bbbbbbbb", head, (other, "X"));
+            let applied = apply_suggestion(&store, "aaaaaaaa", false, AGENT).unwrap();
+            let found = store.read_working_copy().unwrap();
+            assert_eq!(found, after, "{file:?}");
+            assert_eq!(applied.value.not_applicable, ["bbbbbbbb"], "{file:?}");
+        }
+    }
+
+    /// The file has more spaces on the blank line than the canonical text.
+    #[test]
+    fn an_insertion_on_a_blank_line_overlaps_nothing_after_it() {
+        let head = "a\n  \none two three\n";
+        let (_dir, store) = doc(head);
+        store
+            .overwrite_working_copy(&head.replace("  \n", "        \n"))
+            .unwrap();
+        suggest_at(&store, "bbbbbbbb", head, ("one two", "X"));
+        suggest_at(&store, "aaaaaaaa", head, ("a", "Y"));
+        let mut blank = store.read_comments().unwrap().pop().unwrap();
+        blank["anchor"]["start"] = json!(2);
+        blank["anchor"]["end"] = json!(2);
+        blank["anchor"]["exact"] = json!("");
+        blank["anchor"]["suffix"] = json!("  \none");
+        store.append_comment(&blank.to_string()).unwrap();
+        let applied = apply_suggestion(&store, "aaaaaaaa", false, AGENT).unwrap();
+        assert_eq!(applied.value.not_applicable, Vec::<String>::new());
+    }
+
+    /// Looking for each one in the whole text takes minutes.
+    #[test]
+    fn suggestions_elsewhere_are_ruled_out_fast() {
+        let head = format!("{}Fix teh cat. Then teh dog.\n", "word\n".repeat(200_000));
+        for file in [head.clone(), format!("New.\n{head}")] {
+            let (dir, store) = doc(&head);
+            store.overwrite_working_copy(&file).unwrap();
+            suggest_at(&store, "aaaaaaaa", &head, ("Fix teh cat", "X"));
+            suggest_at(&store, "bbbbbbbb", &head, ("teh cat", "Y"));
+            suggest_at(&store, "cccccccc", &head, ("dog", "Z"));
+            let mut other = store.read_comments().unwrap().pop().unwrap();
+            for i in 0..2_000 {
+                other["id"] = json!(format!("cccc{i:04}"));
+                store.append_comment(&other.to_string()).unwrap();
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let applied = apply_suggestion(&store, "aaaaaaaa", false, AGENT).unwrap();
+                send.send(applied.value.not_applicable)
+            });
+            let found = receive.recv_timeout(std::time::Duration::from_secs(30));
+            assert_eq!(found.expect("it took too long"), ["bbbbbbbb"]);
+            drop(dir);
+        }
     }
 
     /// Deleting all of a line's words deletes the line.
