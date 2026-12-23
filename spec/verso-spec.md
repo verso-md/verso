@@ -1339,7 +1339,7 @@ The match is **doubtful** if it is newly inside a word, or if not more parts fit
 
 - If the anchored text was all the text of its row or rows, that is one more part that fits. It was if the cells before and the cells after both have no character other than `|`, `-` and whitespace in the old text, the row is not cut on either side, and neither has changed.
 - If there are no rows above, neither in the old text nor for the match, and the table is not cut there, rows below that have changed don't count: the match is still in the header row, and adding a column changes every row.
-- If all cells of the line directly above were dashes, there were no rows below, and both the rows above and the rows below fit, they are one part that fits, not two: many tables have the same header.
+- If the anchored text was in the only row of its table, and both the rows above and the rows below fit, they are one part that fits, not two: many tables have the same header. It was if there were no rows below, all cells of the line directly above were dashes, and at most one row of the table is stored above that line.
 
 Where other sections ask whether the prefix fits, it does if neither the rows above nor the cells before have changed. The suffix fits if neither the cells after nor the rows below have.
 

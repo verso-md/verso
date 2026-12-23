@@ -1881,7 +1881,7 @@
     {
       "id": "table/repeated-header-and-cut-prefix",
       "section": "14.8",
-      "description": "the same if the stored prefix begins in a row above it",
+      "description": "the same if the stored prefix begins in a row above it, which fits",
       "anchor": {
         "rev": "rev1",
         "start": 114,
@@ -1890,13 +1890,13 @@
         "prefix": "r text in it, so that the header is not stored | Yes |\n| Task | ",
         "suffix": " |\n| --- | --- |\n| b | No |"
       },
-      "content": "| Task | Done |\n| --- | --- |\n| a row with a longer text in it, so that the header is not stored | Yes |\n| c | No |\n| Task | Done |\n| --- | --- |\n| b | No |\n",
+      "content": "| Task | Done |\n| --- | --- |\n| a row with a longer text in it, so that the header is not stored | Yes |\n| Task | Done |\n| --- | --- |\n| b | new |\n",
       "expected": {
         "state": "ATTACHED",
-        "start": 125,
-        "end": 129,
-        "prefix": "t, so that the header is not stored | Yes |\n| c | No |\n| Task | ",
-        "suffix": " |\n| --- | --- |\n| b | No |\n"
+        "start": 114,
+        "end": 118,
+        "prefix": "r text in it, so that the header is not stored | Yes |\n| Task | ",
+        "suffix": " |\n| --- | --- |\n| b | new |\n"
       }
     },
     {
@@ -2065,6 +2065,48 @@
         "end": 89,
         "prefix": "ne |\n> | -------- | ---- |\n> | a        | Yes  |\n> | b        | ",
         "suffix": " | c        | Yes  |\n"
+      }
+    },
+    {
+      "id": "table/last-row-below-a-separator",
+      "section": "14.8",
+      "description": "a row of dashes further down is no delimiter row, so the rows above and the end of the table are two parts",
+      "anchor": {
+        "rev": "rev1",
+        "start": 80,
+        "end": 82,
+        "exact": "30",
+        "prefix": "| --- | --- |\n| one | 10 |\n| two | 20 |\n| --- | --- |\n| Total | ",
+        "suffix": " |"
+      },
+      "content": "| Item | Cost |\n| --- | --- |\n| one | 10 |\n| two | 20 |\n| --- | --- |\n| Sum | 30 |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 78,
+        "end": 80,
+        "prefix": "|\n| --- | --- |\n| one | 10 |\n| two | 20 |\n| --- | --- |\n| Sum | ",
+        "suffix": " |\n"
+      }
+    },
+    {
+      "id": "table/tie-of-equal-tables",
+      "section": "14.8",
+      "description": "two equal tables: the closer one, as the rows are not longer than the stored context",
+      "anchor": {
+        "rev": "rev1",
+        "start": 36,
+        "end": 39,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |"
+      },
+      "content": "New.\n\n| Task | Done |\n| --- | --- |\n| a | Yes |\n\nText.\n\n| Task | Done |\n| --- | --- |\n| a | Yes |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 42,
+        "end": 45,
+        "prefix": "New.\n\n| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n\nText.\n\n| Task | Done |\n| --- | --- |\n| a | Yes |\n"
       }
     }
   ]

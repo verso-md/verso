@@ -403,7 +403,8 @@ impl TableContext {
         let is_whole_row = [&before, &after]
             .iter()
             .all(|cells| !cells.is_cut && !cells.has_text());
-        let is_below_dashes = !is_first && {
+        // Further down, a row of dashes isn't the delimiter row.
+        let is_below_delimiters = (1..=2).contains(&first) && {
             let line = &old[lines[first - 1].clone()];
             cells(&line[markers(line)..])
                 .iter()
@@ -412,7 +413,7 @@ impl TableContext {
         let mut exact = String::new();
         normalize(old, at.clone(), false, |c, _| exact.push(c));
         Some(TableContext {
-            is_only_row: is_below_dashes && matches!(below, Rows::None),
+            is_only_row: is_below_delimiters && matches!(below, Rows::None),
             above,
             before,
             after,
@@ -841,6 +842,7 @@ mod tests {
             (format!("{long} | a |\n| [[b]] |"), true),
             (format!("{long} |\n\n| [[b]] |"), false),
             (format!("{long}\n[[b]]"), false),
+            (format!("{long}\n[[b]]\n\n| c |"), false),
             (format!("| [[a]] | {long} |\n| -"), true),
             (format!("| [[a]] | {long} |\n| -\n"), false),
             (format!("| [[a]] | {long} |\n| - b"), false),
