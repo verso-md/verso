@@ -1135,7 +1135,8 @@ pub(crate) fn apply_suggestion(
                     if canonical == committed {
                         ""
                     } else {
-                        ", and the working copy has uncommitted changes; commit first"
+                        ", and the working copy has uncommitted changes; commit first, \
+                         and check which one the suggestion is on"
                     }
                 ),
                 Err(UnsureAnchor::Edited) if canonical == committed => fail!(
@@ -1148,8 +1149,8 @@ pub(crate) fn apply_suggestion(
                 Err(UnsureAnchor::Edited) => fail!(
                     StaleAnchor,
                     "cannot apply suggestion {}: uncommitted changes affect its anchored text \"{}\", \
-                     and the match in the working copy may be other text; commit and try again, \
-                     or undo them",
+                     and the match in the working copy may be other text; undo them, \
+                     or reject it and suggest again",
                     id,
                     exact
                 ),
@@ -3413,7 +3414,10 @@ mod tests {
             ("20", "Total: 20 dollars\nper unit.\n"),
         ] {
             let (result, after) = apply(target, edited);
-            assert_fails(result, ErrorKind::StaleAnchor);
+            let message = assert_fails(result, ErrorKind::StaleAnchor);
+            // Committing would attach the suggestion to that other text.
+            assert!(!message.contains("commit first"), "{message}");
+            assert!(message.contains("undo them"), "{message}");
             assert_eq!(after, edited);
         }
         // It was kept, with edits around it.

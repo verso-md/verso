@@ -2983,14 +2983,22 @@ async fn accept_suggestion_as(
             let document =
                 verso_core::reanchor::AnchoredText::new(&text, &content, head_text.as_deref());
             let is_dirty = head_text.as_ref().is_some_and(|head| *head != text);
-            let hint = if is_dirty {
-                "; commit the changes to the file first"
-            } else {
-                ""
+            // Committing would attach the suggestion to the text that is there now,
+            // which is only right if that is the same text.
+            let hint = |e| {
+                match e {
+                _ if !is_dirty => "",
+                verso_core::reanchor::UnsureAnchor::Repeated => {
+                    "; commit the changes to the file first, and check which one the suggestion is on"
+                }
+                verso_core::reanchor::UnsureAnchor::Edited => {
+                    "; undo the changes to it, or reject the suggestion and make it again"
+                }
+            }
             };
             let found = document
                 .locate(&typed_anchor)
-                .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}{hint}")))?
+                .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}{}", hint(e))))?
                 .ok_or_else(|| anyhow::anyhow!("could not locate anchor text in document"))?;
             // A deletion that empties its line removes the line too, as `verso suggest
             // apply` does. The overlap pass below uses this widened span.
