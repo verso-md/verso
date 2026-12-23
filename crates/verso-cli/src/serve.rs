@@ -8805,7 +8805,7 @@ mod tests {
         assert_eq!(changed(0..8, ""), [0..8, 0..8]);
         assert_eq!(changed(0..16, "- [ ] a\n"), [8..16, 0..8]);
         assert_eq!(changed(6..7, "a b"), [7..7, 6..6]);
-        assert_eq!(changed(0..8, "- [ ] a\n"), []);
+        assert!(changed(0..8, "- [ ] a\n").is_empty());
     }
 
     /// As above, when an edit in the browser removes the copy.
