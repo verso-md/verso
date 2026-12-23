@@ -2180,11 +2180,18 @@ fn canonical_span(
         let before = &raw[from..at];
         let is_space = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r');
         let line = before.trim_end_matches(is_space);
-        let after_break = || (line != before).then(|| position_after(&format!("{line}  ")));
-        position_after(before)
-            .or_else(|| after_break().flatten())
-            .or_else(|| position_after(line))
-            .or_else(|| raw[at..].trim().is_empty().then_some(text.len()))
+        let rest = raw[at..].split(['\n', '\r']).next().unwrap_or("");
+        let found = if line != before && rest.trim().is_empty() {
+            // Of the whitespace at the end of a line, two spaces are kept or nothing.
+            // Looking for `before` could find the next line's indentation instead.
+            let is_break = format!("{}{rest}", &before[line.len()..]).ends_with("  ");
+            let kept = if is_break { 2 } else { 0 };
+            let spaces = before[line.len()..].chars().count();
+            position_after(line).map(|end| end + spaces.min(kept))
+        } else {
+            position_after(before)
+        };
+        found.or_else(|| raw[at..].trim().is_empty().then_some(text.len()))
     };
     let (start, end) = (position(at.start)?, position(at.end)?);
     (start < end).then_some(start..end)
@@ -2715,12 +2722,24 @@ mod tests {
             ("x   \n\n\n\nTT", "x   ", 0, 0..3),
             ("   \nT", "\nT", 3, 2..4),
             ("Todo \nx\n", "Todo ", 0, 0..4),
+            // The next line's indentation isn't the space of the blank line.
+            ("a\n \n  foo\n", "a\n ", 0, 0..2),
+            // Part of a hard line break.
+            ("x  \ny\n", "x ", 0, 0..2),
         ] {
             let text = crate::canon::canonicalize(raw);
             let a = spot(raw, exact, start, ("", ""));
             let at = locate_anchored_text(&text, raw, Some(&text), &a);
             assert_eq!(at, Ok(Some(found)), "{raw:?}");
         }
+        // As above, but the offsets also fit the committed text, with that indentation.
+        let raw = "a\n\n\n \n  foo\n";
+        let text = crate::canon::canonicalize(raw);
+        let at = canonical_span(raw, &text, &canonical_starts(raw), 0..5);
+        assert_eq!(at, Some(0..4));
+        let a = spot(raw, "a\n\n\n ", 0, ("", ""));
+        let found = locate_anchored_text(&text, raw, Some(&text), &a);
+        assert_eq!(found, Err(UnsureAnchor::Repeated));
     }
 
     /// Each part of a file is where canonicalizing all that is before it says.
