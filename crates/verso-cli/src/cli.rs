@@ -11298,13 +11298,18 @@ mod tests {
         }
     }
 
-    /// A change made while `unpack --force` replaces the store must not go to
-    /// the new store when that is about to be deleted.
-    #[cfg(not(windows))]
+    /// Whoever waits for the lock of a store that `unpack --force` is about to
+    /// give up must not get it while that store is still there: what they write
+    /// would be deleted with it.
+    #[cfg(unix)]
     #[test]
-    fn test_a_change_during_a_failing_forced_unpack_is_kept() {
+    fn test_a_failed_forced_unpack_keeps_its_lock_until_the_old_store_is_back() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let store = Store::init(dir.path(), "doc").unwrap();
+        store.set_excluded(true).unwrap();
         let bundle = dir.path().join("doc.verso");
         // Extracted, and only then found to have no HEAD revision.
         let mut tar = tar::Builder::new(Vec::new());
@@ -11314,6 +11319,7 @@ mod tests {
             ("manifest.json", &manifest[..]),
             ("config.toml", &config),
             ("HEAD", b"null\n"),
+            ("is-new", b""),
         ] {
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
@@ -11323,44 +11329,49 @@ mod tests {
         let packed = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
         fs::write(&bundle, packed).unwrap();
 
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let (is_done, changes) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let is_new = store.verso_dir().join("is-new");
+        let (is_done, waits) = (AtomicBool::new(false), AtomicUsize::new(0));
         let errors = std::thread::scope(|s| {
-            let changing = s.spawn(|| {
-                let mut last = None;
+            let waiting = s.spawn(|| {
                 while !is_done.load(Ordering::Relaxed) {
-                    // Lets `unpack` have the lock.
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    // Fails in the moment that there is no store.
-                    let Ok(_guard) = store.lock() else { continue };
-                    let Ok(config) = store.read_config() else {
+                    // Once this is there, `unpack` holds the lock.
+                    if !is_new.exists() {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let Ok(lock) = fs::File::open(store.lock_path()) else {
                         continue;
                     };
-                    assert_eq!(config.sync.excluded, last, "a change was lost");
-                    let next = last != Some(true);
-                    if store.set_excluded(next).is_ok() {
-                        last = Some(next);
-                        changes.fetch_add(1, Ordering::Relaxed);
-                    }
+                    // Returns as soon as it is released, unlike `Store::lock`.
+                    lock.lock().unwrap();
+                    waits.fetch_add(1, Ordering::Relaxed);
+                    let inode = lock.metadata().unwrap().ino();
+                    let now = fs::metadata(store.lock_path()).map(|m| m.ino());
+                    let is_there = now.is_ok_and(|now| now == inode) && is_new.exists();
+                    assert!(!is_there, "released before the old store was back");
                 }
             });
-            while changes.load(Ordering::Relaxed) == 0 && !changing.is_finished() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
             // Checked once the other thread has stopped, which a panic here
             // would keep it from.
             let mut errors = Vec::new();
-            while errors.len() < 30 && !changing.is_finished() {
+            let started = std::time::Instant::now();
+            while (errors.len() < 20 || waits.load(Ordering::Relaxed) == 0)
+                && !waiting.is_finished()
+                && started.elapsed() < std::time::Duration::from_secs(60)
+            {
                 errors.push(cmd_unpack(bundle.clone(), true, true).err());
             }
             is_done.store(true, Ordering::Relaxed);
-            changing.join().unwrap();
+            waiting.join().unwrap();
             errors
         });
         for error in errors {
             let error = format!("{:#}", error.unwrap());
             assert!(error.contains("no HEAD revision"), "{error}");
         }
+        assert!(waits.load(Ordering::Relaxed) > 0);
+        assert!(!is_new.exists());
+        assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
     }
 
     #[test]
