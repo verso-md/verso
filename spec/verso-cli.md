@@ -479,9 +479,9 @@ Its responses, like the daemon's, can't be shown in a frame.
 
 `--allow-origin <origin>` (repeatable) also accepts requests from that origin, and sends it CORS headers. They don't allow credentials, so where a token is required, pages of that origin can read responses only by sending the token, not with the session cookie.
 
-A suggestion made in the browser on uncommitted text is refused with `409`, and nothing is stored, if that text, with the text around it, occurs more than once in the file and more often than in `HEAD`: it may be a copy, and if that were removed, accepting the suggestion could replace the original. The user should commit first and then suggest again. The daemon does the same. `verso suggest create` and the `suggest` tool of `verso mcp` only make suggestions on the text of `HEAD`, so this doesn't concern them.
-
 No credentials are needed by default. With `--auth`, requests need them as on the daemon; the token is new on each run, and is printed at startup along with a sign-in link that works once.
+
+A suggestion made in the browser on uncommitted text is refused with `409` and the `code` `UNCOMMITTED_COPY`, and nothing is stored, if that text, with the text around it, occurs more than once in the file and more often than in `HEAD`: it may be a copy, and if that were removed, accepting the suggestion could replace the original. The user should commit first and then suggest again. The daemon does the same. `verso suggest create` and the `suggest` tool of `verso mcp` only make suggestions on the text of `HEAD`, so this doesn't concern them.
 
 ## `verso mcp [--author "<name> <<email>>"]`
 

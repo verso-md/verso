@@ -2861,11 +2861,16 @@ fn count_copies(text: &str, anchor: &Anchor) -> usize {
     let with_context = format!("{}{}{}", anchor.prefix, anchor.exact, anchor.suffix);
     let with_context: String = with_context.nfc().collect();
     // Without context on one side, the text ended there with its block. `Go` is not in
-    // `Google`, and re-anchoring wouldn't take it for that. Only for ASCII, as in some
-    // scripts any character can begin a word.
+    // `Google`, nor `10` in `10.5`, and re-anchoring wouldn't take it for that. Only for
+    // ASCII, as in some scripts any character can begin a word.
+    let bytes = text.as_bytes();
+    let is_digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+    let is_word = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphanumeric);
+    let is_point = |at: usize| {
+        at > 0 && matches!(bytes.get(at), Some(b'.' | b',')) && is_digit(at - 1) && is_digit(at + 1)
+    };
     let is_in_word = |at: usize| {
-        let is_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        is_word(text[..at].chars().next_back()) && is_word(text[at..].chars().next())
+        at > 0 && ((is_word(at - 1) && is_word(at)) || is_point(at) || is_point(at - 1))
     };
     verso_core::reanchor::find_ws_insensitive_matches(text, &with_context)
         .into_iter()
@@ -8887,6 +8892,19 @@ mod tests {
                 copied.replace(".\n", ". \n"),
                 ("The cost is ", "10", ". "),
                 0,
+            ),
+            // Only part of another number.
+            (
+                "A.\n\n- 10\n",
+                "New 10.5.\n\nA.\n\n- 10\n".to_string(),
+                ("", "10", ""),
+                1,
+            ),
+            (
+                "A.\n\n- 10\n",
+                "New 5,10.\n\nA.\n\n- 10\n".to_string(),
+                ("", "10", ""),
+                1,
             ),
             // Only part of another word.
             (
