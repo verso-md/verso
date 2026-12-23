@@ -50,6 +50,23 @@ async function throwIfStaleRevision(res: Response): Promise<void> {
   if (body?.error === 'stale_revision') throw new StaleRevisionError(body.head ?? null);
 }
 
+/** The server refused a suggestion because its text has an uncommitted copy (409 with
+ *  code `UNCOMMITTED_COPY`). `message` is the server's text, which says to commit
+ *  first. Resending can succeed after that, with an anchor on the new revision. */
+export class UncommittedCopyError extends HttpError {
+  constructor(message: string) {
+    super(409, message, message);
+    this.name = 'UncommittedCopyError';
+  }
+}
+
+/** Throw `UncommittedCopyError` if `res` is that refusal. */
+async function throwIfUncommittedCopy(res: Response): Promise<void> {
+  if (res.status !== 409) return;
+  const body = await res.clone().json().catch(() => null) as { error?: string; code?: string } | null;
+  if (body?.code === 'UNCOMMITTED_COPY' && body.error) throw new UncommittedCopyError(body.error);
+}
+
 /** The server refused a write because the document is over its storage caps
  *  (413 with code `DOCUMENT_FULL`). `message` is the server's text, which
  *  says the document is read-only and how to export it. */
@@ -515,6 +532,7 @@ export async function postSuggestion(
     signal: opts.signal,
   });
   await throwIfStaleRevision(res);
+  await throwIfUncommittedCopy(res);
   await throwIfDocumentFull(res);
   if (!res.ok) throw new HttpError(res.status, `POST ${path} failed: ${res.status}`);
   return readJson(res);

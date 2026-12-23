@@ -1468,7 +1468,7 @@ pub(crate) fn revision_text(store: &Store, rev: &str) -> Option<String> {
 
 /// Where byte `at` of `raw` is in `canonical`, its canonical form. Where that has less
 /// whitespace, it is the end of what is left.
-fn canonical_offset(raw: &str, canonical: &str, at: usize) -> usize {
+pub(crate) fn canonical_offset(raw: &str, canonical: &str, at: usize) -> usize {
     // The end of a text is canonicalized differently, so don't let it be the end.
     let before = canon::canonicalize(&format!("{}x", &raw[..at]));
     let before = &before[..before.len() - "x\n".len()];
@@ -6403,6 +6403,21 @@ pub(crate) mod tests {
         assert_eq!(places, [(1, "The first draft.".to_string())]);
         // An unchanged block can still have one.
         suggest(&store, &token(&store, 1), "2.").unwrap();
+    }
+
+    /// `verso serve` refuses a suggestion on such a copy. Here it is always on HEAD's text.
+    #[test]
+    fn a_suggestion_is_on_the_committed_text_when_there_is_an_uncommitted_copy() {
+        let head = "Intro.\n\nThe cost is 10.\n";
+        let (_dir, store) = doc(head);
+        let copied = format!("The cost is 10.\n\n{head}\nThe cost is 10.\n");
+        fs::write(store.working_copy_path(), copied).unwrap();
+        for target in [quote("10", None), AnchorTarget::Line(3)] {
+            suggest(&store, &target, "20").unwrap();
+            let made = store.read_comments().unwrap().pop().unwrap();
+            let anchor: Anchor = serde_json::from_value(made["anchor"].clone()).unwrap();
+            assert!(reanchor::anchor_fits(head, &anchor), "{anchor:?}");
+        }
     }
 
     #[test]

@@ -2854,6 +2854,66 @@ fn check_suggestion_exact(
     )))
 }
 
+/// Refuse, with 409, a suggestion on text that may be an uncommitted copy of other
+/// text. An anchor doesn't say which of the two it was made on, so if the copy were
+/// removed again, accepting the suggestion could replace the original.
+fn check_uncommitted_copy(
+    store: &Store,
+    anchor: &Anchor,
+) -> Result<Option<(StatusCode, Json<serde_json::Value>)>, AppError> {
+    use unicode_normalization::UnicodeNormalization;
+    use verso_core::reanchor::{anchor_fits, find_ws_insensitive_matches};
+
+    let Some(file) = store.read_working_copy_if_exists()? else {
+        return Ok(None);
+    };
+    let head = match store.read_head()? {
+        Some(head) => match crate::ops::revision_text(store, &head) {
+            Some(text) => text,
+            // Nothing to compare with, as in `check_suggestion_exact`.
+            None => return Ok(None),
+        },
+        None => String::new(),
+    };
+    // It was made on committed text, if not on HEAD's.
+    let named = crate::ops::revision_text(store, &anchor.rev);
+    if anchor_fits(&head, anchor) || named.is_some_and(|text| anchor_fits(&text, anchor)) {
+        return Ok(None);
+    }
+    let text = canon::canonicalize(&file);
+    let with_context = format!("{}{}{}", anchor.prefix, anchor.exact, anchor.suffix);
+    let with_context: String = with_context.nfc().collect();
+    let count = |text: &str| find_ws_insensitive_matches(text, &with_context).len();
+    let copies = count(&text);
+    if copies < 2 || copies <= count(&head) {
+        return Ok(None);
+    }
+    // The offsets can be for a file with CRLF line endings, for example, and fit HEAD
+    // but for that.
+    if anchor_fits(&file, anchor) {
+        if let Some((start, end)) =
+            verso_core::edit::usv_range_to_bytes(&file, anchor.start, anchor.end)
+        {
+            let position = |at| {
+                let at = crate::ops::canonical_offset(&file, &text, at);
+                text[..at].chars().count()
+            };
+            let (start, end) = (position(start), position(end));
+            let canonical = verso_core::anchor::build_anchor(&text, &anchor.rev, start, end);
+            if anchor_fits(&head, &canonical) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "This text has an uncommitted copy. Commit first, then suggest again.",
+            "code": "UNCOMMITTED_COPY",
+        })),
+    )))
+}
+
 async fn post_suggestion(
     Doc(doc): Doc,
     headers: HeaderMap,
@@ -2939,6 +2999,9 @@ async fn post_suggestion(
             }
             if let Some(rejection) = check_suggestion_exact(store, &typed_anchor)? {
                 return Ok(rejection);
+            }
+            if let Some(refusal) = check_uncommitted_copy(store, &typed_anchor)? {
+                return Ok(refusal);
             }
 
             // Register contributor if not already present (same as post_comment)
@@ -8605,6 +8668,152 @@ mod tests {
             assert_eq!(accepted.status(), StatusCode::OK, "{exact:?} {start}");
             assert_eq!(store.read_working_copy().unwrap(), expected);
             fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Post a suggestion while the file is `on_disk`, on its `nth` text (from 0) that is
+    /// `exact` with that context, as the browser does. Returns the response, and how many
+    /// records are stored then.
+    async fn suggest_on_disk(
+        head: &str,
+        on_disk: &str,
+        (prefix, exact, suffix): (&str, &str, &str),
+        nth: usize,
+    ) -> (StatusCode, serde_json::Value, usize) {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        let rev = init_doc_with_revision(&root, head, "test-contributor");
+        fs::write(root.join("document.md"), on_disk).unwrap();
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let with_context = format!("{prefix}{exact}{suffix}");
+        let (at, _) = on_disk.match_indices(&with_context).nth(nth).unwrap();
+        let start = on_disk[..at + prefix.len()].chars().count();
+        let body = serde_json::json!({
+            "contributor_name": "Ann", "contributor_email": "ann@example.com",
+            "anchor": {"rev": rev, "start": start, "end": start + exact.chars().count(),
+                       "exact": exact, "prefix": prefix, "suffix": suffix},
+            "replacement": "X", "from_rev": rev,
+        });
+        let resp = build_router(DocRegistry::single(store.clone()))
+            .oneshot(
+                Request::post("/api/suggestions")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let stored = store.read_comments().unwrap().len();
+        fs::remove_dir_all(&root).unwrap();
+        (status, serde_json::from_slice(&body).unwrap(), stored)
+    }
+
+    /// If the copy were removed, accepting could replace the original.
+    #[tokio::test]
+    async fn test_suggestion_on_an_uncommitted_copy_is_refused() {
+        let head = "Intro.\n\nThe cost is 10.\n";
+        let ten = ("The cost is ", "10", ".");
+        let new_ten = ("The new cost is ", "10", ".");
+        let edited = "Intro.\n\nThe new cost is 10.\n\nThe new cost is 10.\n";
+        for (head, on_disk, spot, nth) in [
+            (head, format!("{head}\nThe cost is 10.\n"), ten, 1),
+            (
+                head,
+                format!("{head}\nThe cost is 10.\n"),
+                ("", "The cost is 10.", ""),
+                1,
+            ),
+            // The original was edited too.
+            (head, edited.to_string(), new_ten, 1),
+            (head, edited.to_string(), new_ten, 0),
+            // The copy has other line endings, or is wrapped differently.
+            (
+                head,
+                format!("{head}\nThe cost is 10.\n").replace('\n', "\r\n"),
+                ten,
+                1,
+            ),
+            (
+                head,
+                format!("{head}\nThe cost\nis 10.\n"),
+                ("The cost\nis ", "10", "."),
+                0,
+            ),
+            // One more copy of text that was repeated already.
+            (
+                "Same.\n\nSame.\n",
+                "Same.\n\nSame.\n\nSame.\n".to_string(),
+                ("", "Same.", ""),
+                2,
+            ),
+            // Decomposed in the file.
+            (
+                "A caf\u{e9}.\n",
+                "A caf\u{e9}.\n\nA cafe\u{301}.\n".to_string(),
+                ("A ", "cafe\u{301}", "."),
+                0,
+            ),
+        ] {
+            let (status, body, stored) = suggest_on_disk(head, &on_disk, spot, nth).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{on_disk:?} {body}");
+            assert_eq!(body["code"], "UNCOMMITTED_COPY");
+            let message = body["error"].as_str().unwrap();
+            assert!(
+                message.contains("Commit first, then suggest again"),
+                "{message}"
+            );
+            assert_eq!(stored, 0, "{on_disk:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_suggestion_on_text_that_was_not_copied_is_accepted() {
+        let head = "Intro.\n\nThe cost is 10.\n";
+        let ten = ("The cost is ", "10", ".");
+        let twice = "# Notes\n\nA.\n\n# Notes\n\nB.\n";
+        let notes = ("", "Notes", "");
+        let copied = format!("{head}\nThe cost is 10.\n");
+        for (head, on_disk, spot, nth) in [
+            // Repeated in HEAD just as often.
+            (twice, format!("New.\n\n{twice}"), notes, 1),
+            // Unique, and edited or moved.
+            (
+                head,
+                "Intro.\n\nThe new cost is 10.\n".to_string(),
+                ("The new cost is ", "10", "."),
+                0,
+            ),
+            (head, "The cost is 10.\n\nIntro.\n".to_string(), ten, 0),
+            (head, format!("{head}\nMore.\n"), ("", "More.", ""), 0),
+            // Nothing uncommitted.
+            (twice, twice.to_string(), notes, 1),
+            (twice, twice.replace('\n', "\r\n"), notes, 1),
+            (twice, format!("\u{feff}{twice}"), notes, 1),
+            (
+                twice,
+                format!("\u{feff}{}", twice.replace('\n', "\r\n")),
+                notes,
+                1,
+            ),
+            // The original, where it was committed. The copy is elsewhere.
+            (head, copied.clone(), ten, 0),
+            (head, copied.replace('\n', "\r\n"), ten, 0),
+            (head, format!("\u{feff}{copied}"), ten, 0),
+            (
+                head,
+                copied.replace(".\n", ". \n"),
+                ("The cost is ", "10", ". "),
+                0,
+            ),
+        ] {
+            let (status, body, stored) = suggest_on_disk(head, &on_disk, spot, nth).await;
+            assert_eq!(status, StatusCode::CREATED, "{on_disk:?} {body}");
+            assert_eq!(stored, 1);
         }
     }
 

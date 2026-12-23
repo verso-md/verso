@@ -1,11 +1,12 @@
 <script lang="ts">
   import { get } from 'svelte/store';
   import { tick } from 'svelte';
-  import { postComment, postSuggestion, StaleRevisionError } from '../lib/api';
+  import { postComment, postSuggestion, StaleRevisionError, UncommittedCopyError } from '../lib/api';
   import { doc, comments, suggestions, effectiveIdentity, currentDocId, selectedRevision, revisions } from '../lib/stores';
   import { shownRevision } from '../lib/revisionView';
   import type { Anchor } from '../lib/types';
   import {
+    anchorAfterCommit,
     buildAnchorFragment,
     buildAnchorFromUtf16,
     findExactOffsetInMarkdown,
@@ -102,6 +103,8 @@
   const suggestionStamp = new DraftStamp();
   let commentAnchor: Anchor | null = null;
   let suggestionAnchor: Anchor | null = null;
+  // The last attempt was refused until the document is committed, so nothing was stored.
+  let awaitingCommit = false;
 
   // The content and revision the selection's source offsets refer to, captured when
   // the selection was made (this component is keyed on it and mounts then). Reading
@@ -250,6 +253,12 @@
     // onto the newer revision, as for any annotation made against an older revision.
     const draftText = replacementText;
     suggestionAnchor ??= currentAnchor();
+    // Once it is committed, the same text is in a revision that the anchor can name.
+    const latest = get(doc);
+    if (awaitingCommit && latest?.head && latest.head !== suggestionAnchor.rev) {
+      suggestionAnchor = anchorAfterCommit(suggestionAnchor, shownDoc.content, latest.content, latest.head)
+        ?? suggestionAnchor;
+    }
     const anchor = suggestionAnchor;
 
     try {
@@ -269,6 +278,7 @@
       onClose();
     } catch (e) {
       console.error('Failed to post suggestion:', e);
+      awaitingCommit = e instanceof UncommittedCopyError;
       if (e instanceof StaleRevisionError) anchorStale = true;
       const info = describeSubmitError(e);
       submitError = { message: `Couldn't post suggestion. ${info.message}`, retryable: info.retryable };
