@@ -464,7 +464,7 @@ pub(crate) struct Status {
     pub(crate) modified: bool,
     /// Replies included.
     pub(crate) active_comments: usize,
-    /// Threads whose first comment is active, as [`list_annotations`] lists.
+    /// How many threads [`list_annotations`] lists.
     pub(crate) open_threads: usize,
     pub(crate) resolved_comments: usize,
     pub(crate) pending_suggestions: usize,
@@ -504,12 +504,6 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             };
             comments.iter().filter(counted).count()
         };
-        let open_threads = comments
-            .iter()
-            .filter(|obj| is_type(obj, "comment"))
-            .filter(|obj| text(obj, "parent_comment_id").is_none())
-            .filter(|obj| text(obj, "status").as_deref() == Some("active"))
-            .count();
 
         // A broken asset setup shouldn't hide the rest.
         let (assets, assets_error) = match asset_status(store, &canonical, &head_rev.assets) {
@@ -522,7 +516,7 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             author: format_contributor_display(store, &head_rev.contributor),
             modified,
             active_comments: count("comment", "active"),
-            open_threads,
+            open_threads: threads(&comments, &[], false).len(),
             resolved_comments: count("comment", "resolved"),
             pending_suggestions: count("suggestion", "pending"),
             accepted_suggestions: count("suggestion", "accepted"),
@@ -829,57 +823,63 @@ pub(crate) struct Annotations {
     pub(crate) suggestions: Vec<SuggestionInfo>,
 }
 
+/// The comments in `records` by thread: the open threads with their active
+/// replies or, with `all`, everything there is. Resolving a thread only changes
+/// its first comment, so that says whether the thread is open.
+fn threads(records: &[serde_json::Value], contributors: &[Contributor], all: bool) -> Vec<Thread> {
+    let (replies, roots): (Vec<CommentInfo>, Vec<CommentInfo>) = records
+        .iter()
+        .filter(|obj| is_type(obj, "comment"))
+        .map(|obj| CommentInfo::read(obj, contributors))
+        .partition(|comment| comment.parent_comment_id.is_some());
+    let mut threads: Vec<Thread> = roots
+        .into_iter()
+        .map(|comment| Thread {
+            comment,
+            replies: Vec::new(),
+        })
+        .collect();
+    let by_id: HashMap<String, usize> = threads
+        .iter()
+        .enumerate()
+        .map(|(i, thread)| (thread.comment.id.clone(), i))
+        .collect();
+    for reply in replies {
+        // From before replies had a `thread_id`, if it has none.
+        let root = reply
+            .thread_id
+            .as_ref()
+            .or(reply.parent_comment_id.as_ref());
+        match root.and_then(|id| by_id.get(id)) {
+            Some(&i) => threads[i].replies.push(reply),
+            // Its thread is missing. Listed by itself rather than left out.
+            None => threads.push(Thread {
+                comment: reply,
+                replies: Vec::new(),
+            }),
+        }
+    }
+    if !all {
+        threads.retain(|thread| thread.comment.status == "active");
+    }
+    for Thread { replies, .. } in &mut threads {
+        if !all {
+            replies.retain(|reply| reply.status == "active");
+        }
+        replies.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+    }
+    threads
+}
+
 /// The open threads with their active replies, and the pending suggestions.
-/// With `all`, everything there is. Resolving a thread only changes its first
-/// comment, so that says whether the thread is open.
+/// With `all`, everything there is.
 pub(crate) fn list_annotations(store: &Store, all: bool) -> OpResult<Annotations> {
     run(|_| {
         let _guard = store.read_lock()?;
         let records = store.read_comments()?;
         let contributors = store.read_contributors().unwrap_or_default();
 
-        let (replies, roots): (Vec<CommentInfo>, Vec<CommentInfo>) = records
-            .iter()
-            .filter(|obj| is_type(obj, "comment"))
-            .map(|obj| CommentInfo::read(obj, &contributors))
-            .partition(|comment| comment.parent_comment_id.is_some());
-        let mut threads: Vec<Thread> = roots
-            .into_iter()
-            .map(|comment| Thread {
-                comment,
-                replies: Vec::new(),
-            })
-            .collect();
-        let by_id: HashMap<String, usize> = threads
-            .iter()
-            .enumerate()
-            .map(|(i, thread)| (thread.comment.id.clone(), i))
-            .collect();
-        for reply in replies {
-            // From before replies had a `thread_id`, if it has none.
-            let root = reply
-                .thread_id
-                .as_ref()
-                .or(reply.parent_comment_id.as_ref());
-            match root.and_then(|id| by_id.get(id)) {
-                Some(&i) => threads[i].replies.push(reply),
-                // Its thread is missing. Listed by itself rather than left out.
-                None => threads.push(Thread {
-                    comment: reply,
-                    replies: Vec::new(),
-                }),
-            }
-        }
-        if !all {
-            threads.retain(|thread| thread.comment.status == "active");
-        }
-        for Thread { replies, .. } in &mut threads {
-            if !all {
-                replies.retain(|reply| reply.status == "active");
-            }
-            replies.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
-        }
-
+        let threads = threads(&records, &contributors, all);
         let suggestions = records
             .iter()
             .filter(|obj| is_type(obj, "suggestion"))
@@ -3052,7 +3052,7 @@ mod tests {
             ]
         );
         let status = status(&store).unwrap().value;
-        assert_eq!((status.open_threads, status.active_comments), (1, 6));
+        assert_eq!((status.open_threads, status.active_comments), (2, 6));
     }
 
     fn on_line(line: usize) -> NewComment<'static> {

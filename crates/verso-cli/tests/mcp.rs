@@ -47,6 +47,8 @@ impl Env {
             .env("HOME", dir)
             .env("VERSO_HOME", dir.join("home"))
             .env("VERSO_DAEMON_PORT", "0")
+            // Many writers wait for one lock here, maybe on a busy machine.
+            .env("VERSO_LOCK_TIMEOUT", "300")
             .env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CEILING_DIRECTORIES", dir);
@@ -423,6 +425,7 @@ fn errors_are_structured_and_the_server_keeps_running() {
         ("suggest", json!({ "replacement": "x" })),
         ("suggest", json!({ "anchor": anchor })),
         ("read", json!({ "limit": -1 })),
+        ("read", json!({ "limit": 0 })),
         ("guide", json!({ "topic": "nope" })),
     ] {
         let mut args = args;
@@ -482,9 +485,12 @@ fn author_is_registered_but_not_saved() {
     client.close();
     assert_eq!(env.read("config.toml"), config);
 
-    let out = env.command(&["mcp", "--author", "Bot"]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
+    for malformed in [["--author", "Bot"], ["--agent", "a\nb"]] {
+        let args = [&["mcp"], &malformed[..]].concat();
+        let out = env.command(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{malformed:?}");
+        assert!(out.stdout.is_empty());
+    }
 }
 
 #[test]

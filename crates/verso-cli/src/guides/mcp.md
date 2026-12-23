@@ -41,8 +41,9 @@ Comments and suggestions stay on this machine until the user runs
 
 ## Errors
 
-An error has a `code`, a `message` and, if `anchor` or `exact` didn't match one
-place, `candidates`: the closest blocks, with their tokens. Nothing was written.
+An error has a `code` and a `message`. Nothing was written. If `exact` didn't
+match one place, `candidates` has the matches, or the closest blocks if there
+are any, with their tokens.
 
 - `no_match`: the text or block isn't there. Read again; the document may have
   changed.

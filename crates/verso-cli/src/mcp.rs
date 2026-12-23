@@ -50,10 +50,12 @@ pub(crate) struct Identity {
 
 /// Serve on stdin and stdout until stdin is closed.
 pub(crate) async fn run(identity: Identity) -> Result<()> {
+    // Now rather than on the first comment, which may be much later, and where
+    // only the agent sees the error.
     if let Some(author) = &identity.author {
-        // Now rather than on the first comment, which may be much later.
         ops::parse_author_string(author)?;
     }
+    identity.agent.name()?;
     let service = match (Server { identity }).serve(rmcp::transport::stdio()).await {
         Ok(service) => service,
         // The client left before it said anything.
@@ -220,6 +222,7 @@ struct ReadArgs {
     /// How many blocks to skip. With `grep`, of those that match.
     offset: Option<usize>,
     /// The most blocks to return. Default: 50.
+    #[schemars(range(min = 1))]
     limit: Option<usize>,
     /// The most characters of each block to return. Default: 2000.
     max_block_chars: Option<usize>,
@@ -248,7 +251,7 @@ struct CommentArgs {
     /// Which match of `exact` is meant, if there are several. The first is 1.
     #[schemars(range(min = 1))]
     occurrence: Option<usize>,
-    /// ID, or unique prefix of it, of the comment to reply to.
+    /// ID, or unique prefix of it, of the comment to reply to. A reply doesn't reopen a resolved thread.
     reply_to: Option<String>,
 }
 
@@ -367,6 +370,10 @@ impl Server {
             next_offset: Option<usize>,
         }
 
+        if args.limit == Some(0) {
+            // `next_offset` would never get any further.
+            return Err(invalid("`limit` must be at least 1"));
+        }
         let store = self.open(&args.path)?;
         let options = ops::ReadOptions {
             grep: args.grep.as_deref(),
