@@ -1058,6 +1058,111 @@
         "prefix": "Foxes hid.\n\n",
         "suffix": " ran.\n"
       }
+    },
+    {
+      "id": "context/quote-opens",
+      "section": "14.7",
+      "description": "a block quote begins a block without a blank line before it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 10,
+        "end": 13,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "Before.\n> Fox slept.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 10,
+        "end": 13,
+        "prefix": "Before.\n> ",
+        "suffix": " slept.\n"
+      }
+    },
+    {
+      "id": "context/quote-continues",
+      "section": "14.7",
+      "description": "the first line of the stored prefix lacks its quote marker",
+      "anchor": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 11,
+        "exact": "Fox",
+        "prefix": "One\n> ",
+        "suffix": " ran."
+      },
+      "content": "> One\n> Fox slept.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 11,
+        "prefix": "> One\n> ",
+        "suffix": " slept.\n"
+      }
+    },
+    {
+      "id": "context/indented-code-ends",
+      "section": "14.7",
+      "description": "indented code ends without a blank line after it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 12,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "    code\nFox walked.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 9,
+        "end": 12,
+        "prefix": "    code\n",
+        "suffix": " walked.\n"
+      }
+    },
+    {
+      "id": "context/indented-continuation",
+      "section": "14.7",
+      "description": "an indented line that continues a paragraph is not code",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "Cost\n    is\n",
+        "suffix": " dollars."
+      },
+      "content": "Total\n    was\n20 units.\n",
+      "expected": {
+        "state": "STALE",
+        "start": 14,
+        "end": 16,
+        "prefix": "Total\n    was\n",
+        "suffix": " units.\n"
+      }
+    },
+    {
+      "id": "context/heading-in-list-item",
+      "section": "14.7",
+      "description": "a list item's heading ends on its line",
+      "anchor": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 11,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "- # A\n  Fox slept.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 11,
+        "prefix": "- # A\n  ",
+        "suffix": " slept.\n"
+      }
     }
   ]
 }

@@ -1254,22 +1254,31 @@ A line **starts a block** if it is a one-line block, or if what is left begins w
 
 To strip the markers of a line that starts a block, repeat: skip whitespace and `>`; stop if the rest is a one-line block that doesn't begin with `#`; otherwise remove a marker, or a run of `#` as above, and stop if there is none.
 
+A line is **closed** if it is blank or a one-line block, or if it is after its markers of the two kinds above, but not a run of `#`, are removed one by one.
+
 The **own context before** a span in a text is found as follows. Take the line on which the span begins, cut off where the span ends if that is on the same line.
 
 1. If the line starts a block, the own context begins after its markers, or is empty if they reach into the span.
-2. Otherwise, if there is no line before it, or that line is blank or a one-line block, the own context begins at the start of the line.
+2. Otherwise, if there is no line before it, or that line is closed, or the two are *split* (below), the own context begins at the start of the line.
 3. Otherwise, repeat from 1 with the line before it.
 
 It ends where the span begins. Remove whitespace and `>` from its start.
 
-The **own context after** a span begins where the span ends. Take the line on which that is. If the whole line is a one-line block, the own context ends with the line. Otherwise it includes each following line, up to the first that is blank or starts a block. Remove whitespace from its end.
+The **own context after** a span begins where the span ends. Take the line on which that is. If the whole line is closed, the own context ends with the line. Otherwise it includes each following line, up to the first that is blank, starts a block, or is split from the line before it. Remove whitespace from its end.
+
+The **quote depth** of a line is the number of `>` in the whitespace and `>` that it begins with. A line is **indented** if that part has 4 columns or more of whitespace after its last `>`, or in all if it has none. One U+0020 directly after a `>` doesn't count, a tab advances to the next multiple of 4, and any other character is one column. Two consecutive lines are **split** if either:
+
+- the second has a greater quote depth than the first, so a block quote opens there; or
+- the second is not indented or has a smaller quote depth, and the first is *code*: it is indented, and the line before it doesn't exist, is closed, has a smaller quote depth, or is itself code.
+
+The old text may begin within a line, without that line's `>` and indentation. So in the old text, the quote depth of the first line is never smaller than that of the second, and the first line is never code.
 
 The **prefix fits** if:
 
 - the own context before the anchored text in the old text is not empty, and after `normalize_ws` (Section 14.2b) of both, the new text before the match ends with it; or
 - it is empty, and so is the own context before the match in the new text.
 
-The **suffix fits** likewise, with the own context after, and with the new text after the match beginning with it. To find out whether the own context in the new text is empty, only the 64 USVs on each side of the match are used as the text.
+The **suffix fits** likewise, with the own context after, and with the new text after the match beginning with it. The own context before a match in the new text counts as not empty if more than 64 USVs are before the match on its line.
 
 Conformance cases are in `spec/fixtures/reanchor.json`.
 

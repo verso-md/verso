@@ -395,18 +395,13 @@ impl StoredContext {
     }
 
     fn fit(&self, new_chars: &[char], start: usize, end: usize) -> Fit {
-        // Whether the match is at the edge of its block needs no more than the
-        // nearest text, as much as an anchor stores.
-        let from = start.saturating_sub(64);
-        let near = &new_chars[from..new_chars.len().min(end + 64)];
-        let (near_start, near_end) = (start - from, end - from);
         let before = if self.before.is_empty() {
-            own_before(near, near_start, near_end).is_empty()
+            begins_block(new_chars, start, end)
         } else {
             begins_with_ignoring_ws(new_chars[..start].iter().rev(), self.before.iter().rev())
         };
         let after = if self.after.is_empty() {
-            own_after(near, near_end).is_empty()
+            ends_block(new_chars, end)
         } else {
             begins_with_ignoring_ws(new_chars[end..].iter(), self.after.iter())
         };
@@ -436,68 +431,158 @@ fn begins_with_ignoring_ws<'a>(
     true
 }
 
-/// The text before `start..end` in `text` that is in the same block: back to the
-/// line that starts the block, without that line's markers (Section 14.7).
-fn own_before(text: &[char], start: usize, end: usize) -> &[char] {
-    let line_begin = |at: usize| {
-        text[..at]
-            .iter()
-            .rposition(|&c| c == '\n')
-            .map_or(0, |i| i + 1)
-    };
-    let mut begin = line_begin(start);
-    // The first line may be a heading or list item because of the match itself.
-    let first_end = text[start..end]
+/// Where the line that `at` is on begins.
+fn line_begin(text: &[char], at: usize) -> usize {
+    text[..at]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |i| i + 1)
+}
+
+/// Where the line that `at` is on ends, before its line break.
+fn line_end(text: &[char], at: usize) -> usize {
+    text[at..]
         .iter()
         .position(|&c| c == '\n')
-        .map_or(end, |i| start + i);
-    let mut line = &text[begin..first_end];
+        .map_or(text.len(), |i| at + i)
+}
+
+/// The text before `start..end` in the old text `text` that is in the same block:
+/// back to the line that starts the block, without that line's markers (Section 14.7).
+fn own_before(text: &[char], start: usize, end: usize) -> &[char] {
+    let mut begin = line_begin(text, start);
+    let mut line_end = first_line_end(text, start, end);
     loop {
-        if let Some(markers) = block_start(line) {
+        if let Some(markers) = first_line_markers(text, begin, line_end, false) {
             begin = (begin + markers).min(start);
             break;
         }
-        if begin == 0 {
-            break;
-        }
-        let previous = line_begin(begin - 1);
-        line = &text[previous..begin - 1];
-        if is_blank(line) || is_one_line_block(line) {
-            break;
-        }
-        begin = previous;
+        line_end = begin - 1;
+        begin = line_begin(text, line_end);
     }
     let own = &text[begin..start];
     &own[quote_markers(own)..]
 }
 
-/// The text after `end`, where a match ends, in `text` that is in the same block: up to the next
-/// line that is blank or starts a block (Section 14.7).
+/// Whether nothing is before `start..end` in its block of the new text `text`: its
+/// own context before is empty. Unlike [`own_before`], this doesn't read the block.
+fn begins_block(text: &[char], start: usize, end: usize) -> bool {
+    // Markers aren't this long, and there can be many matches on a long line.
+    if start > 64 && !text[start - 65..start].contains(&'\n') {
+        return false;
+    }
+    let begin = line_begin(text, start);
+    first_line_markers(text, begin, first_line_end(text, start, end), true)
+        .is_some_and(|markers| is_blank(&text[(begin + markers).min(start)..start]))
+}
+
+/// The end of the line that the match `start..end` begins on, or of the match if
+/// that is first. That line may be a heading or list item because of the match.
+fn first_line_end(text: &[char], start: usize, end: usize) -> usize {
+    line_end(&text[..end], start)
+}
+
+/// The text after `end`, where a match ends, in the old text `text` that is in the
+/// same block: up to the next line that isn't (Section 14.7).
 fn own_after(text: &[char], end: usize) -> &[char] {
-    let line_end = |at: usize| {
-        text[at..]
-            .iter()
-            .position(|&c| c == '\n')
-            .map_or(text.len(), |i| at + i)
-    };
-    let begin = text[..end]
-        .iter()
-        .rposition(|&c| c == '\n')
-        .map_or(0, |i| i + 1);
-    let mut own_end = line_end(end);
-    if !is_one_line_block(&text[begin..own_end]) {
-        while own_end < text.len() {
-            let next_end = line_end(own_end + 1);
-            let next = &text[own_end + 1..next_end];
-            if is_blank(next) || block_start(next).is_some() {
-                break;
-            }
-            own_end = next_end;
-        }
+    let mut begin = line_begin(text, end);
+    let mut own_end = line_end(text, end);
+    while !is_last_line(text, begin, own_end, false) {
+        begin = own_end + 1;
+        own_end = line_end(text, begin);
     }
     let own = &text[end..own_end];
     let kept = own.iter().rposition(|c| !c.is_whitespace());
     &own[..kept.map_or(0, |i| i + 1)]
+}
+
+/// Whether nothing is after `end`, where a match ends, in its block of the new text
+/// `text`: its own context after is empty.
+fn ends_block(text: &[char], end: usize) -> bool {
+    let rest = text[end..].iter().take_while(|&&c| c != '\n');
+    if !rest.clone().all(|c| c.is_whitespace()) {
+        return false;
+    }
+    is_last_line(text, line_begin(text, end), end + rest.count(), true)
+}
+
+/// If the line `begin..end` of `text` is the first of its block, how many characters
+/// of it are markers. `is_whole` is as in [`is_split`].
+fn first_line_markers(text: &[char], begin: usize, end: usize, is_whole: bool) -> Option<usize> {
+    let line = &text[begin..end];
+    if let Some(markers) = block_start(line) {
+        return Some(markers);
+    }
+    if begin == 0 {
+        return Some(0);
+    }
+    let previous = &text[line_begin(text, begin - 1)..begin - 1];
+    let is_first = is_closed(previous) || is_split(text, begin, line, is_whole);
+    is_first.then_some(0)
+}
+
+/// Whether the line `begin..end` of `text` is the last of its block.
+fn is_last_line(text: &[char], begin: usize, end: usize, is_whole: bool) -> bool {
+    if end == text.len() || is_closed(&text[begin..end]) {
+        return true;
+    }
+    let next = &text[end + 1..line_end(text, end + 1)];
+    is_blank(next) || block_start(next).is_some() || is_split(text, end + 1, next, is_whole)
+}
+
+/// Whether `line`, which begins at `begin` in `text`, is in another block than the
+/// line before it because a block quote opens or indented code ends there, or at the end of its quote.
+///
+/// Unless `is_whole`, `text` is an anchor's stored text. Its first line may lack its
+/// beginning, with the quote markers and indentation, so it never shows a split.
+fn is_split(text: &[char], begin: usize, line: &[char], is_whole: bool) -> bool {
+    let mut previous_begin = line_begin(text, begin - 1);
+    let mut previous = &text[previous_begin..begin - 1];
+    if (is_whole || previous_begin > 0) && quote_depth(line) > quote_depth(previous) {
+        return true;
+    }
+    if is_indented(line) && quote_depth(line) == quote_depth(previous) {
+        return false;
+    }
+    // Indented lines are code unless they continue a paragraph.
+    while is_indented(previous) {
+        if previous_begin == 0 {
+            return is_whole;
+        }
+        let above_begin = line_begin(text, previous_begin - 1);
+        let above = &text[above_begin..previous_begin - 1];
+        if is_closed(above)
+            || ((is_whole || above_begin > 0) && quote_depth(previous) > quote_depth(above))
+        {
+            return true;
+        }
+        previous_begin = above_begin;
+        previous = above;
+    }
+    false
+}
+
+/// How many block quotes the markers at the beginning of `line` are for.
+fn quote_depth(line: &[char]) -> usize {
+    let markers = &line[..quote_markers(line)];
+    markers.iter().filter(|&&c| c == '>').count()
+}
+
+/// Whether `line` is indented like code, by 4 columns or more after quote markers.
+fn is_indented(line: &[char]) -> bool {
+    let mut markers = line[..quote_markers(line)].iter().peekable();
+    let mut columns = 0;
+    while let Some(c) = markers.next() {
+        match c {
+            '>' => {
+                columns = 0;
+                markers.next_if(|&&c| c == ' ');
+            }
+            '\t' => columns += 4 - columns % 4,
+            _ => columns += 1,
+        }
+    }
+    columns >= 4
 }
 
 /// How many characters of whitespace and block quote markers `line` begins with.
@@ -523,6 +608,20 @@ fn is_one_line_block(line: &[char]) -> bool {
             matches!(first, '-' | '=' | '*' | '_')
                 && line.iter().all(|&c| c == first || c.is_whitespace())
         })
+}
+
+/// Whether no block goes on from `line` to the next one: apart from the markers of
+/// list items, footnotes and link definitions, it is blank or a one-line block.
+fn is_closed(line: &[char]) -> bool {
+    let mut rest = &line[quote_markers(line)..];
+    while !is_one_line_block(rest) {
+        let Some(len) = list_marker(rest).or_else(|| label_marker(rest)) else {
+            return rest.is_empty();
+        };
+        rest = &rest[len..];
+        rest = &rest[quote_markers(rest)..];
+    }
+    true
 }
 
 /// If `line` starts a block, how many characters of it are markers: of quotes, list
@@ -4434,6 +4533,17 @@ mod tests {
                 "20",
                 "Total:\n20 units.\n\nCost:\n30 dollars.\n",
             ),
+            // Lines of one quote, and an indented one of a paragraph, are one block.
+            (
+                "> Total:\n> 10 units.\n\n> Cost:\n> 20 dollars.\n",
+                "20",
+                "> Total:\n> 20 units.\n\n> Cost:\n> 30 dollars.\n",
+            ),
+            (
+                "Cost\n    is\n20 dollars.\n",
+                "20",
+                "Total\n    was\n20 units.\n",
+            ),
             // Formatting around it changes both sides.
             ("Buy 10 now.\n", "10", "Buy **10** now.\n"),
             // Edited where it was, though the same text is elsewhere too.
@@ -4470,6 +4580,33 @@ mod tests {
             ("Cost: 20 dollars.\n", "20", &["Cost: 20 euros.\n"]),
             ("Cost: 20\n", "20", &["Price: 20\n"]),
             ("- old Fox\n  - sub\n", "Fox", &["- red Fox\n  - sub\n"]),
+            // A quote or a paragraph right after another block, or right before.
+            ("Before.\n> Fox ran.\n", "Fox", &["Before.\n> Fox slept.\n"]),
+            ("The Fox\n> Quote.\n", "Fox", &["A Fox\n> Quote.\n"]),
+            ("    code\nFox ran.\n", "Fox", &["    code\nFox walked.\n"]),
+            (
+                "# A\n    a\n\n    b\nFox ran.\n",
+                "Fox",
+                &["# A\n    a\n\n    b\nFox sat.\n"],
+            ),
+            (
+                ">     code\n> Fox ran.\n",
+                "Fox",
+                &[">     code\n> Fox sat.\n"],
+            ),
+            ("    a Fox\nText.\n", "Fox", &["    b Fox\nText.\n"]),
+            // After a list item that is only a heading, or empty.
+            ("- # A\n  Fox ran.\n", "Fox", &["- # A\n  Fox sat.\n"]),
+            ("1.\n   Fox ran.\n", "Fox", &["1.\n   Fox sat.\n"]),
+            // Lines of one quote, whose first marker isn't stored.
+            ("> One\n> Fox ran.\n", "Fox", &["> One\n> Fox sat.\n"]),
+            ("> The Fox\n> ran.\n", "Fox", &["> A Fox\n> ran.\n"]),
+            // An indented line that continues its paragraph.
+            (
+                "One\n    two\nFox ran.\n",
+                "Fox",
+                &["One\n    two\nFox sat.\n"],
+            ),
             // Wrapped at other places.
             (
                 "The cost is\n20 dollars now.\n",
