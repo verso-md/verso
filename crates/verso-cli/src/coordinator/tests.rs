@@ -653,3 +653,27 @@ async fn a_cold_document_whose_server_is_gone_waits_between_tries() {
     coordinator.clone().check(ids, false).await;
     wait_for("the next try to be put off", || due(&coordinator) > past).await;
 }
+
+/// However long the error and the details are.
+#[test]
+fn a_long_error_never_loses_how_to_get_discarded_text_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().join("a".repeat(120));
+    std::fs::create_dir(&dir).unwrap();
+    let store = Store::init(&dir, "plan").unwrap();
+    let error = crate::sync::tests::failed_after_two_merges(
+        anyhow::anyhow!("server error: {}", "é".repeat(5000)),
+        &store,
+    );
+    let text = describe(&error);
+    assert!(text.starts_with("server error: é"), "{text}");
+    for rev in ["0123456789ab", "ba9876543210"] {
+        assert!(text.contains(&format!("plan.md {rev}")), "{rev}: {text}");
+    }
+    assert!(!text.contains('\n'), "{text}");
+    assert!(text.chars().filter(|c| *c == 'é').count() < MAX_ERROR);
+
+    let plain = describe(&anyhow::anyhow!("a\n{}", "é".repeat(5000)));
+    assert!(plain.starts_with("a é") && plain.ends_with('…'), "{plain}");
+    assert_eq!(plain.chars().count(), MAX_ERROR + 1);
+}

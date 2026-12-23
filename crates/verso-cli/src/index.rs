@@ -175,8 +175,27 @@ fn read_index_in(home_dir: &Path) -> Result<Vec<IndexEntry>> {
     read_entries(&state::open_to_read(home_dir)?)
 }
 
+/// [`read_index`] without the archived documents.
+pub fn read_unarchived() -> Result<Vec<IndexEntry>> {
+    match home::verso_home_dir() {
+        Some(dir) => read_unarchived_in(&dir),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn read_unarchived_in(home_dir: &Path) -> Result<Vec<IndexEntry>> {
+    if !state::exists(home_dir) {
+        return Ok(Vec::new());
+    }
+    read_entries_where(&state::open_to_read(home_dir)?, "archived = 0")
+}
+
 fn read_entries(conn: &Connection) -> Result<Vec<IndexEntry>> {
-    let sql = format!("SELECT {COLUMNS} FROM documents ORDER BY last_seen DESC");
+    read_entries_where(conn, "TRUE")
+}
+
+fn read_entries_where(conn: &Connection, condition: &str) -> Result<Vec<IndexEntry>> {
+    let sql = format!("SELECT {COLUMNS} FROM documents WHERE {condition} ORDER BY last_seen DESC");
     let mut query = conn.prepare(&sql)?;
     let entries = query.query_map([], IndexEntry::from_row)?;
     Ok(entries.collect::<rusqlite::Result<_>>()?)
@@ -769,6 +788,16 @@ mod tests {
         assert!(set("excluded", false) && set("archived", true));
         assert_eq!(env.flags(&id), (false, false, true));
         assert!(!set_flag_in(&env.home(), "unknown", "pinned", true).unwrap());
+    }
+
+    #[test]
+    fn test_read_unarchived_leaves_out_archived_documents() {
+        let env = Env::new();
+        assert_eq!(read_unarchived_in(&env.home()).unwrap(), []);
+        let (archived, kept) = (env.add(&env.doc("a.md")), env.add(&env.doc("b.md")));
+        set_flag_in(&env.home(), &archived.local_id, "archived", true).unwrap();
+        assert_eq!(read_unarchived_in(&env.home()).unwrap(), [kept]);
+        assert_eq!(read_index_in(&env.home()).unwrap().len(), 2);
     }
 
     #[test]

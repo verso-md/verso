@@ -3,18 +3,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SyncBanner from '../components/SyncBanner.svelte';
 import TopBar from '../components/TopBar.svelte';
 import { syncStatus } from './stores';
-import { settledNotice } from './syncNotice';
+import { settledNotice, type SettledMerge } from './syncNotice';
 import type { SyncState } from './types';
 
 describe('settledNotice', () => {
+  const event = (settled: Partial<SettledMerge>): SettledMerge =>
+    ({ lwwCount: 0, lwwLoser: null, wholeDocument: false, assetConflictCount: 0, ...settled });
+
   it('says nothing when nothing overlapped', () => {
-    expect(settledNotice({ lwwCount: 0, assetConflictCount: 0 })).toBeNull();
+    expect(settledNotice(event({}))).toBeNull();
   });
 
   it('counts edits and asset files', () => {
-    expect(settledNotice({ lwwCount: 1, assetConflictCount: 0 })).toBe('1 edit overlapped; the later version was kept');
-    expect(settledNotice({ lwwCount: 0, assetConflictCount: 2 })).toBe('2 asset files overlapped; the later version was kept');
-    expect(settledNotice({ lwwCount: 2, assetConflictCount: 1 })).toBe('2 edits and 1 asset file overlapped; the later version was kept');
+    expect(settledNotice(event({ lwwCount: 1, lwwLoser: '0123456789abcdef' })))
+      .toBe('1 edit overlapped; the later version was kept. The discarded text is in revision 01234567');
+    expect(settledNotice(event({ assetConflictCount: 2 }))).toBe('2 asset files overlapped; the later version was kept');
+    expect(settledNotice(event({ lwwCount: 2, assetConflictCount: 1 }))).toBe('2 edits and 1 asset file overlapped; the later version was kept');
+  });
+
+  it('says when one side replaced the whole document', () => {
+    const whole = event({ lwwCount: 1, lwwLoser: '0123456789abcdef', wholeDocument: true });
+    const replaced = 'Too many lines changed to combine the two versions; the later one replaced the whole document';
+    expect(settledNotice(whole)).toBe(`${replaced}. The discarded text is in revision 01234567`);
+    expect(settledNotice({ ...whole, assetConflictCount: 1 }))
+      .toBe(`${replaced}. 1 asset file overlapped; the later version was kept. The discarded text is in revision 01234567`);
   });
 });
 

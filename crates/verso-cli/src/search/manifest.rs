@@ -165,11 +165,17 @@ impl Manifest {
             entry.stat.byte_len = u64::MAX;
         }
     }
+
+    /// Whether there is an entry that isn't marked stale.
+    pub fn is_current(&self, path: &str) -> bool {
+        let entry = self.documents.get(path);
+        entry.is_some_and(|entry| !entry.content_hash.is_empty())
+    }
 }
 
 /// Whether there is certainly no such file. An error such as a parent
 /// directory that can't be accessed doesn't say so.
-fn is_gone(path: &Path) -> bool {
+pub fn is_gone(path: &Path) -> bool {
     match path.try_exists() {
         Ok(exists) => !exists,
         // A parent is a file now.

@@ -69,6 +69,12 @@ export function overlapToast(
     : names.length === 1
       ? names[0]
       : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  if (merge.whole_document) {
+    const tooMany = `Too many lines changed to combine your save with an edit by ${who}`;
+    return yoursLost
+      ? { message: `${tooMany}. Their whole document was kept, without your changes`, actionLabel: 'View your version', loser, agent }
+      : { message: `${tooMany}. Your whole document was kept, without their changes`, actionLabel: 'View their version', loser, agent };
+  }
   return yoursLost
     ? { message: `Your save overlapped an edit by ${who}. Theirs was kept`, actionLabel: 'View your version', loser, agent }
     : { message: `Your save overlapped an edit by ${who}. Yours was kept`, actionLabel: 'View their version', loser, agent };

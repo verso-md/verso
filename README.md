@@ -285,6 +285,7 @@ Shows the current revision, whether the working copy has uncommitted changes, an
 | `verso unpack <BUNDLE>` | Recreate the document and its store next to a `.verso` bundle |
 | `verso bundle-push <FILE> <OUTPUT>` / `verso bundle-pull <FILE> <BUNDLE>` | Exchange revisions through bundle files instead of a server |
 | `verso validate <FILE> [--strict] [--json]` | Check the store's structure, config, objects, HEAD, assets and comments, and warn about referenced assets missing from disk and `#fragment` links to missing headings. `--strict` fails on warnings; `--json` prints findings for CI |
+| `verso search <QUERY> [--dir <PATH>] [--json]` | Search the text of the documents you've used on this machine, or of those under a directory. Tolerates typos and shows the matching section and line. Quote phrases: `verso search '"token refresh"'` |
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |
 | `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge` |
 | `verso gc --assets` | Permanently delete attachment blobs that HEAD doesn't reference, including ones older revisions still use. Asks for confirmation first; `--keep-recent <N>` also keeps blobs used by the N revisions nearest HEAD |

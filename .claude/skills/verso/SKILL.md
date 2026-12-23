@@ -60,10 +60,11 @@ verso commit --agent claude -m "Fix typos"   # or per command, if exports don't 
 | `verso remote [file] add\|list\|remove` | Manage remotes. `add <name> <url> [--doc-id ID]` |
 | `verso migrate <file>` | Upgrade a legacy `.verso/` store to `.verso.<stem>/`, and rewrite the deprecated `assets_dir` config key to `assets_dirs` |
 | `verso validate <file> [--strict] [--json]` | Check the store's integrity (structure, config, objects, HEAD, assets, comments) and warn about referenced assets missing from disk and dead `#fragment` links. `--strict` fails on warnings |
+| `verso search <query> [--dir PATH] [--limit N] [--json]` | Search the documents used on this machine (or those under `--dir`), uncommitted edits included. The query is one argument; put phrases in double quotes inside it. `--json` gives paths, sections and line ranges |
 | `verso recent` | List recently accessed documents |
 | `verso guide [topic]` | Print version-matched workflow notes (`remotes`, `anchors`, `review`, `merge`); no topic lists them |
 
-Most commands take the `.md` file as a **positional** argument; it is inferred only when the current directory contains exactly one verso document. There is no `--dir` flag — when you are not in the document's directory, pass the file path explicitly (e.g. `verso commit -m "msg" path/to/doc.md`). When a command does take a file, argument order is **file first**: `verso show [file] <rev>`, `verso diff [file] [rev_a] [rev_b]`, `verso comment [file] add ...`. The exception is `verso serve`, whose optional `path` argument can point at a specific `.md` file to serve, or at a directory to discover and serve every verso document under it.
+Most commands take the `.md` file as a **positional** argument; it is inferred only when the current directory contains exactly one verso document. They have no `--dir` flag (only `verso search` does) — when you are not in the document's directory, pass the file path explicitly (e.g. `verso commit -m "msg" path/to/doc.md`). When a command does take a file, argument order is **file first**: `verso show [file] <rev>`, `verso diff [file] [rev_a] [rev_b]`, `verso comment [file] add ...`. The exception is `verso serve`, whose optional `path` argument can point at a specific `.md` file to serve, or at a directory to discover and serve every verso document under it.
 
 ## Core workflow
 

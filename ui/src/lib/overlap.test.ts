@@ -70,6 +70,20 @@ describe('overlapToast', () => {
     expect(t).toMatchObject({ message: 'Your save overlapped an edit by claude for sam@example.com. Yours was kept', agent: true });
   });
 
+  it('says the whole document was kept when too many lines changed to combine', () => {
+    const merge = { merged: true as const, client_rev: 'r', lww: 1, whole_document: true };
+    const oursKept = overlapToast({ ...merge, lww_loser: 's1' }, 'm2', 'base', revisions, contributors);
+    expect(oursKept).toEqual({
+      message: 'Too many lines changed to combine your save with an edit by Sam. Your whole document was kept, without their changes',
+      actionLabel: 'View their version', loser: 's1', agent: false,
+    });
+    const theirsKept = overlapToast({ ...merge, lww_loser: 'r' }, 'm2', 'base', revisions, contributors);
+    expect(theirsKept).toEqual({
+      message: 'Too many lines changed to combine your save with an edit by Kim and Sam. Their whole document was kept, without your changes',
+      actionLabel: 'View your version', loser: 'r', agent: false,
+    });
+  });
+
   it('returns null without an LWW loss', () => {
     expect(overlapToast({ merged: true, client_rev: 'r', lww: 0, lww_loser: null }, 'm2', 'base', revisions, contributors)).toBeNull();
   });

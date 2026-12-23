@@ -3,6 +3,7 @@
 //! Tantivy's own `SnippetGenerator` can't be used: a fuzzy query doesn't tell
 //! it which terms it matched, so a typo would get an empty snippet.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use tantivy::tokenizer::{TextAnalyzer, Token};
@@ -17,10 +18,29 @@ const SNIPPET_CHARS: usize = 160;
 pub const MIN_FUZZY_CHARS: usize = 4;
 
 /// The words and quoted phrases of a query.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedQuery {
-    pub terms: Vec<String>,
+    pub terms: Vec<QueryTerm>,
     pub phrases: Vec<Vec<String>>,
+    /// The edit distance (0 to 2) within which a [`TermKind::Typo`] matches.
+    pub typo_distance: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTerm {
+    pub text: String,
+    pub kind: TermKind,
+}
+
+/// How a word is matched. A parsed query has only `Exact` ones: the others
+/// depend on which documents are searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermKind {
+    Exact,
+    /// Matched exactly, but so common that it says little next to a typo.
+    Common,
+    /// Matched by words that are spelled almost like it.
+    Typo,
 }
 
 impl ParsedQuery {
@@ -39,8 +59,11 @@ impl ParsedQuery {
                 }
             } else {
                 for word in words {
-                    if !parsed.terms.contains(&word.text) {
-                        parsed.terms.push(word.text);
+                    if !parsed.terms.iter().any(|t| t.text == word.text) {
+                        parsed.terms.push(QueryTerm {
+                            text: word.text,
+                            kind: TermKind::Exact,
+                        });
                     }
                 }
             }
@@ -52,8 +75,40 @@ impl ParsedQuery {
         self.terms.is_empty() && self.phrases.is_empty()
     }
 
-    pub fn has_fuzzy_terms(&self) -> bool {
-        self.terms.iter().any(|term| can_be_fuzzy(term))
+    /// A query for each term, then one for each phrase.
+    pub fn units(&self) -> Vec<Self> {
+        let unit = |terms, phrases| Self {
+            terms,
+            phrases,
+            typo_distance: self.typo_distance,
+        };
+        let terms = self.terms.iter().map(|t| unit(vec![t.clone()], vec![]));
+        let phrases = self.phrases.iter().map(|p| unit(vec![], vec![p.clone()]));
+        terms.chain(phrases).collect()
+    }
+
+    pub fn has_typos(&self) -> bool {
+        self.terms.iter().any(|term| term.kind == TermKind::Typo)
+    }
+
+    /// Mark the words as common that are in more than half of `total` texts, and
+    /// in more than any typo is. There is no list of stop words, so this goes by
+    /// what is searched. `counts` has the number of texts each unit is in.
+    pub fn mark_common(&mut self, counts: &[usize], total: usize) {
+        let of_typos = self.terms.iter().zip(counts);
+        let of_typos = of_typos.filter(|(term, _)| term.kind == TermKind::Typo);
+        let most = of_typos.map(|(_, &count)| count).max().unwrap_or(0);
+        for (term, &count) in self.terms.iter_mut().zip(counts) {
+            if term.kind == TermKind::Exact && count * 2 > total && count > most {
+                term.kind = TermKind::Common;
+            }
+        }
+    }
+
+    /// The kind of each of the [`units`](Self::units).
+    pub fn unit_kinds(&self) -> impl Iterator<Item = TermKind> + '_ {
+        let phrases = self.phrases.iter().map(|_| TermKind::Exact);
+        self.terms.iter().map(|t| t.kind).chain(phrases)
     }
 }
 
@@ -83,20 +138,15 @@ pub struct Snippet {
 #[derive(Debug, Clone)]
 struct Span {
     bytes: Range<usize>,
-    exact: bool,
+    kind: TermKind,
     /// Which term or phrase of the query this matches.
     unit: usize,
 }
 
 /// The part of `body` that matches the query best, or `None` when nothing in
-/// it matches. `fuzzy` is the edit distance allowed for unquoted words.
-pub fn extract(
-    body: &str,
-    query: &ParsedQuery,
-    fuzzy: u8,
-    analyzer: &mut TextAnalyzer,
-) -> Option<Snippet> {
-    let spans = find_spans(&tokenize(body, analyzer), query, fuzzy);
+/// it matches.
+pub fn extract(body: &str, query: &ParsedQuery, analyzer: &mut TextAnalyzer) -> Option<Snippet> {
+    let spans = find_spans(&tokenize(body, analyzer), query);
     // Byte offset of each character, and of the end.
     let chars: Vec<usize> = body
         .char_indices()
@@ -106,7 +156,10 @@ pub fn extract(
     let char_of = |byte: usize| chars.partition_point(|&b| b < byte);
 
     let group = best_group(&spans, char_of)?;
-    let first = group.iter().find(|s| s.exact).unwrap_or(&group[0]);
+    let of_kind = |kind| group.iter().find(|s| s.kind == kind);
+    let first = of_kind(TermKind::Exact)
+        .or_else(|| of_kind(TermKind::Typo))
+        .unwrap_or(&group[0]);
     let lines_before = count_newlines(&body[..first.bytes.start]);
     let matched = group[0].bytes.start..group.iter().map(|s| s.bytes.end).max()?;
 
@@ -125,6 +178,20 @@ pub fn extract(
     })
 }
 
+/// The numbers of the query's units that match in at least one of `texts`.
+pub fn matched_units(
+    texts: &[String],
+    query: &ParsedQuery,
+    analyzer: &mut TextAnalyzer,
+) -> BTreeSet<usize> {
+    let mut units = BTreeSet::new();
+    for text in texts {
+        let spans = find_spans(&tokenize(text, analyzer), query);
+        units.extend(spans.iter().map(|span| span.unit));
+    }
+    units
+}
+
 /// The first characters of `body` on one line.
 pub fn preview(body: &str) -> String {
     let text = collapse_whitespace(body);
@@ -138,33 +205,27 @@ fn count_newlines(text: &str) -> usize {
     text.bytes().filter(|&b| b == b'\n').count()
 }
 
-/// Every match, in text order. A word counts as a fuzzy match only for terms
-/// that have no exact match here, so searching for "form" doesn't highlight
-/// each "from" next to it.
-fn find_spans(tokens: &[Token], query: &ParsedQuery, fuzzy: u8) -> Vec<Span> {
+/// Every match, in text order.
+fn find_spans(tokens: &[Token], query: &ParsedQuery) -> Vec<Span> {
     let mut spans = Vec::new();
+    let distance = usize::from(query.typo_distance);
     for (unit, term) in query.terms.iter().enumerate() {
-        let span = |token: &Token, exact| Span {
-            bytes: token.offset_from..token.offset_to,
-            exact,
-            unit,
+        let matches = |token: &&Token| match term.kind {
+            TermKind::Exact | TermKind::Common => token.text == term.text,
+            TermKind::Typo => strsim::osa_distance(&token.text, &term.text) <= distance,
         };
-        let known = spans.len();
-        let exact = tokens.iter().filter(|t| t.text == *term);
-        spans.extend(exact.map(|t| span(t, true)));
-        if spans.len() == known && fuzzy > 0 && can_be_fuzzy(term) {
-            let close = tokens
-                .iter()
-                .filter(|t| strsim::osa_distance(&t.text, term) <= usize::from(fuzzy));
-            spans.extend(close.map(|t| span(t, false)));
-        }
+        spans.extend(tokens.iter().filter(matches).map(|token| Span {
+            bytes: token.offset_from..token.offset_to,
+            kind: term.kind,
+            unit,
+        }));
     }
     for (i, phrase) in query.phrases.iter().enumerate() {
         for words in tokens.windows(phrase.len()) {
             if words.iter().map(|t| &t.text).eq(phrase) {
                 spans.push(Span {
                     bytes: words[0].offset_from..words[words.len() - 1].offset_to,
-                    exact: true,
+                    kind: TermKind::Exact,
                     unit: query.terms.len() + i,
                 });
             }
@@ -175,7 +236,7 @@ fn find_spans(tokens: &[Token], query: &ParsedQuery, fuzzy: u8) -> Vec<Span> {
 }
 
 /// The run of spans within one snippet's length that covers most of the
-/// query, exact matches first. The earliest such run wins a tie.
+/// query, common words last. The earliest such run wins a tie.
 fn best_group(spans: &[Span], char_of: impl Fn(usize) -> usize) -> Option<&[Span]> {
     let mut best = None;
     let mut best_score = Default::default();
@@ -188,24 +249,27 @@ fn best_group(spans: &[Span], char_of: impl Fn(usize) -> usize) -> Option<&[Span
             // A phrase can be longer than a snippet.
             .max(1);
         let group = &spans[i..i + len];
-        let count = |exact: bool| {
-            let mut units: Vec<usize> = group
-                .iter()
-                .filter(|s| s.exact == exact)
-                .map(|s| s.unit)
-                .collect();
-            let total = units.len();
-            units.sort_unstable();
-            units.dedup();
-            (units.len(), total)
-        };
-        let score = (count(true), count(false));
+        let mut units: Vec<_> = group.iter().map(|s| (s.unit, s.kind)).collect();
+        units.sort_unstable_by_key(|(unit, _)| *unit);
+        units.dedup();
+        let score = (coverage(units.into_iter().map(|(_, kind)| kind)), len);
         if best.is_none() || score > best_score {
             best = Some(group);
             best_score = score;
         }
     }
     best
+}
+
+/// How well the matched `units` of a query cover it, for comparison: first by
+/// how many aren't common words, then by how many of those are spelled as in
+/// the query, then by how many there are at all.
+pub fn coverage(units: impl Iterator<Item = TermKind>) -> (usize, usize, usize) {
+    units.fold((0, 0, 0), |(telling, exact, all), kind| match kind {
+        TermKind::Exact => (telling + 1, exact + 1, all + 1),
+        TermKind::Typo => (telling + 1, exact, all + 1),
+        TermKind::Common => (telling, exact, all + 1),
+    })
 }
 
 /// Move `at` forward out of a word that it cuts, but not past `max`.
@@ -293,8 +357,18 @@ mod tests {
     }
 
     /// The snippet with its highlights in brackets, and the lines before it.
+    /// Words that aren't in `body` are typos.
     fn snippet(body: &str, query: &str, fuzzy: u8) -> Option<(String, usize)> {
-        let found = extract(body, &parse(query), fuzzy, &mut analyzer())?;
+        let mut query = parse(query);
+        query.typo_distance = fuzzy;
+        let words = tokenize(body, &mut analyzer());
+        for term in &mut query.terms {
+            let known = words.iter().any(|t| t.text == term.text);
+            if fuzzy > 0 && !known && can_be_fuzzy(&term.text) {
+                term.kind = TermKind::Typo;
+            }
+        }
+        let found = extract(body, &query, &mut analyzer())?;
         let mut text = found.text;
         for h in found.highlights.iter().rev() {
             text.insert(h.end, ']');
@@ -309,14 +383,36 @@ mod tests {
 
     #[test]
     fn queries_split_into_terms_and_phrases() {
-        let query = parse("The \"Token Refresh\" the API-key \"solo\" \"!!\"");
-        assert_eq!(query.terms, ["the", "api", "key"]);
+        let terms = |query: &str| -> Vec<String> {
+            let terms = parse(query).terms.into_iter();
+            terms.map(|t| t.text).collect()
+        };
+        let query = "The \"Token Refresh\" the API-key \"solo\" \"!!\"";
+        assert_eq!(terms(query), ["the", "api", "key"]);
+        let query = parse(query);
+        assert_eq!(query.units().len(), 5);
+        assert_eq!(query.unit_kinds().count(), 5);
         assert_eq!(query.phrases, [vec!["token", "refresh"], vec!["solo"]]);
-        assert_eq!(parse("a \"b c").terms, ["a", "b", "c"]);
+        assert_eq!(terms("a \"b c"), ["a", "b", "c"]);
         assert!(parse(" \"\" ?! ").is_empty());
-        assert_eq!(parse("re\u{301}sume\u{301}").terms, ["résumé"]);
-        assert!(!parse("api \"daemon\"").has_fuzzy_terms());
-        assert!(parse("éééé").has_fuzzy_terms());
+        assert_eq!(terms("re\u{301}sume\u{301}"), ["résumé"]);
+        assert!(can_be_fuzzy("éééé") && !can_be_fuzzy("ééé"));
+    }
+
+    #[test]
+    fn a_common_word_does_not_draw_the_snippet_from_a_typo() {
+        let mut query = parse("the daemn");
+        query.typo_distance = 1;
+        query.terms[0].kind = TermKind::Common;
+        query.terms[1].kind = TermKind::Typo;
+        let body = format!("the the the\n{}\na\ndaemon", "word ".repeat(60));
+        let found = extract(&body, &query, &mut analyzer()).unwrap();
+        assert_eq!(found.lines_before, 3);
+        assert_eq!(found.highlights.len(), 1);
+        assert_eq!(&found.text[found.highlights[0].clone()], "daemon");
+        // The line is the typo's even when both are in the snippet.
+        let found = extract("the\ndaemon", &query, &mut analyzer()).unwrap();
+        assert_eq!((found.lines_before, found.highlights.len()), (1, 2));
     }
 
     #[test]

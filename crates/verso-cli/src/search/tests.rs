@@ -107,7 +107,6 @@ fn a_typo_finds_the_word_with_its_line() {
     )]);
     let results = library.search("daemn");
     assert_eq!(slugs(&results), ["local"]);
-    assert!(results[0].fuzzy);
     let hit = &results[0].sections[0];
     assert_eq!(highlighted(hit), ["daemon"]);
     assert_eq!(hit.snippet, "See the docs. start the daemon");
@@ -176,7 +175,7 @@ fn title_outranks_text_among_many_sections() {
 }
 
 #[test]
-fn an_exact_match_in_text_outranks_a_fuzzy_one_in_a_title() {
+fn a_word_that_occurs_somewhere_is_matched_exactly() {
     let mut library = Library::new(&[
         ("fuzzy.md", "# Daemons\n\nnothing\n"),
         (
@@ -191,12 +190,192 @@ fn an_exact_match_in_text_outranks_a_fuzzy_one_in_a_title() {
     let mut options = library.options("daemon");
     options.limit = 100;
     let results = library.run(&options).results;
-    assert_eq!(results.len(), 22);
-    assert_eq!(results[21].slug, "fuzzy");
+    assert_eq!(results.len(), 21);
+    assert!(results.iter().all(|r| r.slug != "fuzzy"));
+
+    // Somewhere in scope, that is.
+    options.paths = vec![library.file("fuzzy.md")];
+    assert_eq!(slugs(&library.run(&options).results), ["fuzzy"]);
+}
+
+#[test]
+fn an_exact_match_in_text_outranks_a_fuzzy_one_in_a_title() {
+    let library = Library::new(&[
+        ("typo.md", "# Daemon\n\n## Daemon\n\ndaemon\n"),
+        (
+            "exact.md",
+            &format!("# Other\n\n{} zebra\n", "word ".repeat(300)),
+        ),
+        ("both.md", "# Both\n\nzebra crossing\n\n## D\n\ndaemon\n"),
+        ("none.md", "# None\n\nnothing\n"),
+    ]);
+    // A misspelled word next to a correct rare one.
+    for query in ["zebra daemn", "daemn zebra"] {
+        assert_eq!(library.slugs(query), ["both", "exact", "typo"], "{query}");
+    }
+    let mut exact_only = library.options("zebra daemn");
+    exact_only.fuzzy = 0;
+    let mut found = slugs(&library.run(&exact_only).results);
+    found.sort();
+    assert_eq!(found, ["both", "exact"]);
+}
+
+#[test]
+fn a_typo_counts_more_than_a_common_word() {
+    let mut library = Library::new(&[
+        ("both.md", "# Both\n\nstart the daemon\n"),
+        ("only.md", "# Only\n\ndaemon mode\n"),
+    ]);
+    for i in 0..60 {
+        // Some with a title that has it, which weighs more than text.
+        library.write(&format!("n{i}.md"), "# The\n\n## The\n\nthe the the\n");
+    }
+    let mut options = library.options("the daemn");
+    options.limit = 100;
+    let results = library.run(&options).results;
+    assert_eq!(results.len(), 62);
+    assert_eq!(slugs(&results[..2]), ["both", "only"]);
+    assert_eq!(highlighted(&results[0].sections[0]), ["the", "daemon"]);
+    assert_eq!(highlighted(&results[1].sections[0]), ["daemon"]);
+
+    // The document doesn't show another section for the common word.
+    library.write("both.md", "# Both\n\nthe the the\n\n## Run\n\ndaemon\n");
+    let best = &library.search("the daemn")[0];
+    assert_eq!((best.slug.as_str(), best.sections[0].line), ("both", 7));
+
+    options.fuzzy = 0;
+    let results = library.run(&options).results;
+    assert!(results.iter().all(|r| r.slug != "only"));
+}
+
+#[test]
+fn with_a_typo_the_section_with_the_exact_match_comes_first() {
+    let filler = "word ".repeat(300);
+    let library = Library::new(&[
+        (
+            "a.md",
+            &format!("# A\n\n## Daemon\n\nnothing\n\n## B\n\n{filler} zebra\n"),
+        ),
+        ("b.md", "# B\n\nother\n"),
+        ("c.md", "# C\n\nother\n"),
+    ]);
+    let sections = library.search("zebra daemn").remove(0).sections;
+    let headings: Vec<_> = sections.iter().map(|s| s.heading.as_str()).collect();
+    assert_eq!(headings, ["B", "Daemon"]);
+}
+
+#[test]
+fn a_typo_search_returns_each_document_once_by_its_best_section() {
+    let many: String = (0..300)
+        .map(|i| format!("## S{i}\n\nthe daemon\n\n"))
+        .collect();
+    let mut library = Library::new(&[("text.md", &many)]);
+    // In a later commit, and so in another segment.
+    library.search("daemon");
+    library.write("heading.md", "# H\n\nthe\n\n## Daemon\n\nthe daemon\n");
+    library.write("tie.md", "the daemon\n");
+    let mut options = library.options("the daemn");
+    let all = slugs(&library.run(&options).results);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0], "heading");
+    options.limit = 1;
+    assert_eq!(slugs(&library.run(&options).results), all[..1]);
+}
+
+#[test]
+fn a_word_common_in_the_document_does_not_hide_the_section_with_the_typo() {
+    // In every document, so "the" isn't more common than "daemon" there.
+    let text = "# D\n\n## Intro\n\nthe words\n\n## Two\n\nthe the\n\n\
+                ## Three\n\nthe\n\n## Run\n\nstart daemon\n";
+    let library = Library::new(&[("a.md", text), ("b.md", text)]);
+    for result in library.search("the daemn") {
+        assert_eq!(result.sections[0].heading, "Run");
+        assert_eq!(highlighted(&result.sections[0]), ["daemon"]);
+    }
+}
+
+#[test]
+fn a_word_common_in_the_document_hardly_counts_between_its_sections() {
+    // Both of the first two sections have "the" and "daemon".
+    let text = "# D\n\n## The\n\nstart daemon\n\n## Daemon\n\nthe words\n\n\
+                ## Three\n\nthe\n\n## Four\n\nthe\n";
+    let library = Library::new(&[("a.md", text), ("b.md", text)]);
+    for result in library.search("the daemn") {
+        let headings: Vec<_> = result.sections.iter().map(|s| s.heading.as_str()).collect();
+        assert_eq!(headings[..2], ["Daemon", "The"]);
+    }
+}
+
+#[test]
+fn a_phrase_does_not_span_a_heading_and_its_text() {
+    let library = Library::new(&[(
+        "a.md",
+        "# D\n\n## Token\n\nrefresh daemon\n\n## Real\n\nthe token refresh daemon\n",
+    )]);
+    let sections = library.search("\"token refresh\" daemn").remove(0).sections;
+    assert_eq!(sections[0].heading, "Real");
+}
+
+#[test]
+fn more_matching_words_rank_higher_even_when_misspelled() {
+    let library = Library::new(&[
+        ("one.md", "# Zebra\n\nzebra zebra\n"),
+        ("two.md", "# T\n\ndaemon\n\n## U\n\nconfig\n"),
+        ("phrase.md", "# P\n\ntoken refresh by the daemon\n"),
+    ]);
+    assert_eq!(library.slugs("zebra daemn confg"), ["two", "one", "phrase"]);
+    assert_eq!(library.slugs("\"token refresh\" confg"), ["phrase", "two"]);
+}
+
+#[test]
+fn without_a_typo_the_ranking_is_the_same_as_without_tolerance() {
+    let library = Library::new(&[
+        ("a.md", "# The daemon\n\nthe text\n"),
+        ("b.md", "# B\n\nthe the daemon daemon\n"),
+        ("c.md", "# C\n\n## The\n\nthe\n"),
+        ("d.md", "# D\n\ndaemons\n"),
+    ]);
+    // The last word resembles nothing, so it isn't a typo to rank by.
+    for query in ["the daemon", "the daemon qqqqqq", "the zzzzzz"] {
+        let mut exact_only = library.options(query);
+        exact_only.fuzzy = 0;
+        let expected = library.run(&exact_only).results;
+        assert!(!expected.is_empty());
+        assert_eq!(library.search(query), expected, "{query}");
+    }
+}
+
+#[test]
+fn status_counts_what_the_next_search_would_update() {
+    let mut library = Library::new(&[("a.md", "# A\n\nx\n\n## B\n\ny\n"), ("b.md", "b\n")]);
+    let status = |library: &Library| status_in(&library.root(), &library.paths).unwrap();
     assert_eq!(
-        results.iter().map(|r| r.fuzzy).collect::<Vec<_>>(),
-        [vec![false; 21], vec![true]].concat()
+        status(&library),
+        IndexStatus {
+            documents: 0,
+            sections: 0,
+            cache_bytes: 0,
+            stale: 2
+        }
     );
+    assert!(!library.root().exists(), "asking creates nothing");
+
+    library.search("x");
+    let now = status(&library);
+    assert_eq!((now.documents, now.sections, now.stale), (2, 3, 0));
+    assert!(now.cache_bytes > 0);
+
+    library.write("a.md", "# A\n\nedited\n");
+    fs::remove_file(library.file("b.md")).unwrap();
+    library.write("c.md", "new\n");
+    let now = status(&library);
+    assert_eq!((now.documents, now.stale), (2, 3));
+    library.search("x");
+    assert_eq!(status(&library).stale, 0);
+
+    garble_segments(&library.data());
+    fs::write(library.data().join("lexical/meta.json"), "{oops").unwrap();
+    assert_eq!(status(&library).stale, 2);
 }
 
 #[test]
@@ -653,6 +832,7 @@ fn reindexing_keeps_the_records_of_an_unreadable_document() {
     library.search("text");
     let file = library.file("b.md");
     set_mode(&file, 0o000);
+    assert_eq!(status_in(&library.root(), &library.paths).unwrap().stale, 0);
     // Whether or not it is in scope.
     let mut scoped = library.options("text");
     scoped.paths = vec![library.file("a.md")];
@@ -664,6 +844,12 @@ fn reindexing_keeps_the_records_of_an_unreadable_document() {
     assert_eq!(outcome.unreadable, [library.key("b.md")]);
     assert_eq!(outcome.results.len(), 2);
     assert!(outcome.results.iter().all(|r| r.sections.len() == 1));
+    // Its records are from before the rebuild, and a new one has none.
+    assert_eq!(status_in(&library.root(), &library.paths).unwrap().stale, 1);
+    library.write("c.md", "# C\n\nnew\n");
+    set_mode(&library.file("c.md"), 0o000);
+    assert_eq!(status_in(&library.root(), &library.paths).unwrap().stale, 2);
+    fs::remove_file(library.file("c.md")).unwrap();
 
     set_mode(&file, 0o600);
     library.write("b.md", "# B\n\nchanged\n");

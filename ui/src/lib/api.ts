@@ -215,6 +215,9 @@ export interface SaveMerge {
   lww: number;
   /** Revision whose text last-writer-wins discarded, if any. */
   lww_loser: string | null;
+  /** Too many lines changed to combine the two sides, so one side's whole
+   *  document was kept. Absent from servers that predate it. */
+  whole_document?: boolean;
 }
 
 export interface CommitDocResponse {
@@ -238,10 +241,11 @@ export interface CommitDocResponse {
  * `WORKING_COPY_CONFLICT`). Carries what is on disk now.
  */
 /** Why a save was refused over a change on disk (see DiskConflictError). */
-export type DiskConflictReason = 'overlap' | 'uncommitted' | 'changing';
+export type DiskConflictReason = 'overlap' | 'whole_document' | 'uncommitted' | 'changing';
 
 export class DiskConflictError extends HttpError {
   /** `overlap`: the disk edit and the save change the same place.
+   *  `whole_document`: too many lines changed to merge the disk edit and the save.
    *  `uncommitted`: a revision was saved since the editor loaded, and the file
    *  also holds uncommitted text, so it can't be merged automatically.
    *  `changing`: the file kept changing while the save ran. */
@@ -293,7 +297,7 @@ export async function postDoc(
   if (res.status === 409) {
     const body = await res.json().catch(() => ({})) as { code?: string; content?: string; head?: string; reason?: string };
     if (body.code === 'WORKING_COPY_CONFLICT' && typeof body.content === 'string' && typeof body.head === 'string') {
-      const reason = body.reason === 'uncommitted' || body.reason === 'changing' ? body.reason : 'overlap';
+      const reason = body.reason === 'whole_document' || body.reason === 'uncommitted' || body.reason === 'changing' ? body.reason : 'overlap';
       throw new DiskConflictError(body.content, body.head, reason);
     }
     throw new HttpError(409, 'merge conflict');
