@@ -11,6 +11,7 @@ mod heading_links;
 mod home;
 mod index;
 mod ops;
+mod remote_api;
 mod search;
 mod serve;
 mod state;

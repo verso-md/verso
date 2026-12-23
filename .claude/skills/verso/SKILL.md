@@ -41,16 +41,15 @@ verso commit --agent claude -m "Fix typos"   # or per command, if exports don't 
 | `verso diff [file] [rev_a] [rev_b]` | Show differences (default: HEAD vs working copy) |
 | `verso read [file]` | Print the current document (the working copy). `--grep TEXT`, `--offset N`, `--limit N` and `--max-block-chars N` print part of it; `--anchors` puts a token before each block; `--json` adds line numbers and block counts |
 | `verso show [file] <rev_id>` | Display a revision's metadata and content (file is optional; when given, it comes before the revision). `--assets [--out DIR]` extracts that revision's recorded assets instead |
-| `verso merge <rev_id_or_path>` | Merge another revision or another verso repo into HEAD (always produces clean output) |
+| `verso merge [file] <rev_id>` | Merge a revision into HEAD (always produces clean output): a no-op if HEAD already has it, a fast-forward if HEAD is behind |
+| `verso merge [file] --from <bundle_or_dir>` | The same with another copy of the document, a `.verso` bundle or the directory that holds it. Also brings in its comments, suggestions, contributors and assets |
 | `verso comment <file> add <body> --line N` | Add a comment anchored to a line |
 | `verso comment <file> add <body> --anchor TOKEN` | Add a comment anchored to the block with this token, from `verso read --anchors` |
 | `verso comment <file> add <body> --quote TEXT [--occurrence N]` | Add a comment anchored to the span matching `TEXT` in HEAD (may span paragraphs; only whitespace, such as line wrapping or a paragraph break, may differ). If `TEXT` isn't there, the error lists the closest blocks. If `TEXT` matches more than once, the error lists candidates; `--occurrence N` (1-based) picks one |
 | `verso suggest <file> create (--quote TEXT [--occurrence N] \| --anchor TOKEN \| --line N) <replacement>` | Suggest a replacement for the quoted text, a block or a line, found as for comments. `--delete` instead of a replacement suggests deleting it |
 | `verso gc [file] --assets [--keep-recent N]` | Prune asset blobs no retained revision references (default: keep only HEAD's; `N` must be at least 1). Asks first; `--yes` skips the prompt |
-| `verso pack [file] [--assets all\|recent:N\|head]` | Bundle the document + full history into a portable `<stem>.verso` file (tar+zstd) |
+| `verso pack [file] [--output PATH] [--assets all\|recent:N\|head]` | Bundle the document + full history into a portable `<stem>.verso` file (tar+zstd), or into `PATH` |
 | `verso unpack <bundle.verso>` | Restore the store and check out the working copy from a bundle |
-| `verso bundle-push <file> <output>` | Write the document to a `.verso` bundle file at `output` |
-| `verso bundle-pull <file> <bundle>` | Pull revisions from a `.verso` bundle and merge them into the local document |
 | `verso open [path]` | Open a document in the browser through the shared background daemon (port 3773), starting it if needed. `--no-open` prints a sign-in link that works once. Every request needs that browser session or `Authorization: Bearer $(verso daemon token)` |
 | `verso daemon start\|stop\|status\|restart\|run\|token` | Control that daemon. It belongs to the user: agents should not stop or restart it, and should test with their own `VERSO_HOME` and `VERSO_DAEMON_PORT` |
 | `verso serve [path]` | Start the local REST + WebSocket server with the embedded viewer/editor UI. Needs no token unless `--auth` is given. Requests from another origin or `Host` get 403; `--allow-origin` permits one |
@@ -155,17 +154,20 @@ When an agent starts `verso serve` in the background, pick its own `--port` (nev
 
 ### Merging
 
-verso supports merging from a revision ID within the same document, or from another verso repo on disk:
+verso supports merging from a revision ID within the same document, or from another copy of it, a directory or a `.verso` bundle:
 
 ```bash
 # Merge from another copy of the document
-verso merge ../colleague-copy/
+verso merge --from ../colleague-copy/
+verso merge --from doc-from-ben.verso
 
 # Merge a specific revision by ID (minimum 8 hex chars)
 verso merge a1b2c3d4e5f6
 ```
 
-Merges use 3-way diff3 with automatic conflict resolution for common cases (both sides inserted at the same point, whitespace-only changes, sub-line edits that don't overlap). If conflicts remain, they're written to the working copy with standard `<<<<<<<`/`=======`/`>>>>>>>` markers.
+`--from` also brings in the other copy's comments, suggestions, contributors and assets. If the document was only behind, merge fast-forwards; if it already has everything, the text stays as it is. Uncommitted changes stop a merge that would change the text.
+
+Otherwise merges use 3-way diff3 with automatic conflict resolution for common cases (both sides inserted at the same point, whitespace-only changes, sub-line edits that don't overlap).
 
 ### Resolving conflicts
 

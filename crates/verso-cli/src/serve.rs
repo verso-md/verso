@@ -12049,7 +12049,7 @@ mod tests {
         store.overwrite_working_copy(&alice_content).unwrap();
         crate::cli::cmd_merge(
             root.join("document.md"),
-            rev_r,
+            crate::cli::MergeSource::Revision(rev_r),
             crate::cli::MergeOptions::default(),
             true,
         )

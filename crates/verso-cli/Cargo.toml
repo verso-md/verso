@@ -86,3 +86,6 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled"] 
 tower = { version = "0.5", features = ["util"] }
 # The version axum's `ws` uses, as a client for the daemon's WebSockets.
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+# Checks the requests sent to sync servers against spec/sync.graphql, input
+# objects included. async-graphql can't: it has no schema without resolvers.
+apollo-compiler = "1.34"
