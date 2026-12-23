@@ -11,9 +11,9 @@
   import rehypeAutolinkHeadings from 'rehype-autolink-headings';
   import rehypeSanitize from 'rehype-sanitize';
   import rehypeStringify from 'rehype-stringify';
-  import { doc, comments, suggestions, contributors, outlineItems, activeHeadingId, titleHeadingInView, scrollToAnchorRequest, showSuggestionHistory, reviewPanelOpen, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, showResolvedComments, sidebarOpen, outlinePaneOpen, openThreadRequest, selectedRevision, revisions, takeModeSwitchAnchor, currentDocId, savesSettling } from '../lib/stores';
+  import { doc, comments, suggestions, contributors, outlineItems, activeHeadingId, titleHeadingInView, scrollToAnchorRequest, showSuggestionHistory, reviewPanelOpen, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, showResolvedComments, sidebarOpen, outlinePaneOpen, openThreadRequest, selectedRevision, takeModeSwitchAnchor, currentDocId, savesSettling } from '../lib/stores';
   import { restoreReadAnchor, type ModeSwitchAnchor } from '../lib/modeSwitchAnchor';
-  import { oldRevisionView, viewRevision } from '../lib/revisionView';
+  import { viewRevision } from '../lib/revisionView';
   import { activeHeadingAt } from '../lib/outlineTracking';
   import { glideOnChange } from '../lib/columnGlide';
   import type { OutlineItem } from '../lib/types';
@@ -88,8 +88,8 @@
   // older revision they would mark the wrong words (or nothing), so they are
   // hidden there and the revision strip says where to find them. New ones
   // can't be started either: their anchor would point into old text.
-  const isViewingOldRevision = () => oldRevisionView(get(selectedRevision), get(doc)?.head, get(revisions)) !== null;
-  const viewingOldRevision = $derived(oldRevisionView($selectedRevision, $doc?.head, $revisions) !== null);
+  const isViewingFixedRevision = () => get(selectedRevision) !== null;
+  const viewingFixedRevision = $derived($selectedRevision !== null);
 
   let mermaidModule: typeof import('mermaid') | null = null;
   let mermaidIdCounter = 0;
@@ -571,7 +571,7 @@
 
   // An older revision has no highlights to anchor a popover or a new comment to.
   $effect(() => {
-    if (!viewingOldRevision) return;
+    if (!viewingFixedRevision) return;
     cancelPendingThreadOpen();
     closeCommentPopover();
     closeSuggestionPopover();
@@ -784,7 +784,7 @@
       }
     });
 
-    if (anchoredComments.length === 0 || isViewingOldRevision()) return;
+    if (anchoredComments.length === 0 || isViewingFixedRevision()) return;
 
     // Group comments by source position + exact text so that two comments at the same
     // anchor location share one mark, while comments at different locations are kept
@@ -870,7 +870,7 @@
       ? $suggestions.filter(s => s.anchor?.exact)
       : pendingSuggestions.filter(s => s.anchor?.exact);
 
-    if (visible.length === 0 || isViewingOldRevision()) return;
+    if (visible.length === 0 || isViewingFixedRevision()) return;
 
     const article = contentEl.querySelector('.prose');
     if (!article) return;
@@ -1022,12 +1022,12 @@
     const suggestion = get(suggestions).find(s => s.id === id);
     if (!suggestion) return;
     // As for comments, only the latest text has the highlight.
-    if (isViewingOldRevision()) await viewRevision(null).catch(() => {});
+    if (isViewingFixedRevision()) await viewRevision(null).catch(() => {});
     if (suggestion.status !== 'pending') showSuggestionHistory.set(true);
     // One tick renders, the next highlights.
     await tick();
     await tick();
-    if (seq !== threadOpenSeq || isViewingOldRevision()) return;
+    if (seq !== threadOpenSeq || isViewingFixedRevision()) return;
     const findMark = () => contentEl?.querySelector<HTMLElement>(`mark.suggestion-hl[data-suggestion-id="${CSS.escape(id)}"]`);
     const article = contentEl?.querySelector('.prose');
     const range = findMark() && article ? locateAnchor(article, suggestion.anchor, docDefinitions()) : null;
@@ -1077,10 +1077,10 @@
     // Comments are anchored to the latest text and aren't shown on an older
     // revision: go back to latest, then follow the link once its text and
     // highlights are drawn (one tick renders, the next highlights).
-    if (isViewingOldRevision()) {
+    if (isViewingFixedRevision()) {
       void viewRevision(null);
       tick().then(() => tick()).then(() => {
-        if (seq === threadOpenSeq && !isViewingOldRevision()) handleCommentDeepLink(commentId, get(comments));
+        if (seq === threadOpenSeq && !isViewingFixedRevision()) handleCommentDeepLink(commentId, get(comments));
       });
       return;
     }
@@ -1278,15 +1278,16 @@
     if (!prose || !rendered || renderFallback) return;
     syncTaskBoxes(prose, {
       content: rendered.content,
-      shown: taskToggles.shown(rendered.content),
-      blocked: get(doc)?.read_only ? 'Read-only document' : isViewingOldRevision() ? EDIT_BLOCKED_REASON : null,
+      // A tick not saved yet is in the latest text, not in a revision with the same text.
+      shown: isViewingFixedRevision() ? rendered.content : taskToggles.shown(rendered.content),
+      blocked: get(doc)?.read_only ? 'Read-only document' : isViewingFixedRevision() ? EDIT_BLOCKED_REASON : null,
     });
   }
 
   const taskSave = taskToggles.state;
   $effect(() => {
     void $taskSave;
-    void viewingOldRevision;
+    void viewingFixedRevision;
     updateTaskBoxes();
   });
 
@@ -1433,7 +1434,7 @@
   }
 
   function buildSelectionState(positionBelow: boolean): typeof selection {
-    if (isViewingOldRevision()) return null;
+    if (isViewingFixedRevision()) return null;
     // Every selection in the source fallback maps to the whole document, so an anchor
     // built from it could land on an earlier copy of the same text.
     if (renderFallback) return null;
@@ -1787,7 +1788,7 @@
   </article>
   {#if $doc && !$doc.content.trim()}
     <p class="empty-doc-note">
-      {#if $doc.read_only || viewingOldRevision}This document is empty.{:else}This document is empty. Press Edit to start writing.{/if}
+      {#if $doc.read_only || viewingFixedRevision}This document is empty.{:else}This document is empty. Press Edit to start writing.{/if}
     </p>
   {/if}
   <!-- For someone who opened a shared link and doesn't know verso. Not on

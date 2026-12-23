@@ -4,6 +4,7 @@
 // document, and may name the document with or without its `.md` suffix.
 import { get } from 'svelte/store';
 import { docBase, getWorkspaceDocs } from './api';
+import { revisionQuery } from './revisionAddress';
 import { currentDocId, workspaceDocs } from './stores';
 import type { WorkspaceDoc } from './types';
 
@@ -40,9 +41,10 @@ export function handleWorkspaceLinkClick(e: MouseEvent) {
   // protocol-relative and query-only links: they aren't relative document links.
   if (href.startsWith('#') || href.startsWith('/') || href.startsWith('?')) return;
 
-  // Parse the href into path and fragment, dropping any query
+  // Parse the href into path and fragment, dropping any query but the revision it names
   const [beforeHash, fragment] = href.split('#', 2);
-  const hash = fragment ? `#${fragment}` : '';
+  const rev = revisionQuery(beforeHash.split('?').slice(1).join('?'));
+  const suffix = (rev && `?${rev}`) + (fragment ? `#${fragment}` : '');
   let pathPart = beforeHash.split('?', 1)[0];
   try {
     pathPart = decodeURIComponent(pathPart);
@@ -66,16 +68,17 @@ export function handleWorkspaceLinkClick(e: MouseEvent) {
   const target = wsDocs.find(d => d.path === resolvedPath);
   if (target) {
     e.preventDefault();
-    navigateToDoc(target.local_id, hash);
+    navigateToDoc(target.local_id, suffix);
   } else if (!fromRoot) {
     // Looks like a document link, but there's no such document in the list
     e.preventDefault();
-    void retryWithFreshDocs(anchor, resolvedPath, hash, openId, generation);
+    void retryWithFreshDocs(anchor, resolvedPath, suffix, openId, generation);
   }
 }
 
-function navigateToDoc(docId: string, hash: string) {
-  window.dispatchEvent(new CustomEvent('verso:navigate', { detail: { docId, hash } }));
+/** `suffix`: what follows the document in the address, `?rev=…` and `#…`, each if any. */
+function navigateToDoc(docId: string, suffix: string) {
+  window.dispatchEvent(new CustomEvent('verso:navigate', { detail: { docId, suffix } }));
 }
 
 /**
@@ -86,7 +89,7 @@ function navigateToDoc(docId: string, hash: string) {
 async function retryWithFreshDocs(
   anchor: HTMLElement,
   path: string,
-  hash: string,
+  suffix: string,
   openId: string | null,
   generation: number,
 ) {
@@ -102,7 +105,7 @@ async function retryWithFreshDocs(
   // The reader has moved to another document meanwhile
   if (get(currentDocId) !== openId) return;
   const target = get(workspaceDocs).find(d => d.path === path);
-  if (target) navigateToDoc(target.local_id, hash);
+  if (target) navigateToDoc(target.local_id, suffix);
   else showLinkNotFound(anchor, path);
 }
 

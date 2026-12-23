@@ -2,7 +2,7 @@
   import { get } from 'svelte/store';
   import { tick } from 'svelte';
   import { getDoc, getRevision, postComment, postSuggestion, StaleRevisionError, UncommittedCopyError } from '../lib/api';
-  import { doc, comments, suggestions, effectiveIdentity, currentDocId, selectedRevision, revisions } from '../lib/stores';
+  import { doc, comments, suggestions, effectiveIdentity, currentDocId, selectedRevision } from '../lib/stores';
   import { shownRevision } from '../lib/revisionView';
   import type { Anchor } from '../lib/types';
   import {
@@ -118,7 +118,7 @@
     const d = get(doc);
     return {
       content: d?.content || '',
-      rev: shownRevision(get(selectedRevision), d?.head, get(revisions)),
+      rev: shownRevision(get(selectedRevision), d?.head),
     };
   })();
 

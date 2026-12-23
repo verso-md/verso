@@ -5328,9 +5328,7 @@ async fn daemon_root(registry: Arc<DocRegistry>, uri: &axum::http::Uri) -> Respo
         _ if entries.is_empty() => {
             "No verso documents yet. Open one with `verso open <file.md>`.\n".into_response()
         }
-        Some(doc) => {
-            Redirect::to(&format!("{}{}", doc.page_path(), rev_query(uri))).into_response()
-        }
+        Some(doc) => redirect_to_doc(&doc, uri),
         None => Redirect::to("/home").into_response(),
     }
 }
@@ -7534,6 +7532,9 @@ mod tests {
             let (status, _, location, _) = get(&uri, "text/html").await;
             assert!(status.is_redirection(), "{uri}: {status}");
             assert_eq!(&location, target, "{uri}");
+            // A link to one revision mustn't become one to the latest (protocol §3.5).
+            let (_, _, location, _) = get(&format!("{uri}?rev=0123abcd"), "text/html").await;
+            assert_eq!(location, format!("{target}?rev=0123abcd"), "{uri}");
         }
 
         // A file link resolves against the document's directory.
