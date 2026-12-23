@@ -244,6 +244,9 @@ impl Rendered {
 // Re-anchoring and its result
 // ---------------------------------------------------------------------------
 
+/// Where a re-anchored record is. "On" the target means that its span has text of the
+/// anchored cell or row and of no other cell. It can still be shorter than the target, as
+/// after a fuzzy match for a row, or begin in the line of dashes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
     /// Attached to the anchored cell or row.
@@ -334,11 +337,11 @@ const HEADER_CELL: Target = Target::Cell(HEADER, READY);
 
 fn services() -> Table {
     Table {
-        before: "# Services\n\nWhat runs where.\n\n".to_string(),
+        before: "# Services 🚀\n\nWhat runs where.\n\n".to_string(),
         after: "\nAsk the owner before changing a limit.\n".to_string(),
         ..Table::parse(&[
             "Service | Owner | Ready | Limit",
-            "auth | Ana | Yes | 10",
+            "auth | Zoë 👋 | Yes | 10",
             "billing | Ben | No | 20",
             "search | Cho | Yes | 10",
             "export | Dee | Yes | n/a",
@@ -564,7 +567,7 @@ fn rows_reordered() {
         "reversed",
         |t| t.rows[1..].reverse(),
         &[
-            (REPEATED, StaleElsewhere, Stale),
+            (REPEATED, Orphaned, Orphaned),
             (ONCE, Stale, Stale),
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
@@ -894,6 +897,20 @@ fn wrong_today_last_cell_when_its_column_is_removed() {
     check_wrong(rows, edit, Target::Cell(2, 2), Target::Cell(2, 1));
 }
 
+/// No content changes here, only spaces and dashes.
+#[test]
+fn wrong_today_last_cell_when_only_column_widths_change() {
+    let rows = &[
+        "Service | Owner | Days",
+        "audit | Ravi | 10",
+        "proxy | Zoë | 30",
+        "reports | Fay | 5",
+        "cache | Cho | 5",
+    ];
+    let edit = |t: &mut Table| t.padded = true;
+    check_wrong(rows, edit, Target::Cell(4, 2), Target::Cell(3, 2));
+}
+
 /// Away from the end of the table, the row above has the same value, and after the
 /// edit also the same text after it.
 #[test]
@@ -911,8 +928,17 @@ fn wrong_today_first_column_when_the_row_is_removed() {
     check_wrong(rows, edit, Target::Cell(2, 0), Target::Cell(3, 0));
 }
 
-/// A comment that is stale on another cell gets that cell's context, so it is attached
-/// there on the next commit, whatever that changes. A suggestion stays stale.
+/// The new row has the same first cell, and is where the anchored one was.
+#[test]
+fn wrong_today_first_column_when_a_similar_row_is_inserted_directly_above() {
+    let rows = &["Team | Task", "red | a", "blue | b"];
+    let edit = |t: &mut Table| t.insert_row(1, cells("red | c"));
+    check_wrong(rows, edit, Target::Cell(1, 0), Target::Cell(3, 0));
+}
+
+/// A comment that is stale on another cell gets that cell's context. So it is attached
+/// there by the next commit that leaves the cell and what is around it as they are. A
+/// suggestion stays stale.
 #[test]
 fn wrong_today_stale_comment_on_another_cell_is_attached_by_the_next_commit() {
     let mut table = services();
@@ -970,7 +996,7 @@ impl Rng {
     }
 }
 
-/// Names for the first column, where no two rows are the same.
+/// Names for the column with ID 0, usually the first, where no two rows are the same.
 const KEYS: &[&str] = &[
     "auth", "billing", "search", "export", "import", "audit", "mailer", "queue", "cache", "proxy",
     "backup", "metrics", "login", "invoices", "uploads", "reports", "webhooks", "café", "sync",
@@ -1049,18 +1075,23 @@ impl Sample {
             let cells = sample.new_row(rng);
             sample.table.rows.push(Row { id, cells });
         }
+        // Then the first column can have the same value in several rows.
+        if rng.pick(0..3) == 0 {
+            sample
+                .table
+                .move_col(0, rng.pick(1..sample.table.cols.len()));
+        }
         sample
     }
 
     fn new_row(&mut self, rng: &mut Rng) -> Vec<String> {
         let key = self.unused_keys.pop().unwrap();
-        let mut row = vec![key.to_string()];
-        let values = self
-            .kinds
-            .iter()
-            .map(|&kind| rng.of(COLUMNS[kind].1).unwrap());
-        row.extend(values.map(String::from));
-        row
+        let cols = self.table.cols.iter();
+        cols.map(|&col| match col {
+            0 => key.to_string(),
+            _ => rng.of(COLUMNS[self.kinds[col - 1]].1).unwrap().to_string(),
+        })
+        .collect()
     }
 
     /// Another value for a cell of column `col`.
@@ -1172,12 +1203,13 @@ fn remove_from(
     Some(new)
 }
 
-/// Copy the anchored row to another place in the old table. Then remove the copy, or
-/// the anchored row itself.
+/// Copy the anchored row, in the old table, to a place next to it or to one that isn't.
+/// Then remove the copy, or the anchored row itself.
 fn remove_one_of_two(
     sample: &mut Sample,
     target: Target,
     rng: &mut Rng,
+    is_adjacent: bool,
     removes_anchored: bool,
 ) -> Option<Table> {
     if target.row() == HEADER {
@@ -1185,9 +1217,12 @@ fn remove_one_of_two(
     }
     let table = &mut sample.table;
     let copy = table.unused_row_id();
-    let row = table.rows[table.row_index(target.row())].cells.clone();
-    let at = rng.pick(1..table.rows.len() + 1);
-    table.insert_row(at, row);
+    let anchored = table.row_index(target.row());
+    let places: Vec<usize> = (1..table.rows.len() + 1)
+        .filter(|&at| (at == anchored || at == anchored + 1) == is_adjacent)
+        .collect();
+    let row = table.rows[anchored].cells.clone();
+    table.insert_row(rng.of(&places)?, row);
     let mut new = table.clone();
     new.remove_row(if removes_anchored { target.row() } else { copy });
     Some(new)
@@ -1215,12 +1250,18 @@ const EDITS: &[(&str, Edit)] = &[
     ("Anchored row removed", |s, t, rng| {
         remove_from(s, t, rng, |row, _| row..row + 1)
     }),
-    ("Rows sorted by a column", |s, _, rng| {
+    ("Rows sorted by a column", |s, t, rng| {
+        if t.row() == HEADER {
+            return None;
+        }
         let mut new = s.table.clone();
         new.sort_by(rng.of(&new.cols)?);
         Some(new)
     }),
-    ("Rows shuffled", |s, _, rng| {
+    ("Rows shuffled", |s, t, rng| {
+        if t.row() == HEADER {
+            return None;
+        }
         let mut new = s.table.clone();
         rng.shuffle(&mut new.rows[1..]);
         Some(new)
@@ -1282,12 +1323,23 @@ const EDITS: &[(&str, Edit)] = &[
         s.edit_cell(&mut new, row, col, rng);
         Some(new)
     }),
-    ("Two identical rows, other one removed", |s, t, rng| {
-        remove_one_of_two(s, t, rng, false)
-    }),
-    ("Two identical rows, anchored one removed", |s, t, rng| {
-        remove_one_of_two(s, t, rng, true)
-    }),
+    (
+        "Two identical rows apart, other one removed",
+        |s, t, rng| remove_one_of_two(s, t, rng, false, false),
+    ),
+    (
+        "Two identical rows apart, anchored one removed",
+        |s, t, rng| remove_one_of_two(s, t, rng, false, true),
+    ),
+    // The text is the same whichever is removed, so no algorithm can be right for both.
+    (
+        "Two adjacent identical rows, other one removed",
+        |s, t, rng| remove_one_of_two(s, t, rng, true, false),
+    ),
+    (
+        "Two adjacent identical rows, anchored one removed",
+        |s, t, rng| remove_one_of_two(s, t, rng, true, true),
+    ),
 ];
 
 /// Tables for each edit and [`Kind`] that it applies to.
@@ -1378,49 +1430,56 @@ fn describe((old, new, target): &Example) -> String {
 /// If the anchored text was removed or replaced, "right" can't occur, and stale or
 /// orphaned is the best outcome.
 const OUTCOMES: &str = "\
-| Row inserted further above | 400 | 398 | 0 | 0 | 0 | 2 | 398 | 0 | 0 | 2 |
-| Row inserted directly above | 400 | 393 | 0 | 6 | 0 | 1 | 393 | 6 | 0 | 1 |
-| Row inserted directly below | 500 | 497 | 3 | 0 | 0 | 0 | 497 | 3 | 0 | 0 |
+| Row inserted further above | 400 | 399 | 0 | 0 | 1 | 0 | 399 | 0 | 1 | 0 |
+| Row inserted directly above | 400 | 394 | 0 | 2 | 1 | 3 | 394 | 2 | 1 | 3 |
+| Row inserted directly below | 500 | 498 | 2 | 0 | 0 | 0 | 498 | 2 | 0 | 0 |
 | Row inserted further below | 500 | 500 | 0 | 0 | 0 | 0 | 500 | 0 | 0 | 0 |
-| Another row above removed | 400 | 399 | 0 | 1 | 0 | 0 | 399 | 1 | 0 | 0 |
-| Another row below removed | 500 | 496 | 3 | 0 | 1 | 0 | 496 | 3 | 1 | 0 |
-| Anchored row removed | 400 | 0 | 0 | 89 | 290 | 21 | 0 | 89 | 290 | 21 |
-| Rows sorted by a column | 500 | 237 | 221 | 13 | 23 | 6 | 237 | 234 | 23 | 6 |
-| Rows shuffled | 500 | 194 | 254 | 16 | 30 | 6 | 194 | 270 | 30 | 6 |
-| Anchored row moved | 400 | 41 | 287 | 22 | 40 | 10 | 41 | 309 | 40 | 10 |
-| Column added | 500 | 106 | 345 | 4 | 43 | 2 | 105 | 350 | 43 | 2 |
-| Another column removed | 500 | 53 | 277 | 29 | 141 | 0 | 53 | 306 | 141 | 0 |
-| Anchored column removed | 300 | 0 | 0 | 9 | 290 | 1 | 0 | 9 | 290 | 1 |
-| Column moved | 500 | 52 | 279 | 28 | 140 | 1 | 51 | 308 | 140 | 1 |
-| Column widths changed | 500 | 414 | 0 | 1 | 85 | 0 | 414 | 1 | 85 | 0 |
-| Another cell of the row edited | 500 | 371 | 89 | 10 | 30 | 0 | 282 | 188 | 30 | 0 |
-| Anchored cell edited | 300 | 0 | 99 | 43 | 149 | 9 | 0 | 142 | 149 | 9 |
-| Two identical rows, other one removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
-| Two identical rows, anchored one removed | 400 | 0 | 0 | 232 | 15 | 153 | 0 | 232 | 15 | 153 |
+| Another row above removed | 400 | 398 | 0 | 0 | 2 | 0 | 398 | 0 | 2 | 0 |
+| Another row below removed | 500 | 497 | 3 | 0 | 0 | 0 | 497 | 3 | 0 | 0 |
+| Anchored row removed | 400 | 0 | 0 | 89 | 296 | 15 | 0 | 89 | 296 | 15 |
+| Rows sorted by a column | 400 | 144 | 222 | 17 | 14 | 3 | 144 | 239 | 14 | 3 |
+| Rows shuffled | 400 | 106 | 242 | 19 | 27 | 6 | 106 | 261 | 27 | 6 |
+| Anchored row moved | 400 | 43 | 282 | 27 | 31 | 17 | 43 | 309 | 31 | 17 |
+| Column added | 500 | 117 | 353 | 1 | 29 | 0 | 116 | 355 | 29 | 0 |
+| Another column removed | 500 | 72 | 273 | 29 | 126 | 0 | 72 | 302 | 126 | 0 |
+| Anchored column removed | 300 | 0 | 0 | 7 | 293 | 0 | 0 | 7 | 293 | 0 |
+| Column moved | 500 | 50 | 287 | 21 | 141 | 1 | 50 | 308 | 141 | 1 |
+| Column widths changed | 500 | 424 | 0 | 0 | 75 | 1 | 424 | 0 | 75 | 1 |
+| Another cell of the row edited | 500 | 366 | 94 | 6 | 34 | 0 | 285 | 181 | 34 | 0 |
+| Anchored cell edited | 300 | 0 | 96 | 53 | 144 | 7 | 0 | 149 | 144 | 7 |
+| Two identical rows apart, other one removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
+| Two identical rows apart, anchored one removed | 400 | 0 | 0 | 315 | 30 | 55 | 0 | 315 | 30 | 55 |
+| Two adjacent identical rows, other one removed | 400 | 398 | 0 | 1 | 0 | 1 | 398 | 1 | 0 | 1 |
+| Two adjacent identical rows, anchored one removed | 400 | 0 | 0 | 1 | 1 | 398 | 0 | 1 | 1 | 398 |
 ";
 
-/// Edit | comments on a wrong cell or row, of 100 for each of [`KINDS`]. `-` is where
-/// the edit doesn't apply.
-const WRONG_BY_KIND: &str = "\
-| Row inserted further above | 2 | 0 | 0 | 0 | - |
-| Row inserted directly above | 1 | 0 | 0 | 0 | - |
-| Row inserted directly below | 0 | 0 | 0 | 0 | 0 |
-| Row inserted further below | 0 | 0 | 0 | 0 | 0 |
-| Another row above removed | 0 | 0 | 0 | 0 | - |
-| Another row below removed | 0 | 0 | 0 | 0 | 0 |
-| Anchored row removed | 21 | 0 | 0 | 0 | - |
-| Rows sorted by a column | 6 | 0 | 0 | 0 | 0 |
-| Rows shuffled | 6 | 0 | 0 | 0 | 0 |
-| Anchored row moved | 10 | 0 | 0 | 0 | - |
-| Column added | 2 | 0 | 0 | 0 | 0 |
-| Another column removed | 0 | 0 | 0 | 0 | 0 |
-| Anchored column removed | 1 | 0 | - | - | 0 |
-| Column moved | 1 | 0 | 0 | 0 | 0 |
-| Column widths changed | 0 | 0 | 0 | 0 | 0 |
-| Another cell of the row edited | 0 | 0 | 0 | 0 | 0 |
-| Anchored cell edited | 9 | 0 | - | - | 0 |
-| Two identical rows, other one removed | 0 | 0 | 0 | 0 | - |
-| Two identical rows, anchored one removed | 41 | 46 | 21 | 45 | - |
+/// Edit | comments for each of [`KINDS`], 100 in all: right/stale on the target/stale
+/// elsewhere/orphaned/**wrong**. `-` is where the edit doesn't apply.
+///
+/// If another cell of the row is edited, or a column changes, that also changes the text
+/// of an anchor on the whole row, but not that of an anchor on a cell.
+const BY_KIND: &str = "\
+| Row inserted further above | 99/0/0/1/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
+| Row inserted directly above | 96/0/1/1/2 | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | - |
+| Row inserted directly below | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Row inserted further below | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Another row above removed | 98/0/0/2/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
+| Another row below removed | 100/0/0/0/0 | 99/1/0/0/0 | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Anchored row removed | 0/0/55/30/15 | 0/0/6/94/0 | 0/0/18/82/0 | 0/0/10/90/0 | - |
+| Rows sorted by a column | 43/23/17/14/3 | 39/61/0/0/0 | 23/77/0/0/0 | 39/61/0/0/0 | - |
+| Rows shuffled | 22/28/18/26/6 | 39/59/1/1/0 | 15/85/0/0/0 | 30/70/0/0/0 | - |
+| Anchored row moved | 13/13/26/31/17 | 17/82/1/0/0 | 0/100/0/0/0 | 13/87/0/0/0 | - |
+| Column added | 19/66/0/15/0 | 17/83/0/0/0 | 4/94/1/1/0 | 6/81/0/13/0 | 71/29/0/0/0 |
+| Another column removed | 10/43/2/45/0 | 13/87/0/0/0 | 0/49/16/35/0 | 0/43/11/46/0 | 49/51/0/0/0 |
+| Anchored column removed | 0/0/7/93/0 | 0/0/0/100/0 | - | - | 0/0/0/100/0 |
+| Column moved | 9/55/0/35/1 | 2/98/0/0/0 | 0/37/14/49/0 | 0/36/7/57/0 | 39/61/0/0/0 |
+| Column widths changed | 27/0/0/72/1 | 97/0/0/3/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Another cell of the row edited | 100/0/0/0/0 | 100/0/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 85/15/0/0/0 |
+| Anchored cell edited | 0/5/50/38/7 | 0/0/3/97/0 | - | - | 0/91/0/9/0 |
+| Two identical rows apart, other one removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
+| Two identical rows apart, anchored one removed | 0/0/49/30/21 | 0/0/82/0/18 | 0/0/100/0/0 | 0/0/84/0/16 | - |
+| Two adjacent identical rows, other one removed | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
+| Two adjacent identical rows, anchored one removed | 0/0/1/1/98 | 0/0/0/0/100 | 0/0/0/0/100 | 0/0/0/0/100 | - |
 ";
 
 #[test]
@@ -1430,7 +1489,7 @@ fn counts_on_random_tables() {
         all.filter(|&&outcome| outcome == wanted).count()
     };
     let mut all = String::new();
-    let mut wrong = String::new();
+    let mut by_kind = String::new();
     let counted: Vec<Counts> = std::thread::scope(|scope| {
         let threads: Vec<_> = EDITS
             .iter()
@@ -1455,16 +1514,16 @@ fn counts_on_random_tables() {
             n(s, Wrong),
         )
         .unwrap();
-        write!(wrong, "| {name} |").unwrap();
+        write!(by_kind, "| {name} |").unwrap();
         for kind in KINDS {
             let of_kind: Vec<_> = c.iter().filter(|(k, _)| *k == kind).cloned().collect();
-            if of_kind.is_empty() {
-                wrong.push_str(" - |");
-            } else {
-                write!(wrong, " {} |", n(&of_kind, Wrong)).unwrap();
-            }
+            let counts = [Right, Stale, StaleElsewhere, Orphaned, Wrong]
+                .map(|outcome| n(&of_kind, outcome).to_string())
+                .join("/");
+            let counts = if of_kind.is_empty() { "-" } else { &counts };
+            write!(by_kind, " {counts} |").unwrap();
         }
-        wrong.push('\n');
+        by_kind.push('\n');
         if let Some(example) = &counts.example {
             println!(
                 "## {name}: the smallest wrong example\n\n{}\n",
@@ -1472,7 +1531,7 @@ fn counts_on_random_tables() {
             );
         }
     }
-    println!("{all}\n{wrong}");
+    println!("{all}\n{by_kind}");
     assert_eq!(all, OUTCOMES, "the outcomes changed:\n{all}");
-    assert_eq!(wrong, WRONG_BY_KIND, "the wrong cells changed:\n{wrong}");
+    assert_eq!(by_kind, BY_KIND, "the outcomes by kind changed:\n{by_kind}");
 }
