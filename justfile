@@ -72,15 +72,17 @@ audit:
     cargo audit
 
 # What needs which notice, and why: docs/dev/releasing.md, "Third-party notices".
+# With `npm ci`, as in release.yml: `npm install` can change package-lock.json, and
+# the notices would be for other versions than those in a release.
 #
 # Rewrite the third-party notices after a dependency changed (requires: cargo install --locked cargo-about@0.9.3 --features cli)
 notices:
-    cd ui && npm install
+    cd ui && npm ci
     node scripts/notices/generate.mjs
 
 # Fail if the third-party notices are out of date or a dependency's license isn't allowed (requires cargo-about, as above)
 notices-check:
-    cd ui && npm install
+    cd ui && npm ci
     node scripts/notices/generate.mjs --check
 
 # CI runs the same recipes, split across the ui, lint and
