@@ -1292,20 +1292,31 @@ pub(crate) struct AppliedSuggestion {
     pub(crate) not_applicable: Vec<String>,
 }
 
-/// Where the anchored text of `suggestion` is in `text`, if that is exactly `committed`, the
-/// text of `HEAD`, with the suggestions in `records` that were applied to it but
-/// not committed. `None` if it isn't: a record doesn't say that the change is still
-/// in the file, or, if it was synced, that it ever was.
+/// What [`span_after_applied`] found in a file that is exactly `HEAD` with
+/// suggestions applied to it.
+enum AfterApplied {
+    At(Range<usize>),
+    /// A suggestion was made after another was applied, so it isn't certain which
+    /// text it was made on.
+    MadeLater,
+}
+
+/// Where the anchored text of `suggestion` is in `text`, if that is exactly
+/// `committed`, the text of `HEAD`, with the suggestions in `records` that were
+/// applied to it but not committed. `None` if it isn't: a record doesn't say that
+/// the change is still in the file, or, if it was synced, that it ever was.
 ///
-/// Also `None` if any of them was made after the first was applied. The editor
-/// makes anchors on the working copy but names `HEAD`, so its offsets may be for
-/// either, and could fit another copy of the text in `HEAD`.
+/// [`AfterApplied::MadeLater`] if any of them was made after the first was applied.
+/// The editor makes anchors on the working copy but names `HEAD`, so its offsets may
+/// be for either, and could fit another copy of the text in `HEAD`. This compares
+/// times that synced records may have from other machines, so it assumes that their
+/// clocks agree.
 fn span_after_applied(
     committed: &str,
     records: &[serde_json::Value],
     suggestion: &serde_json::Value,
     text: &str,
-) -> Option<Range<usize>> {
+) -> Option<AfterApplied> {
     let mut applied: Vec<&serde_json::Value> = records
         .iter()
         .filter(|record| {
@@ -1322,10 +1333,9 @@ fn span_after_applied(
 
     // The spans still to be replaced, and last the suggestion's own.
     let mut spans = Vec::new();
+    let mut made_later = false;
     for record in applied.iter().copied().chain([suggestion]) {
-        if record["created_at"].as_str()? >= first_applied {
-            return None;
-        }
+        made_later |= record["created_at"].as_str()? >= first_applied;
         let anchor: Anchor = serde_json::from_value(record["anchor"].clone()).ok()?;
         let (start, end) = usv_range_to_bytes(committed, anchor.start, anchor.end)?;
         let fits = committed[start..end] == anchor.exact
@@ -1355,7 +1365,10 @@ fn span_after_applied(
     if canon::canonicalize(&replayed) != text {
         return None;
     }
-    span_in_same_text(&replayed, text, spans.pop()?)
+    if made_later {
+        return Some(AfterApplied::MadeLater);
+    }
+    span_in_same_text(&replayed, text, spans.pop()?).map(AfterApplied::At)
 }
 
 /// [`moved_span`] for two forms of the same text, which can differ in whitespace,
@@ -1492,10 +1505,14 @@ pub(crate) fn apply_suggestion(
             let found =
                 reanchor::locate_anchored_text(&canonical, &working, Some(&committed), &typed);
             // Suggestions applied since the commit aren't edits that leave it unclear.
+            let mut made_later = false;
             let found = found.or_else(|unsure| {
-                span_after_applied(&committed, &all_comments, &obj, &canonical)
-                    .map(Some)
-                    .ok_or(unsure)
+                match span_after_applied(&committed, &all_comments, &obj, &canonical) {
+                    Some(AfterApplied::At(range)) => return Ok(Some(range)),
+                    Some(AfterApplied::MadeLater) => made_later = true,
+                    None => {}
+                }
+                Err(unsure)
             });
             let range = match found {
                 Ok(Some(range)) => range,
@@ -1521,6 +1538,14 @@ pub(crate) fn apply_suggestion(
                     StaleAnchor,
                     "cannot apply suggestion {}: its anchored text \"{}\" is now part of other text; \
                      reject it and suggest again",
+                    id,
+                    exact
+                ),
+                Err(UnsureAnchor::Edited) if made_later => fail!(
+                    StaleAnchor,
+                    "cannot apply suggestion {}: suggestions were made after others were applied, \
+                     without a commit in between, so the match for its anchored text \"{}\" may be \
+                     other text; commit first, and check which text the suggestion is on",
                     id,
                     exact
                 ),
@@ -5204,6 +5229,29 @@ mod tests {
             assert_fails(result, ErrorKind::Ambiguous);
             assert_eq!(store_text(&store), edited);
         }
+    }
+
+    #[test]
+    fn a_suggestion_made_after_another_was_applied_needs_a_commit() {
+        let (_dir, store) = doc("Cost was 30.\n");
+        let first = suggest(&store, &quote("was", None), "is").unwrap().value;
+        apply_suggestion(&store, &first.id, false, AGENT).unwrap();
+        let second = suggest(&store, &quote("30", None), "40").unwrap().value;
+        let result = apply_suggestion(&store, &second.id, false, AGENT);
+        let message = assert_fails(result, ErrorKind::StaleAnchor);
+        assert!(message.contains("commit first"), "{message}");
+        assert!(!message.contains("suggest again"), "{message}");
+        assert_eq!(store_text(&store), "Cost is 30.\n");
+
+        // After other edits, committing could attach it to other text.
+        fs::write(store.working_copy_path(), "Cost had 30.\n").unwrap();
+        let result = apply_suggestion(&store, &second.id, false, AGENT);
+        let message = assert_fails(result, ErrorKind::StaleAnchor);
+        assert!(!message.contains("commit first"), "{message}");
+
+        commit_text(&store, "Cost is 30.\n");
+        apply_suggestion(&store, &second.id, false, AGENT).unwrap();
+        assert_eq!(store_text(&store), "Cost is 40.\n");
     }
 
     #[test]
