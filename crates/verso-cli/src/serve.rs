@@ -4748,22 +4748,18 @@ async fn serve_doc_subpath(
         Some((dir, _)) => format!("{dir}/{rest}"),
         None => rest.clone(),
     };
-    // An assets directory can hold documents, whose files have the latest text.
-    let names_revision = !rev_query(&uri).is_empty();
-    if names_revision {
+    let file = try_serve_linked_file(&doc.store, &rest).await;
+    // An assets directory can hold documents. Their files have the latest text,
+    // so with `rev` the document goes first.
+    if file.is_none() || !rev_query(&uri).is_empty() {
         if let Some(target) = registry.find_by_path_refreshing(&target).await {
             return redirect_to_doc(&target, &uri);
         }
     }
-    if let Some(response) = try_serve_linked_file(&doc.store, &rest).await {
-        return response;
+    match file {
+        Some(response) => response,
+        None => not_found_page(uri, &headers).await,
     }
-    if !names_revision {
-        if let Some(target) = registry.find_by_path_refreshing(&target).await {
-            return redirect_to_doc(&target, &uri);
-        }
-    }
-    not_found_page(uri, &headers).await
 }
 
 /// The `rev` parameters of a query as they are, with a `?` before them, or
@@ -5400,7 +5396,13 @@ fn markdown_response(store: &Store, base: &str, uri: &axum::http::Uri, clean: bo
         let body = if clean {
             content
         } else {
-            let comment = build_revision_hint_comment(base, &revision.rev_id);
+            // Who asks for `/index.md` may be unable to set `Accept`, and could
+            // get the web page at `base`.
+            let latest = match uri.path() {
+                "/index.md" => format!("{base}/index.md"),
+                _ => base.to_string(),
+            };
+            let comment = build_revision_hint_comment(base, &latest, &revision.rev_id);
             format!("{comment}\n\n{content}")
         };
         let rev_id = [(REVISION_HEADER, revision.rev_id)];
@@ -7686,6 +7688,11 @@ mod tests {
 
         let (_, _, body) = get(format!("/index.md?rev={first}"), "text/html").await;
         assert!(body.ends_with("-->\n\n# First\n"), "{body}");
+        // `/` would give this client the web page.
+        let latest = "GET http://localhost:3773/index.md\n";
+        assert!(body.contains(latest), "{body}");
+        let (_, _, body) = get(format!("/?rev={first}"), "*/*").await;
+        assert!(body.contains("GET http://localhost:3773\n"), "{body}");
         let (status, ..) = get("/index.md?rev=nope".to_string(), "text/html").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 

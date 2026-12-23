@@ -109,12 +109,14 @@ pub fn build_api_hint_comment(doc_base: &str, head: Option<&str>) -> String {
 ///
 /// It names that revision, and leaves out how to comment and push: those are
 /// about the latest revision, which may be another one. `rev_id` is the full ID.
-pub fn build_revision_hint_comment(doc_base: &str, rev_id: &str) -> String {
+/// `latest_url` is where the reader of this response gets the latest text, which
+/// is not `doc_base` if that would give it a web page.
+pub fn build_revision_hint_comment(doc_base: &str, latest_url: &str, rev_id: &str) -> String {
     format!(
         "<!-- This is a verso document. verso-api-version: 1\n\
          \x20 If you don't know verso, fetch: https://vso.pub/agents/v1.md\n\
          \x20 This is the text of one revision, which may not be the latest: {doc_base}/api/revisions/{rev_id}\n\
-         \x20 To comment, suggest or edit, get the latest text first: GET {doc_base}\n\
+         \x20 To comment, suggest or edit, get the latest text first: GET {latest_url}\n\
          -->"
     )
 }
@@ -127,12 +129,16 @@ mod tests {
     #[test]
     fn revision_hint_names_only_the_revision() {
         assert_eq!(
-            build_revision_hint_comment("http://vso.pub/d/mydoc", "abc123"),
+            build_revision_hint_comment(
+                "http://vso.pub/d/mydoc",
+                "http://vso.pub/d/mydoc/latest",
+                "abc123"
+            ),
             "<!-- This is a verso document. verso-api-version: 1\n  \
              If you don't know verso, fetch: https://vso.pub/agents/v1.md\n  \
              This is the text of one revision, which may not be the latest: \
              http://vso.pub/d/mydoc/api/revisions/abc123\n  \
-             To comment, suggest or edit, get the latest text first: GET http://vso.pub/d/mydoc\n\
+             To comment, suggest or edit, get the latest text first: GET http://vso.pub/d/mydoc/latest\n\
              -->"
         );
     }
