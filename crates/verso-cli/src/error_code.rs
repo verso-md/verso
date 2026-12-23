@@ -5,37 +5,40 @@
 
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ErrorCode {
-    DocumentFull,
-    StorageFull,
-    RateLimited,
-    PullTooLarge,
+/// Defines the codes in one list, so that the tests can't miss one.
+macro_rules! error_codes {
+    ($($variant:ident => $code:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum ErrorCode {
+            $($variant),+
+        }
+
+        impl ErrorCode {
+            #[cfg(test)]
+            const ALL: &[(ErrorCode, &str)] = &[$((ErrorCode::$variant, $code)),+];
+
+            fn parse(code: &str) -> Option<ErrorCode> {
+                match code {
+                    $($code => Some(ErrorCode::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+error_codes! {
+    DocumentFull => "DOCUMENT_FULL",
+    StorageFull => "STORAGE_FULL",
+    RateLimited => "RATE_LIMITED",
+    PullTooLarge => "PULL_TOO_LARGE",
 }
 
 impl ErrorCode {
-    /// A code missing here is never recognized.
-    const ALL: [ErrorCode; 4] = [
-        ErrorCode::DocumentFull,
-        ErrorCode::StorageFull,
-        ErrorCode::RateLimited,
-        ErrorCode::PullTooLarge,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            ErrorCode::DocumentFull => "DOCUMENT_FULL",
-            ErrorCode::StorageFull => "STORAGE_FULL",
-            ErrorCode::RateLimited => "RATE_LIMITED",
-            ErrorCode::PullTooLarge => "PULL_TOO_LARGE",
-        }
-    }
-
     /// The code of one entry of a response's `errors`. `None` if it has none
     /// or the CLI doesn't know it: both are ordinary errors.
     pub(crate) fn of(error: &Value) -> Option<ErrorCode> {
-        let code = error.pointer("/extensions/code")?.as_str()?;
-        Self::ALL.into_iter().find(|c| c.as_str() == code)
+        Self::parse(error.pointer("/extensions/code")?.as_str()?)
     }
 }
 
@@ -71,11 +74,10 @@ mod tests {
     #[test]
     fn test_every_code_is_in_the_spec() {
         let spec = spec_codes();
-        for code in ErrorCode::ALL {
+        for (_, code) in ErrorCode::ALL {
             assert!(
-                spec.iter().any(|c| c == code.as_str()),
-                "{} is not in spec/verso-protocol.md, section 3.4 (found {spec:?})",
-                code.as_str()
+                spec.iter().any(|c| c == code),
+                "{code} is not in spec/verso-protocol.md, section 3.4 (found {spec:?})"
             );
         }
     }
@@ -109,8 +111,8 @@ mod tests {
     #[test]
     fn test_of() {
         let error = |code: Value| serde_json::json!({ "extensions": { "code": code } });
-        for code in ErrorCode::ALL {
-            assert_eq!(ErrorCode::of(&error(code.as_str().into())), Some(code));
+        for (variant, code) in ErrorCode::ALL {
+            assert_eq!(ErrorCode::of(&error((*code).into())), Some(*variant));
         }
         assert_eq!(ErrorCode::of(&error("SOMETHING_NEW".into())), None);
         assert_eq!(ErrorCode::of(&error(42.into())), None);
