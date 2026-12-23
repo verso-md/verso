@@ -2203,15 +2203,18 @@ fn an_exclusion_set_by_hand_is_noticed_at_once() {
     set_origin(&env, &file, &url);
     env.ok(&["daemon", "start"]);
     wait_for("the push", || pushes() > 0);
-    let status = env.ok(&["daemon", "status"]);
-    assert!(status.contains("active syncs: 1"), "{status}");
+    // Only listens: a query, as `daemon status` makes, looks at the config too.
+    let query = "subscription { daemonEvents { type document { state } } }";
+    let mut events = Events::subscribe(env.port(), &env.bearer(), "daemonEvents", query);
+    // The sync's own changes make the daemon look at everything again.
+    std::thread::sleep(Duration::from_secs(2));
     let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!("{text}\n[sync]\nexcluded = true\n")).unwrap();
-    // Sooner than the poll that happens every minute.
-    wait_for("the exclusion", || {
-        env.ok(&["daemon", "status"]).contains("active syncs: 0")
-    });
+    let edited = Instant::now();
+    events.wait_for("daemonEvents", |e| e["document"]["state"] == "EXCLUDED");
+    // Not by the regular check of all documents.
+    assert!(edited.elapsed() < Duration::from_secs(10));
 }
 
 /// An older verso kept the exclusion only in the index.

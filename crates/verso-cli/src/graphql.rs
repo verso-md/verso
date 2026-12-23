@@ -350,8 +350,8 @@ impl Mutation {
     }
 
     /// Exclude a document from syncing, or include it again. Kept across
-    /// restarts. A sync that is already running neither writes nor pushes
-    /// anything after that.
+    /// restarts. A sync that is already running stops before its next step,
+    /// but a push that has begun may still go out.
     async fn set_document_sync_excluded(
         &self,
         ctx: &Context<'_>,
