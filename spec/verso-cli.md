@@ -184,7 +184,7 @@ A successful pull refreshes the document's local index entry whenever the remote
 
 Combine a revision into HEAD: `<rev_id>`, or with `--from`, the HEAD of another copy of the document. `<stem>.md` is optional when the current directory holds exactly one verso document. Giving both `<rev_id>` and `--from`, or neither, is a usage error (exit 2). A positional argument is only ever the `.md` file or a revision ID: anything else, such as a directory, is a usage error too, whether or not it exists.
 
-**`--from`** takes a `.verso` bundle, or a directory that holds the other copy. Both give the same result for the same document. In a directory with several documents, the one with the same stem is used; if there is none, fail. Everything the other copy has is imported before HEAD moves: revisions, asset blobs the local store lacks (spec §23.5), contributors, comments and suggestions. The other copy's `config.toml`, including its remotes, is not. If an asset blob in the other copy doesn't match its hash, fail without changing anything.
+**`--from`** takes a `.verso` bundle, or a directory that holds the other copy. Both give the same result for the same document. In a directory with several documents, the one with the same stem is used; if there is none, fail. Everything the other copy has is imported before HEAD moves: revisions, asset blobs the local store lacks (spec §23.5), contributors, comments and suggestions. The other copy's `config.toml`, including its remotes, is not. The other copy is checked before anything is imported: objects and asset blobs that don't match their hash, a revision whose content or parent is in neither copy, or an unreadable file fail the merge without changing anything. Asset blobs that the other copy doesn't have, such as those left out of a bundle by `verso pack --assets head`, are not an error; a later `verso pack` needs them unless its own `--assets` leaves them out.
 
 What happens to HEAD depends on how the two revisions are related:
 
@@ -565,7 +565,7 @@ No copy/paste between systems required. Comments and suggestions travel with the
 1. Compare the working copy against the HEAD content blob. If they differ, warn: _"uncommitted changes — commit first or use --force"_ and abort unless `--force` is given.
 2. Determine the asset transfer scope from `--assets <mode>` (default `all`). The modes are the transfer scopes of spec §23.5, applied to the local blob cache rather than to a receiver: `all` (default) includes every locally cached blob, `recent:<N>` includes blobs referenced by the N revisions nearest HEAD (with the same lexicographic-`rev_id` tiebreak defined in spec §23.5), and `head` includes only blobs referenced by the head revision (spec §23.6).
 
-With `--output <path>`, the bundle is written to `<path>` instead, with any extension. As with the default path, an existing file there is replaced atomically, but `verso pack` MUST refuse a `<path>` that is the document's own working copy.
+With `--output <path>`, the bundle is written to `<path>` instead, with any extension. As with the default path, an existing file there is replaced atomically, but `verso pack` MUST refuse a `<path>` that is the document's own working copy or is inside its store.
 
 `verso pack` is non-destructive: it does not remove the store or working copy.
 

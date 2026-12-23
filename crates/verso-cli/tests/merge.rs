@@ -224,6 +224,7 @@ fn usage_errors_exit_with_2() {
         (vec!["merge", "ours/doc.md", "./theirs/"], "use --from"),
         (vec!["merge", "ours/doc.md", "no-such-dir"], "use --from"),
         (vec!["merge", "ours/doc.md"], "missing <rev_id>"),
+        (vec!["merge", "theirs", &head], "expected a .md file"),
         (vec!["merge"], "required"),
         (
             vec!["bundle-pull", "ours/doc.md", "x.verso"],
@@ -347,6 +348,7 @@ fn a_source_that_is_no_copy_of_a_document() {
         ("empty", "not a verso document"),
         ("missing", "no bundle or directory at missing"),
         ("text.verso", "text.verso"),
+        ("theirs/doc.md", "give the directory"),
         ("ours", "with itself"),
     ] {
         let (code, stderr) = env.fails(&["merge", "ours/doc.md", "--from", from]);
@@ -369,4 +371,136 @@ fn pack_output_replaces_a_bundle_but_not_the_document() {
     let (_, stderr) = env.fails(&["pack", "ours/doc.md", "--output", "ours/doc.md"]);
     assert!(stderr.contains("is the document itself"), "{stderr}");
     assert_eq!(env.read("ours/doc.md"), BASE);
+    let head = "ours/.verso.doc/HEAD";
+    let before = env.read(head);
+    let (_, stderr) = env.fails(&["pack", "ours/doc.md", "--output", head]);
+    assert!(stderr.contains("inside the document's store"), "{stderr}");
+    assert_eq!(env.read(head), before);
+}
+
+/// Replace the content hash of `theirs`' HEAD revision, with a revision ID that
+/// matches, as someone crafting a bundle would.
+fn craft_content_hash(env: &Env, content_hash: &str) {
+    use sha2::{Digest, Sha256};
+    let rev = env.read(&format!("theirs/.verso.doc/objects/{}", env.head("theirs")));
+    let old = rev
+        .lines()
+        .find_map(|l| l.strip_prefix("content-hash:"))
+        .unwrap();
+    let rev = rev.replace(old, content_hash);
+    let (preimage, _) = rev.split_once("created-at:").unwrap();
+    let id = hex::encode(Sha256::digest(preimage));
+    env.write(&format!("theirs/.verso.doc/objects/{id}"), &rev);
+    env.write("theirs/.verso.doc/HEAD", &format!("{id}\n"));
+}
+
+/// A revision can't name a file outside the store as its content.
+#[test]
+fn a_crafted_content_hash_reads_no_other_file() {
+    let env = Env::new();
+    env.write("secret.txt", "secret");
+    env.commit("theirs", "one\n\ntwo\n\nTHREE\n");
+    // Written by hand: `verso pack` might not write such a bundle.
+    let secret = env.path("secret.txt");
+    craft_content_hash(&env, secret.to_str().unwrap());
+    let bundle = std::fs::File::create(env.path("theirs.verso")).unwrap();
+    let encoder = zstd::Encoder::new(bundle, 3).unwrap().auto_finish();
+    let mut tar = tar::Builder::new(encoder);
+    let mut entries = files(&env.path("theirs/.verso.doc"));
+    let manifest = br#"{"format":"verso-bundle","format_version":"1.1"}"#;
+    entries.insert("manifest.json".into(), manifest.to_vec());
+    for (path, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, path, data.as_slice()).unwrap();
+    }
+    drop(tar);
+
+    let before = files(&env.path("ours"));
+    for from in ["theirs", "theirs.verso"] {
+        let (_, stderr) = env.fails(&["merge", "ours/doc.md", "--from", from]);
+        assert!(stderr.contains("missing content blob"), "{stderr}");
+        assert_eq!(files(&env.path("ours")), before);
+    }
+    let (_, stderr) = env.fails(&["unpack", "theirs.verso"]);
+    assert!(stderr.contains("missing content blob"), "{stderr}");
+    assert!(!env.path("theirs.md").exists());
+}
+
+/// Whatever is wrong with the other copy, the store stays as it was.
+#[test]
+fn a_damaged_copy_is_refused_before_the_import() {
+    type Damage = fn(&Env, &str);
+    let cases: [(&str, Damage); 6] = [
+        ("no content blob for an older revision", |env, middle| {
+            let rev = env.read(&format!("theirs/.verso.doc/objects/{middle}"));
+            let mut lines = rev.lines();
+            let hash = lines.find_map(|l| l.strip_prefix("content-hash:")).unwrap();
+            std::fs::remove_file(env.path(&format!("theirs/.verso.doc/objects/{hash}"))).unwrap();
+        }),
+        ("a corrupt object", |env, _| {
+            let path = format!("theirs/.verso.doc/objects/{}", "a".repeat(64));
+            env.write(&path, "not what the name says");
+        }),
+        ("bad contributors", |env, _| {
+            env.write("theirs/.verso.doc/contributors.jsonl", "{\n");
+        }),
+        ("comments that aren't UTF-8", |env, _| {
+            std::fs::write(env.path("theirs/.verso.doc/comments.jsonl"), b"\xff\n").unwrap();
+        }),
+        ("a path as HEAD", |env, _| {
+            let path = env.path("ours/doc.md");
+            env.write("theirs/.verso.doc/HEAD", path.to_str().unwrap());
+        }),
+        ("a directory as HEAD", |env, _| {
+            std::fs::remove_file(env.path("theirs/.verso.doc/HEAD")).unwrap();
+            std::fs::create_dir(env.path("theirs/.verso.doc/HEAD")).unwrap();
+        }),
+    ];
+    for (name, damage) in cases {
+        let env = Env::new();
+        let middle = env.commit("theirs", "one\n\ntwo\n\nTHREE\n");
+        env.commit("theirs", "one\n\nTWO\n\nTHREE\n");
+        env.ok(&["comment", "theirs/doc.md", "add", "hello", "--line", "1"]);
+        damage(&env, &middle);
+        let before = files(&env.path("ours"));
+        let (code, stderr) = env.fails(&["merge", "ours/doc.md", "--from", "theirs"]);
+        assert_eq!(code, 1, "{name}: {stderr}");
+        assert_eq!(files(&env.path("ours")), before, "{name}");
+    }
+}
+
+/// A FIFO in the other copy fails the merge instead of blocking it.
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused() {
+    for path in [
+        "theirs/.verso.doc/HEAD",
+        "theirs/.verso.doc/comments.jsonl",
+        "theirs/.verso.doc/contributors.jsonl",
+        "theirs/.verso.doc/lock",
+        "fifo.verso",
+    ] {
+        let env = Env::new();
+        env.commit("theirs", "one\n\ntwo\n\nTHREE\n");
+        let _ = std::fs::remove_file(env.path(path));
+        let made = Command::new("mkfifo").arg(env.path(path)).status().unwrap();
+        assert!(made.success());
+        let from = path.split('/').next().unwrap();
+        let before = files(&env.path("ours"));
+        let (_, stderr) = env.fails(&["merge", "ours/doc.md", "--from", from]);
+        assert!(stderr.contains("not a "), "{path}: {stderr}");
+        assert_eq!(files(&env.path("ours")), before);
+    }
+}
+
+#[test]
+fn a_missing_working_copy_is_written_again() {
+    let env = Env::new();
+    env.commit("theirs", "one\n\ntwo\n\nTHREE\n");
+    std::fs::remove_file(env.path("ours/doc.md")).unwrap();
+    env.ok(&["merge", "ours/doc.md", "--from", "theirs"]);
+    assert_eq!(env.read("ours/doc.md"), "one\n\ntwo\n\nTHREE\n");
 }

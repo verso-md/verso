@@ -1398,6 +1398,12 @@ pub(crate) enum MergeSource {
     Copy(PathBuf),
 }
 
+/// Whether `path` is named like a Markdown file, whatever is there.
+fn is_md_path(path: &Path) -> bool {
+    let path = path.to_string_lossy().to_ascii_lowercase();
+    path.ends_with(".md")
+}
+
 /// The document and the source that `verso merge`'s arguments name. What a
 /// positional argument means never depends on which files exist. Every error
 /// is a usage error (exit code 2).
@@ -1416,8 +1422,7 @@ fn merge_args(
     if let Some(from) = from {
         let mut args = args.into_iter();
         let file = args.next().map(PathBuf::from);
-        let is_md = |f: &PathBuf| f.to_string_lossy().to_ascii_lowercase().ends_with(".md");
-        if args.next().is_some() || !file.as_ref().is_none_or(is_md) {
+        if args.next().is_some() || !file.as_deref().is_none_or(is_md_path) {
             return Err(usage_error(
                 ErrorKind::ArgumentConflict,
                 "give either <REV_ID> or --from, not both (with --from, the only other \
@@ -1430,6 +1435,12 @@ fn merge_args(
 
     let (file, rev_id) = split_file_and_required(args, "merge")
         .map_err(|e| usage_error(ErrorKind::MissingRequiredArgument, e.to_string()))?;
+    if let Some(file) = file.as_deref().filter(|f| !is_md_path(f)) {
+        return Err(usage_error(
+            ErrorKind::InvalidValue,
+            format!("expected a .md file, got: {}", file.display()),
+        ));
+    }
     if rev_id.is_empty() || !rev_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(usage_error(
             ErrorKind::InvalidValue,
@@ -2892,11 +2903,15 @@ fn two_store_parents<'a>(
     fallback: &'a Store,
 ) -> impl FnMut(&str) -> Result<Vec<String>> + 'a {
     move |id| {
+        // The other copy may name anything as a parent, such as a path.
+        if !verso_core::store::is_valid_object_name(id) {
+            bail!("invalid revision ID {id:?} while walking history");
+        }
         let store = if primary.object_exists(id) {
             primary
         } else {
-            let is_regular = verso_core::store::is_valid_object_name(id)
-                && std::fs::symlink_metadata(fallback.verso_dir().join("objects").join(id))
+            let is_regular =
+                std::fs::symlink_metadata(fallback.verso_dir().join("objects").join(id))
                     .is_ok_and(|m| m.file_type().is_file());
             if !is_regular {
                 bail!(
@@ -2928,6 +2943,16 @@ fn open_other_copy(from: &Path, local: &Store) -> Result<OtherCopy> {
         bail!("no bundle or directory at {}", from.display());
     }
     if !from.is_dir() {
+        // Reading a FIFO would block.
+        if !from.is_file() {
+            bail!("not a bundle or a directory: {}", from.display());
+        }
+        if is_md_path(from) {
+            bail!(
+                "{} is a Markdown file\n  hint: give the directory that holds the copy, or a .verso bundle",
+                from.display()
+            );
+        }
         let unpacked = unpack_to_temp(from)?;
         let store = Store::open_for_file(&unpacked.path().join("document.md"))
             .context("bundle does not contain a valid verso document")?;
@@ -2942,6 +2967,12 @@ fn open_other_copy(from: &Path, local: &Store) -> Result<OtherCopy> {
         .with_context(|| format!("failed to open the verso document at {}", from.display()))?;
     if store.verso_dir().canonicalize()? == local.verso_dir().canonicalize()? {
         bail!("cannot merge a document with itself");
+    }
+    for name in ["lock", "HEAD", "contributors.jsonl", "comments.jsonl"] {
+        let path = store.verso_dir().join(name);
+        if path.exists() && !path.is_file() {
+            bail!("not a regular file: {}", path.display());
+        }
     }
     Ok(OtherCopy {
         store,
@@ -3001,6 +3032,21 @@ fn find_copy_in_dir(dir: &Path, local_stem: &str) -> Result<String> {
             dir.display(),
             stems.join(", ")
         ),
+    }
+}
+
+/// Check what [`import_copy`] would bring in, so that a damaged or crafted copy
+/// is refused before the store changes.
+fn check_copy(store: &Store, other: &Store) -> Result<()> {
+    verify_object_hashes(other, Some(store))?;
+    verify_asset_blob_hashes(other)?;
+    other.read_contributors()?;
+    // Lines that don't parse are skipped on import.
+    match fs::read_to_string(other.verso_dir().join("comments.jsonl")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).context("failed to read comments.jsonl")
+        }
+        _ => Ok(()),
     }
 }
 
@@ -3082,7 +3128,7 @@ pub(crate) fn cmd_merge(
         )?
     };
     if let Some(o) = other_store {
-        verify_asset_blob_hashes(o)?;
+        check_copy(&store, o).context("the other copy is damaged or incomplete")?;
         import_copy(&store, o)?;
     }
 
@@ -3498,6 +3544,19 @@ fn cmd_pack(
     if is_document {
         bail!(
             "--output {} is the document itself; choose another path for the bundle",
+            output_path.display()
+        );
+    }
+    let is_in_store = match (
+        bundle_parent_dir(&output_path).canonicalize(),
+        store.verso_dir().canonicalize(),
+    ) {
+        (Ok(dir), Ok(store_dir)) => dir.starts_with(store_dir),
+        _ => false,
+    };
+    if is_in_store {
+        bail!(
+            "--output {} is inside the document's store; choose another path for the bundle",
             output_path.display()
         );
     }
@@ -4103,7 +4162,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             .context("unpacked bundle HEAD revision is corrupt or missing")?;
 
         // Verify all object hashes
-        verify_object_hashes(&store)?;
+        verify_object_hashes(&store, None)?;
         // Verify all asset blob hashes — applies to every blob in asset-blobs/,
         // not only ones referenced by HEAD (§22.6 step 5, §23.6).
         verify_asset_blob_hashes(&store)?;
@@ -4253,8 +4312,24 @@ fn check_comment_keys(content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn verify_object_hashes(store: &Store) -> Result<()> {
+/// Check every object in `store`: its content matches its name, and the content
+/// and parents of each revision are there. With `local`, the store that these
+/// objects are about to be copied into, what `local` has counts as there, and
+/// isn't checked again.
+///
+/// A revision's `content-hash` can be any text, and reading an object joins its
+/// name to a path, so without this a crafted revision could name any file on
+/// this machine as its content.
+fn verify_object_hashes(store: &Store, local: Option<&Store>) -> Result<()> {
     use sha2::{Digest, Sha256};
+
+    let has_locally = |name: &str| local.is_some_and(|l| l.object_exists(name));
+    let is_present = |name: &str| {
+        verso_core::store::is_valid_object_name(name)
+            && (has_locally(name)
+                || fs::symlink_metadata(store.verso_dir().join("objects").join(name))
+                    .is_ok_and(|m| m.is_file()))
+    };
 
     let objects_dir = store.verso_dir().join("objects");
     let entries = std::fs::read_dir(&objects_dir)
@@ -4267,7 +4342,11 @@ fn verify_object_hashes(store: &Store) -> Result<()> {
             None => continue,
         };
         // Only check files that look like content-addressed objects (64-char hex)
-        if name.len() != 64 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if !verso_core::store::is_valid_object_name(&name) || has_locally(&name) {
+            continue;
+        }
+        // Reading a FIFO would block.
+        if !entry.file_type()?.is_file() {
             continue;
         }
         let data = std::fs::read(entry.path())
@@ -4287,27 +4366,27 @@ fn verify_object_hashes(store: &Store) -> Result<()> {
             let text = String::from_utf8(data)
                 .with_context(|| format!("revision {} is not valid UTF-8", name))?;
             let rev = Revision::from_storage_format_strict(&text)
-                .with_context(|| format!("corrupt revision object in bundle: {}", name))?;
+                .with_context(|| format!("corrupt revision object: {}", name))?;
             if rev.rev_id != name {
                 bail!(
-                    "corrupt revision in bundle: {} (computed rev_id {})",
+                    "corrupt revision: {} (computed rev_id {})",
                     name,
                     rev.rev_id
                 );
             }
             // Verify the referenced content blob exists
-            if !store.object_exists(&rev.content_hash) {
+            if !is_present(&rev.content_hash) {
                 bail!(
-                    "revision {} references missing content blob {}",
+                    "revision {} references missing content blob {:?}",
                     name,
                     rev.content_hash
                 );
             }
             // Verify all parent revisions exist
             for parent_id in &rev.parents {
-                if !store.object_exists(parent_id) {
+                if !is_present(parent_id) {
                     bail!(
-                        "revision {} references missing parent revision {}",
+                        "revision {} references missing parent revision {:?}",
                         name,
                         parent_id
                     );
@@ -4316,7 +4395,7 @@ fn verify_object_hashes(store: &Store) -> Result<()> {
         } else if actual_hash != name {
             // Content blob: hash must match filename
             bail!(
-                "corrupt object in bundle: {} (expected hash {}, got {})",
+                "corrupt object: {} (expected hash {}, got {})",
                 name,
                 name,
                 actual_hash
@@ -7944,11 +8023,11 @@ mod tests {
             hex::encode(sha2::Sha256::digest(data))
         };
         store.store_object(&hash, data).unwrap();
-        verify_object_hashes(&store).unwrap();
+        verify_object_hashes(&store, None).unwrap();
         // The same bytes under the wrong name are still corrupt.
         let wrong = "0".repeat(64);
         std::fs::write(store.verso_dir().join("objects").join(&wrong), data).unwrap();
-        assert!(verify_object_hashes(&store).is_err());
+        assert!(verify_object_hashes(&store, None).is_err());
     }
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
