@@ -87,7 +87,11 @@ just notices
 - **npm packages:** from Vite's own license report on the built UI. Some packages
   contain others that they were built with, such as `langium` in Mermaid's
   parser. The script finds those by the comments their bundler leaves, or in its
-  list `BUNDLED_IN`, and gets their licenses from the npm registry.
+  list `BUNDLED_IN`, and gets their licenses from the npm registry. It also asks
+  about a dependency that a package declares but doesn't import. If a package
+  contains another without any of these signs, as `@upsetjs/venn.js` does with
+  `fmin`, the script can't tell. So when a new npm package gets into the UI, look
+  at what its published files contain.
 - **Code from elsewhere inside a package:** from its other license files, and
   from the copyright notices in its source code.
 - **The rest:** SQLite, Rust's standard library, musl, and packages without a

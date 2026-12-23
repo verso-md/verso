@@ -15,6 +15,7 @@
 // images, or a library that Rust's toolchain links. Each message says what to do.
 
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -56,52 +57,56 @@ const TOOLCHAIN_LIBRARIES = new Set(
 
 // --- Both ---
 
-// Files that need a decision: license files other than the package's own, and
-// source files that mention a license matched by NOT_PERMISSIVE.
-//   a string  the license of the file, which goes into the notices
-//   null      the file adds nothing, for the reason given
-const REVIEWED = {
-  // Its license files also cover code that isn't in the package's library: a
-  // test and an example from Go (BSD-3-Clause and CC-BY-3.0).
-  'crossbeam-channel LICENSE-THIRD-PARTY': null,
-  // The MPL-2.0 text, which is the other license that DOMPurify offers.
-  'dompurify LICENSE-MPL': null,
-  // These say which licenses DOMPurify offers.
-  'dompurify dist/purify.es.mjs': null,
-  'dompurify src/license_header': null,
-  // Says that elkjs is under EPL-2.0. See texts/elkjs.txt.
-  'elkjs lib/elk.bundled.js': null,
+// License files other than a package's own, and what was decided about them.
+// Each applies to the text with this checksum (`shasum -a 256`, the first 16
+// digits), so a changed one is looked at again.
+//   license  that of the file, which goes into the notices
+//   null     the file adds nothing, for the reason given
+const LICENSE_FILES = {
+  // For a test from Go and an example, which aren't in the library.
+  'crossbeam-channel LICENSE-THIRD-PARTY': ['b16db96b93b1d7cf', null],
+  // A template for the comment that says which licenses DOMPurify offers.
+  'dompurify src/license_header': ['5803fa925ae1703b', null],
   // Part is based on code from Go.
-  'minimal-lexical LICENSE.md': 'BSD-3-Clause',
-  // Based on GPL code, whose author allowed its use under pulldown-cmark's
-  // license: https://github.com/raphlinus/pulldown-cmark/issues/507
-  'pulldown-cmark src/utils.rs': null,
-  'regex-syntax src/unicode_tables/LICENSE-UNICODE': 'Unicode-DFS-2016',
-  'ring third_party/fiat/LICENSE': 'Apache-2.0',
+  'minimal-lexical LICENSE.md': ['dbe1fff0fb1314b6', 'BSD-3-Clause'],
+  'regex-syntax src/unicode_tables/LICENSE-UNICODE': ['74db5baf44a41b10', 'Unicode-DFS-2016'],
+  'ring third_party/fiat/LICENSE': ['9eacbcb81be66084', 'Apache-2.0'],
   // The same code is offered under Apache-2.0, which cargo-about reports.
-  'ring src/polyfill/once_cell/LICENSE-MIT': null,
-  // For the native bundler. The UI only has its runtime, which is its own.
-  'rolldown THIRD-PARTY-LICENSE': null,
-  // Based on code under CC0-1.0, which asks for nothing.
-  'rustix src/backend/linux_raw/vdso.rs': null,
-  // Mentions the license of the paper that describes the algorithm.
-  'ryu src/lib.rs': null,
+  'ring src/polyfill/once_cell/LICENSE-MIT': ['6ee2ed6c77710de9', null],
+  // For Rollup and esbuild. The runtime that the UI has is based on esbuild's.
+  'rolldown THIRD-PARTY-LICENSE': ['a877291d800ed436', 'MIT'],
   // APSL-2.0, for documentation taken from Apple, which isn't in the binary.
-  'security-framework THIRD_PARTY': null,
+  'security-framework THIRD_PARTY': ['522fccc56dcbadbe', null],
   // The Apache-2.0 text, which cargo-about reports.
-  'sync_wrapper LICENSE': null,
+  'sync_wrapper LICENSE': ['0d542e0c8804e39a', null],
   // For type definitions from DefinitelyTyped.
-  'vscode-languageserver-protocol thirdpartynotices.txt': 'MIT',
+  'vscode-languageserver-protocol thirdpartynotices.txt': ['9265d27cf75775aa', 'MIT'],
   // These name no third party. They offer the source code that some licenses ask
   // Microsoft for, and don't say of what.
-  'vscode-jsonrpc thirdpartynotices.txt': null,
-  'vscode-languageserver-textdocument thirdpartynotices.txt': null,
-  'vscode-languageserver-types thirdpartynotices.txt': null,
+  'vscode-jsonrpc thirdpartynotices.txt': ['a89123562fe364dc', null],
+  'vscode-languageserver-textdocument thirdpartynotices.txt': ['a89123562fe364dc', null],
+  'vscode-languageserver-types thirdpartynotices.txt': ['a89123562fe364dc', null],
   // zstd offers GPL-2.0 or BSD-3-Clause; BSD-3-Clause is used, and reported.
-  'zstd-sys zstd/COPYING': null,
-  // Only compiled with the feature `seekable`, which is off.
-  'zstd-sys zstd/contrib/seekable_format/zstdseek_compress.c': null,
+  'zstd-sys zstd/COPYING': ['f9c375a1be4a41f7', null],
 };
+
+// Source files that mention a license matched by NOT_PERMISSIVE, but whose code
+// isn't under it, or not only.
+const MENTIONS = new Set([
+  // Says which licenses DOMPurify offers.
+  'dompurify dist/purify.es.mjs',
+  // Says that elkjs is under EPL-2.0. See texts/elkjs.txt.
+  'elkjs lib/elk.bundled.js',
+  // Based on GPL code, whose author allowed its use under pulldown-cmark's
+  // license: https://github.com/raphlinus/pulldown-cmark/issues/507
+  'pulldown-cmark src/utils.rs',
+  // Based on code under CC0-1.0, which asks for nothing.
+  'rustix src/backend/linux_raw/vdso.rs',
+  // Mentions the license of the paper that describes the algorithm.
+  'ryu src/lib.rs',
+  // Only compiled with the feature `seekable`, which is off.
+  'zstd-sys zstd/contrib/seekable_format/zstdseek_compress.c',
+]);
 
 // How zstd's files offer that choice.
 const OFFERS_PERMISSIVE = /you may select, at your option, one of the above-listed licenses/i;
@@ -141,25 +146,56 @@ const NPM_PACKAGES = {
 // Code that the build tools add to the UI.
 const VIRTUAL_MODULES = { 'vite/': 'vite', 'rolldown/': 'rolldown' };
 
-// npm packages whose published files were put together by a bundler that doesn't
-// say which modules it included, and the packages that are in them. (Where it
-// does, `addModule` finds them.) The versions are those whose license to use.
+// npm packages whose published files contain other packages without saying so,
+// and which. (Where a bundler leaves comments that say so, `addModule` finds
+// them.) The versions are those whose license to use. Packages that BUNDLER_CODE
+// matches must be here, even if there is nothing else in them.
 const BUNDLED_IN = {
   '@mermaid-js/parser': [],
+  '@upsetjs/venn.js': ['fmin@0.0.4'],
   'cose-base': [],
   // Its event object is based on jQuery's.
   cytoscape: ['heap@0.2.7', 'jquery@3.7.1', 'lodash@4.17.21'],
   'cytoscape-cose-bilkent': [],
   'cytoscape-fcose': [],
+  'd3-array': ['internmap@2.0.3'],
   // See texts/elkjs.txt.
   elkjs: [],
   'js-yaml': [],
   'layout-base': [],
   mermaid: [],
+  roughjs: [
+    'hachure-fill@0.5.2',
+    'path-data-parser@0.1.0',
+    'points-on-curve@0.2.0',
+    'points-on-path@0.2.1',
+  ],
   'vscode-uri': ['path-browserify@1.0.1'],
 };
 const BUNDLER_CODE =
   /getDefaultExportFromCjs|commonjsGlobal|__webpack_require__|webpackUniversalModuleDefinition|Cannot find module '"\+|Generated by CoffeeScript|__commonJS\(|^var \w+;\(\(\)=>\{/;
+
+// A package that declares a dependency, but doesn't import it, may contain it.
+// Only files of this size are likely to: a bundle, not a single module.
+const BUNDLE_SIZE = 20_000;
+// Dependencies for which that isn't so.
+const NOT_CONTAINED = new Set([
+  // Only types.
+  '@chevrotain/types',
+  '@codemirror/lint',
+  // The command lines of js-yaml and KaTeX.
+  'argparse',
+  'commander',
+  // For parts of dagre-d3-es that the UI doesn't use.
+  'd3',
+  // Checks that are only in development builds, and names for numbers.
+  'devlop',
+  'micromark-util-symbol',
+  // Langium's language server, which Mermaid's parser doesn't include.
+  'vscode-languageserver',
+]);
+// Svelte's dependencies are those of its compiler. Its runtime isn't bundled.
+const NOT_BUNDLES = new Set(['svelte']);
 
 // Fonts and images of the UI. These are verso's own. One from elsewhere needs
 // its notice.
@@ -199,6 +235,9 @@ async function runAsync(command, args, options = {}) {
   return stdout;
 }
 
+/** Whether a group of `Notices` applies to a package. */
+const names = (group, id) => group.labels.has(id) || [...group.labels].some((l) => l.startsWith(`${id} (`));
+
 /** Collects license texts, with the packages that each applies to. */
 class Notices {
   groups = new Map();
@@ -211,13 +250,23 @@ class Notices {
     const label = declared && declared !== license ? `${id} (${declared})` : id;
     text = clean(text);
     const key = `${license}\n${about ?? ''}\n${words(text)}`;
-    const group = this.groups.get(key) ?? { license, about, text, labels: new Set() };
-    group.labels.add(label);
+    const group = this.groups.get(key) ?? { license, about, text, words: words(text), labels: new Set() };
+    if (!names(group, id)) group.labels.add(label);
     this.groups.set(key, group);
   }
 
-  hasText(text) {
-    return [...this.groups.values()].some((group) => words(group.text) === words(text));
+  /** Whether `text` is there as a license. If so, it now names this package too. */
+  addToLicense({ name, version }, text) {
+    const id = `${name} ${version}`;
+    const group = [...this.groups.values()].find((g) => g.license && g.words === words(text));
+    if (group && !names(group, id)) group.labels.add(id);
+    return Boolean(group);
+  }
+
+  /** All that is there for a package, as `words`. */
+  wordsFor({ name, version }) {
+    const own = [...this.groups.values()].filter((g) => names(g, `${name} ${version}`));
+    return own.map((g) => g.words).join('\n');
   }
 
   toString() {
@@ -238,50 +287,74 @@ class Notices {
   }
 }
 
+const listings = new Map();
+
 /** The files under `dir`, relative to it, without those of nested packages. */
 function filesIn(dir) {
-  return fs
-    .readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((f) => f.isFile())
-    .map((f) => path.relative(dir, path.join(f.parentPath, f.name)).replaceAll(path.sep, '/'))
-    .filter((f) => !/(^|\/)node_modules\//.test(f))
-    .sort(compare);
+  if (!listings.has(dir)) {
+    const files = fs
+      .readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((f) => f.isFile())
+      .map((f) => path.relative(dir, path.join(f.parentPath, f.name)).replaceAll(path.sep, '/'))
+      .filter((f) => !/(^|\/)node_modules\//.test(f));
+    listings.set(dir, files.sort(compare));
+  }
+  return listings.get(dir);
 }
 
 const SOURCE_CODE = /\.([cm]?[jt]sx?|rs|py|sh|c|cc|cpp|h|inl|inc|s|asm|pl|map)$/i;
 const LICENSE_FILE = /licen[cs]e|copying|notice|copyright|third.?party/i;
-const LICENSE_NAME = /apache|mit|zlib|boost|bsl|bsd|isc|cc0|unlicense/i;
 const TEMPLATE = /<(year|owner|copyright holders?)>/i;
 
+// How files are named for the licenses that a package offers.
+const FILE_NAMES = [
+  [/apache/i, /Apache-2\.0/],
+  [/mit/i, /\bMIT\b/],
+  [/unlicen[cs]e/i, /Unlicense/],
+  [/zlib/i, /zlib/i],
+  [/boost|bsl/i, /BSL-1\.0/],
+  [/bsd/i, /BSD/],
+  [/isc/i, /\bISC\b/],
+  [/cc0/i, /CC0/],
+  [/mpl/i, /MPL-2\.0/],
+];
+
+/** Whether a file is for a license that `declared` offers, such as LICENSE-APACHE. */
+function isOffered(file, declared = '') {
+  if (!/\bOR\b|\//.test(declared) || /\/|third/i.test(file)) return false;
+  return FILE_NAMES.some(([name, license]) => name.test(file) && license.test(declared));
+}
+
 /**
- * Adds the license files of a package that weren't added as its license.
- * `declared` is the license it declares.
+ * Adds the license files of a package other than its license. Call this when the
+ * licenses of all packages have been added.
  */
 function addLicenseFiles(notices, { name, version, declared }, dir, files) {
-  const offersChoice = /\bOR\b|\//.test(declared ?? '');
   for (const file of files) {
     const base = path.posix.basename(file);
     if (SOURCE_CODE.test(file) || !(LICENSE_FILE.test(base) || /(^|\/)licen[cs]es\//i.test(file))) continue;
     const text = fs.readFileSync(path.join(dir, file), 'utf8');
     const key = `${name} ${file}`;
-    if (Object.hasOwn(REVIEWED, key)) {
-      if (REVIEWED[key]) notices.add({ name, version, license: REVIEWED[key], text });
+    const checksum = createHash('sha256').update(text).digest('hex').slice(0, 16);
+    if (Object.hasOwn(LICENSE_FILES, key)) {
+      const [reviewed, license] = LICENSE_FILES[key];
+      if (reviewed !== checksum) problem(`${key} (version ${version}) changed. Check its entry in LICENSE_FILES in generate.mjs; its checksum is ${checksum}.`);
+      else if (license) notices.add({ name, version, license, text });
       continue;
     }
-    if (notices.hasText(text)) continue;
-    // Such as LICENSE-APACHE, where MIT is used.
-    if (offersChoice && !file.includes('/') && LICENSE_NAME.test(base)) continue;
+    if (notices.addToLicense({ name, version }, text) || isOffered(file, declared)) continue;
     // Notices, and short files that say which licenses apply.
     const isNotice = /^(notice|copyright)/i.test(base) || text.length < 1000;
     if (isNotice && !NOT_PERMISSIVE.test(text)) notices.add({ name, version, about: `${file} of`, text });
-    else problem(`${key} (version ${version}) is another license. Read it, then add it to REVIEWED in generate.mjs.`);
+    else problem(`${key} (version ${version}) is another license. Read it, then add it to LICENSE_FILES in generate.mjs; its checksum is ${checksum}.`);
   }
 }
 
 // Comments worth keeping. In npm packages that includes any mention of a
 // license, as minifying removes the comments. For crates, whose documentation
 // has many of those, it is only copyright lines.
-const COPYRIGHT_LINE = /copyright:? +(\(c\)|©|\d{4})|\(c\) \d{4}/i;
+const COPYRIGHT_LINE =
+  /copyright:? +(\(c\)|[©ⓒ]|\d{4}|(by )?the [\w-]+ (developers|authors|contributors|project))|\(c\) \d{4}/i;
 const LICENSE_MENTION = /copyright|\(c\) \d{4}|@license|\b(MIT|BSD|ISC) licen[cs]e|licen[cs]ed under/i;
 
 const PERMISSION = /permission is hereby granted|permission to use, copy|redistribution and use/i;
@@ -307,8 +380,8 @@ class SourceComments {
   add(file, source) {
     for (const comment of commentsIn(source)) {
       const key = `${this.name} ${file}`;
-      if (NOT_PERMISSIVE.test(comment) && !OFFERS_PERMISSIVE.test(words(comment)) && !Object.hasOwn(REVIEWED, key)) {
-        problem(`${key} mentions a license that isn't permissive. Read it, then add it to REVIEWED in generate.mjs.`);
+      if (NOT_PERMISSIVE.test(comment) && !OFFERS_PERMISSIVE.test(words(comment)) && !MENTIONS.has(key)) {
+        problem(`${key} mentions a license that isn't permissive. Read it, then add it to MENTIONS in generate.mjs.`);
       }
       const start = comment.search(PERMISSION);
       if (start >= 0) {
@@ -323,10 +396,10 @@ class SourceComments {
     }
   }
 
-  /** Call this when the package's license files have been added. */
+  /** Call this when the license files have been added. */
   addTo(notices) {
     const entry = { name: this.name, version: this.version, about: 'Comments in the source code of' };
-    const known = words([...notices.groups.values()].map((g) => g.text).join('\n'));
+    const known = notices.wordsFor(this);
     for (const { license, copyright } of this.licenses.values()) {
       const text = `${[...copyright].sort(compare).join('\n')}\n\n${license}`;
       if (!known.includes(words(text))) notices.add({ ...entry, text });
@@ -375,7 +448,10 @@ async function rustCrates() {
   const inBinary = (crate) => !own.includes(crate.name) && linked.has(`${crate.name} ${crate.version}`);
 
   const notices = new Notices();
-  const crates = report.crates.map((c) => c.package).filter(inBinary);
+  const crates = report.crates
+    .map((c) => c.package)
+    .filter(inBinary)
+    .sort((a, b) => compare(`${a.name} ${a.version}`, `${b.name} ${b.version}`));
   const missing = [...linked].filter(
     (id) => !own.includes(id.split(' ')[0]) && !crates.some((c) => `${c.name} ${c.version}` === id),
   );
@@ -455,7 +531,7 @@ function checkToolchain() {
 
 // --- npm packages ---
 
-function addNpmPackage(notices, { name, version, license: declared, text, dir }) {
+function addNpmPackage(notices, { name, version, license: declared, text }) {
   const id = `${name} ${version}`;
   const known = Object.hasOwn(NPM_PACKAGES, name) ? NPM_PACKAGES[name] : undefined;
   if (known && (known.declared !== declared || (known.version ?? version) !== version)) {
@@ -474,8 +550,6 @@ function addNpmPackage(notices, { name, version, license: declared, text, dir })
   }
   if (known?.preface) text = `${readText(known.preface)}\n\n${clean(text)}`;
   notices.add({ name, version, declared, license, text });
-  const own = licenseFile(dir);
-  addLicenseFiles(notices, { name, version, declared }, dir, filesIn(dir).filter((f) => f !== own));
 }
 
 /** The directory of the package in node_modules that has a module. */
@@ -520,10 +594,15 @@ async function npmPackages() {
   }
 
   const notices = new Notices();
+  const packages = [];
+  const add = (npmPackage) => {
+    packages.push(npmPackage);
+    addNpmPackage(notices, npmPackage);
+  };
   for (const { name, version, identifier, text } of report) {
     const dir = dirs.get(`${name} ${version}`);
     if (!dir) problem(`${name} ${version}: can't find its directory`);
-    else addNpmPackage(notices, { name, version, license: identifier, text, dir });
+    else add({ name, version, license: identifier, text, dir });
   }
 
   for (const id of modules.filter((m) => m.startsWith('\0'))) {
@@ -535,47 +614,66 @@ async function npmPackages() {
     const dir = path.join(UI, 'node_modules', VIRTUAL_MODULES[prefix]);
     // Vite's file goes on with the licenses of what the build tool itself uses.
     const text = licenseText(dir)?.split('\n# Licenses of bundled dependencies')[0];
-    addNpmPackage(notices, { ...readPackage(dir), text, dir });
+    const { name, version, license } = readPackage(dir);
+    add({ name, version, license, text, dir });
   }
 
-  await addPrebundled(notices, modules);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'verso-notices-'));
+  try {
+    const comments = await findBundled(modules, temp, add);
+    const byId = (a, b) => compare(`${a.name} ${a.version}`, `${b.name} ${b.version}`);
+    for (const { name, version, license, dir } of packages.sort(byId)) {
+      const own = licenseFile(dir);
+      const files = filesIn(dir).filter((f) => f !== own);
+      addLicenseFiles(notices, { name, version, declared: license }, dir, files);
+    }
+    for (const own of comments.sort(byId)) own.addTo(notices);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
   return notices;
 }
 
 /**
  * Some packages contain others that they were built with, which Vite can't see.
- * Finds those in the modules of the UI, and adds them and the comments in both.
+ * Finds those in the modules of the UI, passes them to `add`, and returns the
+ * comments of all modules.
  *
  * Bundlers leave a comment with the path of each module, and pnpm's paths have
  * the version: `// ../../node_modules/.pnpm/js-yaml@4.3.2/node_modules/js-yaml/…`.
  * Those that don't are in BUNDLED_IN. The packages aren't in ui/node_modules, so
- * they are downloaded from the registry.
+ * they are downloaded from the registry, into `temp`.
  */
-async function addPrebundled(notices, modules) {
+async function findBundled(modules, temp, add) {
+  const packages = new Map(); // `name version` => what its modules have
   const bundled = new Map(); // `name@version` => its files that are used
-  const comments = new Map();
+  const need = (spec, ...files) => {
+    if (!bundled.has(spec)) bundled.set(spec, new Set());
+    files.forEach((f) => bundled.get(spec).add(f));
+  };
 
-  const addModule = ({ name, version }, file, source) => {
+  const addModule = ({ name, version, dependencies = {} }, file, source) => {
     const id = `${name} ${version}`;
-    const own = comments.get(id) ?? new SourceComments({ name, version }, LICENSE_MENTION);
-    comments.set(id, own);
-    own.add(file, source);
-    const add = (spec, ...files) => {
-      if (!bundled.has(spec)) bundled.set(spec, new Set());
-      files.forEach((f) => bundled.get(spec).add(f));
-    };
+    if (!packages.has(id)) {
+      const comments = new SourceComments({ name, version }, LICENSE_MENTION);
+      packages.set(id, { name, dependencies, comments, imports: new Set(), isBundle: false });
+      if (Object.hasOwn(BUNDLED_IN, name)) BUNDLED_IN[name].forEach((spec) => need(spec));
+    }
+    const found = packages.get(id);
+    found.comments.add(file, source);
+    found.isBundle ||= source.length >= BUNDLE_SIZE;
+    for (const [, from] of source.matchAll(/(?:\bfrom|\bimport|\brequire\()\s*["']((?:@[^/"']+\/)?[^/"']+)/g)) found.imports.add(from);
     for (const [, module] of source.matchAll(/^\s*\/\/\s*(?:#region\s+)?(\S*node_modules\/\S+)$/gm)) {
       const dir = packageDir(`/${module}`);
       const inner = dir.split('/node_modules/').pop();
       const store = `/${module}`.match(/\/node_modules\/\.pnpm\/([^/]+)\/node_modules\//)?.[1] ?? '';
       const prefix = `${inner.replace('/', '+')}@`;
       const release = store.startsWith(prefix) && store.slice(prefix.length).match(/^\d+\.\d+\.\d+[^_(]*/)?.[0];
-      if (release) add(`${inner}@${release}`, `/${module}`.slice(dir.length + 1));
+      if (release) need(`${inner}@${release}`, `/${module}`.slice(dir.length + 1));
       else problem(`${id} ${file} contains ${module}, of an unknown version`);
     }
-    if (BUNDLER_CODE.test(source)) {
-      if (Object.hasOwn(BUNDLED_IN, name)) BUNDLED_IN[name].forEach((spec) => add(spec));
-      else problem(`${id} ${file} may contain other packages. Find out which, and add them to BUNDLED_IN in generate.mjs.`);
+    if (BUNDLER_CODE.test(source) && !Object.hasOwn(BUNDLED_IN, name)) {
+      problem(`${id} ${file} may contain other packages. Find out which, and add them to BUNDLED_IN in generate.mjs.`);
     }
   };
 
@@ -584,36 +682,48 @@ async function addPrebundled(notices, modules) {
     if (dir) addModule(readPackage(dir), id.slice(dir.length + 1), fs.readFileSync(id, 'utf8'));
   }
 
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'verso-notices-'));
-  try {
-    const done = new Set();
-    // The downloaded packages can contain others in turn.
-    for (;;) {
-      const specs = [...bundled.keys()].filter((spec) => !done.has(spec)).sort(compare);
-      if (!specs.length) break;
+  // The downloaded packages can contain others in turn, or more files of these.
+  const dirs = new Map();
+  const read = new Set();
+  for (;;) {
+    const specs = [...bundled.keys()].filter((spec) => !dirs.has(spec)).sort(compare);
+    if (specs.length) {
       // `npm pack` only downloads: it runs none of the packages' scripts.
       const args = ['pack', '--json', '--ignore-scripts', '--pack-destination', temp, ...specs];
-      const packed = Object.values(JSON.parse(await runAsync('npm', args, { cwd: temp })));
-      for (const { filename } of packed) {
-        const dir = path.join(temp, String(done.size));
+      for (const { filename } of Object.values(JSON.parse(await runAsync('npm', args, { cwd: temp })))) {
+        const dir = path.join(temp, String(dirs.size));
         fs.mkdirSync(dir);
         run('tar', ['-xzf', path.join(temp, filename), '-C', dir, '--strip-components=1']);
         const { name, version, license } = readPackage(dir);
-        const files = filesIn(dir);
-        done.add(`${name}@${version}`);
-        addNpmPackage(notices, { name, version, license, text: licenseText(dir), dir });
-        for (const file of bundled.get(`${name}@${version}`) ?? []) {
-          if (files.includes(file)) addModule({ name, version }, file, fs.readFileSync(path.join(dir, file), 'utf8'));
-          else problem(`${name} ${version} has no ${file}`);
-        }
+        dirs.set(`${name}@${version}`, dir);
+        add({ name, version, license, text: licenseText(dir), dir });
       }
-      const missing = specs.filter((spec) => !done.has(spec));
+      const missing = specs.filter((spec) => !dirs.has(spec));
       if (missing.length) throw new Error(`npm didn't download ${missing.join(', ')}`);
     }
-  } finally {
-    fs.rmSync(temp, { recursive: true, force: true });
+    const unread = [...bundled].flatMap(([spec, files]) => [...files].map((f) => [spec, f])).filter((k) => !read.has(k.join(' ')));
+    if (!unread.length) break;
+    for (const [spec, file] of unread) {
+      read.add(`${spec} ${file}`);
+      const dir = dirs.get(spec);
+      if (filesIn(dir).includes(file)) addModule(readPackage(dir), file, fs.readFileSync(path.join(dir, file), 'utf8'));
+      else problem(`${spec} has no ${file}`);
+    }
   }
-  for (const own of comments.values()) own.addTo(notices);
+
+  const inUi = new Set([...packages.values()].map((p) => p.name));
+  for (const spec of bundled.keys()) inUi.add(spec.slice(0, spec.lastIndexOf('@')));
+  for (const [id, { name, dependencies, imports, isBundle }] of packages) {
+    if (!isBundle || NOT_BUNDLES.has(name)) continue;
+    for (const dependency of Object.keys(dependencies)) {
+      if (inUi.has(dependency) || imports.has(dependency) || /^@types\//.test(dependency) || NOT_CONTAINED.has(dependency)) continue;
+      problem(
+        `${id} depends on ${dependency}, but doesn't import it. If its code contains it, add it to BUNDLED_IN ` +
+          `in generate.mjs; otherwise to NOT_CONTAINED.`,
+      );
+    }
+  }
+  return [...packages.values()].map((p) => p.comments);
 }
 
 // --- The file ---
