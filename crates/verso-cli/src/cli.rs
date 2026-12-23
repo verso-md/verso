@@ -794,6 +794,17 @@ enum DaemonAction {
         /// Path to the .md file (optional if the directory has one document)
         file: Option<PathBuf>,
     },
+    /// Say where a document is now that was moved or renamed
+    ///
+    /// It keeps its address in the browser, and whether it is pinned or
+    /// archived. Moves no files: do that first, with the `.verso.<name>/`
+    /// directory beside it. Works whether or not the daemon is running.
+    Relocate {
+        /// Where the .md file was
+        old: PathBuf,
+        /// Where it is now
+        new: PathBuf,
+    },
     /// Let the daemon upload documents to their remotes
     ///
     /// Needed once for each document that got its remote any other way than by
@@ -999,6 +1010,7 @@ fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             )
         );
     }
+    crate::daemon::note_if_archived(&file);
     let consent = consent::of(&target.url, &target.doc_id).unwrap_or_default();
     if consent == consent::Consent::default() {
         eprintln!(
@@ -1297,6 +1309,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 let file = resolve_document(file, DocUsage::new("daemon include"))?;
                 daemon::set_excluded(file, false, cli.quiet)
             }
+            DaemonAction::Relocate { old, new } => daemon::relocate(&old, &new, cli.quiet),
             DaemonAction::Allow { files, all } => {
                 let files = documents_or_inferred(files, all, "daemon allow")?;
                 daemon::set_upload(files, all, true, cli.quiet)
@@ -5730,6 +5743,9 @@ async fn cmd_share(
                 cfg!(windows)
             )
         );
+    }
+    if !quiet {
+        crate::daemon::note_if_archived(&file);
     }
     Ok(())
 }

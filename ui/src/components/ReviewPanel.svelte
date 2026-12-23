@@ -1,7 +1,7 @@
 <script lang="ts">
   import { get } from 'svelte/store';
   import { tick } from 'svelte';
-  import { comments, doc, contributors, suggestions, scrollToAnchorRequest, showSuggestionHistory, showResolvedComments, effectiveIdentity, reviewPanelScrollToThread, currentDocId, openThreadRequest, reviewPanelOpen, selectedRevision, revisions, viewMode, editMode } from '../lib/stores';
+  import { comments, doc, contributors, suggestions, scrollToAnchorRequest, showSuggestionHistory, showResolvedComments, effectiveIdentity, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, currentDocId, openThreadRequest, reviewPanelOpen, selectedRevision, revisions, viewMode, editMode } from '../lib/stores';
   import { oldRevisionView, viewRevision } from '../lib/revisionView';
   import { contributorLabel as labelFor, commentAuthorLabel, type AuthorLabel } from '../lib/contributor';
   import AuthorName from './AuthorName.svelte';
@@ -486,6 +486,13 @@
       const el = panelBodyEl?.querySelector<HTMLElement>(`[data-thread-id="${CSS.escape(threadId)}"]`);
       el?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
     });
+  });
+
+  $effect(() => {
+    const id = $reviewPanelScrollToSuggestion;
+    if (!id) return;
+    reviewPanelScrollToSuggestion.set(null);
+    tick().then(() => rowEl(id)?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' }));
   });
 </script>
 

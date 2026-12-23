@@ -154,7 +154,7 @@ pub(crate) fn forget(url: &str, doc_id: &str) {
 }
 
 /// Every document in the index that waits for a decision, with its remote,
-/// except missing and excluded ones. Works without the daemon.
+/// except missing, excluded and archived ones. Works without the daemon.
 pub(crate) fn undecided() -> Result<Vec<(String, crate::sync::SyncTarget)>> {
     let Some(dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
         return Ok(Vec::new());
@@ -162,7 +162,7 @@ pub(crate) fn undecided() -> Result<Vec<(String, crate::sync::SyncTarget)>> {
     let consents = Consents::read(&state::open_to_read(&dir)?)?;
     let mut found = Vec::new();
     let is_there = |e: &index::IndexEntry| Path::new(&e.path).exists();
-    for entry in index::read_index()?.into_iter().filter(is_there) {
+    for entry in index::read_unarchived()?.into_iter().filter(is_there) {
         let Ok(store) = Store::open_for_file(Path::new(&entry.path)) else {
             continue;
         };

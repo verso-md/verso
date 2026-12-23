@@ -1136,8 +1136,24 @@ pub fn set_upload(files: Vec<PathBuf>, all: bool, may_upload: bool, quiet: bool)
                  hint: to allow it, run `verso daemon include` on it"
             );
         }
+        if may_upload {
+            note_if_archived(Path::new(path));
+        }
     }
     Ok(())
+}
+
+/// Say on stderr if the document at `path` is archived, for commands after
+/// which the user may expect it to be synced.
+pub(crate) fn note_if_archived(path: &Path) {
+    let is_archived = Store::open_for_file(path).and_then(|s| index::is_archived(&s));
+    if is_archived.unwrap_or(false) {
+        eprintln!(
+            "note: {} is archived, so background sync leaves it alone\n  \
+             hint: unarchive it on verso's home page (run `verso open` without a file)",
+            path.display()
+        );
+    }
 }
 
 /// Whether the document at `path` is excluded from syncing, without waiting
@@ -1166,7 +1182,7 @@ fn docs_at(path: &Path) -> Result<Vec<String>> {
         let files: Vec<PathBuf> = docs
             .values()
             .map(|s| s.working_copy_path())
-            .filter(|f| f.exists())
+            .filter(|f| f.is_file())
             .collect();
         if files.is_empty() {
             bail!(
@@ -1262,6 +1278,19 @@ pub fn set_excluded(file: PathBuf, excluded: bool, quiet: bool) -> Result<()> {
             false => println!("{file} is included in background sync"),
         }
     }
+    if !excluded && !quiet {
+        note_if_archived(&file);
+    }
+    Ok(())
+}
+
+/// `verso daemon relocate`. Works without a daemon; a running one sees the
+/// change in `state.db`.
+pub fn relocate(old: &Path, new: &Path, quiet: bool) -> Result<()> {
+    let entry = index::relocate_from(old, new)?;
+    if !quiet {
+        println!("{} is now at {}", old.display(), entry.path);
+    }
     Ok(())
 }
 
@@ -1274,7 +1303,8 @@ pub(crate) fn commit_notice(store: &Store) -> Option<String> {
     let syncs = target.auto_push
         && home.is_locked().ok()?
         && home.read_info()?.background_sync
-        && !index::is_path_excluded(&store.working_copy_path()).ok()?;
+        && !index::is_path_excluded(&store.working_copy_path()).ok()?
+        && !index::is_archived(store).ok()?;
     let consent = consent::of(&target.url, &target.doc_id).ok()?;
     match consent.upload {
         _ if !syncs => None,

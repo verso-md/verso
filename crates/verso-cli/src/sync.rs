@@ -330,8 +330,8 @@ pub(crate) async fn sync_document_with(
             let _guard = store.lock()?;
             let config = store.read_config()?;
             ensure_same_remote(&config, remote_name, &remote)?;
-            if options.local_id.is_some() {
-                ensure_not_excluded(store, &config)?;
+            if let Some(id) = options.local_id {
+                ensure_still_synced(store, &config, id)?;
             }
             apply(store, &pulled, options.asset_retry.as_ref())
         })?;
@@ -403,12 +403,36 @@ fn ensure_same_remote(
     Ok(())
 }
 
-fn ensure_not_excluded(store: &Store, config: &verso_core::store::Config) -> Result<()> {
+/// Fail if the user has excluded, archived, forgotten or relocated the document
+/// `local_id` since the sync of `store` began.
+fn ensure_still_synced(
+    store: &Store,
+    config: &verso_core::store::Config,
+    local_id: &str,
+) -> Result<()> {
     anyhow::ensure!(
         !crate::index::is_excluded(store, Some(config))?,
         "the document was excluded from syncing during the sync"
     );
+    // By ID, as a forgotten document may have been listed again.
+    let entry = crate::index::by_id(local_id)?.filter(|e| !e.archived);
+    let entry = entry.context("the document was archived or forgotten during the sync")?;
+    ensure_same_place(store, &entry)
+}
+
+/// Fail if the document `entry` was relocated away from `store`.
+fn ensure_same_place(store: &Store, entry: &crate::index::IndexEntry) -> Result<()> {
+    anyhow::ensure!(crate::index::is_at(entry, store)?, RELOCATED);
     Ok(())
+}
+
+const RELOCATED: &str = "the document was relocated during the sync";
+
+/// Whether the document `local_id` has its files somewhere else than `store` by
+/// now, so that a sync of `store` says nothing about it.
+pub(crate) fn was_relocated(local_id: &str, store: &Store) -> bool {
+    let entry = crate::index::by_id(local_id).ok().flatten();
+    entry.is_some_and(|e| ensure_same_place(store, &e).is_err())
 }
 
 /// Fail if the user has changed their mind since the sync began. Called under
@@ -426,8 +450,8 @@ pub(crate) fn ensure_may_push(
         config.auto_push(remote_name),
         "auto_push was turned off during the sync"
     );
-    if local_id.is_some() {
-        ensure_not_excluded(store, &config)?;
+    if let Some(id) = local_id {
+        ensure_still_synced(store, &config, id)?;
         anyhow::ensure!(
             consent::of(&remote.url, &remote.doc_id)?.may_upload(),
             "uploading was turned off during the sync"
@@ -1048,6 +1072,11 @@ impl Syncer {
             discarded.clear();
         }
         let report = result.map_err(|e| failed_after_merge(e, &discarded, store))?;
+        // What the sync found isn't about the files the document has now.
+        anyhow::ensure!(
+            !cli::run_blocking_sync(|| was_relocated(id, store)),
+            RELOCATED
+        );
         let before = before.context("the remote was changed during the sync")?;
         let synced = LastSync {
             local: LocalState {

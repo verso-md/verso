@@ -13,7 +13,7 @@
   import { chronologicalOrder } from '../lib/diffOrder';
   import { overlapToast } from '../lib/overlap';
   import { hideWhenSqueezed, topBarTitleParts } from '../lib/topBarTitle';
-  import { homeButton, IS_HOME_PAGE } from '../lib/localNav';
+  import { homeButton, isDaemonList, IS_HOME_PAGE } from '../lib/localNav';
   import { IS_VSO_PUB } from '../lib/vsoPub';
   import { editBlockedReason, isOffline, saveFailure, saveState, savedMessage, visibleControls, SAVE_FAILED_OFFLINE, SAVE_OFFLINE_REASON, type SaveFailure } from '../lib/docControls';
   import { draftKey, draftDocKeys, draftDocPath, tabDraftKey, listDrafts, releaseAdopted, draftVersion, loadDraft, saveDraft, clearDraft, restorableDraft, draftPersisted, DRAFT_KEPT_MESSAGE, DRAFT_UNSTORED_MESSAGE } from '../lib/editDraft';
@@ -32,9 +32,9 @@
   // The hosted landing page (/) is served as the seeded "index" document.
   // Its link is the site root, not something to share.
   const onLanding = hostedDocId === 'index';
-  // Locally, only when there are other documents to go to. On vso.pub the
+  // Locally, only when there is something else to go to. On vso.pub the
   // verso mark is Home instead.
-  let home = $derived(homeButton({ vsoPub: isVsoPub, hosted: isHosted || window.__VERSO_MODE__ === 'home', docCount: $workspaceDocs.length }));
+  let home = $derived(homeButton({ vsoPub: isVsoPub, hosted: isHosted || window.__VERSO_MODE__ === 'home', daemon: isDaemonList($workspaceDocs), docCount: $workspaceDocs.length }));
 
   let linkCopied = $state(false);
   // Screen-reader text for the share result. Cleared at the start of every
