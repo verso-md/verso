@@ -2046,6 +2046,87 @@ fn a_failed_forced_unpack_changes_nothing() {
     assert_eq!(env.ok(&["daemon", "sync", &file]), "Already up to date.\n");
 }
 
+/// Excluded where it was moved to, a document must not be uploaded again once
+/// it is back at a path where it wasn't excluded.
+#[test]
+fn a_document_stays_excluded_when_it_moves_back() {
+    // Where it is before it is excluded, with a commit in each place after the
+    // first or not, and where it goes back to.
+    for (before, commits, back) in [
+        (&["a", "b"][..], false, "a"),
+        (&["a", "b", "c"], true, "a"),
+        (&["a", "b", "c"], true, "b"),
+    ] {
+        let env = Env::new();
+        let file = env.doc("a", "plan");
+        env.ok(&["commit", "-m", "write", &file]);
+        // The remote has a copy of its own, as the document doesn't stay in
+        // place.
+        let dir = env.tmp.path();
+        copy_dir(&dir.join("a"), &dir.join("remote"));
+        let (url, pushes) = store_remote(dir.join("remote/plan.md").to_str().unwrap());
+        set_origin(&env, &file, &url);
+        let pushes = || pushes.load(std::sync::atomic::Ordering::SeqCst);
+        // Another copy, which stays in place and isn't excluded.
+        copy_dir(&dir.join("a"), &dir.join("copy"));
+        let copy = dir.join("copy/plan.md");
+        let copy = copy.to_str().unwrap();
+        env.ok(&["daemon", "allow", copy]);
+
+        let path = |at: &str| dir.join(at).join("plan.md").to_str().unwrap().to_string();
+        let commit = |at: &str| {
+            std::fs::write(path(at), format!("# At {at}\n")).unwrap();
+            env.ok(&["commit", "-m", at, &path(at)]);
+        };
+        for step in before.windows(2) {
+            std::fs::rename(dir.join(step[0]), dir.join(step[1])).unwrap();
+            if commits {
+                commit(step[1]);
+            }
+        }
+        let last = before[before.len() - 1];
+        env.ok(&["daemon", "exclude", &path(last)]);
+        env.ok(&["daemon", "start"]);
+        std::fs::rename(dir.join(last), dir.join(back)).unwrap();
+        std::fs::write(path(back), "# Back\n").unwrap();
+        env.ok(&["commit", "-m", "back", &path(back)]);
+        wait_a_while();
+        assert_eq!(pushes(), 0, "{before:?} to {back}");
+        let out = env.ok(&["daemon", "sync", copy]);
+        assert!(out.contains("Already up to date"), "{out}");
+
+        // Only the user ends it.
+        env.ok(&["daemon", "include", &path(back)]);
+        wait_for("the commits are uploaded", || pushes() > 0);
+    }
+}
+
+/// While another process has the store's lock, excluding must not claim to have
+/// worked without knowing which document it is, and a document that is already
+/// known opens without waiting.
+#[test]
+fn a_busy_document_opens_but_is_not_half_excluded() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    env.ok(&["daemon", "start"]);
+    let lock = Path::new(&file).with_file_name(".verso.plan/lock");
+    let lock = std::fs::File::options().write(true).open(lock).unwrap();
+    lock.lock().unwrap();
+
+    let args = ["daemon", "exclude", &file];
+    let mut exclude = env.command(Path::new(VERSO), &args);
+    let out = exclude.env("VERSO_LOCK_TIMEOUT", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+
+    let started = Instant::now();
+    env.ok(&["open", "--no-open", &file]);
+    assert!(started.elapsed() < Duration::from_secs(8));
+
+    drop(lock);
+    env.ok(&args);
+}
+
 #[test]
 fn a_moved_document_stays_excluded() {
     let env = Env::new();

@@ -6658,7 +6658,7 @@ async fn cmd_pull_from_url(url: &str, scope: &AssetsMode, quiet: bool) -> Result
     let (server_url, doc_id, url_slug) = parse_verso_url(url)?;
 
     // Check index for an existing local copy of this document.
-    let known = index::find_by_doc_id(&doc_id).unwrap_or_else(|e| {
+    let known = index::find_local_copy(&server_url, &doc_id).unwrap_or_else(|e| {
         eprintln!("warning: could not read the document index: {e:#}");
         None
     });
@@ -6864,6 +6864,8 @@ fn cmd_remote_add(
         if let Err(e) = consent::set_up(&url, &doc_id) {
             eprintln!("warning: could not update the document index: {e:#}");
         }
+        // Notes the remote the document syncs with.
+        index::upsert(&store.working_copy_path(), &store.stem, None, None);
     }
     Ok(())
 }
