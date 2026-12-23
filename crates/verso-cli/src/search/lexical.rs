@@ -22,8 +22,8 @@ use tantivy::schema::{
 };
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
 use tantivy::{
-    DocAddress, DocId, Index, IndexWriter, ReloadPolicy, Score, Searcher, SegmentOrdinal,
-    SegmentReader, TantivyDocument, TantivyError, Term,
+    DocAddress, DocId, Index, IndexMeta, IndexWriter, ReloadPolicy, Score, Searcher,
+    SegmentOrdinal, SegmentReader, TantivyDocument, TantivyError, Term,
 };
 
 use super::chunker::{nfc, ChunkedDoc, Section};
@@ -62,6 +62,7 @@ pub(super) fn analyzer() -> TextAnalyzer {
         .build()
 }
 
+#[derive(Clone, Copy)]
 struct Fields {
     record_kind: Field,
     path_exact: Field,
@@ -162,7 +163,7 @@ impl LexicalIndex {
     }
 
     /// A view of the last commit, which later ones don't affect.
-    pub fn snapshot(&self) -> tantivy::Result<Snapshot<'_>> {
+    pub fn snapshot(&self) -> tantivy::Result<Snapshot> {
         let reader = self
             .index
             .reader_builder()
@@ -170,9 +171,21 @@ impl LexicalIndex {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
         Ok(Snapshot {
-            fields: &self.fields,
+            fields: self.fields,
             searcher: reader.searcher(),
         })
+    }
+
+    /// A view of the last commit if it is the one with this fingerprint.
+    pub fn snapshot_of(&self, fingerprint: &str) -> tantivy::Result<Option<Snapshot>> {
+        let commit = self.index.load_metas()?;
+        if commit.payload.as_deref() != Some(fingerprint) {
+            return Ok(None);
+        }
+        let snapshot = self.snapshot()?;
+        // Another process may have replaced it since, perhaps with an empty
+        // index that it is about to fill.
+        Ok(snapshot.is_of(&commit).then_some(snapshot))
     }
 }
 
@@ -276,8 +289,8 @@ impl Writer<'_> {
     }
 }
 
-pub struct Snapshot<'a> {
-    fields: &'a Fields,
+pub struct Snapshot {
+    fields: Fields,
     searcher: Searcher,
 }
 
@@ -345,9 +358,22 @@ impl SegmentCollector for SegmentBest {
     }
 }
 
-impl Snapshot<'_> {
-    pub fn is_empty(&self) -> bool {
-        self.searcher.num_docs() == 0
+impl Snapshot {
+    /// Whether this is a view of `commit`. A commit that only removes records
+    /// keeps the segments' IDs.
+    fn is_of(&self, commit: &IndexMeta) -> bool {
+        let segments = commit.segments.iter();
+        let committed: HashSet<_> = segments.map(|s| (s.id(), s.delete_opstamp())).collect();
+        let segments = self.searcher.segment_readers().iter();
+        let opened: HashSet<_> = segments
+            .map(|s| (s.segment_id(), s.delete_opstamp()))
+            .collect();
+        committed == opened
+    }
+
+    /// Whether there are records of any document in `scope`.
+    pub fn has_any(&self, scope: &[String]) -> tantivy::Result<bool> {
+        Ok(self.searcher.search(&self.in_scope(scope), &Count)? > 0)
     }
 
     /// The `limit` best documents among the paths in `scope`. `fuzzy` is the
@@ -734,7 +760,7 @@ impl Snapshot<'_> {
 /// averages over all records. Only one record per document has a title, so
 /// every title would seem far too long, more so the more sections there are,
 /// and a title match would end up below a mention in the text.
-impl Bm25StatisticsProvider for Snapshot<'_> {
+impl Bm25StatisticsProvider for Snapshot {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
         let f = self.fields;
         let tokens = Bm25StatisticsProvider::total_num_tokens(&self.searcher, field)?;
@@ -770,4 +796,34 @@ fn text(record: &TantivyDocument, field: Field) -> String {
 fn number(record: &TantivyDocument, field: Field) -> usize {
     let value = record.get_first(field).and_then(|v| v.as_u64());
     value.unwrap_or_default() as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::chunker::chunk;
+    use super::*;
+
+    #[test]
+    fn a_commit_that_only_removes_records_is_another_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = LexicalIndex::create(dir.path()).unwrap();
+        let writer = index.writer().unwrap();
+        for path in ["/a.md", "/b.md"] {
+            writer.put(path, &chunk("# T\n\ntext\n", "t")).unwrap();
+        }
+        writer.commit("both").unwrap();
+        let before = index.index.load_metas().unwrap();
+        assert!(index.snapshot().unwrap().is_of(&before));
+
+        let writer = index.update_writer().unwrap();
+        writer.remove("/a.md");
+        writer.commit("one").unwrap();
+        let after = index.index.load_metas().unwrap();
+        assert_eq!(before.segments[0].id(), after.segments[0].id());
+        let snapshot = index.snapshot().unwrap();
+        assert!(!snapshot.is_of(&before));
+        assert!(snapshot.is_of(&after));
+        assert!(index.snapshot_of("both").unwrap().is_none());
+        assert!(index.snapshot_of("one").unwrap().is_some());
+    }
 }

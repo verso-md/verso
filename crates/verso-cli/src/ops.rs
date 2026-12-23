@@ -1290,13 +1290,13 @@ pub(crate) fn apply_suggestion(
         }
 
         // Spec §16.2: only apply an ATTACHED suggestion. A STALE one's anchored text
-        // has changed, and an ORPHANED one's can't be located, so the replacement
-        // would land on a different span than it was written for. Re-anchoring moves
-        // pending suggestions to the new rev even when only fuzzy-matched, so the rev
-        // check below doesn't catch these.
+        // has changed or may be other text, and an ORPHANED one's can't be located,
+        // so the replacement would land on a different span than it was written for.
+        // Such an anchor can still name HEAD, so the rev check below doesn't catch
+        // them all.
         match AnchorState::stored(&obj) {
             AnchorState::Stale => fail!(StaleAnchor,
-                "cannot apply suggestion {}: its anchor is stale (the text it replaces has changed since it was made)",
+                "cannot apply suggestion {}: its anchor is stale (the text it replaces, or the text around it, has changed since it was made)",
                 id
             ),
             AnchorState::Orphaned => fail!(OrphanedAnchor,
@@ -2328,7 +2328,7 @@ pub(crate) fn reanchor(
 
     if stale_count > 0 {
         let message =
-            format!("{stale_count} anchor(s) are STALE (text changed, review recommended)");
+            format!("{stale_count} anchor(s) are STALE (the text or its surroundings changed, review recommended)");
         notices.push(Notice::new(NoticeKind::Anchor, message));
     }
     if orphaned_count > 0 {
@@ -3656,6 +3656,36 @@ mod tests {
         assert_eq!(state(), Some(AnchorState::Orphaned));
         let orphaned = ErrorKind::OrphanedAnchor;
         assert_fails(apply_suggestion(&store, &id, false, AGENT), orphaned);
+    }
+
+    /// Committing text that only contains the anchored text, or has it elsewhere.
+    #[test]
+    fn a_suggestion_is_not_applied_to_text_that_only_looks_the_same() {
+        for (text, exact, new, edited) in [
+            ("Cost: $10\n", "10", "20", "Cost: $100\n"),
+            ("Fox\n", "Fox", "Dog", "The Foxes ran.\n"),
+            (
+                "Total: 10 units.\n\nCost: 20 dollars.\n",
+                "20",
+                "25",
+                "Total: 20 units.\n\nCost: 30 dollars.\n",
+            ),
+        ] {
+            let (_dir, store) = doc(text);
+            let id = create_suggestion(&store, &quote(exact, None), new, None, AGENT)
+                .unwrap()
+                .value
+                .id;
+            // It stays stale after a commit that changes something else.
+            for now in [edited.to_string(), format!("{edited}\nMore.\n")] {
+                commit_text(&store, &now);
+                let listed = list_suggestions(&store, false).unwrap().value;
+                assert_eq!(listed[0].anchor_state, Some(AnchorState::Stale));
+                let result = apply_suggestion(&store, &id, false, AGENT);
+                assert_fails(result, ErrorKind::StaleAnchor);
+                assert_eq!(store.read_working_copy().unwrap(), now);
+            }
+        }
     }
 
     fn quote(text: &str, occurrence: Option<usize>) -> AnchorTarget {

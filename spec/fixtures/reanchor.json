@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 1,
+  "fixtureSetVersion": 2,
   "cases": [
     {
       "id": "empty-both/nearest-occurrence",
@@ -29,19 +29,19 @@
       "description": "no stored context, two equally close occurrences: the earlier one",
       "anchor": {
         "rev": "rev1",
-        "start": 7,
-        "end": 11,
+        "start": 5,
+        "end": 9,
         "exact": "TODO",
         "prefix": "",
         "suffix": ""
       },
-      "content": "ab TODO cd TODO ef\n",
+      "content": "TODO\n\nab\n\nTODO\n",
       "expected": {
         "state": "ATTACHED",
-        "start": 3,
-        "end": 7,
-        "prefix": "ab ",
-        "suffix": " cd TODO ef\n"
+        "start": 0,
+        "end": 4,
+        "prefix": "",
+        "suffix": "\n\nab\n\nTODO\n"
       }
     },
     {
@@ -282,7 +282,7 @@
         "end": 34,
         "exact": "TODO",
         "prefix": "Notes, etc: \ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80",
-        "suffix": " now?!"
+        "suffix": " now"
       },
       "content": "\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80\ud83d\ude00\ud83d\ude80TODO now\nUnrelated filler text goes here to pad the document out. \nBob: TODO\n",
       "expected": {
@@ -574,6 +574,594 @@
         "end": 8,
         "prefix": "Hi: ",
         "suffix": " now\nBob: TODO\n"
+      }
+    },
+    {
+      "id": "word/longer-number",
+      "section": "14.7",
+      "description": "the match is now part of a longer number",
+      "anchor": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 9,
+        "exact": "10",
+        "prefix": "Cost: $",
+        "suffix": ""
+      },
+      "content": "Cost: $100\n",
+      "expected": {
+        "state": "STALE",
+        "start": 7,
+        "end": 9,
+        "prefix": "Cost: $",
+        "suffix": "0\n"
+      }
+    },
+    {
+      "id": "word/longer-word",
+      "section": "14.7",
+      "description": "a whole paragraph, now part of a word",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 3,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "The Foxes ran.\n",
+      "expected": {
+        "state": "STALE",
+        "start": 4,
+        "end": 7,
+        "prefix": "The ",
+        "suffix": "es ran.\n"
+      }
+    },
+    {
+      "id": "word/decimal",
+      "section": "14.7",
+      "description": "a point with a digit on both sides is inside a number",
+      "anchor": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 9,
+        "exact": "10",
+        "prefix": "Cost: $",
+        "suffix": ""
+      },
+      "content": "Cost: $10.50\n",
+      "expected": {
+        "state": "STALE",
+        "start": 7,
+        "end": 9,
+        "prefix": "Cost: $",
+        "suffix": ".50\n"
+      }
+    },
+    {
+      "id": "word/sentence-end",
+      "section": "14.7",
+      "description": "a point without a digit after it is not",
+      "anchor": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 9,
+        "exact": "10",
+        "prefix": "Cost: $",
+        "suffix": ""
+      },
+      "content": "Cost: $10. More\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 7,
+        "end": 9,
+        "prefix": "Cost: $",
+        "suffix": ". More\n"
+      }
+    },
+    {
+      "id": "word/already-inside",
+      "section": "14.7",
+      "description": "the anchored text was already part of a word",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 7,
+        "exact": "fox",
+        "prefix": "The ",
+        "suffix": "es ran."
+      },
+      "content": "Two foxes ran.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 4,
+        "end": 7,
+        "prefix": "Two ",
+        "suffix": "es ran.\n"
+      }
+    },
+    {
+      "id": "word/chinese",
+      "section": "14.7",
+      "description": "Han characters are not word characters",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 1,
+        "exact": "\u732b",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "\u732b\u559c\u6b22\u9c7c\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 0,
+        "end": 1,
+        "prefix": "",
+        "suffix": "\u559c\u6b22\u9c7c\n"
+      }
+    },
+    {
+      "id": "word/japanese",
+      "section": "14.7",
+      "description": "nor are kana",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 1,
+        "exact": "\u732b",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "\u732b\u304c\u597d\u304d\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 0,
+        "end": 1,
+        "prefix": "",
+        "suffix": "\u304c\u597d\u304d\n"
+      }
+    },
+    {
+      "id": "word/korean",
+      "section": "14.7",
+      "description": "nor are Hangul syllables",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 2,
+        "exact": "\uace0\uc591",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "\uace0\uc591\uc774\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 0,
+        "end": 2,
+        "prefix": "",
+        "suffix": "\uc774\n"
+      }
+    },
+    {
+      "id": "word/thai",
+      "section": "14.7",
+      "description": "nor is Thai",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 3,
+        "exact": "\u0e41\u0e21\u0e27",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "\u0e41\u0e21\u0e27\u0e01\u0e34\u0e19\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 0,
+        "end": 3,
+        "prefix": "",
+        "suffix": "\u0e01\u0e34\u0e19\n"
+      }
+    },
+    {
+      "id": "word/fullwidth-digits",
+      "section": "14.7",
+      "description": "but fullwidth digits are",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 2,
+        "exact": "\uff11\uff10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "\uff11\uff10\uff10\n",
+      "expected": {
+        "state": "STALE",
+        "start": 0,
+        "end": 2,
+        "prefix": "",
+        "suffix": "\uff10\n"
+      }
+    },
+    {
+      "id": "context/both-sides-changed",
+      "section": "14.7",
+      "description": "neither the prefix nor the suffix fits",
+      "anchor": {
+        "rev": "rev1",
+        "start": 24,
+        "end": 26,
+        "exact": "20",
+        "prefix": "Cost: ",
+        "suffix": " dollars."
+      },
+      "content": "Total: 20 units.\n\nCost: 30 dollars.\n",
+      "expected": {
+        "state": "STALE",
+        "start": 7,
+        "end": 9,
+        "prefix": "Total: ",
+        "suffix": " units.\n\nCost: 30 dollars.\n"
+      }
+    },
+    {
+      "id": "context/both-sides-changed-wrapped",
+      "section": "14.7",
+      "description": "a line break inside a block does not end its context",
+      "anchor": {
+        "rev": "rev1",
+        "start": 24,
+        "end": 26,
+        "exact": "20",
+        "prefix": "Cost:\n",
+        "suffix": " dollars."
+      },
+      "content": "Total:\n20 units.\n\nCost:\n30 dollars.\n",
+      "expected": {
+        "state": "STALE",
+        "start": 7,
+        "end": 9,
+        "prefix": "Total:\n",
+        "suffix": " units.\n\nCost:\n30 dollars.\n"
+      }
+    },
+    {
+      "id": "context/prefix-changed",
+      "section": "14.7",
+      "description": "the suffix still fits",
+      "anchor": {
+        "rev": "rev1",
+        "start": 6,
+        "end": 8,
+        "exact": "20",
+        "prefix": "Cost: ",
+        "suffix": " dollars."
+      },
+      "content": "Price: 20 dollars.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 7,
+        "end": 9,
+        "prefix": "Price: ",
+        "suffix": " dollars.\n"
+      }
+    },
+    {
+      "id": "context/suffix-changed",
+      "section": "14.7",
+      "description": "the prefix still fits",
+      "anchor": {
+        "rev": "rev1",
+        "start": 6,
+        "end": 8,
+        "exact": "20",
+        "prefix": "Cost: ",
+        "suffix": " dollars."
+      },
+      "content": "Cost: 20 euros.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 6,
+        "end": 8,
+        "prefix": "Cost: ",
+        "suffix": " euros.\n"
+      }
+    },
+    {
+      "id": "context/no-longer-a-whole-block",
+      "section": "14.7",
+      "description": "no stored context fits only at the edge of a block",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 3,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "The Fox ran.\n",
+      "expected": {
+        "state": "STALE",
+        "start": 4,
+        "end": 7,
+        "prefix": "The ",
+        "suffix": " ran.\n"
+      }
+    },
+    {
+      "id": "context/whole-block-moved",
+      "section": "14.7",
+      "description": "no stored context, still a whole block",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 3,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "Intro.\n\nFox\n\nEnd.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 11,
+        "prefix": "Intro.\n\n",
+        "suffix": "\n\nEnd.\n"
+      }
+    },
+    {
+      "id": "context/rewrapped",
+      "section": "14.7",
+      "description": "whitespace runs are equal",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is\n",
+        "suffix": " dollars now."
+      },
+      "content": "The\ncost is 20\ndollars now.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 12,
+        "end": 14,
+        "prefix": "The\ncost is ",
+        "suffix": "\ndollars now.\n"
+      }
+    },
+    {
+      "id": "context/other-blocks-changed",
+      "section": "14.7",
+      "description": "only the context in the anchored text's own block counts",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 15,
+        "exact": "Fox",
+        "prefix": "One.\n\n- Old ",
+        "suffix": " ran.\n- Next"
+      },
+      "content": "New.\n\n- Old Fox ran.\n1. Two\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 12,
+        "end": 15,
+        "prefix": "New.\n\n- Old ",
+        "suffix": " ran.\n1. Two\n"
+      }
+    },
+    {
+      "id": "context/heading-ends-its-block",
+      "section": "14.7",
+      "description": "a heading without blank lines around it is a block",
+      "anchor": {
+        "rev": "rev1",
+        "start": 5,
+        "end": 10,
+        "exact": "# Fox",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "other text\n# Fox\nlines\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 11,
+        "end": 16,
+        "prefix": "other text\n",
+        "suffix": "\nlines\n"
+      }
+    },
+    {
+      "id": "choice/unchanged-over-nearer-doubtful",
+      "section": "14.7",
+      "description": "a nearer occurrence inside a longer word gives way to one that is unchanged",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 3,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "A\n\nFoxes ran.\n\nFox\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 15,
+        "end": 18,
+        "prefix": "A\n\nFoxes ran.\n\n",
+        "suffix": "\n"
+      }
+    },
+    {
+      "id": "choice/edited-in-place",
+      "section": "14.7",
+      "description": "an occurrence newly inside a word at the old offsets is final if all stored context fits",
+      "anchor": {
+        "rev": "rev1",
+        "start": 2,
+        "end": 4,
+        "exact": "10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "content": "- 100\n- 10\n",
+      "expected": {
+        "state": "STALE",
+        "start": 2,
+        "end": 4,
+        "prefix": "- ",
+        "suffix": "0\n- 10\n"
+      }
+    },
+    {
+      "id": "choice/in-place-not-orphaned",
+      "section": "14.7",
+      "description": "no occurrence scores 0.7, but one is at the old offsets",
+      "anchor": {
+        "rev": "rev1",
+        "start": 2,
+        "end": 5,
+        "exact": "cat",
+        "prefix": "A ",
+        "suffix": " sat."
+      },
+      "content": "B cat ran.\n\nMy cat is old.\n",
+      "expected": {
+        "state": "STALE",
+        "start": 2,
+        "end": 5,
+        "prefix": "B ",
+        "suffix": " ran.\n\nMy cat is old.\n"
+      }
+    },
+    {
+      "id": "choice/moved-from-its-old-place",
+      "section": "14.7",
+      "description": "the stored suffix does not fit at the old offsets, so an unchanged occurrence elsewhere wins",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 3,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "Foxes hid.\n\nFox ran.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 12,
+        "end": 15,
+        "prefix": "Foxes hid.\n\n",
+        "suffix": " ran.\n"
+      }
+    },
+    {
+      "id": "context/quote-opens",
+      "section": "14.7",
+      "description": "a block quote begins a block without a blank line before it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 10,
+        "end": 13,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "Before.\n> Fox slept.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 10,
+        "end": 13,
+        "prefix": "Before.\n> ",
+        "suffix": " slept.\n"
+      }
+    },
+    {
+      "id": "context/quote-continues",
+      "section": "14.7",
+      "description": "the first line of the stored prefix lacks its quote marker",
+      "anchor": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 11,
+        "exact": "Fox",
+        "prefix": "One\n> ",
+        "suffix": " ran."
+      },
+      "content": "> One\n> Fox slept.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 11,
+        "prefix": "> One\n> ",
+        "suffix": " slept.\n"
+      }
+    },
+    {
+      "id": "context/indented-code-ends",
+      "section": "14.7",
+      "description": "indented code ends without a blank line after it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 12,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "    code\nFox walked.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 9,
+        "end": 12,
+        "prefix": "    code\n",
+        "suffix": " walked.\n"
+      }
+    },
+    {
+      "id": "context/indented-continuation",
+      "section": "14.7",
+      "description": "an indented line that continues a paragraph is not code",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "Cost\n    is\n",
+        "suffix": " dollars."
+      },
+      "content": "Total\n    was\n20 units.\n",
+      "expected": {
+        "state": "STALE",
+        "start": 14,
+        "end": 16,
+        "prefix": "Total\n    was\n",
+        "suffix": " units.\n"
+      }
+    },
+    {
+      "id": "context/heading-in-list-item",
+      "section": "14.7",
+      "description": "a list item's heading ends on its line",
+      "anchor": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 11,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "- # A\n  Fox slept.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 11,
+        "prefix": "- # A\n  ",
+        "suffix": " slept.\n"
       }
     }
   ]

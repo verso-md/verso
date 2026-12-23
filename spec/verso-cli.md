@@ -209,7 +209,7 @@ Create merge revision using sentinel contributor `verso-merge` and message `auto
 
 ## `verso comment [<stem>.md] list [--all]`
 
-List comments. Default: active only. `--all` includes resolved ones. Re-anchor to current HEAD for display.
+List comments. Default: active only. `--all` includes resolved ones. Re-anchor to current HEAD for display. `[STALE]` and `[ORPHANED]` mark comments whose anchored text changed or is gone (spec §14, §15.2).
 
 ## `verso suggest [<stem>.md] list [--all]`
 
@@ -217,7 +217,7 @@ List suggestions. Default: pending only.
 
 ## `verso suggest [<stem>.md] apply <suggestion_id> [--commit]`
 
-Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8). If the anchored text occurs more than once in the HEAD revision, ignoring differences in whitespace and in the text around it, the anchor's position says which one to replace; the suggestion is then refused while the working copy has uncommitted changes, as they may have moved or removed it. If it occurs once, the suggestion is also refused unless it is clear that the match in the working copy is the text it was made for. Changes to other lines are normally fine, and so are changes to one side of the text, unless it is short and nothing else on its line was kept. Changing the text, copying it, or moving it past other text is not. In a large document in which much was changed or moved, the suggestion is refused as well, because comparing the two takes too long. A line that is the same as before, between lines that are the same, counts as the same line, even if it was typed again.
+Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8). A stale or orphaned suggestion is refused (spec §16.2). A suggestion becomes stale when a commit or merge changes the text it replaces, makes that text part of a longer word or number, or changes the text on both sides of it (spec §14.7). If the anchored text occurs more than once in the HEAD revision, ignoring differences in whitespace and in the text around it, the anchor's position says which one to replace; the suggestion is then refused while the working copy has uncommitted changes, as they may have moved or removed it. If it occurs once, the suggestion is also refused unless it is clear that the match in the working copy is the text it was made for. Changes to other lines are normally fine, and so are changes to one side of the text, unless it is short and nothing else on its line was kept. Changing the text, copying it, or moving it past other text is not. In a large document in which much was changed or moved, the suggestion is refused as well, because comparing the two takes too long. A line that is the same as before, between lines that are the same, counts as the same line, even if it was typed again.
 
 ## `verso comment [<stem>.md] add <body> [--line <n> | --anchor <token> | --quote <text> [--occurrence <n>]]`
 
@@ -331,7 +331,7 @@ By default the search covers the documents in the document index (Section 9) tha
    ...starts the shared background daemon if it isn't running...
 ```
 
-If only the title, file name, path or a heading matched, the line is where the document or section starts, and the excerpt is the beginning of its text. Matches in the excerpt are highlighted if stdout is a terminal and color isn't disabled (Section 7). Control characters, including those that change the direction of text, are replaced, so a document can't send escape sequences to the terminal. If nothing matches, stdout is empty, stderr says so, and the exit code is 0.
+If only the title, file name, path or a heading matched, the line is where the document or section starts, and the excerpt is the beginning of its text. Matches in the excerpt are highlighted if stdout is a terminal and color isn't disabled (Section 7). Control characters, including those that change the direction of text, are replaced, so a document can't send escape sequences to the terminal; `--json` escapes them instead, which keeps the values the same. If nothing matches, stdout is empty, stderr says so, and the exit code is 0.
 
 **`--json` output:** an array, empty if nothing matches, with an object for each document:
 
@@ -347,9 +347,9 @@ If only the title, file name, path or a heading matched, the line is where the d
 
 Each section has `heading` (the headings leading to it, joined with ` > `, without the title; empty for text directly under the title), `heading_slug` (the heading's anchor ID, or `null`), `line_start` and `line_end` (1-based and inclusive, in the file), and `snippet` (the excerpt, on one line).
 
-**The search index.** Each search first updates the index in the state directory's `search/` for files that changed or are gone. It is only a cache: it can be deleted at any time, and a damaged one is built again. On Unix, implementations MUST make the directory accessible only to the user, as it holds the text of the documents. If another process is updating the index, the search uses its last complete state, with a note on stderr; if there is none yet, it finds nothing, and a note says to retry. `--reindex` without a query fails in that case.
+**The search index.** Each search first updates the index in the state directory's `search/` for files that changed or are gone. It is only a cache: it can be deleted at any time, and a damaged one is built again. On Unix, implementations MUST make the directory accessible only to the user, as it holds the text of the documents. If it is up to date, other searches at the same time make no difference. Otherwise, if another process is updating it and isn't done within a moment, the search uses its last complete state, with a note on stderr, and `--reindex` without a query fails. If that state has none of the searched documents, or there is none yet, the search waits for the other process instead, with a note on stderr if that takes more than a second, but fails if that takes too long (30 seconds).
 
-**Errors:** The search index can't be read or written, or `<path>` isn't a directory that can be read → exit 1. Invalid option value, or `--mode semantic` → exit 2. A subdirectory or document that can't be read is a warning, and results for the document, or the documents in the subdirectory that were indexed before, are from when they last could be read.
+**Errors:** The search index can't be read or written (the message names the directory to delete), another process takes too long to update it, or `<path>` isn't a directory that can be read → exit 1. Invalid option value, or `--mode semantic` → exit 2. A subdirectory or document that can't be read, or a document that isn't a regular file, such as a named pipe, is a warning, and results for the document, or the documents in the subdirectory that were indexed before, are from when they last could be read.
 
 ## `verso search --status [--dir <path>]`
 

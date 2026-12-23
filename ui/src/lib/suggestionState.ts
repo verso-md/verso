@@ -7,7 +7,7 @@ import type { Suggestion } from './types';
 export function detachedAnchor(s: Pick<Suggestion, 'anchor_state'>): string | null {
   switch (s.anchor_state) {
     case 'stale':
-      return "This suggestion's text changed since it was written; reject it or re-suggest.";
+      return "This suggestion's text, or the text around it, changed since it was written; reject it or re-suggest.";
     case 'orphaned':
       return 'The text this suggestion replaces is no longer in the document; reject it or re-suggest.';
     default:
@@ -18,7 +18,7 @@ export function detachedAnchor(s: Pick<Suggestion, 'anchor_state'>): string | nu
 /** Reader-facing copy for the server's reasons for refusing an accept or
  *  reject (409/422 bodies from serve.rs and the hosted server). */
 const REASONS: [RegExp, string][] = [
-  [/\bstale\b/, "This suggestion's text changed since it was written; reject it or re-suggest."],
+  [/\bstale\b/, "This suggestion's text, or the text around it, changed since it was written; reject it or re-suggest."],
   [/\borphaned\b|anchor no longer present/, "The text this suggestion replaces is no longer in the document; reject it or re-suggest."],
   [/already accepted/, 'This suggestion was already accepted.'],
   [/already rejected/, 'This suggestion was already rejected.'],

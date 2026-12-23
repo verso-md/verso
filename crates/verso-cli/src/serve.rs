@@ -3042,7 +3042,7 @@ async fn accept_suggestion_as(
             // would land on a different span than it was written for.
             let detached = match suggestion.get("anchor_state").and_then(|s| s.as_str()) {
                 Some("stale") => {
-                    Some("suggestion is stale: the text it replaces has changed since it was made")
+                    Some("suggestion is stale: the text it replaces, or the text around it, has changed since it was made")
                 }
                 Some("orphaned") => {
                     Some("suggestion is orphaned: the text it replaces can no longer be located")
@@ -4386,6 +4386,12 @@ fn watch_docs(
                 if dir.exists() && !is_watched {
                     // Anything may have changed before it is watched again.
                     review_touched[i] = true;
+                    // HEAD too, and a store moved here whole has no event for it.
+                    if is_default(doc) {
+                        if let Some(push_tx) = &head_changed_tx {
+                            let _ = push_tx.try_send(());
+                        }
+                    }
                     match watcher.watch(&dir) {
                         Ok(watch) => {
                             stores[i] = Some(watch);
@@ -6330,6 +6336,46 @@ mod tests {
         .expect("no review message")
     }
 
+    /// A store that is moved into place whole, as by `unpack --force`, has no
+    /// event of its own for `HEAD`.
+    #[tokio::test]
+    async fn test_a_replaced_store_signals_a_sync() {
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        init_doc(root.path());
+        let staging = tempfile::tempdir().unwrap();
+        init_doc(staging.path());
+        let registry = DocRegistry::new(discover_folder(root.path()).unwrap(), ServeScope::Folder);
+        let doc = registry.default_doc().unwrap().clone();
+        let mut messages = doc.tx.subscribe();
+        let (push_tx, mut push_rx) = tokio::sync::mpsc::channel::<()>(16);
+        start_watcher(&registry, Some(push_tx)).unwrap();
+        // The watch can take a moment to go live.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for n in 0.. {
+                fs::write(root.path().join("document.md"), format!("# {n}\n")).unwrap();
+                let message = tokio::time::timeout(Duration::from_millis(500), messages.recv());
+                if message.await.is_ok() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("watcher never went live");
+        // Signals for the first store's own files.
+        while let Ok(signal) = tokio::time::timeout(Duration::from_secs(2), push_rx.recv()).await {
+            signal.unwrap();
+        }
+
+        let dir = doc.store.verso_dir();
+        fs::rename(&dir, staging.path().join("old")).unwrap();
+        fs::rename(staging.path().join(".verso.document"), &dir).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), push_rx.recv())
+            .await
+            .expect("the new store should signal a sync");
+    }
+
     #[tokio::test]
     async fn test_watcher_refreshes_every_folder_document() {
         let root = tmp_dir();
@@ -7929,6 +7975,69 @@ mod tests {
         assert_eq!(store.read_working_copy().unwrap(), edited);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The same when the anchored text is still found, but in text that only
+    /// contains it, or elsewhere.
+    #[tokio::test]
+    async fn test_accept_suggestion_refused_on_text_that_only_looks_the_same() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        for (text, exact, replacement, edited) in [
+            ("Cost: $10\n", "10", "20", "Cost: $100\n"),
+            ("Fox\n", "Fox", "Dog", "The Foxes ran.\n"),
+            (
+                "Total: 10 units.\n\nCost: 20 dollars.\n",
+                "20",
+                "25",
+                "Total: 20 units.\n\nCost: 30 dollars.\n",
+            ),
+        ] {
+            let root = tmp_dir();
+            let head = init_doc_with_revision(&root, text, "test-contributor");
+            let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+            let start = text.find(exact).unwrap();
+            let anchor = verso_core::anchor::build_anchor(text, &head, start, start + exact.len());
+            let suggestion = serde_json::json!({
+                "id": "aabbccdd11223366",
+                "type": "suggestion",
+                "contributor": "test-contributor",
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "last_modified": "2025-01-01T00:00:00.000Z",
+                "anchor": anchor,
+                "replacement": replacement,
+                "status": "pending",
+                "applied_at": null,
+                "applied_in_rev": null
+            });
+            store.append_comment(&suggestion.to_string()).unwrap();
+            let router = build_router(DocRegistry::single(store.clone()));
+
+            let save = serde_json::json!({
+                "content": edited, "base_rev": head,
+                "author_name": "Editor", "author_email": "editor@example.com"
+            });
+            let save = Request::post("/api/doc")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(save.to_string()))
+                .unwrap();
+            let resp = router.clone().oneshot(save).await.unwrap();
+            assert!(resp.status().is_success(), "save failed: {}", resp.status());
+
+            let accept = Request::post("/api/suggestions/aabbccdd11223366/accept")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = router.oneshot(accept).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{edited}");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(body["error"].as_str().unwrap().contains("stale"), "{body}");
+            assert_eq!(store.read_working_copy().unwrap(), edited);
+
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// A pending suggestion flagged STALE must not be accepted (spec §16.2).
