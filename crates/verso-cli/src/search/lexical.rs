@@ -579,7 +579,7 @@ impl Snapshot<'_> {
 
         // Asked for per document rather than kept while ranking: ranking
         // stops once it has enough documents, before their other sections.
-        let matching = self.filtered(query, of_document(KIND_SECTION));
+        let mut matching = self.filtered(query, of_document(KIND_SECTION));
         let mut sections: Vec<SectionHit> = Vec::new();
         let (mut offset, mut page) = (0, SECTIONS_PER_DOC);
         let mut query = query.clone();
@@ -592,7 +592,15 @@ impl Snapshot<'_> {
             if query.has_typos() {
                 let all = BooleanQuery::intersection(of_document(KIND_SECTION));
                 let total = self.searcher.search(&all, &Count)?;
+                let kinds: Vec<_> = query.unit_kinds().collect();
                 records = self.sort_sections(records, total, &mut query, analyzer);
+                if !query.unit_kinds().eq(kinds) {
+                    // Their scores still have a word at full weight that is
+                    // common here.
+                    matching = self.filtered(&query, of_document(KIND_SECTION));
+                    records = self.records(&matching, page, offset)?;
+                    records = self.sort_sections(records, total, &mut query, analyzer);
+                }
             }
             for record in &records {
                 let hit = self.section_hit(record, &query, analyzer);

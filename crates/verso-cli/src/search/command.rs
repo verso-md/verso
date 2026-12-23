@@ -176,7 +176,7 @@ fn documents_under(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut visited = HashSet::from([root.clone()]);
     let mut pending = vec![root.clone()];
     while let Some(current) = pending.pop() {
-        let entries = match std::fs::read_dir(&current) {
+        let entries = match list_dir(&current) {
             Ok(entries) => entries,
             Err(e) if current == root => {
                 return Err(e).with_context(|| format!("can't search in {}", dir.display()));
@@ -188,7 +188,7 @@ fn documents_under(dir: &Path) -> Result<Vec<PathBuf>> {
                 continue;
             }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
             let path = entry.path();
             if serve::is_skipped_dir(&entry.file_name().to_string_lossy()) || !path.is_dir() {
                 continue;
@@ -215,6 +215,18 @@ fn documents_under(dir: &Path) -> Result<Vec<PathBuf>> {
         documents.extend(indexed.filter(|doc| unreadable.iter().any(|dir| is_in(dir, doc))));
     }
     Ok(documents)
+}
+
+/// The entries of `dir`. Fails too if they can be listed but not looked at,
+/// which takes another permission.
+fn list_dir(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    let entries: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
+    if let Some(Err(e)) = entries.first().map(|e| e.path().symlink_metadata()) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(e);
+        }
+    }
+    Ok(entries)
 }
 
 /// Whether `dir`, a resolved path, is a directory that a search in `root` leaves

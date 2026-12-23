@@ -295,6 +295,18 @@ fn a_word_common_in_the_document_does_not_hide_the_section_with_the_typo() {
 }
 
 #[test]
+fn a_word_common_in_the_document_hardly_counts_between_its_sections() {
+    // Both of the first two sections have "the" and "daemon".
+    let text = "# D\n\n## The\n\nstart daemon\n\n## Daemon\n\nthe words\n\n\
+                ## Three\n\nthe\n\n## Four\n\nthe\n";
+    let library = Library::new(&[("a.md", text), ("b.md", text)]);
+    for result in library.search("the daemn") {
+        let headings: Vec<_> = result.sections.iter().map(|s| s.heading.as_str()).collect();
+        assert_eq!(headings[..2], ["Daemon", "The"]);
+    }
+}
+
+#[test]
 fn a_phrase_does_not_span_a_heading_and_its_text() {
     let library = Library::new(&[(
         "a.md",

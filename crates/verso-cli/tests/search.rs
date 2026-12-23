@@ -379,14 +379,17 @@ fn directories_that_cannot_be_read_are_reported() {
         let permissions = fs::Permissions::from_mode(mode);
         fs::set_permissions(env.file("ws/locked"), permissions).unwrap();
     };
-    set_mode(0o000);
-    let part = env.output(&["search", "words", "--dir", "ws"]);
-    let all = env.output(&["search", "words", "--dir", "ws/locked"]);
-    set_mode(0o700);
-    assert!(part.status.success(), "{part:?}");
-    assert!(part.stdout.starts_with(b"1. A (ws/a.md)"), "{part:?}");
-    assert!(part.stderr.starts_with(b"warning: could not read "));
-    assert_eq!(all.status.code(), Some(1), "{all:?}");
+    // The second can be listed, but not entered.
+    for mode in [0o000, 0o400] {
+        set_mode(mode);
+        let part = env.output(&["search", "words", "--dir", "ws"]);
+        let all = env.output(&["search", "words", "--dir", "ws/locked"]);
+        set_mode(0o700);
+        assert!(part.status.success(), "{part:?}");
+        assert!(part.stdout.starts_with(b"1. A (ws/a.md)"), "{part:?}");
+        assert!(part.stderr.starts_with(b"warning: could not read "));
+        assert_eq!(all.status.code(), Some(1), "{all:?}");
+    }
 }
 
 #[cfg(unix)]
@@ -408,19 +411,21 @@ fn indexed_documents_in_a_directory_that_cannot_be_read_now_are_still_found() {
         let permissions = fs::Permissions::from_mode(mode);
         fs::set_permissions(env.file("ws/locked"), permissions).unwrap();
     };
-    set_mode(0o000);
-    let out = env.output(&["search", "shared", "--dir", "ws", "--json"]);
-    set_mode(0o700);
-    assert!(out.status.success(), "{out:?}");
-    let results: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    let mut found: Vec<_> = results
-        .iter()
-        .map(|r| r["slug"].as_str().unwrap())
-        .collect();
-    found.sort_unstable();
-    assert_eq!(found, ["a", "b", "open"]);
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("warning: could not read"), "{stderr}");
+    for mode in [0o000, 0o400] {
+        set_mode(mode);
+        let out = env.output(&["search", "shared", "--dir", "ws", "--json"]);
+        set_mode(0o700);
+        assert!(out.status.success(), "{out:?}");
+        let results: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let mut found: Vec<_> = results
+            .iter()
+            .map(|r| r["slug"].as_str().unwrap())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, ["a", "b", "open"]);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("warning: could not read"), "{stderr}");
+    }
 }
 
 #[test]
