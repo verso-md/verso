@@ -12,6 +12,11 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
+# Without debug info, compiling, linking and restoring the cargo caches are
+# faster. Panic messages still give the file and line; only backtraces lose them.
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 # The ui, lint and test jobs together cover what `just check` runs locally. When
 # you add a step to `just check`, add it to one of them too.
 jobs:

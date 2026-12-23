@@ -787,13 +787,19 @@ fn stop_kills_a_hung_daemon() {
     std::fs::create_dir(&dir).unwrap();
     let exe = dir.join("verso");
     std::fs::copy(VERSO, &exe).unwrap();
-    let run = |args: &[&str]| {
+    let command = |args: &[&str]| {
         let mut cmd = env.command(&exe, args);
-        stdout_of(args, cmd.env("COLUMNS", "80").output().unwrap())
+        cmd.env("COLUMNS", "80");
+        cmd
     };
-    run(&["daemon", "start"]);
+    let start = ["daemon", "start"];
+    stdout_of(&start, command(&start).output().unwrap());
     signal(env.pid(), "-STOP");
-    let out = run(&["daemon", "stop"]);
+    // `stop` waits for an answer, then for SIGTERM to work, before SIGKILL.
+    let stop = ["daemon", "stop"];
+    let mut cmd = command(&stop);
+    cmd.env("VERSO_TEST_DAEMON_WAIT_MS", "1000");
+    let out = stdout_of(&stop, cmd.output().unwrap());
     assert!(out.contains("stopped"), "{out}");
     assert!(env.fails(&["daemon", "status"]).contains("not running"));
 }

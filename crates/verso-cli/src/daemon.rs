@@ -59,6 +59,20 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stopping daemon waits for requests in progress.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long to wait for a daemon to respond, or to exit when asked: `normal`,
+/// unless a test shortens it with `VERSO_TEST_DAEMON_WAIT_MS`. Release builds
+/// don't read that.
+fn wait_limit(normal: Duration) -> Duration {
+    if !cfg!(debug_assertions) {
+        return normal;
+    }
+    std::env::var("VERSO_TEST_DAEMON_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(normal, Duration::from_millis)
+}
+
 /// The log is started over past this size, when a daemon starts.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
@@ -409,7 +423,7 @@ impl DaemonHome {
     /// (or finishing) time to do so.
     async fn find(&self) -> Result<Found> {
         let client = local_client()?;
-        let deadline = Instant::now() + RESPOND_TIMEOUT;
+        let deadline = Instant::now() + wait_limit(RESPOND_TIMEOUT);
         while self.is_locked()? {
             if let Some(running) = self.connect(&client).await {
                 return Ok(Found::Running(running));
@@ -537,7 +551,7 @@ impl DaemonHome {
         if let Some(running) = running {
             let path = format!("/daemon/shutdown?pid={}", info.pid);
             let asked = running.send(reqwest::Method::POST, &path, None).await;
-            if asked.is_ok() && self.wait_gone(info).await? {
+            if asked.is_ok() && self.wait_gone(info, STOP_TIMEOUT).await? {
                 return Ok(());
             }
         }
@@ -549,7 +563,7 @@ impl DaemonHome {
             }
             // It may still have exited since, and its PID been reused.
             if !is_verso_daemon(info.pid) {
-                if self.wait_gone(info).await? {
+                if self.wait_gone(info, STOP_TIMEOUT).await? {
                     return Ok(());
                 }
                 bail!(
@@ -558,7 +572,14 @@ impl DaemonHome {
                 );
             }
             terminate(info.pid, force);
-            if self.wait_gone(info).await? {
+            // Only the polite attempt is shortened in tests: a kill always
+            // works, but a busy machine may take a while to carry it out.
+            let limit = if force {
+                STOP_TIMEOUT
+            } else {
+                wait_limit(STOP_TIMEOUT)
+            };
+            if self.wait_gone(info, limit).await? {
                 return Ok(());
             }
         }
@@ -570,8 +591,8 @@ impl DaemonHome {
         Ok(!self.is_locked()? || self.read_info().is_some_and(|now| now != *info))
     }
 
-    async fn wait_gone(&self, info: &DaemonInfo) -> Result<bool> {
-        let deadline = Instant::now() + STOP_TIMEOUT;
+    async fn wait_gone(&self, info: &DaemonInfo, limit: Duration) -> Result<bool> {
+        let deadline = Instant::now() + limit;
         while !self.is_gone(info)? {
             if Instant::now() >= deadline {
                 return Ok(false);

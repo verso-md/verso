@@ -16,3 +16,8 @@ categories = ["text-processing", "command-line-utilities"]
 
 [workspace.dependencies]
 verso-core = { path = "crates/verso-core", version = "0.1.0" }
+
+# Diffing and re-anchoring are slow unoptimized, and dominate verso-core's tests.
+# Overflow checks and debug assertions stay on, as in the rest of the dev profile.
+[profile.dev.package.verso-core]
+opt-level = 1
