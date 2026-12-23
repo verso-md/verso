@@ -5,18 +5,18 @@ import { coalescedRefetch } from './reviewRefetch';
 import { connectionStatus } from './stores';
 import type { WorkspaceDoc } from './types';
 
-/** The list after `event`, which carries the document as it is now. */
-export function applyEvent(docs: DaemonDocument[], event: DaemonEvent): DaemonDocument[] {
-  if (!event.documentId) return docs;
-  const others = docs.filter(d => d.id !== event.documentId);
-  return event.document ? [...others, event.document] : others;
+/** Update `docs`, by ID, from `event`, which carries the document as it is now. */
+export function applyEvent(docs: Map<string, DaemonDocument>, event: DaemonEvent): void {
+  if (!event.documentId) return;
+  if (event.document) docs.set(event.documentId, event.document);
+  else docs.delete(event.documentId);
 }
 
 /** The documents to show, in the daemon's order: those still on disk, most
  *  recently used first. */
-export function listed(docs: DaemonDocument[]): DaemonDocument[] {
+export function listed(docs: Iterable<DaemonDocument>): DaemonDocument[] {
   const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-  return docs
+  return [...docs]
     .filter(d => d.state !== 'MISSING')
     .sort((a, b) => compare(b.lastUsedAt ?? '', a.lastUsedAt ?? '') || compare(a.id, b.id));
 }
@@ -34,7 +34,8 @@ export function asWorkspaceDoc(d: DaemonDocument): WorkspaceDoc {
 }
 
 /**
- * Call `onChange` with the documents to show, now and whenever they change.
+ * Call `onChange` with the documents to show, now and whenever they change, at
+ * most once per frame: the daemon sends an event per document as it reads them.
  * Recovers by itself when the connection drops. `onIncompatible`: the daemon
  * is from another version, and no more changes will arrive. `onProblem`: the
  * list can't be fetched just now; it is tried again.
@@ -46,11 +47,18 @@ export function followDocuments(
   onProblem?: () => void,
 ): () => void {
   let stopped = false;
-  let docs: DaemonDocument[] = [];
+  let docs = new Map<string, DaemonDocument>();
+  let frame: number | null = null;
   // Events that arrive while the list is fetched, which may be older than
   // they are. Replaying one that is older than the list is harmless: whatever
   // changed after it sent an event too.
   let arrived: DaemonEvent[] | null = null;
+
+  function show() {
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+    onChange(listed(docs.values()));
+  }
 
   function giveUp() {
     if (stopped) return;
@@ -72,9 +80,10 @@ export function followDocuments(
       return true;
     }
     if (stopped) return true;
-    docs = arrived.reduce(applyEvent, found);
+    docs = new Map(found.map(d => [d.id, d]));
+    for (const event of arrived) applyEvent(docs, event);
     arrived = null;
-    onChange(listed(docs));
+    show();
     return true;
   }, {
     // Until it works: events alone don't make up for a list that is missing.
@@ -93,13 +102,14 @@ export function followDocuments(
     } else if (arrived) {
       arrived.push(event);
     } else {
-      docs = applyEvent(docs, event);
-      onChange(listed(docs));
+      applyEvent(docs, event);
+      frame ??= requestAnimationFrame(show);
     }
   }, giveUp, onProblem);
 
   function stop() {
     stopped = true;
+    if (frame !== null) cancelAnimationFrame(frame);
     unsubscribe();
   }
   return stop;
@@ -115,38 +125,41 @@ export interface DocSyncStatus {
 /** Where a document stands with its remote, or null if it has none. */
 export function syncStatusOf(d: DaemonDocument): DocSyncStatus | null {
   if (!d.remoteUrl) return null;
+  const command = (name: string) => `verso ${name} ${d.shellPath}`;
   if (d.syncing) return { kind: 'syncing', label: 'syncing', detail: `Syncing with ${d.remoteUrl}` };
   if (d.excluded) {
-    return { kind: 'paused', label: 'sync paused', detail: 'Excluded from syncing. To sync it again, run: verso daemon include' };
+    return { kind: 'paused', label: 'sync paused', detail: `Excluded from syncing. To sync it again, run: ${command('daemon include')}` };
   }
   if (d.upload === 'UNKNOWN_REMOTE') {
-    return { kind: 'unknown-remote', label: 'not syncing', detail: `This machine hasn't used ${d.remoteUrl} for this document before. To sync with it, run: verso daemon allow` };
+    return { kind: 'unknown-remote', label: 'not syncing', detail: `This machine hasn't used ${d.remoteUrl} for this document before. To sync with it, run: ${command('daemon allow')}` };
   }
   const error = d.syncError ? `Can't sync with ${d.remoteUrl}: ${d.syncError}` : null;
   // `syncState` is from the last sync. A later check may have found that the
   // two sides are the same now.
   if (!d.matchesRemote) {
-    const and = error ? `. ${error}` : '';
+    // The message names the command that merges, with the file and revision.
+    const because = (summary: string) => (d.syncMessage ? `${summary}: ${d.syncMessage}` : summary) + (error ? `. ${error}` : '');
     if (d.syncState === 'CONFLICT') {
-      return { kind: 'conflict', label: 'conflict', detail: `The remote's changes can't be merged automatically. Merge them with: verso merge${and}` };
+      return { kind: 'conflict', label: 'conflict', detail: because("The remote's changes can't be merged automatically") };
     }
     if (d.syncState === 'REMOTE_AHEAD') {
-      return { kind: 'remote-ahead', label: 'remote updates waiting', detail: `Commit your edits to bring in the remote's changes${and}` };
+      return { kind: 'remote-ahead', label: 'remote updates waiting', detail: because("The remote's changes aren't brought in yet") };
     }
   }
   if (error) return { kind: 'offline', label: 'offline', detail: error };
   if (d.matchesRemote) return { kind: 'synced', label: 'synced', detail: `What is committed here is the same as on ${d.remoteUrl}` };
-  if (d.syncState === 'SYNCED') {
+  // Where uploads are allowed, a sync or a check is still to come.
+  if (d.syncState === 'SYNCED' && d.upload !== 'ALLOWED') {
     const detail = d.upload === 'HELD'
-      ? 'Changes made here stay on this machine until you run: verso daemon allow'
-      : 'Changes made here stay on this machine. To send them, run: verso push';
+      ? `Changes made here stay on this machine until you run: ${command('daemon allow')}`
+      : `Changes made here stay on this machine. To send them, run: ${command('push')}`;
     return { kind: 'not-uploaded', label: 'not uploaded', detail };
   }
   // The remote may never be contacted.
   if (d.upload === 'KEPT_LOCAL') {
     return { kind: 'not-uploaded', label: 'not uploaded', detail: 'Changes made here stay on this machine, as you chose' };
   }
-  return { kind: 'unchecked', label: 'not checked yet', detail: `Not compared with ${d.remoteUrl} yet` };
+  return { kind: 'unchecked', label: 'not checked yet', detail: `The document as it is now hasn't been compared with ${d.remoteUrl} yet` };
 }
 
 /** The unresolved comments and pending suggestions, leaving out zeros and

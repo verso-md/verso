@@ -17,6 +17,8 @@ export interface DaemonDocument {
   path: string;
   /** `path`, starting with `~/` in the user's home directory. */
   displayPath: string;
+  /** `path` as one word of a command, quoted where the shell needs it. */
+  shellPath: string;
   title: string;
   state: 'ACTIVE' | 'COLD' | 'EXCLUDED' | 'MISSING';
   excluded: boolean;
@@ -30,7 +32,9 @@ export interface DaemonDocument {
   lastActivityAt: string | null;
   /** How the last sync left the document. Null if there was none. */
   syncState: 'SYNCED' | 'REMOTE_AHEAD' | 'CONFLICT' | null;
-  /** Whether the remote was the same when last checked or synced with. */
+  /** Why `syncState` is `REMOTE_AHEAD` or `CONFLICT`, and what to do. */
+  syncMessage: string | null;
+  /** Whether the remote had what is committed here when last checked. */
   matchesRemote: boolean;
   syncing: boolean;
   /** Why the last try to check or sync with the remote failed, if it did. */
@@ -43,9 +47,9 @@ export interface DaemonEvent {
   document: DaemonDocument | null;
 }
 
-const DOCUMENT_FIELDS = `id path displayPath title state excluded upload lastUsedAt remoteUrl
+const DOCUMENT_FIELDS = `id path displayPath shellPath title state excluded upload lastUsedAt remoteUrl
   unresolvedCommentCount pendingSuggestionCount lastActivityAt
-  syncState matchesRemote syncing syncError`;
+  syncState syncMessage matchesRemote syncing syncError`;
 
 /** The server doesn't know something this page asked for: it is from another
  *  version. Asking again won't help. */

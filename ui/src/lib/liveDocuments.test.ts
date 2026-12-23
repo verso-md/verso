@@ -6,10 +6,10 @@ const REMOTE = 'https://vso.example';
 
 function docOf(over: Partial<DaemonDocument> = {}): DaemonDocument {
   return {
-    id: 'a', path: '/Users/ann/notes/plan.md', displayPath: '~/notes/plan.md', title: 'Plan', state: 'ACTIVE',
+    id: 'a', path: '/Users/ann/notes/plan.md', displayPath: '~/notes/plan.md', shellPath: '/Users/ann/notes/plan.md', title: 'Plan', state: 'ACTIVE',
     excluded: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
     unresolvedCommentCount: 0, pendingSuggestionCount: 0, lastActivityAt: null,
-    syncState: null, matchesRemote: false, syncing: false, syncError: null, ...over,
+    syncState: null, syncMessage: null, matchesRemote: false, syncing: false, syncError: null, ...over,
   };
 }
 
@@ -20,6 +20,8 @@ describe('syncStatusOf', () => {
     ['found the same without a sync', { matchesRemote: true }, 'synced'],
     ['synced', { matchesRemote: true, syncState: 'SYNCED' }, 'synced'],
     ['synced, with changes that stay here', { syncState: 'SYNCED', upload: 'HELD' }, 'not-uploaded'],
+    ['changed since, or another remote', { syncState: 'SYNCED' }, 'unchecked'],
+    ['auto_push off', { syncState: 'SYNCED', upload: 'OFF' }, 'not-uploaded'],
     ['kept local, remote never used', { upload: 'KEPT_LOCAL' }, 'not-uploaded'],
     ['running', { syncing: true, syncState: 'CONFLICT', syncError: 'x' }, 'syncing'],
     ['held back by edits', { syncState: 'REMOTE_AHEAD' }, 'remote-ahead'],
@@ -31,6 +33,22 @@ describe('syncStatusOf', () => {
     ['never used remote', { upload: 'UNKNOWN_REMOTE' }, 'unknown-remote'],
   ])('%s', (_, over, kind) => {
     expect(syncStatusOf(docOf(over))?.kind).toBe(kind);
+  });
+
+  it('passes on what the daemon says to do about a conflict', () => {
+    const syncMessage = "the remote's history is unrelated; run `verso merge --allow-unrelated plan.md 0123456789ab`";
+    expect(syncStatusOf(docOf({ syncState: 'CONFLICT', syncMessage }))?.detail).toContain(syncMessage);
+    expect(syncStatusOf(docOf({ syncState: 'REMOTE_AHEAD', syncMessage }))?.detail).toContain(syncMessage);
+  });
+
+  it.each<[Partial<DaemonDocument>, string]>([
+    [{ excluded: true }, 'verso daemon include'],
+    [{ upload: 'UNKNOWN_REMOTE' }, 'verso daemon allow'],
+    [{ syncState: 'SYNCED', upload: 'HELD' }, 'verso daemon allow'],
+    [{ syncState: 'SYNCED', upload: 'OFF' }, 'verso push'],
+  ])('names the document in the command to run: %o', (over, command) => {
+    const shellPath = "'/Users/ann/my notes/plan.md'";
+    expect(syncStatusOf(docOf({ ...over, shellPath }))?.detail).toMatch(new RegExp(`${command} ${shellPath}$`));
   });
 
   it('says why a document is offline', () => {
@@ -51,12 +69,12 @@ it('lists documents on disk, latest first, as the daemon does', () => {
 
 it('applies events', () => {
   const event = (type: DaemonEvent['type'], id: string, document: DaemonDocument | null) => ({ type, documentId: id, document });
-  let docs = [docOf()];
-  docs = applyEvent(docs, event('DOCUMENT_ADDED', 'b', docOf({ id: 'b' })));
-  docs = applyEvent(docs, event('DOCUMENT_UPDATED', 'a', docOf({ title: 'New' })));
-  expect(docs.map(d => [d.id, d.title])).toEqual([['b', 'Plan'], ['a', 'New']]);
-  docs = applyEvent(docs, event('DOCUMENT_REMOVED', 'b', null));
-  expect(docs.map(d => d.id)).toEqual(['a']);
+  const docs = new Map([['a', docOf()]]);
+  applyEvent(docs, event('DOCUMENT_ADDED', 'b', docOf({ id: 'b' })));
+  applyEvent(docs, event('DOCUMENT_UPDATED', 'a', docOf({ title: 'New' })));
+  expect([...docs.values()].map(d => [d.id, d.title])).toEqual([['a', 'New'], ['b', 'Plan']]);
+  applyEvent(docs, event('DOCUMENT_REMOVED', 'b', null));
+  expect([...docs.keys()]).toEqual(['a']);
 });
 
 it('leaves out counts that are zero or unknown', () => {
@@ -147,9 +165,26 @@ describe('followDocuments', () => {
     expect(FakeSocket.last.sent.map(m => m.type)).toEqual(['connection_init', 'subscribe']);
     expect(f.titles()).toEqual(['Plan']);
     FakeSocket.last.event(update(docOf({ title: 'New' })));
+    await vi.advanceTimersByTimeAsync(20);
     expect(f.titles()).toEqual(['New']);
     expect(f.fetchMock).toHaveBeenCalledTimes(1);
     f.stop();
+  });
+
+  it('shows a burst of events once', async () => {
+    const f = follow(documents());
+    FakeSocket.last.subscribe();
+    await flush();
+    f.onChange.mockClear();
+    for (let i = 0; i < 100; i++) FakeSocket.last.event(update(docOf({ id: `d${i}` })));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(f.onChange).toHaveBeenCalledTimes(1);
+    expect(f.titles()).toHaveLength(100);
+
+    FakeSocket.last.event(update(docOf()));
+    f.stop();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(f.onChange).toHaveBeenCalledTimes(1);
   });
 
   it("doesn't lose an event that arrives while the list is fetched", async () => {

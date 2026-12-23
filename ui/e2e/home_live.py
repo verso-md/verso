@@ -10,7 +10,7 @@ Everything runs on free ports with a state directory of its own, against a
 stand-in for the sync server, and only what it started is stopped. Exits
 non-zero on the first failed check.
 """
-import base64, hashlib, json, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import base64, hashlib, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from playwright.sync_api import expect, sync_playwright
 
@@ -294,6 +294,13 @@ try:
         verso("commit", local, "-m", "rename")
         expect(row("Seen through the proxy")).to_have_count(1, timeout=20_000)
         ok("Home is live on the dev server, with a daemon")
+
+        # The command on the page is one that runs, from the document's directory.
+        detail = row("Clash").locator(".detail").inner_text()
+        command = re.search(r"`verso (merge [^`]+)`", detail)[1].split()
+        merge = subprocess.run([BIN, *command], cwd=DOCS, env=ENV, capture_output=True, text=True)
+        assert merge.returncode == 0 and "Merged" in merge.stdout, f"{command}: {merge.stdout}{merge.stderr}"
+        ok(f"`verso {' '.join(command)}`, as shown on the page, merges")
         browser.close()
 finally:
     for p in started:

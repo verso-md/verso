@@ -17,7 +17,7 @@ vi.mock('./liveDocuments', async original => ({
 
 const docOf = (id: string) => ({
   id, path: `/n/${id}.md`, displayPath: `~/${id}.md`, title: id, state: 'ACTIVE', excluded: false, upload: 'ALLOWED',
-  remoteUrl: 'https://vso.example', syncState: 'CONFLICT', matchesRemote: false, syncing: false, syncError: null,
+  remoteUrl: 'https://vso.example', syncState: 'CONFLICT', syncMessage: `run \`verso merge ${id}.md 0123456789ab\``, shellPath: `/n/${id}.md`, matchesRemote: false, syncing: false, syncError: null,
   unresolvedCommentCount: 2, pendingSuggestionCount: null, lastUsedAt: null, lastActivityAt: null,
 }) as DaemonDocument;
 
@@ -52,5 +52,5 @@ it('shows the counts, the status and what to do about it', () => {
   expect(text()).toContain('2 comments');
   const link = document.querySelector('.doc-link')!;
   expect(link.getAttribute('href')).toBe('/d/a');
-  expect(document.getElementById(link.getAttribute('aria-describedby')!)!.textContent).toContain('verso merge');
+  expect(document.getElementById(link.getAttribute('aria-describedby')!)!.textContent).toContain('verso merge a.md 0123456789ab');
 });

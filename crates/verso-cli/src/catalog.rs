@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
+use verso_core::annotations::compute_comments_digest;
 use verso_core::canon;
 use verso_core::objects::{Contributor, Revision};
 use verso_core::store::{Config, FileLockGuard, Store};
@@ -34,7 +35,7 @@ use crate::consent::{Consent, Consents};
 use crate::index::IndexEntry;
 use crate::serve::{self, DocRegistry};
 use crate::state;
-use crate::sync::{SyncState, SyncTarget};
+use crate::sync::{LocalState, SyncState, SyncTarget};
 
 /// How many documents can be Active, not counting pinned ones, unless
 /// `[daemon] max_active_sync` says otherwise.
@@ -111,6 +112,9 @@ pub(crate) struct DocumentSummary {
     /// `path` for people to read: `~/...` for a file in the user's home
     /// directory.
     display_path: String,
+    /// `path` as one word of a command, quoted where this machine's shell
+    /// needs it.
+    shell_path: String,
     /// The first heading, or the file name until the document has been read.
     title: String,
     state: DocumentLifecycleState,
@@ -140,9 +144,13 @@ pub(crate) struct DocumentSummary {
     /// How the last sync since the daemon started left the document. Null if
     /// there was none.
     sync_state: Option<SyncState>,
-    /// Whether the remote had the same revision, comments and suggestions when
-    /// it was last checked or synced with. Unlike `syncState`, this is also
-    /// known when a check found nothing to sync. False until either was done.
+    /// Why `syncState` is `REMOTE_AHEAD` or `CONFLICT`, and what to do about
+    /// it.
+    sync_message: Option<String>,
+    /// Whether the remote had what is committed here now, comments and
+    /// suggestions included, when it was last checked or synced with. Unlike
+    /// `syncState`, this is also known when a check found nothing to sync.
+    /// False until either was done.
     matches_remote: bool,
     /// Whether it is being synced right now.
     syncing: bool,
@@ -357,6 +365,8 @@ struct Details {
     title: Option<String>,
     head: Option<String>,
     dirty: Option<bool>,
+    /// `None` if the comments can't be read.
+    comments_digest: Option<String>,
     unresolved_comments: Option<usize>,
     pending_suggestions: Option<usize>,
     last_activity: Option<DateTime<Utc>>,
@@ -497,6 +507,7 @@ impl Details {
             title: content.as_deref().and_then(serve::title_of),
             head,
             dirty,
+            comments_digest: comments.as_deref().map(compute_comments_digest),
             unresolved_comments: counts.map(|c| c.0),
             pending_suggestions: counts.map(|c| c.1),
             last_activity,
@@ -643,11 +654,6 @@ impl Remote {
         }
     }
 
-    /// The URL and document ID, if the config can be read.
-    fn name(&self) -> Option<(String, String)> {
-        self.target().map(|t| (t.url.clone(), t.doc_id.clone()))
-    }
-
     fn target(&self) -> Option<&SyncTarget> {
         self.configured.as_ref()?.as_ref()
     }
@@ -658,6 +664,26 @@ impl Remote {
 pub(crate) fn read_config_now(store: &Store) -> Option<Config> {
     let config = std::fs::read_to_string(store.verso_dir().join("config.toml")).ok()?;
     toml::from_str(&config).ok()
+}
+
+/// What a document and its remote both had, and which remote that was.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Matched {
+    url: String,
+    doc_id: String,
+    head: Option<String>,
+    comments_digest: String,
+}
+
+impl Matched {
+    pub(crate) fn of(local: &LocalState) -> Self {
+        Matched {
+            url: local.target.url.clone(),
+            doc_id: local.target.doc_id.clone(),
+            head: local.head.clone(),
+            comments_digest: local.comments_digest.clone(),
+        }
+    }
 }
 
 struct Record {
@@ -675,10 +701,10 @@ struct Record {
     /// When `details` were read, as a [`Catalog::reads`] number.
     read: u64,
     sync_state: Option<SyncState>,
-    /// The URL and document ID of the remote that was the same as the document
-    /// when last checked or synced with. Kept with the result, so it doesn't
-    /// count for another remote.
-    matched: Option<(String, String)>,
+    sync_message: Option<String>,
+    /// What the remote was found to share with the document when it was last
+    /// checked or synced with, if they were the same.
+    matched: Option<Matched>,
     /// When the last sync ended.
     synced_at: Option<Instant>,
     syncing: bool,
@@ -726,6 +752,21 @@ impl Record {
         self.last_seen.filter(past).max(activity.filter(past))
     }
 
+    /// Whether the document and its remote are still what they were when they
+    /// were found to be the same.
+    fn matches_remote(&self) -> bool {
+        let (Some(matched), Some(target)) = (&self.matched, self.remote.target()) else {
+            return false;
+        };
+        matched.url == target.url
+            && matched.doc_id == target.doc_id
+            // Nothing says that a document not read yet has changed.
+            && self.details.as_ref().is_none_or(|d| {
+                d.head == matched.head
+                    && d.comments_digest.as_ref() == Some(&matched.comments_digest)
+            })
+    }
+
     fn title(&self) -> String {
         let title = self.details.as_ref().and_then(|d| d.title.clone());
         title.unwrap_or_else(|| {
@@ -740,6 +781,7 @@ impl Record {
             id: ID(id.to_string()),
             path: self.path.clone(),
             display_path: crate::home::display_path(&self.path),
+            shell_path: crate::cli::quote_for_shell(&self.path, cfg!(windows)),
             title: self.title(),
             state: self.state,
             excluded: self.excluded,
@@ -752,7 +794,8 @@ impl Record {
             pending_suggestion_count: details.and_then(|d| d.pending_suggestions),
             last_activity_at: details.and_then(|d| d.last_activity).map(format_time),
             sync_state: self.sync_state,
-            matches_remote: self.matched.is_some() && self.matched == self.remote.name(),
+            sync_message: self.sync_message.clone(),
+            matches_remote: self.matches_remote(),
             syncing: self.syncing,
             sync_error: self.sync_error.clone(),
         }
@@ -1025,17 +1068,26 @@ impl Catalog {
         self.update_sync(id, |r| r.syncing = true);
     }
 
-    /// Record how a sync left the document `id`, and whether it is now the same
-    /// as its remote. Reads it again, as the sync may have changed it.
-    pub(crate) fn synced(&self, id: &str, state: SyncState, matches_remote: bool) {
+    /// Record how a sync left the document `id`, why if it was held back, and
+    /// what the two sides have if they are the same now.
+    pub(crate) fn synced(
+        &self,
+        id: &str,
+        state: SyncState,
+        message: Option<String>,
+        matched: Option<Matched>,
+    ) {
+        // The sync may have changed the document. First, or `matched` would be
+        // compared with how it was before.
+        self.read(id);
         self.update_sync(id, |r| {
             r.syncing = false;
             r.sync_error = None;
             r.sync_state = Some(state);
-            r.matched = r.remote.name().filter(|_| matches_remote);
+            r.sync_message = message;
+            r.matched = matched;
             r.synced_at = Some(Instant::now());
         });
-        self.read(id);
     }
 
     /// Record that a sync failed. It may still have changed the document, as
@@ -1049,14 +1101,19 @@ impl Catalog {
         self.read(id);
     }
 
-    /// Record whether the document's remote was found to be the same as the
-    /// document, or why it couldn't be checked. `since` is when the check
+    /// Record what the document and its remote both have, if they were found
+    /// to be the same, or why the remote couldn't be checked. `since` is when the check
     /// began: what a sync found after that is newer.
-    pub(crate) fn remote_checked(&self, id: &str, since: Instant, found: Result<bool, String>) {
+    pub(crate) fn remote_checked(
+        &self,
+        id: &str,
+        since: Instant,
+        found: Result<Option<Matched>, String>,
+    ) {
         self.update_sync(id, |r| match found {
             _ if r.syncing || r.synced_at.is_some_and(|at| at > since) => {}
-            Ok(matches) => {
-                r.matched = r.remote.name().filter(|_| matches);
+            Ok(matched) => {
+                r.matched = matched;
                 r.sync_error = None;
             }
             Err(error) => r.sync_error = Some(error),
@@ -1205,6 +1262,7 @@ impl Catalog {
                         stamp: None,
                         read: 0,
                         sync_state: None,
+                        sync_message: None,
                         matched: None,
                         synced_at: None,
                         syncing: false,

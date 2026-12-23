@@ -34,7 +34,7 @@ use tokio_tungstenite::tungstenite::{self, handshake, protocol::Role};
 use tokio_tungstenite::WebSocketStream;
 use verso_core::store::Store;
 
-use crate::catalog::{is_held, Catalog, Stamp};
+use crate::catalog::{is_held, Catalog, Matched, Stamp};
 use crate::cli;
 use crate::index;
 use crate::serve::{redact_url_userinfo, spawn_blocking, DocRegistry, DocRuntime};
@@ -663,8 +663,8 @@ impl Coordinator {
                 self.request_sync(id, Some(remote.clone()));
             } else {
                 self.failures.lock().unwrap().remove(id);
-                self.catalog
-                    .remote_checked(id, since, Ok(remote.matches(local)));
+                let matched = remote.matches(local).then(|| Matched::of(local));
+                self.catalog.remote_checked(id, since, Ok(matched));
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {
@@ -790,7 +790,9 @@ impl Coordinator {
                 let report = &last.report;
                 let state = report.state;
                 let matches = state == SyncState::Synced && !report.held && !report.unpushed;
-                spawn_blocking(move || catalog.synced(&key, state, matches)).await;
+                let matched = matches.then(|| Matched::of(last.local()));
+                let message = report.message.clone();
+                spawn_blocking(move || catalog.synced(&key, state, message, matched)).await;
             }
             Err(e) => {
                 let error = describe(e);

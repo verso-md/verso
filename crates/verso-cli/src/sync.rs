@@ -948,6 +948,11 @@ impl LastSync {
             || (self.report.held && local.consent.may_upload())
     }
 
+    /// The document as the sync left it.
+    pub(crate) fn local(&self) -> &LocalState {
+        &self.local
+    }
+
     /// Whether the remote has something that couldn't be brought in.
     pub(crate) fn is_held_back(&self) -> bool {
         self.report.state != SyncState::Synced
