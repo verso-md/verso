@@ -302,8 +302,8 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "log",
         title: "Revision history",
-        description: "List a document's revisions, newest first, starting with HEAD. Returns at \
-            most 20 unless `limit` says otherwise; `remaining_revisions` is how many more there \
+        description: "List a document's revisions, newest first: from HEAD back. After a merge, \
+            those of both sides are interleaved. Returns at most 20 unless `limit` says otherwise; `remaining_revisions` is how many more there \
             are.",
         effect: Effect::Reads,
         schema: schema::<LogArgs>,
@@ -962,7 +962,10 @@ impl ToolError {
                 "Correct the edits listed in `edits`, then send all of them again. `index` counts \
                  from 0."
             }
-            ErrorKind::HeadMoved => "Call `read` for the current text, tokens and `head`.",
+            ErrorKind::HeadMoved => {
+                "Call `read` for the current text, tokens and `head`, with no revision in the \
+ URL if `path` is one."
+            }
             ErrorKind::StaleAnchor | ErrorKind::OrphanedAnchor => {
                 "Its text has changed since. `reject` it, and `suggest` again if it still applies."
             }

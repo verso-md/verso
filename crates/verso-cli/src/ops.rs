@@ -428,9 +428,10 @@ pub(crate) fn open_shared(url: &str) -> OpResult<Store> {
 fn url_revision(url: &str) -> Result<Option<String>> {
     let url = reqwest::Url::parse(url)
         .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("invalid URL: {e}")))?;
-    // To read the fragment like a query.
+    // To read the fragment like a query. Without a `=`, it is a heading's, such as
+    // `#revision`.
     let mut fragment = url.clone();
-    fragment.set_query(url.fragment());
+    fragment.set_query(url.fragment().filter(|f| f.contains('=')));
     let mut revisions: Vec<String> = url
         .query_pairs()
         .chain(fragment.query_pairs())
@@ -1675,6 +1676,8 @@ fn apply_suggestion_as(
             )),
             None => e,
         })?;
+        // Also if the suggestion left the text as it was.
+        *changed = true;
 
         let mut not_applicable = Vec::new();
         // Mark overlapping pending suggestions as not_applicable (spec Section 16.2)
@@ -5472,6 +5475,18 @@ mod tests {
             store.read_head().unwrap(),
             Some(accepted.commit.unwrap().rev_id)
         );
+    }
+
+    #[test]
+    fn accepting_a_suggestion_that_changes_nothing_is_recorded_in_the_index() {
+        let (_dir, store) = doc("one\n");
+        let made = create_suggestion(&store, &AnchorTarget::Line(1), "one", None, AGENT).unwrap();
+        let before = last_seen(&store);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let accepted = accept_suggestion(&store, &made.value.id, AGENT).unwrap();
+        assert!(!accepted.value.commit.unwrap().committed);
+        assert_eq!(accepted.value.suggestion.status, "accepted");
+        assert_ne!(last_seen(&store), before);
     }
 
     #[test]

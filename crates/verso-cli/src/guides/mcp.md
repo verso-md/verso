@@ -22,7 +22,7 @@ An app that can run commands can use the `verso` command line instead.
 - `edit`: change the text and commit it as one revision
 - `accept`, `reject`: decide on a suggestion. `accept` commits it
 - `resolve`: resolve a comment thread
-- `log`: the revisions, newest first
+- `log`: the revisions, from HEAD back
 - `status`: revision, uncommitted changes, open comments and suggestions
 - `guide`: these notes
 
@@ -93,7 +93,7 @@ are any, with their tokens.
   own `edits` has each of those, with its `index` (from 0), `code`, `message` and
   `candidates`. `overlap` means that two replace some of the same text.
 - `head_moved`: there is a newer revision than `base`, or than the one the share
-  URL names. Read again.
+  URL names. Read again, without the revision in the URL.
 - `dirty_working_copy`: there are uncommitted changes, so comments can't be
   anchored and nothing can be committed. The user has to run
   `verso commit doc.md`, or undo them.

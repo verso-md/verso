@@ -503,7 +503,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 - In the tool annotations, `readOnlyHint` is true for the tools that write nothing, and `destructiveHint` for `edit` and `accept`, so that clients can ask for approval.
 - The server doesn't push. A running daemon that syncs the document pushes what the tools write, as for other commands, unless `auto_push = false`.
 - `path` is absolute, or relative to the server's working directory. It can also be a document share URL (`…/d/<doc_id>[/<slug>]`, protocol §3.5) of a document that the document index locates on this machine and that has a remote with that server and `doc_id`. Otherwise the call MUST fail. It MUST NOT download the document or make any other network request.
-- A share URL can name a revision, by its ID or at least the first 8 characters of it, as `rev` or `revision` in the query or the fragment (`?rev=<rev_id>`). The call MUST fail unless that is HEAD. Other parts of the query and fragment are ignored.
+- A share URL can name a revision, by its ID or at least the first 8 characters of it, as `rev` or `revision` in the query or the fragment (`?rev=<rev_id>`). The call MUST fail unless that is HEAD. Other parts of the query and fragment are ignored, such as `#revision` without a `=`, which is a link to a heading.
 - `edits` is an array of 1 to 100 edits as in `verso apply`. `base` and `dry_run` are its `--base` and `--dry-run`. A blank `message` counts as none.
 - `id` is an ID or a unique prefix of it, for a suggestion of at least 8 characters.
 - `log` returns at most 20 revisions unless `limit` (at least 1) says otherwise.

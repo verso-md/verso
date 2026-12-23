@@ -883,6 +883,46 @@ fn decisions_and_edits_are_by_the_given_author() {
 }
 
 #[test]
+fn edits_and_decisions_name_the_agent() {
+    let env = Env::new();
+    for (args, author) in [
+        (
+            &["--agent", "claude"][..],
+            "claude for Git User <git@example.com>",
+        ),
+        (
+            &["--agent", "claude", "--author", "Bot <bot@example.com>"],
+            "claude for Bot <bot@example.com>",
+        ),
+    ] {
+        let mut client = env.serve(args);
+        let args = json!({ "path": "doc.md", "exact": "The end", "replacement": "The end!" });
+        let id = client.ok("suggest", args)["id"].clone();
+        client.ok("accept", json!({ "path": "doc.md", "id": id }));
+        let edits = json!([{ "exact": "The end!", "replacement": "The end" }]);
+        client.ok("edit", json!({ "path": "doc.md", "edits": edits }));
+        let log = client.ok("log", json!({ "path": "doc.md", "limit": 2 }));
+        assert_eq!(log["revisions"][0]["author"], author);
+        assert_eq!(log["revisions"][1]["author"], author);
+
+        let args = json!({ "path": "doc.md", "exact": "First", "replacement": "1st" });
+        let id = client.ok("suggest", args)["id"].clone();
+        client.ok("reject", json!({ "path": "doc.md", "id": id }));
+        client.close();
+        let field = |file: &str, find: &dyn Fn(&Value) -> bool, name: &str| {
+            let text = env.read(file);
+            let records = text
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap());
+            records.filter(|r| find(r)).last().unwrap()[name].clone()
+        };
+        let by = field("comments.jsonl", &|r| r["id"] == id, "rejected_by");
+        let agent = field("contributors.jsonl", &|r| r["id"] == by, "agent");
+        assert_eq!(agent, "claude");
+    }
+}
+
+#[test]
 fn share_urls_find_documents_on_this_machine_only() {
     let env = Env::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -910,6 +950,7 @@ fn share_urls_find_documents_on_this_machine_only() {
         "/any-name".to_string(),
         "?ref=share".to_string(),
         "#comment=5a5a".to_string(),
+        "/doc#revision".to_string(),
         format!("/doc?rev={short}"),
         format!("#rev={}", head.as_str().unwrap()),
     ] {
@@ -927,6 +968,11 @@ fn share_urls_find_documents_on_this_machine_only() {
         let error = client.err("read", json!({ "path": format!("{link}{suffix}") }));
         assert_eq!(error["code"], "head_moved", "{suffix}: {error}");
     }
+    let before = (env.text(), env.read("HEAD"));
+    let edits = json!([{ "exact": "The end.", "replacement": "Fin." }]);
+    let args = json!({ "path": format!("{link}?rev={short}"), "edits": edits });
+    assert_eq!(client.err("edit", args)["code"], "head_moved");
+    assert_eq!((env.text(), env.read("HEAD")), before);
     for url in [
         format!("{link}?rev="),
         format!("{link}?rev=latest"),
