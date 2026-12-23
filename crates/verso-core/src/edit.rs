@@ -528,14 +528,19 @@ impl<'a> LineEdits<'a> {
         if i == j && from.tag() == DiffTag::Equal {
             let shifted = |line: usize, at: usize| {
                 let line_now = new_at[i] + (line - from.old_range().start);
-                let mut into = at - old_starts[line];
-                if old[old_starts[line]..old_starts[line + 1]]
-                    != new[new_starts[line_now]..new_starts[line_now + 1]]
-                {
-                    // They differ in the whitespace at their ends.
-                    into = into.min(old_lines[line].len());
-                }
-                new_starts[line_now] + into
+                let into = at - old_starts[line];
+                let was = &old[old_starts[line]..old_starts[line + 1]];
+                let now = &new[new_starts[line_now]..new_starts[line_now + 1]];
+                // They can differ in the whitespace at their ends.
+                let text = |line: &str| line.trim_end_matches(['\r', '\n']).len();
+                new_starts[line_now]
+                    + if into == was.len() {
+                        now.len()
+                    } else if was[..text(was)] == now[..text(now)] {
+                        into.min(text(was))
+                    } else {
+                        into.min(old_lines[line].len())
+                    }
             };
             return Some(shifted(first, span.start)..shifted(last, span.end));
         }
@@ -574,9 +579,14 @@ impl<'a> LineEdits<'a> {
                 origin[n] = Some(o);
             }
         }
-        let removed_between = |from: usize, to: usize| {
-            (from + 1..to).any(|i| old_tokens[i].is_word() && kept[i].is_none())
-        };
+        // How many words before each token were removed.
+        let mut removed = vec![0];
+        for (token, kept) in old_tokens.iter().zip(&kept) {
+            let is_removed = token.is_word() && kept.is_none();
+            removed.push(removed[removed.len() - 1] + usize::from(is_removed));
+        }
+        let removed_between =
+            |from: usize, to: usize| from + 1 < to && removed[to] > removed[from + 1];
 
         // The nearest words in the paragraph, in each version.
         let before = nearest_word(&old_tokens, (0..a).rev());
@@ -771,6 +781,15 @@ mod tests {
             let start = old.find(text).unwrap();
             moved_span(old, new, start..start + text.len()).map(|r| (r.start, &new[r]))
         }
+        // Trailing spaces and the line ending, which only differs.
+        assert_eq!(
+            moved("First.  \nx\n", "First.  \r\nx\r\n", "First.  "),
+            Some((0, "First.  "))
+        );
+        assert_eq!(
+            moved("First.\nx\n", "First.\r\nx\r\n", "First.\n"),
+            Some((0, "First.\r\n"))
+        );
         // An unchanged line, shifted, and with other line endings.
         assert_eq!(moved("a\n\nb c\n", "x\ny\n\nb c\n", "c"), Some((7, "c")));
         assert_eq!(

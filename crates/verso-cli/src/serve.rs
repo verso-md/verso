@@ -2921,6 +2921,12 @@ async fn accept_suggestion(
     accept_suggestion_as(&doc, &id, &request_identity(&headers, &body)?).await
 }
 
+/// The text of revision `rev`, if it is here.
+fn revision_text(store: &Store, rev: &str) -> Option<String> {
+    let hash = store.read_revision(rev).ok()?.content_hash;
+    String::from_utf8(store.read_object(&hash).ok()?).ok()
+}
+
 async fn accept_suggestion_as(
     doc: &DocRuntime,
     id: &str,
@@ -2981,6 +2987,7 @@ async fn accept_suggestion_as(
                 .ok_or_else(|| anyhow::anyhow!("missing replacement"))?
                 .to_string();
 
+            use verso_core::reanchor::{AnchoredText, UnsureAnchor};
             let content = store.read_working_copy()?;
 
             // The result is canonicalized anyway, and anchors are for canonical text.
@@ -2989,22 +2996,43 @@ async fn accept_suggestion_as(
                 Some(_) => Some(crate::ops::head_text(store)?),
                 None => None,
             };
-            let document =
-                verso_core::reanchor::AnchoredText::new(&text, &content, head_text.as_deref());
+            // An anchor's offsets are for its own revision, which needn't be HEAD: a
+            // browser can make one just after another commit.
+            let anchors_of_pending = all.iter().filter(|o| o["status"] == "pending");
+            let mut revisions: HashMap<String, Option<String>> = HashMap::new();
+            for other in anchors_of_pending.chain([&suggestion]) {
+                let rev = other["anchor"]["rev"].as_str().unwrap_or_default();
+                if !revisions.contains_key(rev) {
+                    revisions.insert(rev.to_string(), revision_text(store, rev));
+                }
+            }
+            let documents: HashMap<&str, _> = revisions
+                .iter()
+                .filter_map(|(rev, committed)| {
+                    // Without a HEAD, nothing is committed.
+                    if committed.is_none() && head_text.is_some() {
+                        return None;
+                    }
+                    let document = AnchoredText::new(&text, &content, committed.as_deref());
+                    Some((rev.as_str(), document))
+                })
+                .collect();
             let is_dirty = head_text.as_ref().is_some_and(|head| *head != text);
             // Committing would attach the suggestion to the text that is there now,
             // which is only right if that is the same text.
-            let hint = |e| {
-                match e {
+            let hint = |e| match e {
                 _ if !is_dirty => "",
-                verso_core::reanchor::UnsureAnchor::Repeated => {
-                    "; commit the changes to the file first, and check which one the suggestion is on"
+                UnsureAnchor::Repeated => {
+                    "; commit the changes to the file first, \
+                     and check which one the suggestion is on"
                 }
-                verso_core::reanchor::UnsureAnchor::Edited => {
+                UnsureAnchor::Edited => {
                     "; undo the changes to it, or reject the suggestion and make it again"
                 }
-            }
             };
+            let document = documents.get(typed_anchor.rev.as_str()).ok_or_else(|| {
+                ConflictError("the suggestion is for a revision that isn't here".into())
+            })?;
             let found = document
                 .locate(&typed_anchor)
                 .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}{}", hint(e))))?
@@ -3145,7 +3173,8 @@ async fn accept_suggestion_as(
                     // Locate the other suggestion's text in the pre-edit content using
                     // byte positions so the overlap test is in a consistent coordinate space.
                     // One that can't be located for certain stays pending.
-                    if let Ok(Some(at)) = document.locate(oa) {
+                    let document = documents.get(oa.rev.as_str());
+                    if let Some(Ok(Some(at))) = document.map(|d| d.locate(oa)) {
                         if at.start < found_end && at.end > found_start {
                             let mut na = other.clone();
                             na["status"] = serde_json::json!("not_applicable");
@@ -8158,6 +8187,54 @@ mod tests {
             assert_eq!(resp.status(), status, "{on_disk:?}");
             let after = fs::read_to_string(root.join("document.md")).unwrap();
             assert_eq!(after, expected.unwrap_or(on_disk));
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// A browser can post an anchor on a revision that is no longer HEAD.
+    #[tokio::test]
+    async fn test_accept_reads_offsets_in_the_anchors_own_revision() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let old = "Intro\n\nSame.\n\nSame.\n";
+        // The older revision, and one that isn't here.
+        for rev in [None, Some("0")] {
+            let root = tmp_dir();
+            let first = init_doc_with_revision(&root, old, "test-contributor");
+            let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+            let mut config = store.read_config().unwrap();
+            config.author = Some(verso_core::store::AuthorConfig {
+                name: "Ann".to_string(),
+                email: "ann@example.com".to_string(),
+                contributor_id: None,
+            });
+            store.write_config(&config).unwrap();
+            let now = "Same.\n\nSame.\n";
+            store.overwrite_working_copy(now).unwrap();
+            crate::ops::commit(&store, None, crate::ops::Agent(None)).unwrap();
+            let rev = rev.map_or(first, |digit| digit.repeat(64));
+            let s = serde_json::json!({
+                "id": "aabbccdd11223344", "type": "suggestion",
+                "contributor": "test-contributor",
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "last_modified": "2025-01-01T00:00:00.000Z",
+                "anchor": {"rev": rev, "start": 7, "end": 12,
+                           "exact": "Same.", "prefix": "", "suffix": ""},
+                "replacement": "X", "status": "pending",
+                "applied_at": null, "applied_in_rev": null
+            });
+            store.append_comment(&s.to_string()).unwrap();
+            let resp = build_router(DocRegistry::single(store.clone()))
+                .oneshot(
+                    Request::post("/api/suggestions/aabbccdd11223344/accept")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            assert_eq!(store.read_working_copy().unwrap(), now);
             fs::remove_dir_all(&root).unwrap();
         }
     }

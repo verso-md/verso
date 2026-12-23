@@ -1632,7 +1632,7 @@ impl<'a> AnchoredText<'a> {
                 Err(UnsureAnchor::Edited)
             }
         };
-        let (at, committed_at) = match (in_committed, in_raw) {
+        let (at, mut committed_at) = match (in_committed, in_raw) {
             (Some(at), None) if !edited => return checked(at),
             (Some(at), Some(other)) if !edited => {
                 return if at == other {
@@ -1653,9 +1653,21 @@ impl<'a> AnchoredText<'a> {
             _ => None,
         };
         if committed_at.is_none() && has_context {
-            // It was made on uncommitted text, so what was committed says nothing.
-            if let Some(at) = only_fitting {
-                return checked(at);
+            let before = committed.filter(|_| edited).unwrap_or("");
+            let mut fitting =
+                context_matches(before, anchor).map(|(start, _)| start..start + anchor.exact.len());
+            match (fitting.next(), fitting.next()) {
+                (Some(at), None) if keeps_block_edges(before, &at, anchor) => {
+                    committed_at = Some(at);
+                }
+                // Its offsets fit neither text, and it may have been any of these.
+                (Some(_), Some(_)) => return Err(UnsureAnchor::Repeated),
+                // It was made on uncommitted text, so what was committed says nothing.
+                _ => {
+                    if let Some(at) = only_fitting {
+                        return checked(at);
+                    }
+                }
             }
         }
 
@@ -1933,6 +1945,23 @@ mod tests {
             locate("-5\n", "-5\n", &spot("", "5", 1, ("", "\n"))),
             edited
         );
+    }
+
+    /// Offsets made on a file that has changed since fit neither text.
+    #[test]
+    fn locating_with_lost_offsets_needs_one_place_in_the_committed_text() {
+        let locate = |text: &str, head: &str, a: &Anchor| {
+            locate_anchored_text(text, text, Some(head), a).map(|at| at.map(|at| at.start))
+        };
+        // The second one, made on a file with CRLF line endings, and then deleted.
+        let ten = spot("", "10", 25, ("Cost: $", ""));
+        let two = "A\n\nCost: $10\n\nCost: $10\n";
+        let repeated = Err(UnsureAnchor::Repeated);
+        assert_eq!(locate("A\n\nCost: $10\n", two, &ten), repeated);
+        // There was only one.
+        let one = "A\n\nCost: $10\n";
+        let edited = format!("New.\n\n{one}");
+        assert_eq!(locate(&edited, one, &ten), Ok(Some(16)));
     }
 
     #[test]
