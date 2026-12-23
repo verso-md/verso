@@ -4647,6 +4647,38 @@ mod tests {
         assert_eq!(store.read_head().unwrap(), head);
     }
 
+    /// As when saving the new anchors failed after a commit.
+    #[test]
+    fn the_next_commit_reanchors_what_an_earlier_one_did_not() {
+        let (_dir, store) = doc("one\n\ntwo\n\nthree\n");
+        comment(&store, quoting("two")).unwrap();
+        comment(&store, quoting("three")).unwrap();
+        let path = store.verso_dir().join("comments.jsonl");
+        let before = fs::read_to_string(&path).unwrap();
+        let start = |text: &str| {
+            let comments = store.read_comments().unwrap();
+            let anchor = |c: &serde_json::Value| c["anchor"].clone();
+            let found = comments.iter().map(anchor).find(|a| a["exact"] == text);
+            let anchor = found.unwrap();
+            (anchor["start"].clone(), anchor["rev"].clone())
+        };
+
+        let batch = json!([{ "exact": "one", "replacement": "longer" }]);
+        apply(&store, batch).unwrap();
+        // Only the first of the two new records was saved.
+        let after = fs::read_to_string(&path).unwrap();
+        let saved = after.strip_prefix(&before).unwrap();
+        assert_eq!(saved.lines().count(), 2);
+        let first = saved.lines().next().unwrap();
+        fs::write(&path, format!("{before}{first}\n")).unwrap();
+        assert_eq!((start("two").0, start("three").0), (json!(8), json!(10)));
+
+        let batch = json!([{ "exact": "longer", "replacement": "longest" }]);
+        let rev = apply(&store, batch).unwrap().value.rev_id;
+        assert_eq!(start("two"), (json!(9), json!(rev)));
+        assert_eq!(start("three"), (json!(14), json!(rev)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_failed_batch_takes_back_only_what_it_wrote() {
