@@ -1,0 +1,6 @@
+It is based on simdjson, Copyright 2018-2025 The simdjson authors, and on its port
+to Rust, simd-json. Both are used here under the Apache License 2.0. The text of
+that license is elsewhere in this file.
+
+  https://github.com/simdjson/simdjson
+  https://github.com/simd-lite/simd-json

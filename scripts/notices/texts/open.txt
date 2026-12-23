@@ -1,0 +1,5 @@
+The function `spawn_detached` is based on Alacritty, Copyright 2020 The Alacritty
+Project, under the Apache License 2.0. The text of that license is elsewhere in
+this file.
+
+  https://github.com/alacritty/alacritty/blob/52031ea91980cee1ee0ec087d214e98b2b1de4bc/alacritty/src/daemon.rs

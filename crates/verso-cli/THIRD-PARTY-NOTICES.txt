@@ -1027,6 +1027,44 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  bitpacking 0.9.3
+--------------------------------------------------------------------------------
+
+It is a port of simdcomp, a C library by Daniel Lemire:
+
+  https://github.com/lemire/simdcomp
+
+Copyright (c) 2014--, The authors
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+
+* Neither the name of the {organization} nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
 MIT
 
   block-buffer 0.10.4 (MIT OR Apache-2.0)
@@ -1205,6 +1243,18 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  chrono 0.4.45
+--------------------------------------------------------------------------------
+
+Its code that reads the system's time zones is a fork of the crate tz-rs,
+Copyright (c) 2022 x-hgg-x, used here under the Apache License 2.0. The text of
+that license is elsewhere in this file.
+
+  https://github.com/x-hgg-x/tz-rs
 
 --------------------------------------------------------------------------------
 Comments in the source code of
@@ -1482,6 +1532,38 @@ Copyright ⓒ 2015-2016 Kevin B. Knapp and [`clap-rs` contributors](https://gith
 Licensed under the MIT license
 (see LICENSE or <http://opensource.org/licenses/MIT>) All files in the project carrying such
 notice may not be copied, modified, or distributed except according to those terms.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  clap_builder 4.6.7
+--------------------------------------------------------------------------------
+
+Its code in src/output/textwrap is a fork of the crate textwrap:
+
+  https://github.com/mgeisler/textwrap
+
+MIT License
+
+Copyright (c) 2016 Martin Geisler
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 --------------------------------------------------------------------------------
 Comments in the source code of
@@ -2626,6 +2708,19 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  fastrand 2.5.0
+--------------------------------------------------------------------------------
+
+The function `mul_high_u128` is adapted from an answer by craigster0 on Stack
+Overflow, under the Creative Commons Attribution-ShareAlike 4.0 International
+license (CC BY-SA 4.0). fastrand translated it to Rust, and to larger numbers.
+
+  https://stackoverflow.com/a/28904636
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+--------------------------------------------------------------------------------
 MIT
 
   fnv 1.0.7 (Apache-2.0  OR  MIT)
@@ -2994,6 +3089,18 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  hashbrown 0.17.1
+--------------------------------------------------------------------------------
+
+It is a port of the hash map SwissTable in Abseil, Copyright 2018 The Abseil
+Authors, under the Apache License 2.0. The text of that license is elsewhere in
+this file.
+
+  https://github.com/abseil/abseil-cpp/blob/master/absl/container/internal/raw_hash_set.h
 
 --------------------------------------------------------------------------------
 MIT
@@ -4092,6 +4199,20 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  minimal-lexical 0.2.1
+--------------------------------------------------------------------------------
+
+Its files src/lemire.rs and src/number.rs are adapted from the crate fast-float,
+a port of the C++ library fast_float, Copyright 2021 The fast_float authors. Both
+are used here under the Apache License 2.0. The text of that license is elsewhere
+in this file.
+
+  https://github.com/aldanor/fast-float-rust
+  https://github.com/fastfloat/fast_float
+
+--------------------------------------------------------------------------------
 Comments in the source code of
 
   minimal-lexical 0.2.1
@@ -4358,6 +4479,18 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  open 5.4.5
+--------------------------------------------------------------------------------
+
+The function `spawn_detached` is based on Alacritty, Copyright 2020 The Alacritty
+Project, under the Apache License 2.0. The text of that license is elsewhere in
+this file.
+
+  https://github.com/alacritty/alacritty/blob/52031ea91980cee1ee0ec087d214e98b2b1de4bc/alacritty/src/daemon.rs
+
+--------------------------------------------------------------------------------
 MIT
 
   ordered-float 5.5.1
@@ -4611,6 +4744,18 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 
 The Rand project includes code from the Rust project
 published under these same licenses.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  rand 0.9.5
+--------------------------------------------------------------------------------
+
+The macro `wmul_impl_large` is a translation of the function `__mulddi3` in
+LLVM's compiler-rt, under the Apache License 2.0 with the LLVM exceptions. The
+text of that license is elsewhere in this file, under "Rust standard library".
+
+  https://llvm.org/
 
 --------------------------------------------------------------------------------
 Comments in the source code of
@@ -6967,6 +7112,19 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  simdutf8 0.1.5
+--------------------------------------------------------------------------------
+
+It is based on simdjson, Copyright 2018-2025 The simdjson authors, and on its port
+to Rust, simd-json. Both are used here under the Apache License 2.0. The text of
+that license is elsewhere in this file.
+
+  https://github.com/simdjson/simdjson
+  https://github.com/simd-lite/simd-json
+
+--------------------------------------------------------------------------------
 MIT
 
   simdutf8 0.1.5 (MIT OR Apache-2.0)
@@ -6991,6 +7149,19 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  similar 2.7.0
+--------------------------------------------------------------------------------
+
+Its patience algorithm is based on that of Pijul, by Pierre-Étienne Meunier, who
+published it as the crate diffs. It is used here under the Apache License 2.0. The
+text of that license is elsewhere in this file.
+
+  https://pijul.org/
+  https://crates.io/crates/diffs
 
 --------------------------------------------------------------------------------
 Apache-2.0
@@ -7199,6 +7370,30 @@ Apache-2.0
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  sketches-ddsketch 0.4.2
+--------------------------------------------------------------------------------
+
+It is a port of sketches-go, and its src/encoding.rs of a part of sketches-java,
+both under the Apache License 2.0. The text of that license is elsewhere in this
+file. Their notices are:
+
+  https://github.com/DataDog/sketches-go
+
+Datadog sketches-go
+Copyright 2021 Datadog, Inc.
+
+This product includes software developed at Datadog (https://www.datadoghq.com/).
+
+  https://github.com/DataDog/sketches-java
+
+Datadog sketches-java
+Copyright 2021 Datadog, Inc.
+
+This product includes software developed at Datadog (https://www.datadoghq.com/).
 
 --------------------------------------------------------------------------------
 MIT
@@ -7761,6 +7956,42 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  tokio-rustls 0.26.6
+--------------------------------------------------------------------------------
+
+It started as a fork of the crate tokio-tls:
+
+  https://github.com/tokio-rs/tokio-tls
+
+Copyright (c) 2016 Tokio contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 MIT
@@ -8623,6 +8854,38 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  zmij 1.0.23
+--------------------------------------------------------------------------------
+
+It is a port of the C++ implementation by Victor Zverovich:
+
+  https://github.com/vitaut/zmij/tree/b32688a1849d1b8f092c1740c61a6b05ea4679ae
+
+MIT License
+
+Copyright (c) 2025 Victor Zverovich
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 --------------------------------------------------------------------------------
 BSD-3-Clause

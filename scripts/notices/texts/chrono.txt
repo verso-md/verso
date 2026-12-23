@@ -1,0 +1,5 @@
+Its code that reads the system's time zones is a fork of the crate tz-rs,
+Copyright (c) 2022 x-hgg-x, used here under the Apache License 2.0. The text of
+that license is elsewhere in this file.
+
+  https://github.com/x-hgg-x/tz-rs

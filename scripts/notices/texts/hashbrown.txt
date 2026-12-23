@@ -1,0 +1,5 @@
+It is a port of the hash map SwissTable in Abseil, Copyright 2018 The Abseil
+Authors, under the Apache License 2.0. The text of that license is elsewhere in
+this file.
+
+  https://github.com/abseil/abseil-cpp/blob/master/absl/container/internal/raw_hash_set.h

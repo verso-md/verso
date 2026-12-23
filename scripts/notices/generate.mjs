@@ -12,7 +12,8 @@
 // person to look at it: a license that isn't allowed, or a package with none, a
 // missing license text, license files and C code inside a package, mentions of a
 // license that isn't permissive, packages inside other packages, fonts and
-// images, or a library that Rust's toolchain links. Each message says what to do.
+// images, web workers, or a library that Rust's toolchain links. Each message
+// says what to do.
 
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -37,6 +38,43 @@ const CARGO_ABOUT = '0.9.3';
 // in the package nor in their repository. Apache-2.0 asks for a copy of the
 // license. MIT also asks for the copyright line, which we would have to make up.
 const NO_TEXT_USE_APACHE = ['htmlescape', 'objc2-core-foundation', 'objc2-core-services'];
+
+// Crates that are ports of other projects, or have code from them, without a
+// copyright notice that the script could find. For each, files in texts/ that say
+// whose code it is.
+//
+// Each entry is for one version. For another, look again: at the description, the
+// README and the comments, for words like "port of", "fork of" and "adapted from".
+//
+// Left out, for the reason given:
+//   fastdivide   a port of libdivide, whose zlib license asks for nothing in
+//                binaries
+//   libc         `_IOC` is adapted from GPL-2.0 code of Linux, but only calculates
+//                constants, and no crate in the binary calls it
+//   lz4_flex     a complete rewrite of the crate it was based on
+//   rustls-platform-verifier
+//                its code from Chromium is for Windows and Android
+//   spin, tower-http
+//                the code based on folly and accept-encoding is in features that
+//                are off
+//   code from Rust's standard library, or from a crate that is in the binary too:
+//                the notices have those already
+const PORTS = {
+  'bitpacking@0.9.3': ['bitpacking.txt'],
+  // Its code from Android's is only for Android.
+  'chrono@0.4.45': ['chrono.txt'],
+  'clap_builder@4.6.7': ['clap_builder.txt'],
+  'fastrand@2.5.0': ['fastrand.txt'],
+  'hashbrown@0.17.1': ['hashbrown.txt'],
+  'minimal-lexical@0.2.1': ['minimal-lexical.txt'],
+  'open@5.4.5': ['open.txt'],
+  'rand@0.9.5': ['rand.txt'],
+  'similar@2.7.0': ['similar.txt'],
+  'simdutf8@0.1.5': ['simdutf8.txt'],
+  'sketches-ddsketch@0.4.2': ['sketches-ddsketch.txt'],
+  'tokio-rustls@0.26.6': ['tokio-rustls.txt'],
+  'zmij@1.0.23': ['zmij.txt'],
+};
 
 // Crates that compile C or assembly code, and whose it is.
 const COMPILES_C = {
@@ -223,6 +261,9 @@ const NOT_BUNDLES = new Set(['svelte']);
 const OWN_ASSETS = new Set(['public/favicon.svg', 'src/assets/verso-mark.svg']);
 const ASSET = /\.(svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|mp3|mp4|wasm)$/i;
 
+// `@import "…"` and `@import url(…)` in a stylesheet. JSDoc has another `@import`.
+const CSS_IMPORT = /@import\s+(?:url\(\s*["']?|["'])([^"')\s]+)/g;
+
 // ---
 
 const problems = [];
@@ -307,6 +348,22 @@ class Notices {
       .join('\n');
   }
 }
+
+/** What the list `BUNDLED_IN` or `PORTS` has for a package, if it is for this version. */
+function reviewed(listName, list, { name, version }) {
+  const id = `${name}@${version}`;
+  if (Object.hasOwn(list, id)) return list[id];
+  if (Object.keys(list).some((spec) => spec.startsWith(`${name}@`))) {
+    problem(
+      `${name} ${version} isn't the version that was looked at. Check which code from elsewhere this one ` +
+        `contains (${listName} in generate.mjs says how), and update its entry there.`,
+    );
+  }
+  return [];
+}
+
+/** What a file in texts/ says about code from elsewhere in a package. */
+const elsewhere = ({ name, version }, file) => ({ name, version, about: 'Code from elsewhere in', text: readText(file) });
 
 const listings = new Map();
 
@@ -512,6 +569,7 @@ async function rustCrates() {
     const dir = path.dirname(crate.manifest_path);
     const files = filesIn(dir);
     addLicenseFiles(notices, { name: crate.name, version: crate.version, declared: crate.license }, dir, files);
+    for (const file of reviewed('PORTS', PORTS, crate)) notices.add(elsewhere(crate, file));
     const comments = new SourceComments(crate, COPYRIGHT_LINE);
     for (const file of files) {
       if (!/\.(rs|c|cc|cpp|h|inl|inc|s|asm|pl)$/i.test(file)) continue;
@@ -598,7 +656,7 @@ async function npmPackages() {
   const output = [result].flat().flatMap((r) => r.output);
   const assets = [...filesIn(path.join(UI, 'public')).map((f) => `public/${f}`)];
   assets.push(...filesIn(path.join(UI, 'src')).filter((f) => ASSET.test(f)).map((f) => `src/${f}`));
-  assets.push(...output.map((o) => o.fileName).filter((f) => !/\.(js|css|html|json)$/.test(f)));
+  assets.push(...output.map((o) => o.fileName).filter((f) => ASSET.test(f)));
   for (const { fileName, code, source } of output) {
     if (/data:(font|application\/[\w.-]*font)/i.test(code ?? String(source))) assets.push(`a font inside ${fileName}`);
   }
@@ -607,7 +665,30 @@ async function npmPackages() {
   }
   const report = JSON.parse(output.find((o) => o.fileName === 'licenses.json').source);
 
+  // Vite builds web workers apart, and says nothing of the packages in them.
+  const apart = output.filter((o) => o.type === 'asset').map((o) => o.fileName);
+  apart.push(...output.flatMap((o) => o.moduleIds ?? []).filter((id) => /[?&](shared)?worker\b/.test(id)));
+  for (const file of apart.filter((f) => !ASSET.test(f) && !/^(index\.html|licenses\.json)$|\.css$/.test(f))) {
+    problem(
+      `${path.relative(UI, path.resolve(UI, file))} was built apart from the rest of the UI, like a web worker. Vite's ` +
+        `report doesn't have the packages in it, so change npmPackages in generate.mjs to find them.`,
+    );
+  }
+
   const modules = [...new Set(output.flatMap((o) => o.moduleIds ?? []))].map((id) => id.replace(/[?#].*$/, ''));
+  // Nor does it have the packages that a stylesheet imports.
+  const styles = filesIn(path.join(UI, 'src')).filter((f) => /\.(css|scss|sass|less|svelte|html)$/.test(f));
+  const fromPackages = modules.filter((id) => packageDir(id) && /\.(css|scss|sass|less)$/.test(id));
+  for (const file of [path.join(UI, 'index.html'), ...styles.map((f) => path.join(UI, 'src', f)), ...fromPackages]) {
+    for (const [, from] of fs.readFileSync(file, 'utf8').matchAll(CSS_IMPORT)) {
+      if (/^(https?:)?\/\//.test(from) || (/^[./]/.test(from) && !from.includes('node_modules'))) continue;
+      problem(
+        `${path.relative(UI, file)} has \`@import\` of ${from}. If that is a package, import it in a script instead, as ` +
+          `Vite's report leaves it out here. If it is verso's own file, start its path with \`./\`.`,
+      );
+    }
+  }
+
   const dirs = new Map();
   for (const dir of new Set(modules.map(packageDir).filter(Boolean))) {
     const { name, version } = readPackage(dir);
@@ -624,6 +705,10 @@ async function npmPackages() {
     const dir = dirs.get(`${name} ${version}`);
     if (!dir) problem(`${name} ${version}: can't find its directory`);
     else add({ name, version, license: identifier, text, dir });
+  }
+
+  for (const id of dirs.keys()) {
+    if (!report.some((p) => `${p.name} ${p.version}` === id)) problem(`${id} is in the UI, but not in Vite's license report`);
   }
 
   for (const id of modules.filter((m) => m.startsWith('\0'))) {
@@ -680,16 +765,9 @@ async function findBundled(modules, temp, add) {
     if (!packages.has(id)) {
       const comments = new SourceComments({ name, version }, LICENSE_MENTION);
       packages.set(id, { name, dependencies, comments, imports: new Set(), isBundle: false });
-      if (Object.hasOwn(BUNDLED_IN, `${name}@${version}`)) {
-        for (const spec of BUNDLED_IN[`${name}@${version}`]) {
-          if (spec.endsWith('.txt')) texts.push({ name, version, about: 'Code from elsewhere in', text: readText(spec) });
-          else need(spec);
-        }
-      } else if (Object.keys(BUNDLED_IN).some((spec) => spec.startsWith(`${name}@`))) {
-        problem(
-          `${id} isn't the version that was looked at. Check which other packages this one contains ` +
-            `(BUNDLED_IN in generate.mjs says how), and update its entry there.`,
-        );
+      for (const spec of reviewed('BUNDLED_IN', BUNDLED_IN, { name, version })) {
+        if (spec.endsWith('.txt')) texts.push(elsewhere({ name, version }, spec));
+        else need(spec);
       }
     }
     const found = packages.get(id);

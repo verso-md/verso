@@ -1,0 +1,7 @@
+Its files src/lemire.rs and src/number.rs are adapted from the crate fast-float,
+a port of the C++ library fast_float, Copyright 2021 The fast_float authors. Both
+are used here under the Apache License 2.0. The text of that license is elsewhere
+in this file.
+
+  https://github.com/aldanor/fast-float-rust
+  https://github.com/fastfloat/fast_float

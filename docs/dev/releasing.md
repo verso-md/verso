@@ -88,9 +88,10 @@ just notices
   contain others that they were built with, such as `langium` in Mermaid's
   parser. The script finds those by the comments their bundler leaves, or in its
   list `BUNDLED_IN`, and gets their licenses from the npm registry.
-- **Code from elsewhere inside a package:** from its other license files, from
-  the copyright notices in its source code, and for some npm packages, from
-  `scripts/notices/texts/`.
+- **Code from elsewhere inside a package:** from its other license files, and from
+  the copyright notices in its source code. Where those don't say it, such as for
+  a crate that is a port of a C library, from `scripts/notices/texts/`. The lists
+  `PORTS`, for crates, and `BUNDLED_IN` say which packages those are.
 - **The rest:** SQLite, Rust's standard library, musl, and packages without a
   usable license text, from `scripts/notices/texts/`.
 
@@ -108,13 +109,15 @@ It fails, and says what to do, if something needs a decision:
   license like the GPL, C code, or other packages. Check whether it is in the
   binary, add its notice if so, and then add it to the list the message names,
   with the reason.
-- **A package in `BUNDLED_IN` has a new version.** What such a package contains
-  can change without a sign that the script can see. Look at what its
-  `devDependencies` are for, and at links and names in its code and in the
-  original code that its `.map` files have, and then update the entry. Do the
-  same for a new npm package that is one large file: the script only asks about
-  some of those.
+- **A package in `BUNDLED_IN` or `PORTS` has a new version.** What such a package
+  contains can change without a sign that the script can see. Look at what the
+  comment above the list says, and then update the entry. Do the same for a new
+  crate, and for a new npm package that is one large file: the script can't tell
+  that a crate is a port, and only asks about some of those files.
 - **The UI has a new font or image.** If it isn't verso's own, add its notice.
+- **The UI has a web worker, or a stylesheet with an `@import` of a package.**
+  Vite's license report leaves out the packages in those. Import the stylesheet in
+  a script instead. For a worker, the script has to be changed first.
 - **Rust's standard library has a new part.** A new Rust release can cause this
   without any change in this repository. Changed texts, or a new version of
   musl, aren't noticed; `texts/rust.txt` and `texts/linux.txt` say which versions
