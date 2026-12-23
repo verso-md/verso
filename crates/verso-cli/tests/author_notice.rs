@@ -135,20 +135,20 @@ fn git_fallback_notice_printed_with_quiet() {
     assert_eq!(stdout(&out), "");
 }
 
-/// The identity is saved before the comment is refused, so no later command
-/// would give the notice.
+/// A comment whose target isn't found saves nothing, so the notice is left for
+/// the first command that does save the identity.
 #[test]
-fn git_fallback_notice_printed_when_the_command_fails() {
+fn git_fallback_notice_waits_for_a_command_that_saves_the_identity() {
     let env = Env::new();
     env.run_with_env_author(&["new", "doc.md"]);
     strip_author(&env.config_path());
     let args = ["comment", "doc.md", "add", "hi", "--line", "99"];
     let out = env.verso(&args).output().unwrap();
     assert!(!out.status.success());
-    assert_eq!(notice_count(&out), 1, "stderr: {}", stderr(&out));
+    assert_eq!(notice_count(&out), 0, "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("out of range"), "{}", stderr(&out));
     let out = env.run(&["comment", "doc.md", "add", "hi"]);
-    assert_eq!(notice_count(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(notice_count(&out), 1, "stderr: {}", stderr(&out));
 }
 
 #[test]

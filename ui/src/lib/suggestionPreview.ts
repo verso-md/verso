@@ -86,24 +86,50 @@ function edgeRun(longer: string, shorter: string): string | null {
   return null;
 }
 
+/** What locating an anchor needs. Without `start`, the first match is taken. */
+type Locatable = Pick<Anchor, 'exact' | 'prefix' | 'suffix'> & { start?: number };
+
 /**
  * The anchored span in `content`, as UTF-16 offsets. Mirrors the server's
- * `find_anchor_in_content` (the first occurrence of `exact` whose prefix and suffix
- * match), which is where accepting applies the replacement.
+ * `find_anchor_in_content`: of the occurrences of `exact` whose prefix and suffix
+ * match, the one nearest `start` (the earlier one in a tie). Occurrences may overlap.
  */
-export function locateAnchor(content: string, anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'>): { start: number; end: number } | null {
+export function locateAnchor(content: string, anchor: Locatable): { start: number; end: number } | null {
   const { exact, prefix, suffix } = anchor;
-  const fits = (start: number, end: number) =>
-    (!prefix || (start >= prefix.length && content.startsWith(prefix, start - prefix.length)))
-    && (!suffix || content.startsWith(suffix, end));
   // The server can't locate an empty anchor (and rejects creating one).
   if (!exact) return null;
-  for (let at = content.indexOf(exact); at >= 0; at = content.indexOf(exact, at + exact.length)) {
-    // Non-overlapping, like Rust's `match_indices`: the server never checks an
-    // occurrence that overlaps an earlier one.
-    if (fits(at, at + exact.length)) return { start: at, end: at + exact.length };
+  const fits = (at: number) =>
+    (!prefix || (at >= prefix.length && content.startsWith(prefix, at - prefix.length)))
+    && (!suffix || content.startsWith(suffix, at + exact.length));
+  const span = (at: number) => ({ start: at, end: at + exact.length });
+  const stored = usvToUtf16(content, anchor.start ?? 0);
+  if (content.startsWith(exact, stored) && fits(stored)) return span(stored);
+  const at = nearest(content, occurrences(content, exact).filter(fits), anchor.start ?? 0);
+  return at === null ? null : span(at);
+}
+
+/** Every UTF-16 offset at which non-empty `text` occurs in `content`, overlapping ones included. */
+function occurrences(content: string, text: string): number[] {
+  const all: number[] = [];
+  for (let at = content.indexOf(text); at >= 0; at = content.indexOf(text, at + 1)) all.push(at);
+  return all;
+}
+
+/**
+ * Which of `offsets` (UTF-16, ascending) is nearest code point `usv` of `content`,
+ * in code points, as anchors count them. The earlier one in a tie.
+ */
+function nearest(content: string, offsets: number[], usv: number): number | null {
+  let best: number | null = null;
+  let bestDistance = Infinity;
+  let i = 0;
+  let count = 0;
+  for (const at of offsets) {
+    for (; i < at; count++) i += (content.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+    const distance = Math.abs(count - usv);
+    if (distance < bestDistance) [best, bestDistance] = [at, distance];
   }
-  return null;
+  return best;
 }
 
 // mdast nodes; kept loose to avoid depending on @types/mdast directly.
@@ -140,22 +166,18 @@ function plainText(n: MNode): string {
  */
 export function approximateAnchor(
   content: string,
-  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'> & { start?: number },
+  anchor: Locatable,
 ): number | null {
   const exactly = locateAnchor(content, anchor);
   if (exactly) return exactly.start;
   const { exact, prefix, suffix, start } = anchor;
   if (!exact) return null;
-  const all: number[] = [];
-  for (let at = content.indexOf(exact); at >= 0; at = content.indexOf(exact, at + exact.length)) all.push(at);
+  const all = occurrences(content, exact);
   const keepsContext = all.filter(at =>
     (!!prefix && at >= prefix.length && content.startsWith(prefix, at - prefix.length))
     || (!!suffix && content.startsWith(suffix, at + exact.length)));
   const candidates = keepsContext.length ? keepsContext : all.length === 1 ? all : [];
-  if (!candidates.length) return null;
-  if (start === undefined) return candidates[0];
-  const start16 = usvToUtf16(content, start);
-  return candidates.reduce((best, at) => (Math.abs(at - start16) < Math.abs(best - start16) ? at : best));
+  return nearest(content, candidates, start ?? 0);
 }
 
 /** The UTF-16 offset of code point `usv` in `content` (anchor offsets count code points). */
@@ -174,7 +196,7 @@ function usvToUtf16(content: string, usv: number): number {
  */
 export function sectionHeading(
   content: string | null,
-  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'> & { start?: number },
+  anchor: Locatable,
 ): string | null {
   if (!content) return null;
   const start = approximateAnchor(content, anchor);
@@ -424,7 +446,7 @@ function passage(md: string, defs: string, base: LinkBase): string {
  */
 export function suggestionPreview(
   content: string | null,
-  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'>,
+  anchor: Locatable,
   replacement: string,
   base: LinkBase = '',
   withResult = true,
@@ -434,7 +456,7 @@ export function suggestionPreview(
   // time: every caller today previews against `$doc.content`; callers alternating
   // between documents would clear it on each switch.
   if (memo.content !== content) memo = { content, previews: new Map() };
-  const key = JSON.stringify([anchor.exact, anchor.prefix, anchor.suffix, replacement, base, withResult]);
+  const key = JSON.stringify([anchor.start, anchor.exact, anchor.prefix, anchor.suffix, replacement, base, withResult]);
   let preview = memo.previews.get(key);
   if (!preview) {
     if (memo.previews.size >= MEMO_MAX) memo.previews.clear();
@@ -449,7 +471,7 @@ let memo: { content: string | null; previews: Map<string, SuggestionPreview> } =
 
 function buildPreview(
   content: string | null,
-  anchor: Pick<Anchor, 'exact' | 'prefix' | 'suffix'>,
+  anchor: Locatable,
   replacement: string,
   base: LinkBase,
   withResult: boolean,

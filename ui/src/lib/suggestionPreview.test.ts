@@ -72,6 +72,21 @@ describe('locateAnchor', () => {
     expect(at).toEqual({ start: 9, end: 12 });
   });
 
+  it('takes the match nearest the stored position, counted in code points', () => {
+    const same = { exact: 'Same.', prefix: '', suffix: '' };
+    const content = '🎉🎉🎉🎉 Same.\n\nSame.\n';
+    expect(locateAnchor(content, { ...same, start: 5 })).toEqual({ start: 9, end: 14 });
+    expect(locateAnchor(content, { ...same, start: 12 })).toEqual({ start: 16, end: 21 });
+    expect(locateAnchor(content, { ...same, start: 9 })).toEqual({ start: 16, end: 21 });
+    expect(locateAnchor(content, { ...same, start: 8 })).toEqual({ start: 9, end: 14 });
+    expect(locateAnchor(content, same)).toEqual({ start: 9, end: 14 });
+  });
+
+  it('finds matches that overlap', () => {
+    const a = { exact: 'a a', prefix: '', suffix: '' };
+    expect(locateAnchor('a a a', { ...a, start: 2 })).toEqual({ start: 2, end: 5 });
+  });
+
   it('returns null when the text is gone', () => {
     expect(locateAnchor('hello world', { exact: 'bye', prefix: '', suffix: '' })).toBeNull();
   });
@@ -113,6 +128,18 @@ describe('affectedRange', () => {
 });
 
 describe('suggestionPreview', () => {
+  it('previews and labels the block a suggestion on repeated text is for', () => {
+    const content = '# A\n\nSame.\n\n# B\n\nSame.\n';
+    const anchor = { exact: 'Same.', prefix: '', suffix: '' };
+    expect(sectionHeading(content, { ...anchor, start: 5 })).toBe('A');
+    expect(sectionHeading(content, { ...anchor, start: 17 })).toBe('B');
+    // Not the preview made before for the other one.
+    const both = '- x\n- Same.\n\nSame. Here.\n';
+    const results = [6, 13].map(start => suggestionPreview(both, { ...anchor, start }, 'New.').resultHtml);
+    expect(results[0]).not.toContain('Here');
+    expect(results[1]).toContain('Here');
+  });
+
   it('renders both sides as prose, not Markdown', () => {
     const content = 'Intro.\n\n> A short **tour** of the format.\n';
     const p = suggestionPreview(content, anchorIn(content, '> A short **tour**'), '> A quick **tour**');
@@ -284,9 +311,8 @@ describe('suggestionPreview', () => {
     expect(suggestionPreview(null, { exact: 'gone', prefix: '', suffix: '' }, '').changeHtml).toBeNull();
   });
 
-  it('ignores overlapping occurrences, like the server', () => {
-    // The server checks only offset 1 (non-overlapping matches) and rejects the anchor.
-    expect(locateAnchor('banana', { exact: 'ana', prefix: 'ban', suffix: '' })).toBeNull();
+  it('checks the context of overlapping occurrences, like the server', () => {
+    expect(locateAnchor('banana', { exact: 'ana', prefix: 'ban', suffix: '' })).toEqual({ start: 3, end: 6 });
     expect(locateAnchor('banana', { exact: 'ana', prefix: 'b', suffix: '' })).toEqual({ start: 1, end: 4 });
   });
 

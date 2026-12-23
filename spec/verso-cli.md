@@ -199,7 +199,27 @@ List suggestions. Default: pending only.
 
 ## `verso suggest [<stem>.md] apply <suggestion_id> [--commit]`
 
-Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8).
+Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8). If the anchored text occurs more than once in the HEAD revision, ignoring differences in whitespace and in the text around it, the anchor's position says which one to replace; the suggestion is then refused while the working copy has uncommitted changes, as they may have moved or removed it. If it occurs once, the suggestion is also refused unless it is clear that the match in the working copy is the text it was made for. Changes to other lines, or to one side of the text, are normally fine; changing the text, copying it, or moving it past other text is not.
+
+## `verso comment [<stem>.md] add <body> [--line <n> | --anchor <token> | --quote <text> [--occurrence <n>]]`
+
+Add a comment, anchored to the target given (see **Targets** below) or, without one, to the whole document. If the working copy has uncommitted changes, a comment with a target is refused (exit 1). `--reply-to <comment_id>` replies to a comment instead, and can't be combined with a target (spec §15.3). `--author` and `--timestamp` override who wrote it and when.
+
+**Targets.** `comment add` and `suggest create` find the text to anchor to in the HEAD revision:
+
+- `--line <n>` is all of line `<n>` (1-based), which must not be blank.
+- `--anchor <token>` is the text of the block with this token, as `verso read --anchors` prints it, without the brackets.
+- `--quote <text>` is the span that matches `<text>`, which may cover several lines or paragraphs. `<text>` is first canonicalized like document content, except for whitespace at its end. If it doesn't occur, a span matches that differs from it only in runs of whitespace, for example because its lines are wrapped differently or a paragraph ends in it. In either case it must match exactly once. `--occurrence <n>` picks the `<n>`th match (1-based) if there are several.
+
+The anchor's `exact` MUST be the document's own text, not `<text>`. If the target isn't exactly one place, implementations MUST NOT write anything or guess which place was meant; in particular, they MUST NOT use re-anchoring (spec §14) to find it. The error (exit 1) then helps to correct the target:
+
+- For a quote that doesn't match, it lists up to 5 of the blocks closest to it, if any come close, each with its token, line and text.
+- For a quote that matches several places, it lists those places (the first 20).
+- For a token whose block had identical copies added or removed, it lists the copies there are now. For any other token that names no block in HEAD, there is nothing to compare, except that `suggest create` lists the closest blocks if the token is for uncommitted text.
+
+## `verso suggest [<stem>.md] create (--line <n> | --anchor <token> | --quote <text> [--occurrence <n>]) (<replacement> | --delete)`
+
+Suggest replacing the target (see **Targets** above) with `<replacement>`, or deleting it. Exactly one of `--line`, `--anchor` and `--quote` is required (exit 2). Changes to the working copy are ignored, so a token for a block with uncommitted changes is an error. A target that includes an opening or closing line of a fenced code block is refused, as those lines render as nothing.
 
 ## `verso suggest [<stem>.md] reject <suggestion_id> [--reason <text>]`
 

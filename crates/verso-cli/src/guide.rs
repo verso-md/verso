@@ -18,7 +18,7 @@ pub(crate) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "anchors",
-        summary: "--quote vs --line, and what attached, stale and orphaned mean",
+        summary: "--quote vs --anchor vs --line, and what attached, stale and orphaned mean",
         body: include_str!("guides/anchors.md"),
     },
     Topic {

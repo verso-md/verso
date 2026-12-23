@@ -2974,19 +2974,33 @@ async fn accept_suggestion_as(
 
             let content = store.read_working_copy()?;
 
-            let (found_start, found_end) =
-                verso_core::reanchor::find_anchor_in_content(&content, &typed_anchor)
-                    .ok_or_else(|| anyhow::anyhow!("could not locate anchor text in document"))?;
+            // The result is canonicalized anyway, and anchors are for canonical text.
+            let text = canon::canonicalize(&content);
+            let head_text = match store.read_head()? {
+                Some(_) => Some(crate::ops::head_text(store)?),
+                None => None,
+            };
+            let locate = |anchor: &Anchor| {
+                verso_core::reanchor::locate_anchored_text(
+                    &text,
+                    &content,
+                    head_text.as_deref(),
+                    anchor,
+                )
+            };
+            let found = locate(&typed_anchor)
+                .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}")))?
+                .ok_or_else(|| anyhow::anyhow!("could not locate anchor text in document"))?;
             // A deletion that empties its line removes the line too, as `verso suggest
             // apply` does. The overlap pass below uses this widened span.
             let (found_start, found_end) =
-                verso_core::edit::accept_span(&content, found_start, found_end, &replacement);
+                verso_core::edit::accept_span(&text, found.start, found.end, &replacement);
 
             let new_content = format!(
                 "{}{}{}",
-                &content[..found_start],
+                &text[..found_start],
                 replacement,
-                &content[found_end..]
+                &text[found_end..]
             );
 
             // Auto-commit: create a new revision so the accepted change is immediately
@@ -3094,7 +3108,7 @@ async fn accept_suggestion_as(
             store.append_comment(&line)?;
 
             // Mark overlapping pending suggestions as not_applicable.
-            // Use find_anchor_in_content for byte-position comparison (consistent with
+            // Use `locate` for byte-position comparison (consistent with
             // found_start/found_end) rather than the stored USV offsets in oa.start/oa.end.
             for other in &all {
                 if other.get("id").and_then(|i| i.as_str()) == Some(id) {
@@ -3112,10 +3126,9 @@ async fn accept_suggestion_as(
                 if let Some(ref oa) = other_anchor {
                     // Locate the other suggestion's text in the pre-edit content using
                     // byte positions so the overlap test is in a consistent coordinate space.
-                    if let Some((other_start, other_end)) =
-                        verso_core::reanchor::find_anchor_in_content(&content, oa)
-                    {
-                        if other_start < found_end && other_end > found_start {
+                    // One that can't be located for certain stays pending.
+                    if let Ok(Some(at)) = locate(oa) {
+                        if at.start < found_end && at.end > found_start {
                             let mut na = other.clone();
                             na["status"] = serde_json::json!("not_applicable");
                             na["last_modified"] =
@@ -7453,6 +7466,37 @@ mod tests {
     }
 
     #[test]
+    fn test_find_anchor_takes_the_nearest_of_several_matches() {
+        let content = "é foo foo\n\nfoo\n";
+        for (start, found) in [(0, 3), (2, 3), (6, 7), (8, 7), (11, 12), (99, 12)] {
+            let a = Anchor {
+                start,
+                ..anchor("foo", "", "")
+            };
+            assert_eq!(
+                verso_core::reanchor::find_anchor_in_content(content, &a),
+                Some((found, found + 3)),
+                "{start}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_locate_anchored_text_needs_the_same_text_after_edits() {
+        use verso_core::reanchor::{locate_anchored_text, UnsureAnchor};
+        let locate =
+            |text: &str, a: &Anchor| locate_anchored_text(text, text, Some("Fox\n\nCat\n"), a);
+        // A whole block has no context to compare.
+        let a = anchor("Fox", "", "");
+        assert_eq!(
+            locate("The Fox ran.\n\nCat\n", &a),
+            Err(UnsureAnchor::Edited)
+        );
+        assert_eq!(locate("New.\n\nFox\n\nCat\n", &a), Ok(Some(6..9)));
+        assert_eq!(locate("Cat\n", &a), Ok(None));
+    }
+
+    #[test]
     fn test_find_anchor_no_match_returns_none() {
         let content = "Hello world.";
         let a = anchor("missing", "", "");
@@ -7989,6 +8033,162 @@ mod tests {
         );
         fs::remove_dir_all(&root).unwrap();
         result
+    }
+
+    /// Suggestions made by token or quote, on one of several identical blocks and
+    /// on several lines, replace the text they were made for.
+    #[tokio::test]
+    async fn test_accept_suggestion_made_by_token_or_quote() {
+        use crate::ops::{self, AnchorTarget};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        const TEXT: &str = "Same.\n\nOne\ntwo.\n\nSame.\n";
+        let tokens = verso_core::blocks::split(TEXT);
+        let quote = |text: &str, occurrence| AnchorTarget::Quote {
+            text: text.to_string(),
+            occurrence,
+        };
+        for (target, expected) in [
+            (
+                AnchorTarget::Token(tokens[2].token.clone()),
+                "Same.\n\nOne\ntwo.\n\nX\n",
+            ),
+            (quote("Same.", Some(2)), "Same.\n\nOne\ntwo.\n\nX\n"),
+            (
+                AnchorTarget::Token(tokens[1].token.clone()),
+                "Same.\n\nX\n\nSame.\n",
+            ),
+            (quote("One two.", None), "Same.\n\nX\n\nSame.\n"),
+        ] {
+            let root = tmp_dir();
+            init_doc_with_revision(&root, TEXT, "test-contributor");
+            let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+            let mut config = store.read_config().unwrap();
+            config.author = Some(verso_core::store::AuthorConfig {
+                name: "Ann".to_string(),
+                email: "ann@example.com".to_string(),
+                contributor_id: None,
+            });
+            store.write_config(&config).unwrap();
+            let made = ops::create_suggestion(&store, &target, "X", ops::Agent(None));
+            let id = made.unwrap().value.id;
+            let resp = build_router(DocRegistry::single(store.clone()))
+                .oneshot(
+                    Request::post(format!("/api/suggestions/{id}/accept"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{target:?}");
+            assert_eq!(store.read_working_copy().unwrap(), expected, "{target:?}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// A file edited outside of verso doesn't make a suggestion replace another
+    /// copy of its text.
+    #[tokio::test]
+    async fn test_accept_never_picks_another_copy() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n\n";
+        let head_text = format!("{lines}Same.\n\nSame.\n");
+        for (on_disk, expected) in [
+            // The same text with other line endings.
+            (
+                head_text.replace('\n', "\r\n"),
+                Some(format!("{lines}Same.\n\nX\n")),
+            ),
+            (format!("New.\n\n{head_text}"), None),
+            (format!("{lines}Same.\n"), None),
+        ] {
+            let root = tmp_dir();
+            let head = init_doc_with_revision(&root, &head_text, "test-contributor");
+            let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+            let start = head_text.rfind("Same.").unwrap();
+            let s = serde_json::json!({
+                "id": "aabbccdd11223344", "type": "suggestion",
+                "contributor": "test-contributor",
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "last_modified": "2025-01-01T00:00:00.000Z",
+                "anchor": {"rev": head, "start": start, "end": start + 5,
+                           "exact": "Same.", "prefix": "", "suffix": ""},
+                "replacement": "X", "status": "pending",
+                "applied_at": null, "applied_in_rev": null
+            });
+            store.append_comment(&s.to_string()).unwrap();
+            fs::write(root.join("document.md"), &on_disk).unwrap();
+            let resp = build_router(DocRegistry::single(store.clone()))
+                .oneshot(
+                    Request::post("/api/suggestions/aabbccdd11223344/accept")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = match expected {
+                Some(_) => StatusCode::OK,
+                None => StatusCode::CONFLICT,
+            };
+            assert_eq!(resp.status(), status, "{on_disk:?}");
+            let after = fs::read_to_string(root.join("document.md")).unwrap();
+            assert_eq!(after, expected.unwrap_or(on_disk));
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// The editor makes anchors on the file as it is, naming HEAD.
+    #[tokio::test]
+    async fn test_accept_suggestion_with_offsets_in_the_file() {
+        for (on_disk, exact, start, expected) in [
+            // CRLF line endings, repeated text, and a selection of two lines.
+            (
+                "a\r\n\r\nSame.\r\n\r\nSame.\r\n",
+                "Same.",
+                14,
+                "a\n\nSame.\n\nX\n",
+            ),
+            (
+                "a\r\n\r\nSame.\r\n\r\nSame.\r\n",
+                "Same.",
+                5,
+                "a\n\nX\n\nSame.\n",
+            ),
+            ("a\r\n\r\nb\r\nc\r\n", "b\r\nc", 5, "a\n\nX\n"),
+        ] {
+            let root = tmp_dir();
+            let head =
+                init_doc_with_revision(&root, &canon::canonicalize(on_disk), "test-contributor");
+            fs::write(root.join("document.md"), on_disk).unwrap();
+            let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+            let router = build_router(DocRegistry::single(store.clone()));
+            let body = serde_json::json!({
+                "contributor_name": "Ann", "contributor_email": "ann@example.com",
+                "anchor": {"rev": head, "start": start, "end": start + exact.len(),
+                           "exact": exact, "prefix": "", "suffix": ""},
+                "replacement": "X",
+            });
+            let post = |path: String, body: String| {
+                use axum::http::Request;
+                use tower::ServiceExt;
+                let request = Request::post(path)
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                router.clone().oneshot(request)
+            };
+            let made = post("/api/suggestions".to_string(), body.to_string());
+            assert_eq!(made.await.unwrap().status(), StatusCode::CREATED);
+            let id = store.read_comments().unwrap()[0]["id"].clone();
+            let path = format!("/api/suggestions/{}/accept", id.as_str().unwrap());
+            let accepted = post(path, "{}".to_string()).await.unwrap();
+            assert_eq!(accepted.status(), StatusCode::OK, "{exact:?} {start}");
+            assert_eq!(store.read_working_copy().unwrap(), expected);
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// Deleting a middle list item drops its emptied line, so the list stays
