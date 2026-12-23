@@ -50,9 +50,9 @@ verso suggest doc.md reject 9c41e07d --reason "Too informal"
 
 - `not found in HEAD`: nothing was written. If the text was changed, the error
   lists the closest blocks. See `verso guide anchors`.
-- `anchor is stale` / `anchor is orphaned` on apply: the text changed since
-  the suggestion was made. Reject it and suggest again against the current
-  text.
+- `anchor is stale` / `anchor is orphaned` on apply: the text, or the text on
+  both sides of it, changed since the suggestion was made. Reject it and
+  suggest again against the current text.
 - `anchor revision ... does not match current HEAD` on apply: the suggestion
   targets a different revision. Reject it and suggest again against HEAD.
 - `is ambiguous ... commit first` on apply: the text occurs more than once,

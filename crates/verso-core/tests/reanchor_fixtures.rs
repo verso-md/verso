@@ -30,8 +30,12 @@ fn reanchor_matches_shared_fixture() {
         let e = &c["expected"];
         let (state, anchor) = match e["state"].as_str().unwrap() {
             "ORPHANED" => (AnchorState::Orphaned, original),
-            "ATTACHED" => (
-                AnchorState::Attached,
+            placed @ ("ATTACHED" | "STALE") => (
+                if placed == "STALE" {
+                    AnchorState::Stale
+                } else {
+                    AnchorState::Attached
+                },
                 Anchor {
                     rev: "rev2".to_string(),
                     start: e["start"].as_u64().unwrap() as usize,

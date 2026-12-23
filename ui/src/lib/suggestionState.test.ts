@@ -14,7 +14,7 @@ describe('detachedAnchor', () => {
   });
 
   it('explains stale and orphaned suggestions', () => {
-    expect(detachedAnchor({ anchor_state: 'stale' })).toBe("This suggestion's text changed since it was written; reject it or re-suggest.");
+    expect(detachedAnchor({ anchor_state: 'stale' })).toBe("This suggestion's text, or the text around it, changed since it was written; reject it or re-suggest.");
     expect(detachedAnchor({ anchor_state: 'orphaned' })).toBe('The text this suggestion replaces is no longer in the document; reject it or re-suggest.');
   });
 });
@@ -27,7 +27,7 @@ describe('suggestionActionErrorMessage', () => {
   }
 
   it.each([
-    ['suggestion is stale: the text it replaces has changed since it was made', "This suggestion's text changed since it was written; reject it or re-suggest."],
+    ['suggestion is stale: the text it replaces, or the text around it, has changed since it was made', "This suggestion's text, or the text around it, changed since it was written; reject it or re-suggest."],
     ['suggestion is orphaned: the text it replaces can no longer be located', 'The text this suggestion replaces is no longer in the document; reject it or re-suggest.'],
     ['suggestion was already accepted', 'This suggestion was already accepted.'],
     ['suggestion was already rejected', 'This suggestion was already rejected.'],
@@ -78,7 +78,7 @@ describe('resolvedStatusFromError and undoErrorMessage', () => {
   });
 
   it('reads the anchor state a 409 names', () => {
-    expect(detachedStateFromError(err(409, 'suggestion is stale: the text it replaces has changed since it was made'))).toBe('stale');
+    expect(detachedStateFromError(err(409, 'suggestion is stale: the text it replaces, or the text around it, has changed since it was made'))).toBe('stale');
     expect(detachedStateFromError(err(409, 'suggestion is orphaned: the text it replaces can no longer be located'))).toBe('orphaned');
     expect(detachedStateFromError(err(409, 'suggestion was already accepted'))).toBeNull();
     expect(detachedStateFromError(err(500, 'suggestion is stale: x'))).toBeNull();
@@ -87,7 +87,7 @@ describe('resolvedStatusFromError and undoErrorMessage', () => {
   it('explains a refused undo', () => {
     expect(undoErrorMessage(err(403, 'only the original contributor may reopen a rejected suggestion'))).toBe('Not permitted.');
     expect(undoErrorMessage(err(409, 'suggestion was already rejected'))).toBe("This server can't reopen a rejected suggestion.");
-    expect(undoErrorMessage(err(409, 'suggestion is stale: x'))).toBe("This suggestion's text changed since it was written; reject it or re-suggest.");
+    expect(undoErrorMessage(err(409, 'suggestion is stale: x'))).toBe("This suggestion's text, or the text around it, changed since it was written; reject it or re-suggest.");
     expect(undoErrorMessage(new Error('network'))).toBe('Failed to undo.');
   });
 
