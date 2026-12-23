@@ -362,7 +362,7 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 5. Errors with a code SHOULD be returned as HTTP 200 with an `errors` array. The CLI reads codes only from successful responses (Section 3.3).
 6. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
 
-The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT`; for `CONFLICT`, `verso push` prints the steps to recover. After a `CONFLICT`, the daemon repeats the sync at once, up to twice (Section 2.2). Otherwise it tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
+The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT`; for `CONFLICT`, `verso push` prints the steps to recover. After a `CONFLICT`, a background sync (the daemon or `verso serve --sync`) starts over at once, up to twice (Section 2.2). Otherwise the daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
 
 ## 3.5 Document Links
 
