@@ -166,12 +166,8 @@ impl Manifest {
 
     /// The documents that can't be read at the moment.
     pub fn unreadable(&self) -> Vec<String> {
-        let read = |path: &str| {
-            FileStat::read(Path::new(path))?;
-            File::open(path)?.read(&mut [0])
-        };
         let paths = self.documents.keys();
-        paths.filter(|path| read(path).is_err()).cloned().collect()
+        paths.filter(|path| !is_readable(path)).cloned().collect()
     }
 
     /// Make the document's next [`Manifest::check`] find a change, whatever
@@ -188,6 +184,15 @@ impl Manifest {
         let entry = self.documents.get(path);
         entry.is_some_and(|entry| !entry.content_hash.is_empty())
     }
+}
+
+/// Whether the document can be read at the moment.
+pub fn is_readable(path: &str) -> bool {
+    let read = || {
+        FileStat::read(Path::new(path))?;
+        File::open(path)?.read(&mut [0])
+    };
+    read().is_ok()
 }
 
 /// Whether there is certainly no such file. An error such as a parent

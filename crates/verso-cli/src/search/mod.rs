@@ -45,6 +45,9 @@ const UPDATE_WAIT: Duration = Duration::from_millis(250);
 /// documents yet. Hundreds of documents take well under a second.
 const FIRST_INDEX_WAIT: Duration = Duration::from_secs(30);
 
+/// How long a search may take before it says that it is waiting.
+const SILENT_WAIT: Duration = Duration::from_secs(1);
+
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone)]
@@ -126,10 +129,14 @@ pub struct SectionHit {
 }
 
 /// Search in the user's state directory. File and index access happens on
-/// the blocking thread pool.
-pub async fn search(options: SearchOptions) -> Result<SearchOutcome> {
+/// the blocking thread pool, where `on_wait` is called if the search has to wait
+/// for another process for longer than a moment.
+pub async fn search(
+    options: SearchOptions,
+    on_wait: impl Fn() + Send + 'static,
+) -> Result<SearchOutcome> {
     let root = home::search_dir().context("no home directory (set HOME or VERSO_HOME)")?;
-    tokio::task::spawn_blocking(move || search_in(&root, &options, FIRST_INDEX_WAIT))
+    tokio::task::spawn_blocking(move || search_in(&root, &options, FIRST_INDEX_WAIT, &on_wait))
         .await
         .context("the search task failed")?
 }
@@ -208,11 +215,20 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 /// Search with the index in `root`. If it has none of the documents yet but
-/// another process is updating it, wait up to `wait` for that.
-fn search_in(root: &Path, options: &SearchOptions, wait: Duration) -> Result<SearchOutcome> {
+/// another process is updating it, wait up to `wait` for that, and call `on_wait`
+/// once if it takes longer than [`SILENT_WAIT`].
+fn search_in(
+    root: &Path,
+    options: &SearchOptions,
+    wait: Duration,
+    on_wait: &dyn Fn(),
+) -> Result<SearchOutcome> {
     create_private_dir(root)?;
     let scope = manifest::normalize_paths(&options.paths);
-    let deadline = Instant::now() + wait;
+    let start = Instant::now();
+    let deadline = start + wait;
+    let silent_until = deadline.min(start + SILENT_WAIT);
+    let mut notified = false;
     loop {
         if let Some(outcome) =
             attempt_or_repair(root, options, &scope).with_context(|| hint(root))?
@@ -220,7 +236,14 @@ fn search_in(root: &Path, options: &SearchOptions, wait: Duration) -> Result<Sea
             return Ok(outcome);
         }
         // Finding nothing would look the same as no matches.
-        let lock = lock_within(root, deadline).with_context(|| hint(root))?;
+        let mut lock = lock_within(root, silent_until).with_context(|| hint(root))?;
+        if lock.is_none() && silent_until < deadline {
+            if !notified {
+                on_wait();
+                notified = true;
+            }
+            lock = lock_within(root, deadline).with_context(|| hint(root))?;
+        }
         if lock.is_none() {
             bail!("another process is still building the search index; retry shortly");
         }
@@ -244,25 +267,34 @@ fn attempt_or_repair(
     // Tantivy checks its files' footers but panics on some kinds of damage to
     // the data before them. In a search that happens on this thread; for
     // updates see `LexicalIndex::update_writer`.
-    let first = catch_unwind(AssertUnwindSafe(|| attempt(root, options, scope, false)));
+    let commit = commit_file(&root.join(format!("v{SCHEMA_VERSION}")));
+    let first = catch_unwind(AssertUnwindSafe(|| attempt(root, options, scope, None)));
     match first {
         Ok(Err(e)) if !is_corrupt(&e) => Err(e),
         Ok(Ok(outcome)) => Ok(outcome),
         // The index is only a cache: build it again.
-        Ok(Err(_)) | Err(_) => attempt(root, options, scope, true),
+        Ok(Err(_)) | Err(_) => attempt(root, options, scope, Some(&commit)),
     }
 }
 
-/// Update the index if something changed, and search it. With `reset`, delete
-/// it first. Returns `None` if there is nothing to search until another process,
-/// which has the lock, is done.
+/// What identifies the last commit: the index's list of segments, whose IDs are
+/// random. Empty if it can't be read.
+fn commit_file(data_dir: &Path) -> Vec<u8> {
+    std::fs::read(lexical_dir(data_dir).join("meta.json")).unwrap_or_default()
+}
+
+/// Update the index if something changed, and search it. If `damaged` is its
+/// [`commit_file`], delete it first. Returns `None` to try again once no other
+/// process has the lock: there is nothing to search until then, or the damaged
+/// index was replaced already.
 fn attempt(
     root: &Path,
     options: &SearchOptions,
     scope: &[String],
-    reset: bool,
+    damaged: Option<&[u8]>,
 ) -> Result<Option<SearchOutcome>> {
     let data_dir = root.join(format!("v{SCHEMA_VERSION}"));
+    let reset = damaged.is_some();
     let rebuild = options.reindex || reset;
     let mut synced = if rebuild {
         None
@@ -275,7 +307,10 @@ fn attempt(
         let wait = if reset { Duration::ZERO } else { UPDATE_WAIT };
         if let Some(_lock) = lock_within(root, Instant::now() + wait)? {
             remove_old_versions(root);
-            if reset {
+            if let Some(damaged) = damaged {
+                if commit_file(&data_dir) != damaged {
+                    return Ok(None);
+                }
                 remove_index(&data_dir);
             }
             synced = Some(sync(&data_dir, scope, rebuild)?);
@@ -294,7 +329,10 @@ fn attempt(
         // The index is damaged, and only the lock's holder can replace it.
         None if reset => return Ok(None),
         None => match last_commit(&data_dir, scope)? {
-            Some(snapshot) => (snapshot, Freshness::Snapshot, Vec::new()),
+            Some(snapshot) => {
+                let unreadable = scope.iter().filter(|p| !manifest::is_readable(p));
+                (snapshot, Freshness::Snapshot, unreadable.cloned().collect())
+            }
             None => return Ok(None),
         },
     };

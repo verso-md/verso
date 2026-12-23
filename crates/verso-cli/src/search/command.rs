@@ -97,14 +97,19 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
     }
     // Even with nothing to search, documents that are gone leave the index.
     let results = if has_documents || home::search_dir().is_some_and(|dir| dir.exists()) {
-        let outcome = super::search(SearchOptions {
+        let options = SearchOptions {
             query: args.query.clone(),
             paths,
             limit: args.limit as usize,
             fuzzy: args.fuzzy,
             reindex: args.reindex,
-        })
-        .await?;
+        };
+        let on_wait = move || {
+            if !quiet {
+                eprintln!("note: waiting for another process to update the search index");
+            }
+        };
+        let outcome = super::search(options, on_wait).await?;
         for path in &outcome.unreadable {
             eprintln!("warning: could not read {}", printable(path));
         }
