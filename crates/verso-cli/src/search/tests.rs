@@ -690,11 +690,50 @@ fn an_index_repaired_by_another_process_is_not_deleted() {
     assert_ne!(repaired, damaged);
 
     let (options, scope) = (library.options("text"), [library.key("a.md")]);
-    let reset = |commit: &[u8]| attempt(&library.root(), &options, &scope, Some(commit)).unwrap();
+    let reset = |commit: &[u8]| {
+        attempt(&library.root(), &options, &scope, Some(commit), &mut None).unwrap()
+    };
     assert!(reset(&damaged).is_none());
     assert_eq!(commit_file(&library.data()), repaired);
     assert_eq!(reset(&repaired).unwrap().results.len(), 1);
     assert_ne!(commit_file(&library.data()), repaired);
+}
+
+#[test]
+fn a_lock_held_from_waiting_is_used_for_the_update() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    library.write("b.md", "# B\n\ntext\n");
+    let (options, scope) = (library.options("text"), [library.key("b.md")]);
+    // Taking it again would fail, as for another process.
+    let mut lock = try_lock(&library.root()).unwrap();
+    assert!(lock.is_some() && try_lock(&library.root()).unwrap().is_none());
+    let outcome = attempt(&library.root(), &options, &scope, None, &mut lock);
+    let outcome = outcome.unwrap().unwrap();
+    assert_eq!(outcome.freshness, Freshness::Synced);
+    assert_eq!(slugs(&outcome.results), ["b"]);
+    assert!(lock.is_none(), "released after the update");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_document_without_records_since_a_rebuild_is_waited_for() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n"), ("b.md", "# B\n\ntext\n")]);
+    library.search("text");
+    garble_segments(&library.data());
+    set_mode(&library.file("a.md"), 0o000);
+    assert_eq!(slugs(&library.run(&library.options("text")).results), ["b"]);
+    set_mode(&library.file("a.md"), 0o600);
+    assert!(library
+        .manifest()
+        .documents
+        .contains_key(&library.key("a.md")));
+
+    library.paths = vec![library.file("a.md")];
+    let lock = try_lock(&library.root()).unwrap().unwrap();
+    assert_still_building(&library);
+    drop(lock);
+    assert_eq!(library.slugs("text"), ["a"]);
 }
 
 /// Check that a search that can't wait fails, as opposed to finding nothing.

@@ -229,14 +229,19 @@ fn search_in(
     let deadline = start + wait;
     let silent_until = deadline.min(start + SILENT_WAIT);
     let mut notified = false;
+    // Kept from waiting for it until the next attempt has updated the index, or
+    // another process could take it in between.
+    let mut lock = None;
     loop {
-        if let Some(outcome) =
-            attempt_or_repair(root, options, &scope).with_context(|| hint(root))?
-        {
+        let outcome = attempt_or_repair(root, options, &scope, &mut lock);
+        if let Some(outcome) = outcome.with_context(|| hint(root))? {
             return Ok(outcome);
         }
+        if lock.is_some() {
+            continue;
+        }
         // Finding nothing would look the same as no matches.
-        let mut lock = lock_within(root, silent_until).with_context(|| hint(root))?;
+        lock = lock_within(root, silent_until).with_context(|| hint(root))?;
         if lock.is_none() && silent_until < deadline {
             if !notified {
                 on_wait();
@@ -263,17 +268,20 @@ fn attempt_or_repair(
     root: &Path,
     options: &SearchOptions,
     scope: &[String],
+    lock: &mut Option<File>,
 ) -> Result<Option<SearchOutcome>> {
     // Tantivy checks its files' footers but panics on some kinds of damage to
     // the data before them. In a search that happens on this thread; for
     // updates see `LexicalIndex::update_writer`.
     let commit = commit_file(&root.join(format!("v{SCHEMA_VERSION}")));
-    let first = catch_unwind(AssertUnwindSafe(|| attempt(root, options, scope, None)));
+    let first = catch_unwind(AssertUnwindSafe(|| {
+        attempt(root, options, scope, None, lock)
+    }));
     match first {
         Ok(Err(e)) if !is_corrupt(&e) => Err(e),
         Ok(Ok(outcome)) => Ok(outcome),
         // The index is only a cache: build it again.
-        Ok(Err(_)) | Err(_) => attempt(root, options, scope, Some(&commit)),
+        Ok(Err(_)) | Err(_) => attempt(root, options, scope, Some(&commit), lock),
     }
 }
 
@@ -287,11 +295,14 @@ fn commit_file(data_dir: &Path) -> Vec<u8> {
 /// [`commit_file`], delete it first. Returns `None` to try again once no other
 /// process has the lock: there is nothing to search until then, or the damaged
 /// index was replaced already.
+///
+/// Uses `lock` if it is held already, and releases it after the update.
 fn attempt(
     root: &Path,
     options: &SearchOptions,
     scope: &[String],
     damaged: Option<&[u8]>,
+    lock: &mut Option<File>,
 ) -> Result<Option<SearchOutcome>> {
     let data_dir = root.join(format!("v{SCHEMA_VERSION}"));
     let reset = damaged.is_some();
@@ -305,10 +316,14 @@ fn attempt(
         // Held only for the update; searching a commit needs no lock. With
         // `reset`, don't wait: by then the damaged index may have been replaced.
         let wait = if reset { Duration::ZERO } else { UPDATE_WAIT };
-        if let Some(_lock) = lock_within(root, Instant::now() + wait)? {
+        if lock.is_none() {
+            *lock = lock_within(root, Instant::now() + wait)?;
+        }
+        if lock.is_some() {
             remove_old_versions(root);
             if let Some(damaged) = damaged {
-                if commit_file(&data_dir) != damaged {
+                // `--reindex` replaces it anyway, and would do so again each time.
+                if !options.reindex && commit_file(&data_dir) != damaged {
                     return Ok(None);
                 }
                 remove_index(&data_dir);
@@ -316,6 +331,7 @@ fn attempt(
             synced = Some(sync(&data_dir, scope, rebuild)?);
         }
     }
+    *lock = None;
     let (snapshot, freshness, unreadable) = match synced {
         Some((snapshot, unreadable)) => (snapshot, Freshness::Synced, unreadable),
         None if scope.is_empty() => {
@@ -380,15 +396,13 @@ fn check_unchanged(data_dir: &Path, scope: &[String]) -> Result<Option<Synced>> 
 /// The last commit, for searching it while another process updates the index.
 /// `None` if there is none yet, or none with any of the documents in `scope`.
 fn last_commit(data_dir: &Path, scope: &[String]) -> Result<Option<Snapshot>> {
-    let manifest = Manifest::load(data_dir)?.unwrap_or_default();
-    if !scope.iter().any(|p| manifest.documents.contains_key(p)) {
-        return Ok(None);
-    }
     let Some(index) = LexicalIndex::open(&lexical_dir(data_dir))? else {
         return Ok(None);
     };
     let snapshot = index.snapshot()?;
-    Ok((!snapshot.is_empty()).then_some(snapshot))
+    // The manifest can list documents without records: those that couldn't be
+    // read when a damaged index was built again.
+    Ok(snapshot.has_any(scope)?.then_some(snapshot))
 }
 
 /// Bring the index up to date with the documents in `scope`, and drop those
