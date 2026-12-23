@@ -117,9 +117,11 @@ It fails, and says what to do, if something needs a decision:
   still have other terms in its files. So the license files of a package, and notices
   and other licenses next to them, have to be texts that are in the list
   `READ_TEXTS`, by checksum. The usual texts are in it, and lines with only a title
-  or a copyright don't count. Read a new one to the end before adding it. License
-  texts and comments in source code aren't checked like this, only for the names of
-  licenses that aren't permissive. All that goes into the file shows up in its diff.
+  or a copyright don't count. Read a new one to the end before adding it. Two things
+  aren't checked like this: files for a license that a package offers but that isn't
+  the one used, which are left out, and license texts and comments in source code,
+  which are only searched for the names of licenses that aren't permissive. All that
+  goes into the file shows up in its diff.
 - **A crate in `about.toml` declares another license.** cargo-about uses the license
   that a `clarify` entry has, whatever the crate declares. The list `CLARIFIED` has
   what each crate declared when its entry was written. Check both.

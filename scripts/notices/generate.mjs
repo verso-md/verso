@@ -122,8 +122,9 @@ const TOOLCHAIN_LIBRARIES = new Set(
 
 // The license texts that someone has read, and found that they ask for nothing but
 // their notice. A license file whose text isn't here fails, whatever license the
-// package declares, unless a list here has an entry for that package or file. The
-// key is the checksum of its words, as `termsChecksum` calculates it.
+// package declares, unless a list here has an entry for that package or file, or it
+// is for a license that the package offers and that isn't used. The key is the
+// checksum of its words, as `termsChecksum` calculates it.
 const READ_TEXTS = {
   // The usual texts.
   '0cf21bdfd1964a97': 'MIT',
@@ -228,7 +229,7 @@ const OFFERS_PERMISSIVE = /you may select, at your option, one of the above-list
 
 // Licenses that ask for more than their notice, or don't allow every use.
 const NOT_PERMISSIVE =
-  /general public licen[cs]e|\b[AL]?GPL|mozilla public|\bMPL\b|eclipse public|\bEPL\b|\bCDDL\b|apple public source|\bAPSL\b|creative commons|\bCC[- ]BY|server side public|business source licen[cs]e|commons clause|non-?commercial/i;
+  /general public licen[cs]e|\b[AL]?GPL|mozilla public|\bMPL\b|eclipse public|\bEPL\b|\bCDDL\b|apple public source|\bAPSL\b|creative commons|\bCC[- ]BY|server side public|\bSSPL\b|business source licen[cs]e|\bBUSL\b|open software licen[cs]e|\bOSL\b|commons clause|non-?commercial/i;
 
 // --- npm ---
 
@@ -367,7 +368,8 @@ const checksum = (text) => createHash('sha256').update(text).digest('hex').slice
 
 // Lines that differ between copies of the same license: its name, and whose
 // copyright it is.
-const TITLE = /^\W*((the )?(mit|isc|(\d-clause )?bsd( \d-clause)?|apache)( licen[cs]e)?\W*((mit|isc)\W*)?|all rights reserved\W*)$/i;
+const TITLE =
+  /^[^\p{L}\p{N}]*((the )?(mit|isc|(\d-clause )?bsd( \d-clause)?|apache)( licen[cs]e)?[^\p{L}\p{N}]*((mit|isc)[^\p{L}\p{N}]*)?|all rights reserved[^\p{L}\p{N}]*)$/iu;
 
 // The words in lower case that copyright lines can have, some of them names. A
 // line with another one, or with one of TERMS, may say more than whose copyright
