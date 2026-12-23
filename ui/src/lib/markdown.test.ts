@@ -334,22 +334,22 @@ describe('rewriteRelativeUrls', () => {
 describe('addImageParameter', () => {
   const render = (html: string, base: LinkBase, parameter: string) =>
     String(unified().use(remarkParse).use(remarkRehype, { allowDangerousHtml: true }).use(rehypeRaw)
-      .use(addImageParameter(() => parameter)).use(rewriteRelativeUrls(base)).use(rehypeStringify).processSync(html));
+      .use(addImageParameter(() => parameter, () => base)).use(rewriteRelativeUrls(base)).use(rehypeStringify).processSync(html));
   const src = (url: string, base: LinkBase = '') => /src="([^"]*)"/.exec(render(`<img src="${url}">`, base, 'rev=r1'))![1];
 
   it('names the revision at the address of each image on this server', () => {
-    expect(src('assets/a.png')).toBe('assets/a.png?rev=r1');
+    expect(src('assets/a.png')).toBe('/assets/a.png?rev=r1');
     expect(src('./assets/a.png', '/d/abc')).toBe('/d/abc/assets/a.png?rev=r1');
     expect(src('../assets/a.png', { prefix: '/d/id', path: 'x/spec' })).toBe('/d/assets/a.png?rev=r1');
-    expect(src('a.svg?v=2#part')).toBe('a.svg?v=2&#x26;rev=r1#part');
-    expect(src('a.svg#part')).toBe('a.svg?rev=r1#part');
+    expect(src('a.svg?v=2#part')).toBe('/a.svg?v=2&#x26;rev=r1#part');
+    expect(src('a.svg#part')).toBe('/a.svg?rev=r1#part');
   });
 
   it('asks for /assets/… below the document’s own address, as another one has the root', () => {
     // `verso commit` records it as assets/a.png, of this document.
     expect(src('/assets/a.png', '/d/abc')).toBe('/d/abc/assets/a.png?rev=r1');
     expect(src('/assets/a.png?v=2', { prefix: '/d/id', path: 'x/spec' })).toBe('/d/id/assets/a.png?v=2&#x26;rev=r1');
-    expect(src('/assets/a.png')).toBe('./assets/a.png?rev=r1');
+    expect(src('/assets/a.png')).toBe('/assets/a.png?rev=r1');
     expect(src('/http://x.example/a.png', '/d/abc')).toBe('/d/abc/http://x.example/a.png?rev=r1');
     // Already an address of a document, or of a revision.
     expect(src('/d/xyz/assets/a.png', '/d/abc')).toBe('/d/xyz/assets/a.png?rev=r1');
@@ -358,8 +358,18 @@ describe('addImageParameter', () => {
     expect(render('<img src="/assets/a.png">', '/d/abc', 'reload=1')).toContain('src="/assets/a.png?reload=1"');
   });
 
+  it('takes an absolute address on this server for what it is', () => {
+    const { origin, host } = window.location;
+    expect(src(`${origin}/assets/a.png`, '/d/abc')).toBe('/d/abc/assets/a.png?rev=r1');
+    expect(src(`//${host}/d/abc/assets/a.png#x`, '/d/abc')).toBe('/d/abc/assets/a.png?rev=r1#x');
+    expect(src(`${origin}/assets/a.png?rev=r0`, '/d/abc')).toBe(`${origin}/assets/a.png?rev=r0`);
+    // Its path alone would be an address on another server.
+    expect(src(`${origin}//x.example/a.png`, '/d/abc')).toBe(`${origin}//x.example/a.png`);
+    expect(render(`<img src="${origin}/assets/a.png">`, '/d/abc', 'reload=1')).toContain('src="/assets/a.png?reload=1"');
+  });
+
   it('leaves other images, and one that names a revision itself', () => {
-    for (const url of ['https://x.example/a.png', '//x.example/a.png', '/\\x.example/a.png', 'http:x.example/a.png', 'data:image/png;base64,AA', '#x', 'a.png?rev=r0']) {
+    for (const url of ['https://x.example/a.png', '//x.example/a.png', '/\\x.example/a.png', 'data:image/png;base64,AA', '#x', 'a.png?rev=r0']) {
       expect(src(url), url).toBe(url);
     }
   });
@@ -367,7 +377,7 @@ describe('addImageParameter', () => {
   it('leaves links, and shows the <img> of a <picture>', () => {
     expect(render('[a](assets/a.png)', '', 'rev=r1')).toBe('<p><a href="assets/a.png">a</a></p>');
     expect(render('<picture><source srcset="assets/dark.png"><img src="assets/a.png"></picture>', '', 'rev=r1'))
-      .toBe('<p><picture><img src="assets/a.png?rev=r1"></picture></p>');
+      .toBe('<p><picture><img src="/assets/a.png?rev=r1"></picture></p>');
   });
 
   it('changes nothing else without a revision', () => {

@@ -45,7 +45,7 @@
   } from '../lib/nestedHighlights';
   import type { Anchor, Comment, Suggestion } from '../lib/types';
   import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
-  import { linkBase } from '../lib/api';
+  import { linkBase, revisionImageBase } from '../lib/api';
   import { addDirAuto, addImageParameter, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
   import { clickedMarker, onTaskBox, renderedMarkers, retargetToNearestBox, syncTaskBoxes } from '../lib/taskBoxes';
   import { sameExceptTicks } from '../lib/taskList';
@@ -753,7 +753,7 @@
     .use(addSourcePositions)
     .use(rehypeSlug)
     .use(rehypeAutolinkHeadings, headingAnchorOptions)
-    .use(addImageParameter(imageParameter))
+    .use(addImageParameter(imageParameter, () => revisionImageBase(get(currentDocId), get(doc))))
     .use(rewriteRelativeUrls(() => linkBase(get(currentDocId), get(doc))))
     .use(rehypeSanitize, sanitizeSchema)
     .use(headingAnchorsOutOfTabOrder)

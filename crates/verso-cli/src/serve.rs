@@ -2542,8 +2542,7 @@ async fn get_revision(
 fn build_revision_detail_response(store: &Store, id: &str) -> Result<RevisionDetailResponse> {
     run_blocking_store(|| {
         let _guard = store.read_lock()?;
-        let rev_id = resolve_rev_id(store, id)?;
-        let rev = store.read_revision(&rev_id)?;
+        let rev = resolve_revision(store, id)?;
         let content_bytes = store.read_object(&rev.content_hash)?;
         let content = String::from_utf8(content_bytes).context("content is not valid UTF-8")?;
 
@@ -4711,12 +4710,18 @@ async fn serve_asset(
 /// must not send the file on disk instead.
 fn revision_asset(store: &Store, uri: &axum::http::Uri, path: &str) -> Option<Result<Response>> {
     let rev = named_revision(uri).transpose()?;
+    // `commit` records `assets/./a.png` as it is written, and browsers ask for
+    // `assets/a.png`, which is the same file.
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|segment| *segment != ".")
+    }
     // No lock, as for files on disk (see `configured_assets_dirs`): revisions and
     // blobs are never changed, only added or removed.
     let read = |rev: String| -> Result<Response> {
-        let rev = store.read_revision(&resolve_rev_id(store, &rev)?)?;
+        let rev = resolve_revision(store, &rev)?;
         let not_found = |what| NotFoundError(format!("revision {}: {what}: {path}", rev.rev_id));
-        let asset = rev.assets.iter().find(|asset| asset.path == path);
+        let mut assets = rev.assets.iter();
+        let asset = assets.find(|asset| segments(&asset.path).eq(segments(path)));
         let asset = asset.ok_or_else(|| not_found("no such file"))?;
         // Checked, as a blob can be damaged or only half written.
         let is_intact = |bytes: &Vec<u8>| objects::compute_asset_hash(bytes).0 == asset.hash;
@@ -5533,10 +5538,10 @@ async fn serve_spa_files(uri: axum::http::Uri) -> Response {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve a full revision ID or a unique prefix of one (at least 4 lowercase
+/// Read a revision by its full ID or a unique prefix of one (at least 4 lowercase
 /// hex characters). The ID comes from the URL, so it is validated before it
 /// touches the filesystem.
-fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
+fn resolve_revision(store: &Store, prefix: &str) -> Result<Revision> {
     let is_hex = prefix
         .bytes()
         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -5547,13 +5552,11 @@ fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
     // objects/ also holds content blobs, so a name only counts if it parses
     // as a revision. Otherwise a content hash would 500 in read_revision, and
     // a blob sharing a prefix with a revision would make the prefix ambiguous.
-    let is_revision = |name: &str| store.read_revision(name).is_ok();
+    let read = |name: &str| store.read_revision(name).ok();
 
     if prefix.len() == 64 {
-        if is_revision(prefix) {
-            return Ok(prefix.to_string());
-        }
-        return Err(RevisionLookupError::NotFound(prefix.to_string()).into());
+        return read(prefix)
+            .ok_or_else(|| RevisionLookupError::NotFound(prefix.to_string()).into());
     }
 
     let mut matches = Vec::new();
@@ -5561,8 +5564,8 @@ fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
     if let Ok(entries) = std::fs::read_dir(store.verso_dir().join("objects")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(prefix) && is_revision(&name) {
-                matches.push(name);
+            if name.starts_with(prefix) {
+                matches.extend(read(&name));
             }
         }
     }
@@ -6966,6 +6969,7 @@ mod tests {
             rev.rev_id
         };
         let old = commit(&[
+            ("assets/./dot.png", "dot"),
             ("assets/a b.svg", "<svg>old</svg>"),
             ("assets/lost.png", "lost"),
             ("assets/page.html", "<script>"),
@@ -7012,6 +7016,9 @@ mod tests {
                 ("a%20b.svg", &head[..], &head, "<svg>new</svg>", true),
                 ("page.html", &old[..], &old, "<script>", true),
                 ("removed.png", &old[..], &old, "removed", false),
+                // Recorded as `assets/./dot.png`. Browsers drop the `.`.
+                ("dot.png", &old[..], &old, "dot", false),
+                ("./dot.png", &old[..], &old, "dot", false),
             ] {
                 let uri = format!("{base}/{file}?x=1&rev={rev}");
                 let (status, headers, body) = get(router, uri.clone()).await;

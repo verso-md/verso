@@ -186,6 +186,35 @@ try:
         images({"shared": 430})
         ok("an image written as /assets/… is the revision's own, also if another document is the default one")
 
+        # ---- Local, other addresses of images, at `/` ----
+        other = os.path.join(HOME, "other")
+        os.makedirs(os.path.join(other, "media"))
+        verso("new", os.path.join(other, "other.md"))
+        config = os.path.join(other, ".verso.other", "config.toml")
+        with open(config) as f:
+            text = re.sub(r"(?m)^assets_dirs?\s*=.*\n", "", f.read())
+        assert "[document]\n" in text
+        with open(config, "w") as f:
+            f.write(text.replace("[document]\n", '[document]\nassets_dirs = ["media"]\n'))
+        other_port = free_port()
+        OTHER = f"http://127.0.0.1:{other_port}"
+        with open(os.path.join(other, "other.md"), "w") as f:
+            f.write(f"# Other\n\n![media](media/a.svg)\n\n![dot](media/./a.svg)\n\n![absolute]({OTHER}/media/a.svg)\n\n"
+                    '```mermaid\nflowchart LR\n  A@{ img: "/media/a.svg", label: "x", w: 60, h: 60 }\n```\n')
+        for width in [510, 530]:
+            with open(os.path.join(other, "media", "a.svg"), "w") as f:
+                f.write(svg(width))
+            verso("commit", os.path.join(other, "other.md"), "-m", f"{width} wide")
+        start(os.path.join(other, "other.md"), other_port)
+        wide = {r["message"]: r["rev_id"] for r in api("revisions", OTHER)}
+        page.goto(f"{OTHER}/?rev={wide['510 wide']}")
+        images({"media": 510, "dot": 510, "absolute": 510})
+        page.goto(f"{OTHER}/?rev={wide['530 wide']}")
+        images({"media": 530, "dot": 530, "absolute": 530})
+        expect(strip).to_contain_text("This is the latest revision.")
+        expect(strip).to_contain_text("Images in diagrams may be newer than this revision.")
+        ok("a revision's own images from another directory, with `.` in the path or an absolute address; diagrams in HEAD have a notice")
+
         # ---- Hosted ----
         with urllib.request.urlopen(urllib.request.Request(LOCAL, headers={"Accept": "text/html"})) as r:
             html = r.read().decode().replace(

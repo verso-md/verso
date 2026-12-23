@@ -26,9 +26,10 @@
   // On its own, as every live update replaces `$doc` but not this text: it is parsed once.
   let shownText = $derived($doc?.content ?? '');
   let imagesNotice = $derived.by(() => {
-    if (view === null || isHead) return '';
-    if ($imageRevision === null) return hasImages(shownText) ? OLD_IMAGES_NOTICE : '';
-    return hasImages(shownText, 'inDiagrams') ? OLD_DIAGRAM_IMAGES_NOTICE : '';
+    if (view === null) return '';
+    // Also in HEAD: the files on disk can have uncommitted changes.
+    if ($imageRevision !== null) return hasImages(shownText, 'inDiagrams') ? OLD_DIAGRAM_IMAGES_NOTICE : '';
+    return !isHead && hasImages(shownText) ? OLD_IMAGES_NOTICE : '';
   });
   // Comments and suggestions are hidden while one revision is shown (their
   // anchors point into the latest text); say so only when there are some to miss.

@@ -68,5 +68,10 @@ describe('RevisionStrip', () => {
     void unmount(strip!);
     const diagram = '```mermaid\nflowchart LR\n  A@{ img: "/assets/p.png" }\n```\n';
     expect(show('old1', diagram, 'x\n', 'head1', true)()).toContain(OLD_DIAGRAM_IMAGES_NOTICE);
+    void unmount(strip!);
+    // A diagram in HEAD loads the file on disk too, which can have uncommitted changes.
+    expect(show('head1', diagram, diagram, 'head1', true)()).toContain(OLD_DIAGRAM_IMAGES_NOTICE);
+    void unmount(strip!);
+    expect(show('head1', '![x](a.png)\n', 'x\n', 'head1', true)()).not.toContain('Images');
   });
 });

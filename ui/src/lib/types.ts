@@ -1,4 +1,6 @@
 export interface Doc {
+  /** Local server: names the document in `/d/<local_id>` URLs. */
+  local_id?: string;
   /** Local server: path within the served directory, without `.md`. */
   path?: string;
   content: string;

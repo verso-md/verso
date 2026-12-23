@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { DiskConflictError, DocumentFullError, HttpError, NoRemoteError, RateLimitedError, StaleRevisionError, StorageFullError, acceptSuggestion, connectWS, getRevision, getSuggestions, getWorkspaceDocs, postComment, postDoc, postDocEdits, postPush, postSuggestion, rejectSuggestion, resolveComment, writeErrorMessage } from './api';
+import { DiskConflictError, DocumentFullError, HttpError, NoRemoteError, RateLimitedError, StaleRevisionError, StorageFullError, acceptSuggestion, connectWS, getRevision, getSuggestions, getWorkspaceDocs, postComment, postDoc, postDocEdits, postPush, postSuggestion, rejectSuggestion, resolveComment, revisionImageBase, writeErrorMessage } from './api';
 import type { WriteIdentity } from './api';
 import { connectionStatus, signedOutOf } from './stores';
+import type { Doc } from './types';
 
 /** Mock the push, with the share check before it answering "has a remote". */
 function mockPush(status: number, body: string) {
@@ -16,6 +17,24 @@ function mockPush(status: number, body: string) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('revisionImageBase', () => {
+  const doc = { local_id: 'Ab3xYz09QrSt', path: 'a/plan' } as Doc;
+
+  it('is the document’s own address, also for a page at the root', () => {
+    const own = { prefix: '/d/Ab3xYz09QrSt', path: 'a/plan' };
+    expect(revisionImageBase(null, doc)).toEqual(own);
+    expect(revisionImageBase('Ab3xYz09QrSt', doc)).toEqual(own);
+  });
+
+  it('is the hosted document’s address, whatever its server sends', async () => {
+    vi.stubGlobal('__VERSO_API__', '/d/hosted');
+    vi.resetModules();
+    const hosted = await import('./api');
+    expect(hosted.revisionImageBase(null, doc)).toBe('/d/hosted');
+    vi.resetModules();
+  });
 });
 
 describe('getRevision', () => {
