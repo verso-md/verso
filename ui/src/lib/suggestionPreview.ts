@@ -114,8 +114,8 @@ export function locateAnchor(content: string, anchor: Locatable): { start: numbe
 }
 
 /** Every UTF-16 offset at which `exact` occurs in `content` between `prefix` and `suffix`. */
-function fitting(content: string, { exact, prefix, suffix }: Locatable): number[] {
-  return occurrences(content, prefix + exact + suffix).map(at => at + prefix.length);
+function* fitting(content: string, { exact, prefix, suffix }: Locatable): Generator<number> {
+  for (const at of occurrences(content, prefix + exact + suffix)) yield at + prefix.length;
 }
 
 /**
@@ -140,7 +140,7 @@ export function certainSpan(content: string, anchor: Locatable): { start: number
   };
   const spanAt = (start: number) => ({ start, end: start + composed.exact.length });
   if (anchor.start === undefined) {
-    const first = fitting(canonical, composed)[0];
+    const [first] = fitting(canonical, composed);
     return first === undefined ? null : spanAt(first);
   }
   const committed = spanAtOffset(canonical, anchor, anchor.start);
@@ -151,8 +151,8 @@ export function certainSpan(content: string, anchor: Locatable): { start: number
     return mapped;
   }
   if (committed) return committed;
-  const all = fitting(canonical, composed);
-  return all.length === 1 ? spanAt(all[0]) : null;
+  const [only, another] = fitting(canonical, composed);
+  return only !== undefined && another === undefined ? spanAt(only) : null;
 }
 
 interface Span { start: number; end: number }
@@ -298,14 +298,16 @@ function canonicalText(content: string): string {
 /** Texts up to this long are compared again at every position. */
 const SHORT_TEXT = 64;
 
-/** Every UTF-16 offset at which non-empty `text` occurs in `content`, overlapping ones included. */
-function occurrences(content: string, text: string): number[] {
-  const all: number[] = [];
+/**
+ * Every UTF-16 offset at which non-empty `text` occurs in `content`, in ascending order,
+ * overlapping ones included. Each is only looked for when it is asked for.
+ */
+function* occurrences(content: string, text: string): Generator<number> {
   let at = content.indexOf(text);
-  if (at < 0) return all;
+  if (at < 0) return;
   if (text.length <= SHORT_TEXT) {
-    for (; at >= 0; at = content.indexOf(text, at + 1)) all.push(at);
-    return all;
+    for (; at >= 0; at = content.indexOf(text, at + 1)) yield at;
+    return;
   }
   // Knuth-Morris-Pratt: a long text in a long run of the same character would take
   // quadratic time above. For each start of `text`, how much of it also ends it.
@@ -319,18 +321,17 @@ function occurrences(content: string, text: string): number[] {
     while (n > 0 && content.charCodeAt(i) !== text.charCodeAt(n)) n = borders[n - 1];
     if (content.charCodeAt(i) === text.charCodeAt(n)) n++;
     if (n === text.length) {
-      all.push(i + 1 - n);
+      yield i + 1 - n;
       n = borders[n - 1];
     }
   }
-  return all;
 }
 
 /**
  * Which of `offsets` (UTF-16, ascending) is nearest code point `usv` of `content`,
  * in code points, as anchors count them. The earlier one in a tie.
  */
-function nearest(content: string, offsets: number[], usv: number): number | null {
+function nearest(content: string, offsets: Iterable<number>, usv: number): number | null {
   let best: number | null = null;
   let bestDistance = Infinity;
   let i = 0;
@@ -339,6 +340,8 @@ function nearest(content: string, offsets: number[], usv: number): number | null
     for (; i < at; count++) i += (content.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
     const distance = Math.abs(count - usv);
     if (distance < bestDistance) [best, bestDistance] = [at, distance];
+    // Later ones are only further away.
+    if (count >= usv) break;
   }
   return best;
 }
@@ -383,7 +386,7 @@ export function approximateAnchor(
   if (exactly) return exactly.start;
   const { exact, prefix, suffix, start } = anchor;
   if (!exact) return null;
-  const all = occurrences(content, exact);
+  const all = [...occurrences(content, exact)];
   const keepsContext = all.filter(at =>
     (!!prefix && at >= prefix.length && content.startsWith(prefix, at - prefix.length))
     || (!!suffix && content.startsWith(suffix, at + exact.length)));

@@ -1920,6 +1920,19 @@ impl<'a> AnchoredText<'a> {
         }
     }
 
+    /// Where the text at the byte range `span` of the committed text is in the
+    /// document, as [`moved_span`](crate::edit::moved_span) finds it. `None` if it is
+    /// empty or there is no committed text.
+    pub fn moved_from_committed(
+        &self,
+        span: std::ops::Range<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        let committed = self.committed.filter(|_| !span.is_empty())?;
+        self.from_committed
+            .get_or_init(|| LineEdits::new(committed, self.text))
+            .moved_span(span)
+    }
+
     /// The byte range of the anchored text in the document, to replace it, or
     /// `None` if there is no such text. An error if it isn't certain that it is
     /// the text the anchor was made for: that is never guessed.
@@ -2499,6 +2512,13 @@ mod tests {
         // Half of the character isn't there any more.
         let a = spot(raw, "Cafe", 3, ("Un ", ""));
         assert_eq!(locate(raw, &a), Err(UnsureAnchor::Edited));
+    }
+
+    #[test]
+    fn locating_whitespace_that_is_not_in_canonical_text_finds_nothing() {
+        let a = spot("\t\n", "\t", 0, ("", ""));
+        let found = locate_anchored_text("\n", "\t\n", Some("\n"), &a);
+        assert_eq!(found, Err(UnsureAnchor::Edited));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { acceptedContext, affectedRange, classifySuggestion, certainSpan, locateAnchor, sectionHeading, suggestionPreview as preview } from './suggestionPreview';
 
 // Blocks render with a dir (see addDirAuto); these tests are about structure, so
@@ -100,6 +100,17 @@ describe('locateAnchor', () => {
     const found = starts.map(start => locateAnchor(text, { exact: long, prefix: '', suffix: '', start: start + 1 }));
     expect(found.map(at => at?.start)).toEqual([0, 2, 100, 102, 104]);
     expect(classifySuggestion(half, content).kind).toBe('replace');
+  });
+
+  it('stops looking once later matches cannot be nearer', () => {
+    const content = 'x ' + 'a '.repeat(10_000);
+    const indexOf = vi.spyOn(String.prototype, 'indexOf');
+    // Neither offset is that of a match. The second is as far from two of them.
+    const found = [1, 5].map(start => locateAnchor(content, { exact: 'a', prefix: '', suffix: '', start }));
+    const searches = indexOf.mock.calls.length;
+    indexOf.mockRestore();
+    expect(found.map(at => at?.start)).toEqual([2, 4]);
+    expect(searches).toBeLessThan(10);
   });
 
   it('returns null when the text is gone', () => {
