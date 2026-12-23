@@ -8205,7 +8205,7 @@ mod tests {
                 contributor_id: None,
             });
             store.write_config(&config).unwrap();
-            let made = ops::create_suggestion(&store, &target, "X", ops::Agent(None));
+            let made = ops::create_suggestion(&store, &target, "X", None, ops::Agent(None));
             let id = made.unwrap().value.id;
             let resp = build_router(DocRegistry::single(store.clone()))
                 .oneshot(

@@ -13,7 +13,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -84,15 +84,13 @@ impl Notice {
 /// Why an operation failed.
 #[derive(Debug)]
 pub(crate) struct Error {
-    /// The CLI only shows the message; `verso mcp` will use this.
-    #[allow(dead_code)]
+    /// For `verso mcp`. The CLI only shows the message.
     pub(crate) kind: ErrorKind,
     /// Notices from before the failure. Still to be shown: what they report
     /// has happened.
     pub(crate) notices: Vec<Notice>,
     /// Where a comment or suggestion could go instead, if its target wasn't
     /// found or is ambiguous. The message lists these too.
-    #[allow(dead_code)]
     pub(crate) candidates: Vec<Candidate>,
     /// The message and its causes.
     pub(crate) cause: anyhow::Error,
@@ -464,7 +462,10 @@ pub(crate) struct Status {
     pub(crate) message: Option<String>,
     /// Whether the text differs from `head`.
     pub(crate) modified: bool,
+    /// Replies included.
     pub(crate) active_comments: usize,
+    /// Threads whose first comment is active, as [`list_annotations`] lists.
+    pub(crate) open_threads: usize,
     pub(crate) resolved_comments: usize,
     pub(crate) pending_suggestions: usize,
     pub(crate) accepted_suggestions: usize,
@@ -503,6 +504,12 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             };
             comments.iter().filter(counted).count()
         };
+        let open_threads = comments
+            .iter()
+            .filter(|obj| is_type(obj, "comment"))
+            .filter(|obj| text(obj, "parent_comment_id").is_none())
+            .filter(|obj| text(obj, "status").as_deref() == Some("active"))
+            .count();
 
         // A broken asset setup shouldn't hide the rest.
         let (assets, assets_error) = match asset_status(store, &canonical, &head_rev.assets) {
@@ -515,6 +522,7 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             author: format_contributor_display(store, &head_rev.contributor),
             modified,
             active_comments: count("comment", "active"),
+            open_threads,
             resolved_comments: count("comment", "resolved"),
             pending_suggestions: count("suggestion", "pending"),
             accepted_suggestions: count("suggestion", "accepted"),
@@ -807,6 +815,84 @@ pub(crate) fn list_suggestions(store: &Store, all: bool) -> OpResult<Vec<Suggest
     })
 }
 
+/// A comment that isn't a reply, and the replies to it.
+#[derive(Debug, Serialize)]
+pub(crate) struct Thread {
+    pub(crate) comment: CommentInfo,
+    /// Oldest first (spec §15.1).
+    pub(crate) replies: Vec<CommentInfo>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Annotations {
+    pub(crate) threads: Vec<Thread>,
+    pub(crate) suggestions: Vec<SuggestionInfo>,
+}
+
+/// The open threads with their active replies, and the pending suggestions.
+/// With `all`, everything there is. Resolving a thread only changes its first
+/// comment, so that says whether the thread is open.
+pub(crate) fn list_annotations(store: &Store, all: bool) -> OpResult<Annotations> {
+    run(|_| {
+        let _guard = store.read_lock()?;
+        let records = store.read_comments()?;
+        let contributors = store.read_contributors().unwrap_or_default();
+
+        let (replies, roots): (Vec<CommentInfo>, Vec<CommentInfo>) = records
+            .iter()
+            .filter(|obj| is_type(obj, "comment"))
+            .map(|obj| CommentInfo::read(obj, &contributors))
+            .partition(|comment| comment.parent_comment_id.is_some());
+        let mut threads: Vec<Thread> = roots
+            .into_iter()
+            .map(|comment| Thread {
+                comment,
+                replies: Vec::new(),
+            })
+            .collect();
+        let by_id: HashMap<String, usize> = threads
+            .iter()
+            .enumerate()
+            .map(|(i, thread)| (thread.comment.id.clone(), i))
+            .collect();
+        for reply in replies {
+            // From before replies had a `thread_id`, if it has none.
+            let root = reply
+                .thread_id
+                .as_ref()
+                .or(reply.parent_comment_id.as_ref());
+            match root.and_then(|id| by_id.get(id)) {
+                Some(&i) => threads[i].replies.push(reply),
+                // Its thread is missing. Listed by itself rather than left out.
+                None => threads.push(Thread {
+                    comment: reply,
+                    replies: Vec::new(),
+                }),
+            }
+        }
+        if !all {
+            threads.retain(|thread| thread.comment.status == "active");
+        }
+        for Thread { replies, .. } in &mut threads {
+            if !all {
+                replies.retain(|reply| reply.status == "active");
+            }
+            replies.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+        }
+
+        let suggestions = records
+            .iter()
+            .filter(|obj| is_type(obj, "suggestion"))
+            .map(|obj| SuggestionInfo::read(obj, &contributors))
+            .filter(|suggestion| all || suggestion.status == "pending")
+            .collect();
+        Ok(Annotations {
+            threads,
+            suggestions,
+        })
+    })
+}
+
 /// A comment to add.
 #[derive(Default)]
 pub(crate) struct NewComment<'a> {
@@ -864,16 +950,7 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
 
         // Only now, as this can write to the store.
         let (contributor_id, contributor_name, contributor_email) = match new.author {
-            Some(author) => {
-                let (name, email) = parse_author_string(author)?;
-                let agent = agent.name()?;
-                let cid = match agent.as_deref() {
-                    Some(agent) => compute_agent_contributor_id(&email, agent),
-                    None => compute_contributor_id(&email),
-                };
-                register_contributor(store, &cid, &name, &email, agent)?;
-                (cid, name, email)
-            }
+            Some(author) => register_author(store, author, agent)?,
             None => ensure_contributor(store, agent, notices)?,
         };
 
@@ -966,11 +1043,12 @@ pub(crate) fn resolve_comment(
 }
 
 /// Suggest replacing `target` in `HEAD`'s text with `replacement`, or deleting
-/// it if that is empty.
+/// it if that is empty. `author` is `Name <email>`, if not the configured one.
 pub(crate) fn create_suggestion(
     store: &Store,
     target: &AnchorTarget,
     replacement: &str,
+    author: Option<&str>,
     agent: Agent,
 ) -> OpResult<SuggestionInfo> {
     run_write(store, |notices, changed| {
@@ -979,8 +1057,10 @@ pub(crate) fn create_suggestion(
         // NFC-normalize replacement text per spec Section 3.7
         let replacement_nfc: String = replacement.nfc().collect();
 
-        let (contributor_id, contributor_name, contributor_email) =
-            ensure_contributor(store, agent, notices)?;
+        let (contributor_id, contributor_name, contributor_email) = match author {
+            Some(author) => register_author(store, author, agent)?,
+            None => ensure_contributor(store, agent, notices)?,
+        };
         let created_at = now_iso8601();
         let id = compute_suggestion_id(&contributor_id, &created_at, &replacement_nfc, &anchor);
 
@@ -1604,7 +1684,7 @@ fn git_identity_notice(store: &Store, name: &str, email: &str) -> String {
 }
 
 /// Parse an author string in "Name <email>" format into (name, email).
-fn parse_author_string(author: &str) -> Result<(String, String)> {
+pub(crate) fn parse_author_string(author: &str) -> Result<(String, String)> {
     let author = author.trim();
     if let Some(lt) = author.find('<') {
         let rest = &author[lt + 1..];
@@ -1700,6 +1780,19 @@ pub(crate) fn ensure_contributor(
     let cid = match agent.as_deref() {
         Some(agent) => compute_agent_contributor_id(&email, agent),
         None => cid,
+    };
+    register_contributor(store, &cid, &name, &email, agent)?;
+    Ok((cid, name, email))
+}
+
+/// [`ensure_contributor`] for an `author` (`Name <email>`) given for one
+/// operation, so without writing them to the config.
+fn register_author(store: &Store, author: &str, agent: Agent) -> Result<(String, String, String)> {
+    let (name, email) = parse_author_string(author)?;
+    let agent = agent.name()?;
+    let cid = match agent.as_deref() {
+        Some(agent) => compute_agent_contributor_id(&email, agent),
+        None => compute_contributor_id(&email),
     };
     register_contributor(store, &cid, &name, &email, agent)?;
     Ok((cid, name, email))
@@ -2916,6 +3009,52 @@ mod tests {
         add_comment(store, new, AGENT)
     }
 
+    #[test]
+    fn list_annotations_groups_threads() {
+        let (_dir, store) = doc("One\n");
+        let add = |id: &str, status: &str, at: u32, root: Option<&str>| {
+            let record = json!({
+                "id": id, "type": "comment", "status": status, "contributor": "c", "body": id,
+                "thread_id": root.unwrap_or(id), "parent_comment_id": root,
+                "created_at": format!("2026-01-01T00:00:0{at}.000Z"),
+            });
+            store.append_comment(&record.to_string()).unwrap();
+        };
+        // Stored before the thread's first comment and out of order, as after a merge.
+        add("late", "active", 3, Some("open"));
+        add("b", "active", 2, Some("open"));
+        add("a", "active", 2, Some("open"));
+        add("gone", "deleted", 2, Some("open"));
+        add("open", "active", 1, None);
+        add("done", "resolved", 1, None);
+        add("after", "active", 2, Some("done"));
+        add("lost", "active", 2, Some("missing"));
+
+        let ids = |all| -> Vec<(String, Vec<String>)> {
+            let threads = list_annotations(&store, all).unwrap().value.threads;
+            let ids = |t: Thread| (t.comment.id, t.replies.into_iter().map(|r| r.id).collect());
+            threads.into_iter().map(ids).collect()
+        };
+        let thread = |id: &str, replies: &[&str]| {
+            let replies = replies.iter().map(|r| r.to_string()).collect();
+            (id.to_string(), replies)
+        };
+        assert_eq!(
+            ids(false),
+            [thread("open", &["a", "b", "late"]), thread("lost", &[])]
+        );
+        assert_eq!(
+            ids(true),
+            [
+                thread("open", &["a", "b", "gone", "late"]),
+                thread("done", &["after"]),
+                thread("lost", &[]),
+            ]
+        );
+        let status = status(&store).unwrap().value;
+        assert_eq!((status.open_threads, status.active_comments), (1, 6));
+    }
+
     fn on_line(line: usize) -> NewComment<'static> {
         NewComment {
             body: "Hm",
@@ -3144,7 +3283,7 @@ mod tests {
         assert_fails(comment(&store, reply), no_match);
 
         // The text is in HEAD but no longer in the working copy.
-        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", None, AGENT)
             .unwrap()
             .value
             .id;
@@ -3157,7 +3296,7 @@ mod tests {
         let (_dir, store) = doc("one\n\none\n");
         let ambiguous = ErrorKind::Ambiguous;
         assert_fails(comment(&store, quoting("one")), ambiguous);
-        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", None, AGENT)
             .unwrap()
             .value
             .id;
@@ -3188,7 +3327,7 @@ mod tests {
         resolve_comment(&store, &id, AGENT).unwrap();
         assert_fails(resolve_comment(&store, &id, AGENT), ErrorKind::NotActive);
 
-        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", None, AGENT)
             .unwrap()
             .value
             .id;
@@ -3205,7 +3344,7 @@ mod tests {
     fn suggestions_with_detached_anchors_are_not_applied() {
         let text = "The quick brown fox jumps over the lazy dog.";
         let (_dir, store) = doc(&format!("{text}\n\nzzz\n"));
-        let id = create_suggestion(&store, &AnchorTarget::Line(1), "New.", AGENT)
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "New.", None, AGENT)
             .unwrap()
             .value
             .id;
@@ -3237,7 +3376,7 @@ mod tests {
     }
 
     fn suggest(store: &Store, target: &AnchorTarget, text: &str) -> OpResult<SuggestionInfo> {
-        create_suggestion(store, target, text, AGENT)
+        create_suggestion(store, target, text, None, AGENT)
     }
 
     /// `result` failed, having written nothing. Returns the message and the
@@ -3583,7 +3722,7 @@ mod tests {
     #[test]
     fn a_suggestion_for_another_revision_is_stale() {
         let (_dir, store) = doc("one\n");
-        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", None, AGENT)
             .unwrap()
             .value
             .id;
@@ -3597,7 +3736,7 @@ mod tests {
     #[test]
     fn an_edit_made_meanwhile_is_reported() {
         let (_dir, store) = doc("one\n");
-        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", None, AGENT)
             .unwrap()
             .value
             .id;
@@ -3619,7 +3758,7 @@ mod tests {
         let invalid = ErrorKind::InvalidInput;
         // Out of range, blank, and a code fence.
         for line in [0, 9, 2, 3] {
-            let result = create_suggestion(&store, &AnchorTarget::Line(line), "x", AGENT);
+            let result = create_suggestion(&store, &AnchorTarget::Line(line), "x", None, AGENT);
             assert_fails(result, invalid);
         }
         for line in [0, 9, 2] {
@@ -3732,7 +3871,7 @@ mod tests {
         let comments = list_comments(&store, true).unwrap().value;
         assert_eq!(comments[1].stored_anchor_state, AnchorState::Stale);
 
-        let suggested = create_suggestion(&store, &AnchorTarget::Line(3), "TWO", AGENT)
+        let suggested = create_suggestion(&store, &AnchorTarget::Line(3), "TWO", None, AGENT)
             .unwrap()
             .value;
         assert_eq!(suggested.anchor_state, Some(AnchorState::Attached));
@@ -3744,7 +3883,7 @@ mod tests {
     fn applying_a_suggestion_reports_everything_it_did() {
         let (_dir, store) = doc("one\n\ntwo\n");
         let suggest = |line, text| {
-            let created = create_suggestion(&store, &AnchorTarget::Line(line), text, AGENT);
+            let created = create_suggestion(&store, &AnchorTarget::Line(line), text, None, AGENT);
             created.unwrap().value.id
         };
         let id = suggest(1, "ONE");
@@ -3814,7 +3953,8 @@ mod tests {
             last_seen(&store) != before
         };
         let suggest = || {
-            let created = create_suggestion(&store, &AnchorTarget::Line(1), "x", AGENT).unwrap();
+            let created =
+                create_suggestion(&store, &AnchorTarget::Line(1), "x", None, AGENT).unwrap();
             created.value.id
         };
         assert!(recorded(&|| drop(comment(&store, on_line(1)).unwrap())));
@@ -3845,7 +3985,7 @@ mod tests {
         // One that fails after changing the file or HEAD is recorded too.
         for and_commit in [false, true] {
             let (_dir, store) = doc("one\n");
-            let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+            let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", None, AGENT)
                 .unwrap()
                 .value
                 .id;

@@ -31,6 +31,11 @@ pub(crate) const TOPICS: &[Topic] = &[
         summary: "fast-forward rejections, pull -> merge -> push, auto-merge",
         body: include_str!("guides/merge.md"),
     },
+    Topic {
+        name: "mcp",
+        summary: "the MCP server for AI apps: setup, tools, errors",
+        body: include_str!("guides/mcp.md"),
+    },
 ];
 
 /// The hint appended to errors that a guide topic explains.
@@ -51,17 +56,19 @@ fn topic_list() -> String {
 }
 
 pub(crate) fn run(topic: Option<&str>) -> Result<()> {
+    if topic.is_none() {
+        println!("Usage: verso guide <topic>\n");
+    }
+    print!("{}", text(topic)?);
+    Ok(())
+}
+
+/// The text of a topic, or the list of topics.
+pub(crate) fn text(topic: Option<&str>) -> Result<String> {
     match topic {
-        None => {
-            println!("Usage: verso guide <topic>\n\nTopics:");
-            print!("{}", topic_list());
-            Ok(())
-        }
+        None => Ok(format!("Topics:\n{}", topic_list())),
         Some(name) => match TOPICS.iter().find(|t| t.name == name) {
-            Some(t) => {
-                print!("{}", t.body);
-                Ok(())
-            }
+            Some(t) => Ok(t.body.to_string()),
             None => bail!(
                 "unknown guide topic '{}'. Topics:\n{}",
                 name,

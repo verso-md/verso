@@ -438,6 +438,40 @@ Its responses, like the daemon's, can't be shown in a frame.
 
 No credentials are needed by default. With `--auth`, requests need them as on the daemon; the token is new on each run, and is printed at startup along with a sign-in link that works once.
 
+## `verso mcp [--author "<name> <<email>>"]`
+
+Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read and review documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr.
+
+| Tool | Arguments | Result |
+|------|-----------|--------|
+| `guide` | `topic?` | The text of `verso guide <topic>`, or the list of topics |
+| `read` | `path`, `offset?`, `limit?`, `max_block_chars?`, `grep?` | As `verso read --json`, with `remaining_blocks` (how many blocks follow) and, if there are any, `next_offset` (the `offset` that continues) |
+| `status` | `path` | `head`, `modified` (whether there are uncommitted changes), `open_comments` (unresolved threads) and `pending_suggestions` |
+| `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
+| `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
+| `list_annotations` | `path`, `include_closed?` | `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions |
+
+- No tool changes the `.md` file or creates a revision.
+- `path` is absolute, or relative to the server's working directory.
+- `read` returns at most 50 blocks, of at most 2000 characters each, unless `limit` and `max_block_chars` say otherwise.
+- `anchor`, and `exact` with `occurrence?`, are the targets `--anchor`, and `--quote` with `--occurrence`, of `comment add` and `suggest create`, with the same rules.
+- A comment has `id`, `status`, `author`, `text` and `created_at`, and a reply also `reply_to`. A suggestion has `replacement` instead of `text`, and `rejection_reason` if one was given. If they are on some text, `exact` is that text, `prefix` and `suffix` are the text around it, and `anchor_state` is `attached`, `stale` or `orphaned` (only while open or pending).
+
+Results are given as structured content, and as the same JSON in a text block; `guide` returns only text. A failed call is a tool error (`isError`) with an object `error`, and the server keeps running. The object has a `code`, a `message`, sometimes a `hint`, and, if the target wasn't found or is ambiguous, `candidates`: the closest blocks or the matches, each with `token`, `line` and `text`. The codes are:
+
+| Code | Meaning |
+|------|---------|
+| `not_a_document` | The path isn't a verso document |
+| `dirty_working_copy` | The target can't be used because of uncommitted changes |
+| `working_copy_changed`, `busy` | Another program was using the document. Trying again may work |
+| `no_match` | No such text, block or comment |
+| `ambiguous` | The text or ID prefix matches more than once, or the number of identical blocks changed |
+| `no_author` | No author can be resolved (Section 8) |
+| `invalid_input` | An argument is missing, unknown, malformed or out of range |
+| `other` | Anything else, such as an I/O error |
+
+Comments and suggestions are by the contributor that Section 8 resolves, with the agent of `--agent` or `VERSO_AGENT` (Section 8.1). `--author` names another person instead. That author is recorded as a contributor of the document, but MUST NOT be written to its `config.toml`.
+
 # 5. Exit Codes
 
 | Code | Meaning |
