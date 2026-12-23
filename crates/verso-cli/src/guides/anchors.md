@@ -83,8 +83,9 @@ suggestion against the new text:
 - **attached**: the anchored text was found. No tag in `comment list`.
 - **stale** (`[STALE]`): found, but it may not be the same text any more. The
   text changed noticeably, it is now part of a longer word or number (`10` in
-  `100`), or the text on both sides of it changed. Check that the comment still
-  applies. A stale suggestion cannot be applied.
+  `100`), the text on both sides of it changed, or it may be in another cell of
+  a table. Check that the comment still applies. A stale suggestion cannot be
+  applied.
 - **orphaned** (`[ORPHANED]`): the text was removed or can't be located. The
   comment keeps its original quote; nothing is deleted. An orphaned
   suggestion cannot be applied.
@@ -96,6 +97,11 @@ verso comment doc.md list
 A change on one side of the text, or to other paragraphs, doesn't normally make
 an annotation stale. Moving the paragraph it is in doesn't either. Formatting
 the text does, as in `**10**`, because that changes both sides.
+
+In a table, the `|` and the padding around a cell don't count, so aligning the
+columns keeps annotations attached. So do most changes to one other row or cell.
+An annotation usually becomes stale if its row is moved away from the rows next
+to it, or if a column is added, removed or moved.
 
 A stale comment moves to the text that was found, so it can lose its `[STALE]`
 tag on the next commit. Check for the tag after each commit.

@@ -5,7 +5,9 @@
 //! changed test. Nothing here says that such a case is how it should be.
 //!
 //! - One test per kind of edit, on one table, with an anchor on each kind of target.
-//! - The smallest examples of a wrong cell, in `wrong_today_*`.
+//! - Small tables in which the context is easily mistaken for that of another cell. Those
+//!   that still end up on a wrong cell are in `wrong_today_*`.
+//! - Tables in quotes and lists, and text with a `|` that isn't a table.
 //! - `counts_on_random_tables`: the same edits on random tables with a fixed seed. To
 //!   see its counts, and the smallest wrong example of each edit, run:
 //!
@@ -219,6 +221,34 @@ impl Table {
 }
 
 impl Rendered {
+    /// The same document in a block quote.
+    fn quoted(&self) -> Rendered {
+        let mut text = String::new();
+        // The new offset of each character, and of the end.
+        let mut moved = vec![0; self.text.chars().count() + 1];
+        let (mut from, mut to) = (0, 0);
+        for line in self.text.split_inclusive('\n') {
+            let quote = if line == "\n" { ">" } else { "> " };
+            write!(text, "{quote}{line}").unwrap();
+            to += quote.len();
+            for _ in line.chars() {
+                moved[from] = to;
+                (from, to) = (from + 1, to + 1);
+            }
+        }
+        moved[from] = to;
+        let span = |span: &Range<usize>| moved[span.start]..moved[span.end];
+        Rendered {
+            text,
+            cells: (self.cells.iter())
+                .map(|(row, col, at)| (*row, *col, span(at)))
+                .collect(),
+            lines: (self.lines.iter())
+                .map(|(row, at)| (*row, span(at)))
+                .collect(),
+        }
+    }
+
     /// Where `target` is, or `None` if it was removed.
     fn span(&self, target: Target) -> Option<Range<usize>> {
         let mut of_row = self.cells.iter().filter(|cell| cell.0 == target.row());
@@ -327,10 +357,13 @@ fn outcome(after: &Value, new: &Rendered, target: Target) -> Outcome {
 
 /// The outcomes for a comment and a suggestion on `target` when `old` becomes `new`.
 fn reanchor_both(old: &Table, new: &Table, target: Target) -> [Outcome; 2] {
-    let (old, new) = (old.render(), new.render());
-    records(&old, target).map(|record| {
+    reanchor_rendered(&old.render(), &new.render(), target)
+}
+
+fn reanchor_rendered(old: &Rendered, new: &Rendered, target: Target) -> [Outcome; 2] {
+    records(old, target).map(|record| {
         let after = commit(&record, &new.text, "rev2");
-        outcome(&after, &new, target)
+        outcome(&after, new, target)
     })
 }
 
@@ -664,8 +697,8 @@ fn column_added() {
             (ONCE, Stale, Stale),
             (LINE, Stale, Stale),
             (SELECTION, Stale, Stale),
-            (HEADER_CELL, Stale, Stale),
-            (HEADER_SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -704,8 +737,8 @@ fn another_column_removed() {
             (ONCE, Stale, Stale),
             (LINE, Orphaned, Orphaned),
             (SELECTION, Orphaned, Orphaned),
-            (HEADER_CELL, Stale, Stale),
-            (HEADER_SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+            (HEADER_SELECTION, Right, Right),
         ],
     );
     check(
@@ -774,7 +807,7 @@ fn column_widths_changed() {
         "padded",
         |t| t.padded = true,
         &[
-            (REPEATED, Orphaned, Orphaned),
+            (REPEATED, Right, Right),
             (ONCE, Right, Right),
             (LINE, Right, Right),
             (SELECTION, Right, Right),
@@ -876,69 +909,70 @@ fn one_of_two_identical_rows_removed() {
     check_twins(7, false, [[StaleElsewhere, Stale]; 4]);
 }
 
-/// If the two rows are adjacent, the text doesn't tell which one was removed.
+/// If the two rows are adjacent, the text doesn't tell which one was removed. So this is
+/// the price for the other case, in which the anchored one is still there.
 #[test]
 fn wrong_today_identical_row_directly_below_after_the_anchored_one_is_removed() {
     check_twins(4, false, [[Wrong, Wrong]; 4]);
 }
 
 // ---------------------------------------------------------------------------
-// The smallest examples of a wrong cell
+// Cells whose context is easily mistaken for another one's
 // ---------------------------------------------------------------------------
 
-/// Assert that a comment and a suggestion on `target` are attached to `wrong` after
-/// `edit`, which is another cell.
+/// Assert the outcomes for a comment and a suggestion on `target` after `edit`, also if the
+/// table is in a block quote.
 #[track_caller]
-fn check_wrong(rows: &[&str], edit: impl Fn(&mut Table), target: Target, wrong: Target) {
+fn check_small(rows: &[&str], edit: impl Fn(&mut Table), target: Target, expected: [Outcome; 2]) {
     let old = Table::parse(rows);
     let mut new = old.clone();
     edit(&mut new);
-    assert_eq!(reanchor_both(&old, &new, target), [Wrong, Wrong]);
-    let new = new.render();
-    for record in records(&old.render(), target) {
-        let anchor = anchor_of(&commit(&record, &new.text, "rev2"));
-        assert_eq!(Some(anchor.start..anchor.end), new.span(wrong));
+    let (old, new) = (old.render(), new.render());
+    for (old, new) in [(old.quoted(), new.quoted()), (old, new)] {
+        let actual = reanchor_rendered(&old, &new, target);
+        assert_eq!(actual, expected, "{}", new.text);
     }
 }
+
+/// Stale, and for a comment, on another cell.
+const STALE: [Outcome; 2] = [StaleElsewhere, Stale];
 
 // In the last cell of a table, only ` |` is after the text. That fits after every cell.
 
 const TWO_ROWS: &[&str] = &["Task | Done", "a | Yes", "b | Yes"];
+const LAST_CELL: Target = Target::Cell(2, 1);
 
 #[test]
-fn wrong_today_last_cell_when_its_row_is_removed() {
-    let edit = |t: &mut Table| t.remove_row(2);
-    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+fn last_cell_when_its_row_is_removed() {
+    check_small(TWO_ROWS, |t| t.remove_row(2), LAST_CELL, STALE);
 }
 
 #[test]
-fn wrong_today_last_cell_when_it_is_edited() {
+fn last_cell_when_it_is_edited() {
     let edit = |t: &mut Table| *t.cell(2, 1) = "No".to_string();
-    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+    check_small(TWO_ROWS, edit, LAST_CELL, STALE);
 }
 
 #[test]
-fn wrong_today_last_cell_when_rows_are_swapped() {
-    let edit = |t: &mut Table| t.rows.swap(1, 2);
-    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+fn last_cell_when_rows_are_swapped() {
+    check_small(TWO_ROWS, |t| t.rows.swap(1, 2), LAST_CELL, STALE);
 }
 
 #[test]
-fn wrong_today_last_cell_when_a_similar_row_is_inserted_directly_above() {
+fn last_cell_when_a_similar_row_is_inserted_directly_above() {
     let edit = |t: &mut Table| t.insert_row(2, cells("c | Yes"));
-    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(3, 1));
+    check_small(TWO_ROWS, edit, LAST_CELL, [Right; 2]);
 }
 
 #[test]
-fn wrong_today_last_cell_when_its_column_is_removed() {
+fn last_cell_when_its_column_is_removed() {
     let rows = &["Task | Done | Live", "a | No | No", "b | Yes | Yes"];
-    let edit = |t: &mut Table| t.remove_col(2);
-    check_wrong(rows, edit, Target::Cell(2, 2), Target::Cell(2, 1));
+    check_small(rows, |t| t.remove_col(2), Target::Cell(2, 2), STALE);
 }
 
 /// No content changes here, only spaces and dashes.
 #[test]
-fn wrong_today_last_cell_when_only_column_widths_change() {
+fn last_cell_when_only_column_widths_change() {
     let rows = &[
         "Service | Owner | Days",
         "audit | Ravi | 10",
@@ -946,33 +980,80 @@ fn wrong_today_last_cell_when_only_column_widths_change() {
         "reports | Fay | 5",
         "cache | Cho | 5",
     ];
-    let edit = |t: &mut Table| t.padded = true;
-    check_wrong(rows, edit, Target::Cell(4, 2), Target::Cell(3, 2));
+    check_small(rows, |t| t.padded = true, Target::Cell(4, 2), [Right; 2]);
 }
 
 /// Away from the end of the table, the row above has the same value, and after the
 /// edit also the same text after it.
 #[test]
-fn wrong_today_last_column_when_the_row_is_removed() {
+fn last_column_when_the_row_is_removed() {
     let rows = &["Task | Done", "a | Yes", "b | Yes", "c | No"];
-    let edit = |t: &mut Table| t.remove_row(2);
-    check_wrong(rows, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+    check_small(rows, |t| t.remove_row(2), Target::Cell(2, 1), STALE);
 }
 
 /// The same the other way round: the row below has the same first cell.
 #[test]
-fn wrong_today_first_column_when_the_row_is_removed() {
+fn first_column_when_the_row_is_removed() {
     let rows = &["Team | Task", "red | a", "blue | b", "blue | c"];
-    let edit = |t: &mut Table| t.remove_row(2);
-    check_wrong(rows, edit, Target::Cell(2, 0), Target::Cell(3, 0));
+    check_small(rows, |t| t.remove_row(2), Target::Cell(2, 0), STALE);
 }
 
 /// The new row has the same first cell, and is where the anchored one was.
 #[test]
-fn wrong_today_first_column_when_a_similar_row_is_inserted_directly_above() {
+fn first_column_when_a_similar_row_is_inserted_directly_above() {
     let rows = &["Team | Task", "red | a", "blue | b"];
     let edit = |t: &mut Table| t.insert_row(1, cells("red | c"));
-    check_wrong(rows, edit, Target::Cell(1, 0), Target::Cell(3, 0));
+    check_small(rows, edit, Target::Cell(1, 0), [Right; 2]);
+}
+
+/// The header row counts as such, even if its text is also in the body.
+#[test]
+fn header_when_the_first_row_is_the_same() {
+    let rows = &["Yes | No", "Yes | No", "a | b"];
+    check_small(
+        rows,
+        |t| t.remove_row(1),
+        Target::Cell(HEADER, 0),
+        [Right; 2],
+    );
+    let edit = |t: &mut Table| t.insert_row(1, cells("c | d"));
+    check_small(rows, edit, Target::Cell(1, 0), [Right; 2]);
+}
+
+/// Every value is the same, so only the empty cells and the edges of the table say where
+/// each one is.
+#[test]
+fn cells_with_nothing_but_empty_ones_around_them() {
+    let rows = &["A | B | C", " | x | ", "x | | ", " | | x"];
+    for (row, col) in [(1, 1), (2, 0), (3, 2)] {
+        let target = Target::Cell(row, col);
+        check_small(rows, |t| t.padded = true, target, [Right; 2]);
+        let edit = |t: &mut Table| t.before = "New.\n\n".to_string();
+        check_small(rows, edit, target, [Right; 2]);
+    }
+}
+
+/// The row that took the place of the anchored one differs from it, but only in cells
+/// after the anchored one. The row is so long that hardly any of the next one is stored, and
+/// that is the same too. So this looks as if those cells had been edited.
+#[test]
+fn wrong_today_long_row_before_a_similar_one_is_removed() {
+    let rows = &[
+        "Public | Limit | Notes | Days",
+        "No | 20 | moved to the other team in the middle of May | 30",
+        "No | 10 | owned by two teams, but only one is on call | 10",
+        "No | 50 | to be replaced | 1",
+    ];
+    let edit = |t: &mut Table| t.remove_row(1);
+    check_small(rows, edit, Target::Cell(1, 0), [Wrong; 2]);
+}
+
+/// The text of the row stays the same here, so it doesn't tell which cell is which.
+#[test]
+fn wrong_today_two_columns_with_the_same_value_are_swapped() {
+    let rows = &["Public | Ready | Task", "Yes | No | a", "No | No | b"];
+    let edit = |t: &mut Table| t.move_col(1, 0);
+    check_small(rows, edit, Target::Cell(2, 1), [Wrong; 2]);
 }
 
 /// A comment that is stale on another cell gets that cell's context. So it is attached
@@ -996,6 +1077,263 @@ fn wrong_today_stale_comment_on_another_cell_is_attached_by_the_next_commit() {
         )
     });
     assert_eq!(outcomes, [(StaleElsewhere, Wrong), (Stale, Stale)]);
+}
+
+// ---------------------------------------------------------------------------
+// What is a table, and what isn't
+// ---------------------------------------------------------------------------
+
+/// `text` without its `[[` and `]]`, and the USV range between them.
+fn marked(text: &str) -> (String, Range<usize>) {
+    let (before, rest) = text.split_once("[[").unwrap();
+    let (exact, after) = rest.split_once("]]").unwrap();
+    let start = before.chars().count();
+    let end = start + exact.chars().count();
+    (format!("{before}{exact}{after}"), start..end)
+}
+
+/// Re-anchor a comment and a suggestion from the text between `[[` and `]]` in `old`.
+/// Assert that they get `state`, and that the comment is then on that text in `new`.
+#[track_caller]
+fn check_marked(old: &str, new: &str, state: &str) {
+    let ((old, from), (new, to)) = (marked(old), marked(new));
+    assert_eq!(canonicalize(&old), old);
+    assert_eq!(canonicalize(&new), new);
+    let anchor = build_anchor(&old, "rev1", from.start, from.end);
+    for kind in ["comment", "suggestion"] {
+        let status = if kind == "comment" {
+            "active"
+        } else {
+            "pending"
+        };
+        let record = json!({ "id": "x", "type": kind, "status": status, "anchor": anchor });
+        let after = commit(&record, &new, "rev2");
+        let actual = after["anchor_state"].as_str().unwrap_or("attached");
+        assert_eq!(actual, state, "{kind}:\n{old}\n=>\n{new}");
+        // A stale suggestion isn't moved.
+        let at = if kind == "comment" || state == "attached" {
+            &to
+        } else {
+            &from
+        };
+        let anchor = anchor_of(&after);
+        assert_eq!(anchor.start..anchor.end, *at, "{kind}:\n{old}\n=>\n{new}");
+    }
+}
+
+/// A small table with the same value in two rows, and what a formatter makes of it.
+const COMPACT: [&str; 4] = [
+    "| Task | Done |",
+    "| --- | :-: |",
+    "| first \\| 1st | Yes |",
+    "| `b` | [[Yes]] |",
+];
+const PADDED: [&str; 4] = [
+    "| Task         | Done |",
+    "| ------------ | :--: |",
+    "| first \\| 1st | Yes  |",
+    "| `b`          | [[Yes]]  |",
+];
+const REMOVED: [&str; 3] = [COMPACT[0], COMPACT[1], "| first \\| 1st | [[Yes]] |"];
+
+/// `lines`, the first one after `first` and the others after `rest`.
+fn nested(lines: &[&str], first: &str, rest: &str) -> String {
+    let mut text = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let prefix = if i == 0 { first } else { rest };
+        writeln!(text, "{prefix}{line}").unwrap();
+    }
+    text
+}
+
+#[test]
+fn tables_in_other_blocks() {
+    for (first, rest) in [
+        ("", ""),
+        ("> ", "> "),
+        ("> > ", "> > "),
+        ("- ", "  "),
+        ("1. ", "   "),
+        ("- [ ] ", "  "),
+        ("> - ", ">   "),
+        // Right after a paragraph.
+        ("See below:\n", ""),
+        ("- See below:\n  ", "  "),
+        // A code block isn't parsed, so a table in one counts too.
+        ("```\n", ""),
+    ] {
+        let old = nested(&COMPACT, first, rest);
+        check_marked(&old, &nested(&PADDED, first, rest), "attached");
+        check_marked(&nested(&PADDED, first, rest), &old, "attached");
+        check_marked(&old, &nested(&REMOVED, first, rest), "stale");
+        // Moved, and re-anchored once more from there.
+        check_marked(&old, &format!("New.\n\n{old}"), "attached");
+    }
+}
+
+#[test]
+fn tables_without_outer_pipes() {
+    let old = "Task | Done\n--- | ---\na | Yes\nb | [[Yes]]\n";
+    let padded = "Task | Done\n---- | ----\na    | Yes\nb    | [[Yes]]\n";
+    check_marked(old, padded, "attached");
+    check_marked(old, "Task | Done\n--- | ---\na | [[Yes]]\n", "stale");
+}
+
+/// The `|` in a code span ends the cell, unless it is escaped.
+#[test]
+fn cells_with_code() {
+    let old = "| Run | Ok |\n| --- | --- |\n| `a \\| b` | Yes |\n| `c \\| d` | [[Yes]] |\n";
+    let padded =
+        "| Run      | Ok  |\n| -------- | --- |\n| `a \\| b` | Yes |\n| `c \\| d` | [[Yes]] |\n";
+    let edited = "| Run | Ok |\n| --- | --- |\n| `a \\| b` | Yes |\n| `c \\| e` | [[Yes]] |\n";
+    check_marked(old, padded, "attached");
+    check_marked(old, edited, "attached");
+}
+
+/// Text with a `|` that isn't in a table is compared by the rules for other text: what is
+/// after `Yes` in the last line fits after the other one too.
+#[test]
+fn text_with_pipes_that_is_not_a_table() {
+    for delimiters in [
+        "",                    // None.
+        "| --- |\n",           // Fewer cells than the header.
+        "| --- | --- | - |\n", // More.
+        "| --- | -+- |\n",     // Other characters.
+        "| --- | |\n",         // An empty cell.
+        "\n| --- | --- |\n",   // Not directly after the header.
+    ] {
+        let start = format!("| Task | Done |\n{delimiters}| a |");
+        let old = format!("{start} Yes |\n| b | [[Yes]] |\n");
+        check_marked(&old, &format!("{start} [[Yes]] |\n"), "attached");
+    }
+    // Neither is a paragraph next to a table that has the same text.
+    let table = "| a | Yes |\n| --- | --- |\n| b | Yes |\n";
+    let old = format!("a | [[Yes]] | c\n\n{table}");
+    check_marked(&old, &format!("{table}\na | [[Yes]] | c\n"), "attached");
+}
+
+/// A comment on several rows, or on all of a table, follows them whatever the width of the
+/// columns. A suggestion only does if nothing but the number of spaces changes in its text.
+#[test]
+fn anchors_with_the_delimiter_row_or_without_padding() {
+    let table = "| Task | Done |\n| --- | --- |\n| a | Yes |";
+    let padded = "| Task | Done |\n| ---- | ---- |\n| a    | Yes  |";
+    let end = "\n| b | No |\n\nEnd.\n";
+    let tight = "|a|Yes|";
+    let start = "| Task | Done |\n| --- | --- |\n";
+    for (old, new) in [
+        (
+            format!("[[{table}]]{end}"),
+            format!("New.\n\n[[{padded}]]{end}"),
+        ),
+        (
+            format!("{start}[[{tight}]]{end}"),
+            format!("{start}[[| a | Yes |]]{end}"),
+        ),
+    ] {
+        let ((old, from), (new, to)) = (marked(&old), marked(&new));
+        let anchor = build_anchor(&old, "rev1", from.start, from.end);
+        let comment = json!({ "id": "c", "type": "comment", "status": "active", "anchor": anchor });
+        let after = anchor_of(&commit(&comment, &new, "rev2"));
+        assert_eq!(after.start..after.end, to);
+        let suggestion =
+            json!({ "id": "s", "type": "suggestion", "status": "pending", "anchor": anchor });
+        let after = commit(&suggestion, &new, "rev2");
+        assert_eq!(after["anchor_state"], "stale");
+    }
+}
+
+/// Only 64 characters are stored on each side. Wherever that cuts off a row, an anchor
+/// keeps its cell if the width of the columns changes, or rows that aren't next to it, also
+/// with the context that it gets from re-anchoring.
+#[test]
+fn context_can_end_anywhere_in_a_table() {
+    for len in 1..70 {
+        let mut table = Table::parse(&[
+            "Task | Notes | Done | Live",
+            "- | b | Yes | -",
+            "c | d | Yes | No",
+            "e | f | Yes | No",
+            "g | h | Yes | -",
+            "k | l | Yes | No",
+        ]);
+        table.after = "\n## After\n".to_string();
+        *table.cell(2, 1) = "x".repeat(len);
+        let mut texts = vec![table.render()];
+        table.before = "# Before\n\nText.\n\n".to_string();
+        texts.push(table.render());
+        table.insert_row(1, cells("new | i | Yes | No"));
+        texts.push(table.render());
+        table.padded = true;
+        texts.push(table.render());
+        table.insert_row(7, cells("last | j | Yes | No"));
+        texts.push(table.render());
+        let quoted = texts.iter().map(Rendered::quoted).collect();
+
+        let columns = [0, 1, 2, 3];
+        let cells = (1..5).flat_map(|row| columns.map(|col| Target::Cell(row, col)));
+        let lines = (0..5).flat_map(|row| [Target::Line(row), Target::Selection(row)]);
+        let headers = columns.map(|col| Target::Cell(HEADER, col));
+        let targets: Vec<Target> = cells.chain(lines).chain(headers).collect();
+        for texts in [texts, quoted] {
+            for &target in &targets {
+                for mut record in records(&texts[0], target) {
+                    for (i, new) in texts.iter().enumerate().skip(1) {
+                        record = commit(&record, &new.text, &format!("rev{}", i + 1));
+                        let outcome = outcome(&record, new, target);
+                        assert_eq!(outcome, Right, "{target:?}, {len}, {i}:\n{}", new.text);
+                    }
+                }
+                // And with the context that it gets when it is made.
+                for new in &texts[1..] {
+                    let outcomes = reanchor_rendered(&texts[0], new, target);
+                    assert_eq!(outcomes, [Right; 2], "{target:?}, {len}:\n{}", new.text);
+                }
+            }
+        }
+    }
+}
+
+/// If a wide column is before the cell, all that is stored there can be padding. Then a
+/// change after the cell leaves nothing that tells it from the same value in another row.
+#[test]
+fn only_padding_is_stored_before_the_cell() {
+    let long = "x".repeat(70);
+    let rows = [
+        "Task | Notes | Done".to_string(),
+        format!("a | {long} | No"),
+        "b | short | Yes".to_string(),
+        "c | short | No".to_string(),
+    ];
+    let rows: Vec<&str> = rows.iter().map(|row| row.as_str()).collect();
+    let mut old = Table::parse(&rows);
+    old.padded = true;
+    let target = Target::Cell(2, 2);
+
+    let mut new = old.clone();
+    new.insert_row(3, cells("d | short | No"));
+    assert_eq!(reanchor_both(&old, &new, target), [Stale; 2]);
+    // As long as nothing around it changes, it stays.
+    let mut new = old.clone();
+    new.insert_row(4, cells("d | short | No"));
+    assert_eq!(reanchor_both(&old, &new, target), [Right; 2]);
+}
+
+/// A cell between two long ones: all that is stored is in its own row. If that is still
+/// next to it on one side, the other side can change.
+#[test]
+fn a_cell_between_long_ones_when_one_of_them_is_edited() {
+    let long = "a long note that goes on for more than sixty-four characters, so nothing else";
+    let rows = [
+        "Before | Done | After".to_string(),
+        format!("{long} | Yes | {long} 1"),
+        format!("{long} 2 | Yes | {long} 3"),
+    ];
+    let rows: Vec<&str> = rows.iter().map(|row| row.as_str()).collect();
+    for col in [0, 2] {
+        let edit = |t: &mut Table| *t.cell(2, col) = "new".to_string();
+        check_small(&rows, edit, Target::Cell(2, 1), [Right; 2]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,27 +1842,27 @@ fn describe((old, new, target, record): &Example) -> String {
 /// If the anchored text was removed or replaced, "right" can't occur, and stale or
 /// orphaned is the best outcome.
 const OUTCOMES: &str = "\
-| Row inserted further above | 400 | 399 | 0 | 0 | 1 | 0 | 399 | 0 | 1 | 0 |
-| Row inserted directly above | 400 | 394 | 0 | 2 | 1 | 3 | 394 | 2 | 1 | 3 |
-| Row inserted directly below | 600 | 598 | 2 | 0 | 0 | 0 | 598 | 2 | 0 | 0 |
+| Row inserted further above | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
+| Row inserted directly above | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
+| Row inserted directly below | 600 | 600 | 0 | 0 | 0 | 0 | 600 | 0 | 0 | 0 |
 | Row inserted further below | 600 | 600 | 0 | 0 | 0 | 0 | 600 | 0 | 0 | 0 |
-| Another row above removed | 400 | 398 | 0 | 0 | 2 | 0 | 398 | 0 | 2 | 0 |
-| Another row below removed | 600 | 597 | 3 | 0 | 0 | 0 | 597 | 3 | 0 | 0 |
-| Anchored row removed | 400 | 0 | 0 | 89 | 296 | 15 | 0 | 89 | 296 | 15 |
-| Rows sorted by a column | 400 | 144 | 222 | 17 | 14 | 3 | 144 | 239 | 14 | 3 |
-| Rows shuffled | 400 | 106 | 242 | 19 | 27 | 6 | 106 | 261 | 27 | 6 |
-| Anchored row moved | 400 | 43 | 282 | 27 | 31 | 17 | 43 | 309 | 31 | 17 |
-| Column added | 600 | 187 | 383 | 1 | 29 | 0 | 186 | 385 | 29 | 0 |
-| Another column removed | 600 | 120 | 351 | 3 | 126 | 0 | 120 | 354 | 126 | 0 |
+| Another row above removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
+| Another row below removed | 600 | 600 | 0 | 0 | 0 | 0 | 600 | 0 | 0 | 0 |
+| Anchored row removed | 400 | 0 | 0 | 103 | 296 | 1 | 0 | 103 | 296 | 1 |
+| Rows sorted by a column | 400 | 124 | 248 | 15 | 13 | 0 | 124 | 263 | 13 | 0 |
+| Rows shuffled | 400 | 71 | 279 | 22 | 27 | 1 | 71 | 301 | 27 | 1 |
+| Anchored row moved | 400 | 6 | 322 | 39 | 31 | 2 | 6 | 361 | 31 | 2 |
+| Column added | 600 | 163 | 407 | 1 | 29 | 0 | 163 | 408 | 29 | 0 |
+| Another column removed | 600 | 131 | 341 | 3 | 125 | 0 | 131 | 344 | 125 | 0 |
 | Anchored column removed | 400 | 0 | 0 | 7 | 393 | 0 | 0 | 7 | 393 | 0 |
-| Column moved | 600 | 77 | 381 | 0 | 141 | 1 | 77 | 381 | 141 | 1 |
-| Column widths changed | 600 | 524 | 0 | 0 | 75 | 1 | 524 | 0 | 75 | 1 |
-| Another cell of the row edited | 600 | 448 | 112 | 6 | 34 | 0 | 367 | 199 | 34 | 0 |
-| Anchored cell edited | 400 | 0 | 116 | 53 | 224 | 7 | 0 | 169 | 224 | 7 |
+| Column moved | 600 | 52 | 405 | 1 | 141 | 1 | 52 | 406 | 141 | 1 |
+| Column widths changed | 600 | 600 | 0 | 0 | 0 | 0 | 600 | 0 | 0 | 0 |
+| Another cell of the row edited | 600 | 477 | 83 | 6 | 34 | 0 | 396 | 170 | 34 | 0 |
+| Anchored cell edited | 400 | 0 | 116 | 60 | 224 | 0 | 0 | 176 | 224 | 0 |
 | Two identical rows apart, other one removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
-| Two identical rows apart, anchored one removed | 400 | 0 | 0 | 315 | 30 | 55 | 0 | 315 | 30 | 55 |
-| Two adjacent identical rows, other one removed | 400 | 398 | 0 | 1 | 0 | 1 | 398 | 1 | 0 | 1 |
-| Two adjacent identical rows, anchored one removed | 400 | 0 | 0 | 1 | 1 | 398 | 0 | 1 | 1 | 398 |
+| Two identical rows apart, anchored one removed | 400 | 0 | 0 | 365 | 30 | 5 | 0 | 365 | 30 | 5 |
+| Two adjacent identical rows, other one removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
+| Two adjacent identical rows, anchored one removed | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 | 400 |
 ";
 
 /// Edit | comments for each of [`KINDS`], 100 in all: right/stale on the target/stale
@@ -1535,36 +1873,36 @@ const OUTCOMES: &str = "\
 /// spaces in [`Kind::HeaderSelection`]. With two identical rows, a value that occurred
 /// once occurs twice.
 const BY_KIND: &str = "\
-| Row inserted further above | 99/0/0/1/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
-| Row inserted directly above | 96/0/1/1/2 | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
-| Row inserted directly below | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Row inserted further above | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Row inserted directly above | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Row inserted directly below | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
 | Row inserted further below | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Another row above removed | 98/0/0/2/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
-| Another row below removed | 100/0/0/0/0 | 99/1/0/0/0 | 98/2/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Anchored row removed | 0/0/55/30/15 | 0/0/6/94/0 | 0/0/18/82/0 | 0/0/10/90/0 | - | - |
-| Rows sorted by a column | 43/23/17/14/3 | 39/61/0/0/0 | 23/77/0/0/0 | 39/61/0/0/0 | - | - |
-| Rows shuffled | 22/28/18/26/6 | 39/59/1/1/0 | 15/85/0/0/0 | 30/70/0/0/0 | - | - |
-| Anchored row moved | 13/13/26/31/17 | 17/82/1/0/0 | 0/100/0/0/0 | 13/87/0/0/0 | - | - |
-| Column added | 19/66/0/15/0 | 17/83/0/0/0 | 4/94/1/1/0 | 6/81/0/13/0 | 71/29/0/0/0 | 70/30/0/0/0 |
-| Another column removed | 10/43/2/45/0 | 13/87/0/0/0 | 0/65/0/35/0 | 0/53/1/46/0 | 49/51/0/0/0 | 48/52/0/0/0 |
+| Another row above removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Another row below removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Anchored row removed | 0/0/69/30/1 | 0/0/6/94/0 | 0/0/18/82/0 | 0/0/10/90/0 | - | - |
+| Rows sorted by a column | 43/29/15/13/0 | 30/70/0/0/0 | 24/76/0/0/0 | 27/73/0/0/0 | - | - |
+| Rows shuffled | 18/34/21/26/1 | 21/77/1/1/0 | 16/84/0/0/0 | 16/84/0/0/0 | - | - |
+| Anchored row moved | 2/27/38/31/2 | 4/95/1/0/0 | 0/100/0/0/0 | 0/100/0/0/0 | - | - |
+| Column added | 5/80/0/15/0 | 9/91/0/0/0 | 0/98/1/1/0 | 0/87/0/13/0 | 73/27/0/0/0 | 76/24/0/0/0 |
+| Another column removed | 4/50/2/44/0 | 3/97/0/0/0 | 0/65/0/35/0 | 0/53/1/46/0 | 60/40/0/0/0 | 64/36/0/0/0 |
 | Anchored column removed | 0/0/7/93/0 | 0/0/0/100/0 | - | - | 0/0/0/100/0 | 0/0/0/100/0 |
-| Column moved | 9/55/0/35/1 | 2/98/0/0/0 | 0/51/0/49/0 | 0/43/0/57/0 | 39/61/0/0/0 | 27/73/0/0/0 |
-| Column widths changed | 27/0/0/72/1 | 97/0/0/3/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
-| Another cell of the row edited | 100/0/0/0/0 | 100/0/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 85/15/0/0/0 | 82/18/0/0/0 |
-| Anchored cell edited | 0/5/50/38/7 | 0/0/3/97/0 | - | - | 0/91/0/9/0 | 0/20/0/80/0 |
+| Column moved | 0/63/1/35/1 | 1/99/0/0/0 | 0/51/0/49/0 | 0/43/0/57/0 | 24/76/0/0/0 | 27/73/0/0/0 |
+| Column widths changed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Another cell of the row edited | 98/2/0/0/0 | 98/2/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 100/0/0/0/0 | 100/0/0/0/0 |
+| Anchored cell edited | 0/5/57/38/0 | 0/0/3/97/0 | - | - | 0/91/0/9/0 | 0/20/0/80/0 |
 | Two identical rows apart, other one removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
-| Two identical rows apart, anchored one removed | 0/0/49/30/21 | 0/0/82/0/18 | 0/0/100/0/0 | 0/0/84/0/16 | - | - |
-| Two adjacent identical rows, other one removed | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
-| Two adjacent identical rows, anchored one removed | 0/0/1/1/98 | 0/0/0/0/100 | 0/0/0/0/100 | 0/0/0/0/100 | - | - |
+| Two identical rows apart, anchored one removed | 0/0/68/30/2 | 0/0/97/0/3 | 0/0/100/0/0 | 0/0/100/0/0 | - | - |
+| Two adjacent identical rows, other one removed | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
+| Two adjacent identical rows, anchored one removed | 0/0/0/0/100 | 0/0/0/0/100 | 0/0/0/0/100 | 0/0/0/0/100 | - | - |
 ";
 
 /// The comments on a wrong cell by [`PLACES`], without the edits of identical rows.
 const WRONG_BY_PLACE: &str = "\
-| last cell of the table | 14 |
-| last row | 5 |
-| first column | 19 |
-| last column | 8 |
-| elsewhere | 7 |
+| last cell of the table | 1 |
+| last row | 1 |
+| first column | 1 |
+| last column | 0 |
+| elsewhere | 2 |
 ";
 
 #[test]

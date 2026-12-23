@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 2,
+  "fixtureSetVersion": 3,
   "cases": [
     {
       "id": "empty-both/nearest-occurrence",
@@ -1162,6 +1162,657 @@
         "end": 11,
         "prefix": "- # A\n  ",
         "suffix": " slept.\n"
+      }
+    },
+    {
+      "id": "table/column-widths",
+      "section": "14.8",
+      "description": "only the padding and the dashes changed, and another cell has the same text",
+      "anchor": {
+        "rev": "rev1",
+        "start": 48,
+        "end": 51,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | Yes |\n| b | ",
+        "suffix": " |"
+      },
+      "content": "| Task      | Done |\n| :-------- | ---: |\n| a         | Yes  |\n| b         | Yes  |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 77,
+        "end": 80,
+        "prefix": " Done |\n| :-------- | ---: |\n| a         | Yes  |\n| b         | ",
+        "suffix": "  |\n"
+      }
+    },
+    {
+      "id": "table/row-removed",
+      "section": "14.8",
+      "description": "only the ` |` after the last cell fits the one in the row above",
+      "anchor": {
+        "rev": "rev1",
+        "start": 48,
+        "end": 51,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | Yes |\n| b | ",
+        "suffix": " |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| a | Yes |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 36,
+        "end": 39,
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n"
+      }
+    },
+    {
+      "id": "table/row-inserted-above",
+      "section": "14.8",
+      "description": "the same text is now at the old offsets, in another row",
+      "anchor": {
+        "rev": "rev1",
+        "start": 36,
+        "end": 39,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n| b | No |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| c | Yes |\n| a | Yes |\n| b | No |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 48,
+        "end": 51,
+        "prefix": "| Task | Done |\n| --- | --- |\n| c | Yes |\n| a | ",
+        "suffix": " |\n| b | No |\n"
+      }
+    },
+    {
+      "id": "table/row-moved",
+      "section": "14.8",
+      "description": "the cells before it fit, but not the rows on both sides",
+      "anchor": {
+        "rev": "rev1",
+        "start": 36,
+        "end": 39,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n| b | No |\n| c | No |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| b | No |\n| a | Yes |\n| c | No |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 47,
+        "end": 50,
+        "prefix": "| Task | Done |\n| --- | --- |\n| b | No |\n| a | ",
+        "suffix": " |\n| c | No |\n"
+      }
+    },
+    {
+      "id": "table/other-cell-edited",
+      "section": "14.8",
+      "description": "the rows on both sides fit, and the cell before it has changed",
+      "anchor": {
+        "rev": "rev1",
+        "start": 47,
+        "end": 50,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | No |\n| b | ",
+        "suffix": " |\n| c | No |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| a | No |\n| new | Yes |\n| c | No |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 49,
+        "end": 52,
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | No |\n| new | ",
+        "suffix": " |\n| c | No |\n"
+      }
+    },
+    {
+      "id": "table/other-cell-edited-in-first-row",
+      "section": "14.8",
+      "description": "the rows above it are the header row and the delimiter row",
+      "anchor": {
+        "rev": "rev1",
+        "start": 36,
+        "end": 39,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n| b | No |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| new | Yes |\n| b | No |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 38,
+        "end": 41,
+        "prefix": "| Task | Done |\n| --- | --- |\n| new | ",
+        "suffix": " |\n| b | No |\n"
+      }
+    },
+    {
+      "id": "table/fewest-changes",
+      "section": "14.8",
+      "description": "neither match is doubtful, but the row below the nearer one has changed",
+      "anchor": {
+        "rev": "rev1",
+        "start": 36,
+        "end": 39,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n| b | No |"
+      },
+      "content": "New.\n\n| Task | Done |\n| --- | --- |\n| a | Yes |\n| c | No |\n\nText.\n\n| Task | Done |\n| --- | --- |\n| a | Yes |\n| b | No |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 103,
+        "end": 106,
+        "prefix": " | Yes |\n| c | No |\n\nText.\n\n| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n| b | No |\n"
+      }
+    },
+    {
+      "id": "table/no-evidence-in-place",
+      "section": "14.8",
+      "description": "only padding is stored around it, which is no evidence, but nothing has changed there",
+      "anchor": {
+        "rev": "rev1",
+        "start": 274,
+        "end": 277,
+        "exact": "Yes",
+        "prefix": "                                                              | ",
+        "suffix": " |                                                              "
+      },
+      "content": "| Task | Done | Note |\n| --- | --- | --- |\n| a                                                                       | Yes |                                                                        |\n| b                                                                       | Yes |                                                                        |\n| c | No | d |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 274,
+        "end": 277,
+        "prefix": "                                                              | ",
+        "suffix": " |                                                              "
+      }
+    },
+    {
+      "id": "table/no-evidence-elsewhere",
+      "section": "14.8",
+      "description": "only padding is stored around it, and it is no longer at the old offsets",
+      "anchor": {
+        "rev": "rev1",
+        "start": 119,
+        "end": 122,
+        "exact": "Yes",
+        "prefix": "                                                              | ",
+        "suffix": " |                                                              "
+      },
+      "content": "| Task | Done | Note |\n| --- | --- | --- |\n| a | No | c |\n| b                                                                       | Yes |                                                                        |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 134,
+        "end": 137,
+        "prefix": "                                                              | ",
+        "suffix": " |                                                              "
+      }
+    },
+    {
+      "id": "table/header-column-added",
+      "section": "14.8",
+      "description": "still in the header row: that every other row has changed doesn't count",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 13,
+        "exact": "Done",
+        "prefix": "| Task | ",
+        "suffix": " |\n| --- | --- |\n| a | Yes |"
+      },
+      "content": "| Task | Done | Who |\n| --- | --- | --- |\n| a | Yes | me |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 9,
+        "end": 13,
+        "prefix": "| Task | ",
+        "suffix": " | Who |\n| --- | --- | --- |\n| a | Yes | me |\n"
+      }
+    },
+    {
+      "id": "table/header-column-added-before",
+      "section": "14.8",
+      "description": "the edge of the table and the cells after it fit",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 13,
+        "exact": "Done",
+        "prefix": "| Task | ",
+        "suffix": " | Who |\n| --- | --- | --- |\n| a | Yes | me |"
+      },
+      "content": "| No | Task | Done | Who |\n| --- | --- | --- | --- |\n| 1 | a | Yes | me |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 14,
+        "end": 18,
+        "prefix": "| No | Task | ",
+        "suffix": " | Who |\n| --- | --- | --- | --- |\n| 1 | a | Yes | me |\n"
+      }
+    },
+    {
+      "id": "table/whole-row",
+      "section": "14.8",
+      "description": "a whole row is evidence itself: with one neighbor, it can have a new one on the other side",
+      "anchor": {
+        "rev": "rev1",
+        "start": 41,
+        "end": 52,
+        "exact": "| b | Yes |",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | No |\n",
+        "suffix": "\n| c | No |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| a | No |\n| d | No |\n| b | Yes |\n| c | No |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 52,
+        "end": 63,
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | No |\n| d | No |\n",
+        "suffix": "\n| c | No |\n"
+      }
+    },
+    {
+      "id": "table/whole-row-moved",
+      "section": "14.8",
+      "description": "but not on both sides",
+      "anchor": {
+        "rev": "rev1",
+        "start": 41,
+        "end": 52,
+        "exact": "| b | Yes |",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | No |\n",
+        "suffix": "\n| c | No |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| b | Yes |\n| a | No |\n| c | No |\n| d | No |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 30,
+        "end": 41,
+        "prefix": "| Task | Done |\n| --- | --- |\n",
+        "suffix": "\n| a | No |\n| c | No |\n| d | No |\n"
+      }
+    },
+    {
+      "id": "table/first-column",
+      "section": "14.8",
+      "description": "the start of the row is no evidence",
+      "anchor": {
+        "rev": "rev1",
+        "start": 44,
+        "end": 47,
+        "exact": "Yes",
+        "prefix": "| Done | Task |\n| --- | --- |\n| Yes | a |\n| ",
+        "suffix": " | b |"
+      },
+      "content": "| Done | Task |\n| --- | --- |\n| Yes | a |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 32,
+        "end": 35,
+        "prefix": "| Done | Task |\n| --- | --- |\n| ",
+        "suffix": " | a |\n"
+      }
+    },
+    {
+      "id": "table/equal-row-removed",
+      "section": "14.8",
+      "description": "of two equal rows next to each other, the anchored one was removed: the other one is taken for it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 48,
+        "end": 51,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | Yes |\n| a | ",
+        "suffix": " |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| a | Yes |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 36,
+        "end": 39,
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n"
+      }
+    },
+    {
+      "id": "table/part-of-a-number",
+      "section": "14.8",
+      "description": "newly inside a word",
+      "anchor": {
+        "rev": "rev1",
+        "start": 36,
+        "end": 38,
+        "exact": "10",
+        "prefix": "| Task | Cost |\n| --- | --- |\n| a | ",
+        "suffix": " |"
+      },
+      "content": "| Task | Cost |\n| --- | --- |\n| a | 100 |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 36,
+        "end": 38,
+        "prefix": "| Task | Cost |\n| --- | --- |\n| a | ",
+        "suffix": "0 |\n"
+      }
+    },
+    {
+      "id": "table/cut-prefix",
+      "section": "14.8",
+      "description": "the stored prefix begins in the cell before it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 117,
+        "end": 120,
+        "exact": "Yes",
+        "prefix": "or more than sixty-four characters, so it is not stored whole | ",
+        "suffix": " |\n| b | Yes |"
+      },
+      "content": "| Note | Done |\n| - | - |\n| new | Yes |\n| a note that goes on for more than sixty-four characters, so it is not stored whole    | Yes |\n| b   | Yes |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 130,
+        "end": 133,
+        "prefix": "more than sixty-four characters, so it is not stored whole    | ",
+        "suffix": " |\n| b   | Yes |\n"
+      }
+    },
+    {
+      "id": "table/cut-suffix",
+      "section": "14.8",
+      "description": "the stored suffix ends in the cell after it, so nothing is known of the rows below",
+      "anchor": {
+        "rev": "rev1",
+        "start": 32,
+        "end": 35,
+        "exact": "Yes",
+        "prefix": "| Done | Note |\n| --- | --- |\n| ",
+        "suffix": " | a note that goes on for more than sixty-four characters, so i"
+      },
+      "content": "| Done | Note |\n| --- | --- |\n| Yes | new |\n| Yes | a note that goes on for more than sixty-four characters, so it is not stored whole |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 46,
+        "end": 49,
+        "prefix": "| Done | Note |\n| --- | --- |\n| Yes | new |\n| ",
+        "suffix": " | a note that goes on for more than sixty-four characters, so i"
+      }
+    },
+    {
+      "id": "table/cut-delimiter-row",
+      "section": "14.8",
+      "description": "the stored suffix ends in the delimiter row",
+      "anchor": {
+        "rev": "rev1",
+        "start": 2,
+        "end": 6,
+        "exact": "Done",
+        "prefix": "| ",
+        "suffix": " | A column with a name of forty-two characters |\n| ------- | --"
+      },
+      "content": "Done\n\n| New | Done | A column with a name of forty-two characters |\n| - | - | - |\n| - | Yes | a |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 14,
+        "end": 18,
+        "prefix": "Done\n\n| New | ",
+        "suffix": " | A column with a name of forty-two characters |\n| - | - | - |\n"
+      }
+    },
+    {
+      "id": "table/block-quote",
+      "section": "14.8",
+      "description": "the markers of the quote are no part of a row, and the stored prefix lacks the first one",
+      "anchor": {
+        "rev": "rev1",
+        "start": 56,
+        "end": 59,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n> | --- | --- |\n> | a | Yes |\n> | b | ",
+        "suffix": " |\n> | c | Yes |"
+      },
+      "content": "> | Task | Done |\n> | ---- | ---- |\n> | a    | Yes  |\n> | new  | No   |\n> | b    | Yes  |\n> | c    | Yes  |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 83,
+        "end": 86,
+        "prefix": " | ---- | ---- |\n> | a    | Yes  |\n> | new  | No   |\n> | b    | ",
+        "suffix": "  |\n> | c    | Yes  |\n"
+      }
+    },
+    {
+      "id": "table/list-item",
+      "section": "14.8",
+      "description": "a list item can begin with a table",
+      "anchor": {
+        "rev": "rev1",
+        "start": 56,
+        "end": 59,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n  | --- | --- |\n  | a | Yes |\n  | b | ",
+        "suffix": " |"
+      },
+      "content": "- | Task | Done |\n  | --- | --- |\n  | a | Yes |\n- next\n",
+      "expected": {
+        "state": "STALE",
+        "start": 42,
+        "end": 45,
+        "prefix": "- | Task | Done |\n  | --- | --- |\n  | a | ",
+        "suffix": " |\n- next\n"
+      }
+    },
+    {
+      "id": "table/after-a-paragraph",
+      "section": "14.8",
+      "description": "the paragraph directly above a table is no part of its rows",
+      "anchor": {
+        "rev": "rev1",
+        "start": 42,
+        "end": 45,
+        "exact": "Yes",
+        "prefix": "Text.\n| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n"
+      },
+      "content": "Other text.\n| Task | Done |\n| ---- | ---- |\n| a    | Yes  |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 53,
+        "end": 56,
+        "prefix": "Other text.\n| Task | Done |\n| ---- | ---- |\n| a    | ",
+        "suffix": "  |\n"
+      }
+    },
+    {
+      "id": "table/escaped-pipe",
+      "section": "14.8",
+      "description": "an escaped `|` doesn't end a cell",
+      "anchor": {
+        "rev": "rev1",
+        "start": 58,
+        "end": 61,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a \\| b | Yes |\n| c \\| b | ",
+        "suffix": " |"
+      },
+      "content": "| Task   | Done |\n| ------ | ---- |\n| a \\| b | Yes  |\n| c \\| b | Yes  |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 65,
+        "end": 68,
+        "prefix": " Task   | Done |\n| ------ | ---- |\n| a \\| b | Yes  |\n| c \\| b | ",
+        "suffix": "  |\n"
+      }
+    },
+    {
+      "id": "table/no-outer-pipes",
+      "section": "14.8",
+      "description": "a border at the start or end of a row is optional",
+      "anchor": {
+        "rev": "rev1",
+        "start": 34,
+        "end": 37,
+        "exact": "Yes",
+        "prefix": "Task | Done\n--- | ---\na | Yes\nb | ",
+        "suffix": ""
+      },
+      "content": "Task | Done\n---- | ----\na    | Yes\nb    | Yes\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 42,
+        "end": 45,
+        "prefix": "Task | Done\n---- | ----\na    | Yes\nb    | ",
+        "suffix": "\n"
+      }
+    },
+    {
+      "id": "table/dashes-in-a-cell",
+      "section": "14.8",
+      "description": "a cell of dashes is not evidence, whatever its length",
+      "anchor": {
+        "rev": "rev1",
+        "start": 36,
+        "end": 39,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| - | ",
+        "suffix": " |\n| a | No |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| b | No |\n| --- | Yes |\n| c | No |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 49,
+        "end": 52,
+        "prefix": "| Task | Done |\n| --- | --- |\n| b | No |\n| --- | ",
+        "suffix": " |\n| c | No |\n"
+      }
+    },
+    {
+      "id": "table/anchored-padding",
+      "section": "14.8",
+      "description": "the anchored text has a space at each end, and so does the match",
+      "anchor": {
+        "rev": "rev1",
+        "start": 8,
+        "end": 14,
+        "exact": " Done ",
+        "prefix": "| Task |",
+        "suffix": "|\n| --- | --- |\n| a | Yes |"
+      },
+      "content": "| Task       | Done     |\n| ---------- | -------- |\n| a          | Yes      |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 14,
+        "end": 20,
+        "prefix": "| Task       |",
+        "suffix": "    |\n| ---------- | -------- |\n| a          | Yes      |\n"
+      }
+    },
+    {
+      "id": "table/anchored-padding-is-shorter",
+      "section": "14.8",
+      "description": "there is less padding now than was anchored, so the match has all of it",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 17,
+        "exact": "  Done  ",
+        "prefix": "| Task  |",
+        "suffix": "|\n| ----- | ------ |\n| a     |  Yes   |"
+      },
+      "content": "| Task | Done |\n| --- | --- |\n| a | Yes |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 8,
+        "end": 14,
+        "prefix": "| Task |",
+        "suffix": "|\n| --- | --- |\n| a | Yes |\n"
+      }
+    },
+    {
+      "id": "table/no-delimiter-row",
+      "section": "14.8",
+      "description": "not a table: Section 14.7 applies, and one side is enough",
+      "anchor": {
+        "rev": "rev1",
+        "start": 34,
+        "end": 37,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| a | Yes |\n| b | ",
+        "suffix": " |"
+      },
+      "content": "| Task | Done |\n| a | Yes |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 22,
+        "end": 25,
+        "prefix": "| Task | Done |\n| a | ",
+        "suffix": " |\n"
+      }
+    },
+    {
+      "id": "table/other-number-of-cells",
+      "section": "14.8",
+      "description": "nor is this, as the second line has fewer cells than the first",
+      "anchor": {
+        "rev": "rev1",
+        "start": 42,
+        "end": 45,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- |\n| a | Yes |\n| b | ",
+        "suffix": " |"
+      },
+      "content": "| Task | Done |\n| --- |\n| a | Yes |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 30,
+        "end": 33,
+        "prefix": "| Task | Done |\n| --- |\n| a | ",
+        "suffix": " |\n"
+      }
+    },
+    {
+      "id": "table/from-other-text",
+      "section": "14.8",
+      "description": "Section 14.7 applies to a match in a table if the anchored text was not in one",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 7,
+        "exact": "Yes",
+        "prefix": "a | ",
+        "suffix": ""
+      },
+      "content": "| a | Yes |\n| - | --- |\n| b | No |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 6,
+        "end": 9,
+        "prefix": "| a | ",
+        "suffix": " |\n| - | --- |\n| b | No |\n"
+      }
+    },
+    {
+      "id": "table/in-a-code-block",
+      "section": "14.8",
+      "description": "lines in a code block count as a table",
+      "anchor": {
+        "rev": "rev1",
+        "start": 52,
+        "end": 55,
+        "exact": "Yes",
+        "prefix": "| Task | Done |\n| --- | --- |\n| a | Yes |\n| b | ",
+        "suffix": " |"
+      },
+      "content": "```\n| Task | Done |\n| --- | --- |\n| a | Yes |\n```\n",
+      "expected": {
+        "state": "STALE",
+        "start": 40,
+        "end": 43,
+        "prefix": "```\n| Task | Done |\n| --- | --- |\n| a | ",
+        "suffix": " |\n```\n"
       }
     }
   ]

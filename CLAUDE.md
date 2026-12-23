@@ -21,6 +21,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/store.rs` — On-disk `.verso.<stem>/` directory (JSONL append-only, content-addressed objects and asset blobs)
 - `src/merge.rs` — 3-way merge with diff3, auto-resolution, last-writer-wins
 - `src/reanchor.rs` — Anchor re-anchoring algorithm
+- `src/tables.rs` — Finds tables, and compares what is around a match in a table with what was around the anchored text (for `reanchor.rs`)
 - `src/blocks.rs` — Splits a document into leaf blocks, with a content-based token for each (`verso read`)
 - `src/anchor.rs` — Creates anchors for new comments and suggestions
 - `src/annotations.rs` — Sync rules for comments and suggestions: which record wins, and the comments digest

@@ -1,6 +1,7 @@
 use crate::canon::canonicalize;
 use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
+use crate::tables::{TableContext, Tables};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::cell::OnceCell;
 use unicode_normalization::UnicodeNormalization;
@@ -359,6 +360,8 @@ struct StoredContext {
     after: Vec<char>,
     /// Whether the anchored text began, and ended, inside a word.
     in_word: (bool, bool),
+    /// For matches in a table, if the anchored text can have been in one.
+    in_table: Option<TableContext>,
 }
 
 /// How a match compares with what the anchor's text had around it.
@@ -368,12 +371,14 @@ struct Fit {
     cut: bool,
     before: bool,
     after: bool,
+    /// Too little of what was around it is left, by the rule for tables if it is in one.
+    is_elsewhere: bool,
 }
 
 impl Fit {
     /// The match may be other text: an anchor placed here is STALE.
     fn is_doubtful(self) -> bool {
-        self.cut || !(self.before || self.after)
+        self.cut || self.is_elsewhere
     }
 
     /// Nothing next to the text has changed.
@@ -393,10 +398,31 @@ impl StoredContext {
             before: own_before(&text, start, end).to_vec(),
             after: own_after(&text, end).to_vec(),
             in_word: (is_in_word(&text, start), is_in_word(&text, end)),
+            in_table: TableContext::new(&text, start..end),
         }
     }
 
-    fn fit(&self, new_chars: &[char], start: usize, end: usize) -> Fit {
+    /// Whether `start..end` begins or ends inside a word, where the anchored text didn't.
+    fn is_cut(&self, new_chars: &[char], start: usize, end: usize) -> bool {
+        (is_in_word(new_chars, start) && !self.in_word.0)
+            || (is_in_word(new_chars, end) && !self.in_word.1)
+    }
+
+    fn fit(&self, new: &NewText, start: usize, end: usize) -> Fit {
+        let new_chars = &new.chars[..];
+        let cut = self.is_cut(new_chars, start, end);
+        if let Some(stored) = &self.in_table {
+            let tables = new.tables();
+            if let Some(at) = tables.locate(new_chars, start..end) {
+                let changes = tables.compare(stored, &at);
+                return Fit {
+                    cut,
+                    before: changes.before,
+                    after: changes.after,
+                    is_elsewhere: changes.is_doubtful,
+                };
+            }
+        }
         let before = if self.before.is_empty() {
             begins_block(new_chars, start, end)
         } else {
@@ -407,9 +433,37 @@ impl StoredContext {
         } else {
             begins_with_ignoring_ws(new_chars[end..].iter(), self.after.iter())
         };
-        let cut = (is_in_word(new_chars, start) && !self.in_word.0)
-            || (is_in_word(new_chars, end) && !self.in_word.1);
-        Fit { cut, before, after }
+        Fit {
+            cut,
+            before,
+            after,
+            is_elsewhere: !(before || after),
+        }
+    }
+}
+
+/// The text that anchors are re-anchored to, with what is derived from it when the first
+/// anchor needs it. All anchors of a commit share it.
+struct NewText<'a> {
+    text: &'a str,
+    chars: Vec<char>,
+    /// [`markdown_plaintext_ws_map`] of the text, for Step 2c.
+    plaintext: OnceCell<(String, Vec<PlainTextMapEntry>)>,
+    tables: OnceCell<Tables>,
+}
+
+impl<'a> NewText<'a> {
+    fn new(text: &'a str) -> Self {
+        NewText {
+            text,
+            chars: text.chars().collect(),
+            plaintext: OnceCell::new(),
+            tables: OnceCell::new(),
+        }
+    }
+
+    fn tables(&self) -> &Tables {
+        self.tables.get_or_init(|| Tables::new(&self.chars))
     }
 }
 
@@ -434,7 +488,7 @@ fn begins_with_ignoring_ws<'a>(
 }
 
 /// Where the line that `at` is on begins.
-fn line_begin(text: &[char], at: usize) -> usize {
+pub(crate) fn line_begin(text: &[char], at: usize) -> usize {
     text[..at]
         .iter()
         .rposition(|&c| c == '\n')
@@ -442,7 +496,7 @@ fn line_begin(text: &[char], at: usize) -> usize {
 }
 
 /// Where the line that `at` is on ends, before its line break.
-fn line_end(text: &[char], at: usize) -> usize {
+pub(crate) fn line_end(text: &[char], at: usize) -> usize {
     text[at..]
         .iter()
         .position(|&c| c == '\n')
@@ -480,7 +534,7 @@ fn begins_block(text: &[char], start: usize, end: usize) -> bool {
 
 /// The end of the line that the match `start..end` begins on, or of the match if
 /// that is first. That line may be a heading or list item because of the match.
-fn first_line_end(text: &[char], start: usize, end: usize) -> usize {
+pub(crate) fn first_line_end(text: &[char], start: usize, end: usize) -> usize {
     line_end(&text[..end], start)
 }
 
@@ -510,7 +564,12 @@ fn ends_block(text: &[char], end: usize) -> bool {
 
 /// If the line `begin..end` of `text` is the first of its block, how many characters
 /// of it are markers. `is_whole` is as in [`is_split`].
-fn first_line_markers(text: &[char], begin: usize, end: usize, is_whole: bool) -> Option<usize> {
+pub(crate) fn first_line_markers(
+    text: &[char],
+    begin: usize,
+    end: usize,
+    is_whole: bool,
+) -> Option<usize> {
     let line = &text[begin..end];
     if let Some(markers) = block_start(line) {
         return Some(markers);
@@ -524,7 +583,7 @@ fn first_line_markers(text: &[char], begin: usize, end: usize, is_whole: bool) -
 }
 
 /// Whether the line `begin..end` of `text` is the last of its block.
-fn is_last_line(text: &[char], begin: usize, end: usize, is_whole: bool) -> bool {
+pub(crate) fn is_last_line(text: &[char], begin: usize, end: usize, is_whole: bool) -> bool {
     if end == text.len() || is_closed(&text[begin..end]) {
         return true;
     }
@@ -588,13 +647,13 @@ fn is_indented(line: &[char]) -> bool {
 }
 
 /// How many characters of whitespace and block quote markers `line` begins with.
-fn quote_markers(line: &[char]) -> usize {
+pub(crate) fn quote_markers(line: &[char]) -> usize {
     line.iter()
         .take_while(|&&c| c == '>' || c.is_whitespace())
         .count()
 }
 
-fn is_blank(line: &[char]) -> bool {
+pub(crate) fn is_blank(line: &[char]) -> bool {
     quote_markers(line) == line.len()
 }
 
@@ -614,7 +673,7 @@ fn is_one_line_block(line: &[char]) -> bool {
 
 /// Whether no block goes on from `line` to the next one: apart from the markers of
 /// list items, footnotes and link definitions, it is blank or a one-line block.
-fn is_closed(line: &[char]) -> bool {
+pub(crate) fn is_closed(line: &[char]) -> bool {
     let mut rest = &line[quote_markers(line)..];
     while !is_one_line_block(rest) {
         let Some(len) = list_marker(rest).or_else(|| label_marker(rest)) else {
@@ -628,7 +687,7 @@ fn is_closed(line: &[char]) -> bool {
 
 /// If `line` starts a block, how many characters of it are markers: of quotes, list
 /// items, tasks, headings, footnotes and link definitions.
-fn block_start(line: &[char]) -> Option<usize> {
+pub(crate) fn block_start(line: &[char]) -> Option<usize> {
     let mut at = quote_markers(line);
     let mut starts = false;
     loop {
@@ -721,23 +780,12 @@ fn placed(
 ///
 /// Implements the 4-step algorithm from spec Section 14.
 pub fn reanchor(anchor: &Anchor, new_content: &str, new_rev: &str) -> ReanchorResult {
-    reanchor_with_cache(anchor, new_content, new_rev, &OnceCell::new())
+    reanchor_to(anchor, &NewText::new(new_content), new_rev)
 }
 
-/// Like [`reanchor`], but reuses a caller-supplied cache of
-/// `markdown_plaintext_ws_map(new_content)` across calls that share the same
-/// `new_content`, so a batch of anchors against one commit pays for the
-/// step-2c Markdown render at most once instead of once per anchor.
-///
-/// `cache` is populated lazily on first use (i.e. only if some anchor in the
-/// batch actually reaches step 2c), then reused by every subsequent call.
-fn reanchor_with_cache(
-    anchor: &Anchor,
-    new_content: &str,
-    new_rev: &str,
-    cache: &OnceCell<(String, Vec<PlainTextMapEntry>)>,
-) -> ReanchorResult {
-    let new_chars: Vec<char> = new_content.chars().collect();
+/// [`reanchor`], for one of several anchors that are re-anchored to the same text.
+fn reanchor_to(anchor: &Anchor, new: &NewText, new_rev: &str) -> ReanchorResult {
+    let (new_content, new_chars) = (new.text, &new.chars[..]);
     let doc_len = new_chars.len();
     let exact_chars: Vec<char> = anchor.exact.chars().collect();
     let exact_len = exact_chars.len();
@@ -754,20 +802,21 @@ fn reanchor_with_cache(
     // offset, so Steps 1-4 can't locate them. Resolve them by their saved
     // context alone (see `reanchor_zero_length`).
     if exact_len == 0 {
-        return reanchor_zero_length(anchor, &new_chars, new_rev);
+        return reanchor_zero_length(anchor, new_chars, new_rev);
     }
 
     let context = StoredContext::new(anchor);
-    let place = |start: usize, end: usize| {
-        let doubtful = context.fit(&new_chars, start, end).is_doubtful();
+    let place_as = |start: usize, end: usize, doubtful: bool| {
         placed(
-            &new_chars,
+            new_chars,
             new_rev,
             (start, end),
             anchor.exact.clone(),
             doubtful,
         )
     };
+    let place =
+        |start: usize, end: usize| place_as(start, end, context.fit(new, start, end).is_doubtful());
 
     // Step 1: Exact Position Match (Section 14.1)
     let in_place = anchor
@@ -775,13 +824,27 @@ fn reanchor_with_cache(
         .checked_add(exact_len)
         .filter(|&end| new_chars.get(anchor.start..end) == Some(&exact_chars[..]));
     if let Some(end) = in_place {
-        let fit = context.fit(&new_chars, anchor.start, end);
+        let fit = context.fit(new, anchor.start, end);
+        // In a table, there may be nothing around it that says which cell it is. That is
+        // only a reason for doubt if it isn't where it was.
+        if fit.is_unchanged() {
+            return place_as(anchor.start, end, false);
+        }
         // Text that became part of a word was edited here if all the context it had
         // still fits. Otherwise, it may have moved elsewhere.
         let edited_here =
             (fit.before || context.before.is_empty()) && (fit.after || context.after.is_empty());
         if !fit.is_doubtful() || (fit.cut && edited_here) {
             return place(anchor.start, end);
+        }
+    }
+
+    // Step 1b: Table Search (Section 14.8)
+    if let Some(stored) = &context.in_table {
+        let is_cut = |start, end| context.is_cut(new_chars, start, end);
+        let found = new.tables().find(stored, anchor.start, new_chars, is_cut);
+        if let Some(at) = found {
+            return place_as(at.start, at.end, false);
         }
     }
 
@@ -795,7 +858,7 @@ fn reanchor_with_cache(
             return step3_context_scored(
                 anchor,
                 &context,
-                &new_chars,
+                new,
                 new_rev,
                 &occurrences,
                 in_place.is_some(),
@@ -822,7 +885,9 @@ fn reanchor_with_cache(
             // and retry the whitespace-normalized search against that.
             let normalized_exact = normalize_ws(&anchor.exact);
             if !normalized_exact.trim().is_empty() {
-                let (plain, map) = cache.get_or_init(|| markdown_plaintext_ws_map(new_content));
+                let (plain, map) = new
+                    .plaintext
+                    .get_or_init(|| markdown_plaintext_ws_map(new_content));
                 // Overlapping occurrences count: with block separators,
                 // `"a a"` occurs twice in the render `"a a a"`.
                 let md_matches = find_all_overlapping(plain, &normalized_exact, 2);
@@ -850,10 +915,10 @@ fn reanchor_with_cache(
     }
 
     // Step 4: Fuzzy Search (Section 14.4)
-    let mut result = step4_fuzzy_search(anchor, &new_chars, new_rev, &exact_chars);
+    let mut result = step4_fuzzy_search(anchor, new_chars, new_rev, &exact_chars);
     if result.state == AnchorState::Attached {
         let (start, end) = (result.anchor.start, result.anchor.end);
-        if context.fit(&new_chars, start, end).is_doubtful() {
+        if context.fit(new, start, end).is_doubtful() {
             result.state = AnchorState::Stale;
         }
     }
@@ -1338,11 +1403,12 @@ fn step3_score(
 fn step3_context_scored(
     anchor: &Anchor,
     context: &StoredContext,
-    new_chars: &[char],
+    new: &NewText,
     new_rev: &str,
     occurrences: &[usize],
     in_place: bool,
 ) -> ReanchorResult {
+    let new_chars = &new.chars[..];
     let exact_len = anchor.exact.chars().count();
     let prefix: Vec<char> = anchor.prefix.chars().collect();
     let suffix: Vec<char> = anchor.suffix.chars().collect();
@@ -1386,7 +1452,7 @@ fn step3_context_scored(
             anchor: anchor.clone(),
         };
     };
-    let fit = |start: usize| context.fit(new_chars, start, start + exact_len);
+    let fit = |start: usize| context.fit(new, start, start + exact_len);
     if !fit(start).is_doubtful() {
         return place(start, false);
     }
@@ -1395,7 +1461,11 @@ fn step3_context_scored(
     let unchanged = scored
         .iter()
         .copied()
-        .filter(|candidate| enough(candidate) && fit(candidate.1).is_unchanged())
+        .filter(enough)
+        .filter(|candidate| {
+            let fit = fit(candidate.1);
+            fit.is_unchanged() && !fit.is_doubtful()
+        })
         .reduce(better);
     match unchanged {
         Some((_, start)) => place(start, false),
@@ -1743,10 +1813,10 @@ pub fn reanchor_all_comments(
     new_rev: &str,
 ) -> Vec<(serde_json::Value, AnchorState)> {
     let mut updates = Vec::new();
-    // Shared across every anchor in this batch: the step-2c Markdown render is
-    // expensive and identical for every anchor since they all reanchor against
-    // the same `new_content`, so compute it at most once per call.
-    let plaintext_cache = OnceCell::new();
+    // Shared across every anchor in this batch: the step-2c Markdown render and the
+    // tables are identical for every anchor since they all reanchor against the
+    // same `new_content`, so compute them at most once per call.
+    let new = NewText::new(new_content);
 
     for obj in comments {
         let obj_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1794,7 +1864,7 @@ pub fn reanchor_all_comments(
             continue;
         }
 
-        let mut result = reanchor_with_cache(&anchor, new_content, new_rev, &plaintext_cache);
+        let mut result = reanchor_to(&anchor, &new, new_rev);
 
         // A suggestion's replacement was written for the text it anchors, so it
         // can only follow that text, not an edited version of it: a fuzzy match
