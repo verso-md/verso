@@ -1,0 +1,1478 @@
+//! How well comments and suggestions keep their place in Markdown tables.
+//!
+//! These tests record what re-anchoring does **today**, right or wrong. A case where
+//! it attaches to the wrong cell is marked `WRONG`, so that a fix shows up as a
+//! changed test. Nothing here says that such a case is how it should be.
+//!
+//! - One test per kind of edit, on one table, with an anchor on each kind of target.
+//! - The smallest examples of a wrong cell, in `wrong_today_*`.
+//! - `counts_on_random_tables`: the same edits on random tables with a fixed seed. To
+//!   see its counts, and the smallest wrong example of each edit, run:
+//!
+//!   ```text
+//!   cargo test -p verso-core --test table_anchors counts -- --nocapture
+//!   ```
+
+use std::fmt::Write;
+use std::ops::Range;
+
+use serde_json::{json, Value};
+use verso_core::anchor::build_anchor;
+use verso_core::canon::canonicalize;
+use verso_core::objects::Anchor;
+use verso_core::reanchor::{anchor_holds_exact, reanchor_all_comments};
+
+// ---------------------------------------------------------------------------
+// Tables whose rows and columns can be followed through an edit
+// ---------------------------------------------------------------------------
+
+/// The ID of the header row. The first body row has ID 1.
+const HEADER: usize = 0;
+
+#[derive(Clone)]
+struct Row {
+    id: usize,
+    cells: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Table {
+    before: String,
+    after: String,
+    /// The ID of each column, in order.
+    cols: Vec<usize>,
+    /// The header row, then the body.
+    rows: Vec<Row>,
+    /// Whether cells are padded to the width of their column, as formatters do.
+    padded: bool,
+}
+
+/// What an anchor is on, by row and column ID.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Cell(usize, usize),
+    /// The whole line, as `verso comment add --line` or the row's token gives it.
+    Line(usize),
+    /// From the first cell's text to the last one's, as selected in the browser.
+    Selection(usize),
+}
+
+impl Target {
+    fn row(self) -> usize {
+        match self {
+            Target::Cell(row, _) | Target::Line(row) | Target::Selection(row) => row,
+        }
+    }
+}
+
+/// The rendered document, with the USV range of each cell's text and of each line.
+struct Rendered {
+    text: String,
+    cells: Vec<(usize, usize, Range<usize>)>,
+    lines: Vec<(usize, Range<usize>)>,
+}
+
+impl Table {
+    fn parse(rows: &[&str]) -> Table {
+        let rows: Vec<Row> = rows
+            .iter()
+            .enumerate()
+            .map(|(id, line)| Row {
+                id,
+                cells: line.split('|').map(|c| c.trim().to_string()).collect(),
+            })
+            .collect();
+        Table {
+            before: String::new(),
+            after: String::new(),
+            cols: (0..rows[0].cells.len()).collect(),
+            rows,
+            padded: false,
+        }
+    }
+
+    fn render(&self) -> Rendered {
+        let chars = |s: &str| s.chars().count();
+        let width = |col: usize| {
+            let cells = self.rows.iter().map(|row| chars(&row.cells[col]));
+            if self.padded {
+                cells.max().unwrap().max(3)
+            } else {
+                0
+            }
+        };
+        let widths: Vec<usize> = (0..self.cols.len()).map(width).collect();
+
+        let mut out = Rendered {
+            text: self.before.clone(),
+            cells: Vec::new(),
+            lines: Vec::new(),
+        };
+        let mut at = chars(&self.before);
+        for (i, row) in self.rows.iter().enumerate() {
+            let line_start = at;
+            out.text.push('|');
+            at += 1;
+            for (col, cell) in row.cells.iter().enumerate() {
+                let len = chars(cell);
+                let pad = widths[col].saturating_sub(len);
+                write!(out.text, " {cell}{} |", " ".repeat(pad)).unwrap();
+                out.cells
+                    .push((row.id, self.cols[col], at + 1..at + 1 + len));
+                at += len + pad + 3;
+            }
+            out.lines.push((row.id, line_start..at));
+            out.text.push('\n');
+            at += 1;
+            if i == 0 {
+                let mut line = "|".to_string();
+                for width in &widths {
+                    write!(line, " {} |", "-".repeat((*width).max(3))).unwrap();
+                }
+                line.push('\n');
+                at += chars(&line);
+                out.text.push_str(&line);
+            }
+        }
+        out.text.push_str(&self.after);
+        out
+    }
+
+    fn row_index(&self, id: usize) -> usize {
+        self.rows.iter().position(|row| row.id == id).unwrap()
+    }
+
+    fn col_index(&self, id: usize) -> usize {
+        self.cols.iter().position(|&col| col == id).unwrap()
+    }
+
+    fn cell(&mut self, row: usize, col: usize) -> &mut String {
+        let (row, col) = (self.row_index(row), self.col_index(col));
+        &mut self.rows[row].cells[col]
+    }
+
+    fn unused_row_id(&self) -> usize {
+        self.rows.iter().map(|row| row.id).max().unwrap() + 1
+    }
+
+    /// Insert a row at `at`, where 0 is the header.
+    fn insert_row(&mut self, at: usize, cells: Vec<String>) {
+        let id = self.unused_row_id();
+        self.rows.insert(at, Row { id, cells });
+    }
+
+    fn remove_row(&mut self, id: usize) {
+        self.rows.retain(|row| row.id != id);
+    }
+
+    fn insert_col(&mut self, at: usize, cells: Vec<String>) {
+        let id = self.cols.iter().max().unwrap() + 1;
+        self.cols.insert(at, id);
+        for (row, cell) in self.rows.iter_mut().zip(cells) {
+            row.cells.insert(at, cell);
+        }
+    }
+
+    fn remove_col(&mut self, id: usize) {
+        let at = self.col_index(id);
+        self.cols.remove(at);
+        for row in &mut self.rows {
+            row.cells.remove(at);
+        }
+    }
+
+    fn move_col(&mut self, id: usize, to: usize) {
+        let from = self.col_index(id);
+        let col = self.cols.remove(from);
+        self.cols.insert(to, col);
+        for row in &mut self.rows {
+            let cell = row.cells.remove(from);
+            row.cells.insert(to, cell);
+        }
+    }
+
+    fn sort_by(&mut self, col: usize) {
+        let col = self.col_index(col);
+        self.rows[1..].sort_by(|a, b| a.cells[col].cmp(&b.cells[col]));
+    }
+
+    /// The other columns than `target`'s, or all for a whole row.
+    fn other_cols(&self, target: Target) -> Vec<usize> {
+        let own = match target {
+            Target::Cell(_, col) => Some(col),
+            _ => None,
+        };
+        let others = self.cols.iter().copied();
+        others.filter(|&col| Some(col) != own).collect()
+    }
+}
+
+impl Rendered {
+    /// Where `target` is, or `None` if it was removed.
+    fn span(&self, target: Target) -> Option<Range<usize>> {
+        let mut of_row = self.cells.iter().filter(|cell| cell.0 == target.row());
+        match target {
+            Target::Cell(_, col) => of_row.find(|cell| cell.1 == col).map(|c| c.2.clone()),
+            Target::Line(row) => {
+                let line = self.lines.iter().find(|line| line.0 == row);
+                line.map(|line| line.1.clone())
+            }
+            Target::Selection(_) => {
+                let first = of_row.next()?.2.start;
+                let last = of_row.next_back()?.2.end;
+                Some(first..last)
+            }
+        }
+    }
+
+    /// Whether `span` has text of `target`, and of no cell that isn't part of it.
+    fn is_on(&self, span: &Range<usize>, target: Target) -> bool {
+        let mut touched = self
+            .cells
+            .iter()
+            .filter(|(_, _, cell)| span.start < cell.end && cell.start < span.end)
+            .peekable();
+        touched.peek().is_some()
+            && touched.all(|&(row, col, _)| match target {
+                Target::Cell(..) => target == Target::Cell(row, col),
+                _ => target.row() == row,
+            })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Re-anchoring and its result
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    /// Attached to the anchored cell or row.
+    Right,
+    /// Stale, and still on the anchored cell or row, or (a suggestion) not moved.
+    Stale,
+    /// Stale, on other text than the anchored cell or row. Only comments: a stale
+    /// suggestion isn't moved.
+    StaleElsewhere,
+    Orphaned,
+    /// Attached to other text than the anchored cell or row.
+    Wrong,
+}
+
+use Outcome::{Orphaned, Right, Stale, StaleElsewhere, Wrong};
+
+/// Re-anchor `record` to `text`, as a commit does. A record that needs no change
+/// is attached where it was.
+fn commit(record: &Value, text: &str, rev: &str) -> Value {
+    let updates = reanchor_all_comments(std::slice::from_ref(record), text, rev);
+    updates.into_iter().next().map_or_else(
+        || record.clone(),
+        |(updated, _)| {
+            assert!(updated["anchor_state"].is_string());
+            updated
+        },
+    )
+}
+
+fn anchor_of(record: &Value) -> Anchor {
+    serde_json::from_value(record["anchor"].clone()).unwrap()
+}
+
+/// A comment and a suggestion on `target`, with the anchor that the browser and the
+/// CLI make. (`spec/fixtures/anchors.json` keeps the browser's code the same as
+/// `build_anchor`.)
+fn records(old: &Rendered, target: Target) -> [Value; 2] {
+    assert_eq!(canonicalize(&old.text), old.text, "not a revision's text");
+    let span = old.span(target).unwrap();
+    let anchor = build_anchor(&old.text, "rev1", span.start, span.end);
+    assert!(!anchor.exact.is_empty() && anchor_holds_exact(&old.text, &anchor));
+    [
+        json!({ "id": "c", "type": "comment", "status": "active", "anchor": anchor }),
+        json!({ "id": "s", "type": "suggestion", "status": "pending", "anchor": anchor }),
+    ]
+}
+
+fn outcome(after: &Value, new: &Rendered, target: Target) -> Outcome {
+    let anchor = anchor_of(after);
+    let on_target = new.is_on(&(anchor.start..anchor.end), target);
+    match after["anchor_state"].as_str().unwrap_or("attached") {
+        "attached" if on_target => Right,
+        "attached" => Wrong,
+        // Not moved, so its offsets are for the old text.
+        "stale" if on_target || after["type"] == "suggestion" => Stale,
+        "stale" => StaleElsewhere,
+        "orphaned" => Orphaned,
+        other => panic!("unknown state {other}"),
+    }
+}
+
+/// The outcomes for a comment and a suggestion on `target` when `old` becomes `new`.
+fn reanchor_both(old: &Table, new: &Table, target: Target) -> [Outcome; 2] {
+    let (old, new) = (old.render(), new.render());
+    records(&old, target).map(|record| {
+        let after = commit(&record, &new.text, "rev2");
+        outcome(&after, &new, target)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Each kind of edit on one table
+// ---------------------------------------------------------------------------
+
+/// Columns of [`services`].
+const SERVICE: usize = 0;
+const OWNER: usize = 1;
+const READY: usize = 2;
+const LIMIT: usize = 3;
+
+/// `Yes` in the third body row; it is in rows 1, 3, 4 and 6.
+const REPEATED: Target = Target::Cell(3, READY);
+/// `Cho`, in the same row.
+const ONCE: Target = Target::Cell(3, OWNER);
+const LINE: Target = Target::Line(3);
+const SELECTION: Target = Target::Selection(3);
+const HEADER_CELL: Target = Target::Cell(HEADER, READY);
+
+fn services() -> Table {
+    Table {
+        before: "# Services\n\nWhat runs where.\n\n".to_string(),
+        after: "\nAsk the owner before changing a limit.\n".to_string(),
+        ..Table::parse(&[
+            "Service | Owner | Ready | Limit",
+            "auth | Ana | Yes | 10",
+            "billing | Ben | No | 20",
+            "search | Cho | Yes | 10",
+            "export | Dee | Yes | n/a",
+            "import | Eli | No | 10",
+            "audit | Fay | Yes | 30",
+        ])
+    }
+}
+
+fn cells(line: &str) -> Vec<String> {
+    line.split('|').map(|c| c.trim().to_string()).collect()
+}
+
+/// Assert the outcome of `edit` for each target: for a comment, then a suggestion.
+#[track_caller]
+fn check(name: &str, edit: impl Fn(&mut Table), expected: &[(Target, Outcome, Outcome)]) {
+    let old = services();
+    let mut new = old.clone();
+    edit(&mut new);
+    let actual: Vec<_> = expected
+        .iter()
+        .map(|&(target, _, _)| {
+            let [comment, suggestion] = reanchor_both(&old, &new, target);
+            (target, comment, suggestion)
+        })
+        .collect();
+    assert_eq!(actual, expected, "{name}:\n{}", new.render().text);
+}
+
+/// A new column, with its header.
+fn team() -> Vec<String> {
+    cells("Team | red | blue | red | red | blue | green")
+}
+
+#[test]
+fn row_inserted_above() {
+    check(
+        "at the top",
+        |t| t.insert_row(1, cells("cron | Gus | No | 50")),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+    check(
+        "two rows above",
+        |t| t.insert_row(2, cells("cron | Gus | No | 50")),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn row_inserted_directly_above() {
+    check(
+        "other values",
+        |t| t.insert_row(3, cells("cron | Gus | No | 50")),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+        ],
+    );
+    check(
+        "same value",
+        |t| t.insert_row(3, cells("cron | Gus | Yes | 10")),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn row_inserted_directly_below() {
+    check(
+        "other values",
+        |t| t.insert_row(4, cells("cron | Gus | No | 50")),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+        ],
+    );
+    check(
+        "same value",
+        |t| t.insert_row(4, cells("cron | Gus | Yes | 10")),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn row_inserted_further_below() {
+    check(
+        "at the end",
+        |t| t.insert_row(7, cells("cron | Gus | Yes | 10")),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn another_row_removed() {
+    check(
+        "first",
+        |t| t.remove_row(1),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+    check(
+        "directly above",
+        |t| t.remove_row(2),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+        ],
+    );
+    check(
+        "directly below",
+        |t| t.remove_row(4),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+        ],
+    );
+    check(
+        "last",
+        |t| t.remove_row(6),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn anchored_row_removed() {
+    check(
+        "anchored",
+        |t| t.remove_row(3),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Orphaned, Orphaned),
+            (LINE, Orphaned, Orphaned),
+            (SELECTION, Orphaned, Orphaned),
+        ],
+    );
+}
+
+#[test]
+fn rows_sorted() {
+    check(
+        "by service",
+        |t| t.sort_by(SERVICE),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+    check(
+        "by ready",
+        |t| t.sort_by(READY),
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+    check(
+        "by limit",
+        |t| t.sort_by(LIMIT),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn rows_reordered() {
+    check(
+        "reversed",
+        |t| t.rows[1..].reverse(),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+    check(
+        "swapped with the row above",
+        |t| t.rows.swap(2, 3),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+        ],
+    );
+    check(
+        "swapped with the row below",
+        |t| t.rows.swap(3, 4),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+        ],
+    );
+    check(
+        "anchored row to the top",
+        |t| t.rows[1..4].rotate_right(1),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+        ],
+    );
+    check(
+        "anchored row to the end",
+        |t| t.rows[3..].rotate_left(1),
+        &[
+            (REPEATED, StaleElsewhere, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+        ],
+    );
+}
+
+#[test]
+fn column_added() {
+    check(
+        "first",
+        |t| t.insert_col(0, team()),
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+    check(
+        "directly before",
+        |t| t.insert_col(READY, team()),
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Stale, Stale),
+        ],
+    );
+    check(
+        "directly after",
+        |t| t.insert_col(READY + 1, team()),
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+    check(
+        "last",
+        |t| t.insert_col(4, team()),
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn another_column_removed() {
+    check(
+        "first",
+        |t| t.remove_col(SERVICE),
+        &[
+            (REPEATED, Orphaned, Orphaned),
+            (ONCE, Stale, Stale),
+            (LINE, Orphaned, Orphaned),
+            (SELECTION, Orphaned, Orphaned),
+            (HEADER_CELL, Stale, Stale),
+        ],
+    );
+    check(
+        "last",
+        |t| t.remove_col(LIMIT),
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Stale, Stale),
+            (SELECTION, Stale, Stale),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn anchored_column_removed() {
+    check(
+        "ready",
+        |t| t.remove_col(READY),
+        &[
+            (REPEATED, Orphaned, Orphaned),
+            (HEADER_CELL, Orphaned, Orphaned),
+        ],
+    );
+    check(
+        "owner",
+        |t| t.remove_col(OWNER),
+        &[(ONCE, Orphaned, Orphaned)],
+    );
+}
+
+#[test]
+fn column_moved() {
+    check(
+        "anchored to the front",
+        |t| t.move_col(READY, 0),
+        &[
+            (REPEATED, Orphaned, Orphaned),
+            (ONCE, Stale, Stale),
+            (LINE, Orphaned, Orphaned),
+            (SELECTION, Orphaned, Orphaned),
+            (HEADER_CELL, Stale, Stale),
+        ],
+    );
+    check(
+        "another to the end",
+        |t| t.move_col(SERVICE, 3),
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Orphaned, Orphaned),
+            (SELECTION, Orphaned, Orphaned),
+            (HEADER_CELL, Stale, Stale),
+        ],
+    );
+}
+
+#[test]
+fn column_widths_changed() {
+    check(
+        "padded",
+        |t| t.padded = true,
+        &[
+            (REPEATED, Orphaned, Orphaned),
+            (ONCE, Right, Right),
+            (LINE, Right, Right),
+            (SELECTION, Right, Right),
+            (HEADER_CELL, Right, Right),
+        ],
+    );
+}
+
+#[test]
+fn another_cell_of_the_row_edited() {
+    check(
+        "before",
+        |t| *t.cell(3, SERVICE) = "lookup".to_string(),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Orphaned, Orphaned),
+            (SELECTION, Orphaned, Orphaned),
+        ],
+    );
+    check(
+        "after",
+        |t| *t.cell(3, LIMIT) = "20".to_string(),
+        &[
+            (REPEATED, Right, Right),
+            (ONCE, Right, Right),
+            (LINE, Right, Stale),
+            (SELECTION, Right, Stale),
+        ],
+    );
+    check(
+        "on both sides",
+        |t| {
+            *t.cell(3, SERVICE) = "lookup".to_string();
+            *t.cell(3, LIMIT) = "20".to_string();
+        },
+        &[
+            (REPEATED, Stale, Stale),
+            (ONCE, Stale, Stale),
+            (LINE, Orphaned, Orphaned),
+            (SELECTION, Orphaned, Orphaned),
+        ],
+    );
+}
+
+#[test]
+fn anchored_cell_edited() {
+    check(
+        "the repeated value to another",
+        |t| *t.cell(3, READY) = "No".to_string(),
+        &[(REPEATED, Orphaned, Orphaned)],
+    );
+    check(
+        "the repeated value made longer",
+        |t| *t.cell(3, READY) = "Yes, since May".to_string(),
+        &[(REPEATED, Right, Right)],
+    );
+    check(
+        "the single value to another",
+        |t| *t.cell(3, OWNER) = "Gus".to_string(),
+        &[(ONCE, Orphaned, Orphaned)],
+    );
+    check(
+        "the single value made longer",
+        |t| *t.cell(3, OWNER) = "Cho and Gus".to_string(),
+        &[(ONCE, Right, Right)],
+    );
+    check(
+        "the header renamed",
+        |t| *t.cell(HEADER, READY) = "Live".to_string(),
+        &[(HEADER_CELL, Orphaned, Orphaned)],
+    );
+}
+
+/// `services` with a copy of the anchored row at `at`, and then without row `removed`.
+#[track_caller]
+fn check_twins(at: usize, removes_copy: bool, expected: [[Outcome; 2]; 4]) {
+    let mut old = services();
+    let copy = old.unused_row_id();
+    let row = old.rows[3].cells.clone();
+    old.insert_row(at, row);
+    let mut new = old.clone();
+    new.remove_row(if removes_copy { copy } else { 3 });
+    let targets = [REPEATED, ONCE, LINE, SELECTION];
+    let actual = targets.map(|target| reanchor_both(&old, &new, target));
+    assert_eq!(actual, expected, "{}", new.render().text);
+}
+
+#[test]
+fn one_of_two_identical_rows_removed() {
+    // The other one, directly below and at the end.
+    check_twins(4, true, [[Right, Right]; 4]);
+    check_twins(7, true, [[Right, Right]; 4]);
+    // The anchored one, with the other one at the end.
+    check_twins(7, false, [[StaleElsewhere, Stale]; 4]);
+}
+
+/// If the two rows are adjacent, the text doesn't tell which one was removed.
+#[test]
+fn wrong_today_identical_row_directly_below_after_the_anchored_one_is_removed() {
+    check_twins(4, false, [[Wrong, Wrong]; 4]);
+}
+
+// ---------------------------------------------------------------------------
+// The smallest examples of a wrong cell
+// ---------------------------------------------------------------------------
+
+/// Assert that a comment and a suggestion on `target` are attached to `wrong` after
+/// `edit`, which is another cell.
+#[track_caller]
+fn check_wrong(rows: &[&str], edit: impl Fn(&mut Table), target: Target, wrong: Target) {
+    let old = Table::parse(rows);
+    let mut new = old.clone();
+    edit(&mut new);
+    assert_eq!(reanchor_both(&old, &new, target), [Wrong, Wrong]);
+    let new = new.render();
+    for record in records(&old.render(), target) {
+        let anchor = anchor_of(&commit(&record, &new.text, "rev2"));
+        assert_eq!(Some(anchor.start..anchor.end), new.span(wrong));
+    }
+}
+
+// In the last cell of a table, only ` |` is after the text. That fits after every cell.
+
+const TWO_ROWS: &[&str] = &["Task | Done", "a | Yes", "b | Yes"];
+
+#[test]
+fn wrong_today_last_cell_when_its_row_is_removed() {
+    let edit = |t: &mut Table| t.remove_row(2);
+    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+}
+
+#[test]
+fn wrong_today_last_cell_when_it_is_edited() {
+    let edit = |t: &mut Table| *t.cell(2, 1) = "No".to_string();
+    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+}
+
+#[test]
+fn wrong_today_last_cell_when_rows_are_swapped() {
+    let edit = |t: &mut Table| t.rows.swap(1, 2);
+    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+}
+
+#[test]
+fn wrong_today_last_cell_when_a_similar_row_is_inserted_directly_above() {
+    let edit = |t: &mut Table| t.insert_row(2, cells("c | Yes"));
+    check_wrong(TWO_ROWS, edit, Target::Cell(2, 1), Target::Cell(3, 1));
+}
+
+#[test]
+fn wrong_today_last_cell_when_its_column_is_removed() {
+    let rows = &["Task | Done | Live", "a | No | No", "b | Yes | Yes"];
+    let edit = |t: &mut Table| t.remove_col(2);
+    check_wrong(rows, edit, Target::Cell(2, 2), Target::Cell(2, 1));
+}
+
+/// Away from the end of the table, the row above has the same value, and after the
+/// edit also the same text after it.
+#[test]
+fn wrong_today_last_column_when_the_row_is_removed() {
+    let rows = &["Task | Done", "a | Yes", "b | Yes", "c | No"];
+    let edit = |t: &mut Table| t.remove_row(2);
+    check_wrong(rows, edit, Target::Cell(2, 1), Target::Cell(1, 1));
+}
+
+/// The same the other way round: the row below has the same first cell.
+#[test]
+fn wrong_today_first_column_when_the_row_is_removed() {
+    let rows = &["Team | Task", "red | a", "blue | b", "blue | c"];
+    let edit = |t: &mut Table| t.remove_row(2);
+    check_wrong(rows, edit, Target::Cell(2, 0), Target::Cell(3, 0));
+}
+
+/// A comment that is stale on another cell gets that cell's context, so it is attached
+/// there on the next commit, whatever that changes. A suggestion stays stale.
+#[test]
+fn wrong_today_stale_comment_on_another_cell_is_attached_by_the_next_commit() {
+    let mut table = services();
+    let old = table.render();
+    table.remove_row(REPEATED.row());
+    let second = table.render();
+    table.after.push_str("\nOne more line.\n");
+    let third = table.render();
+
+    let outcomes = records(&old, REPEATED).map(|record| {
+        let stale = commit(&record, &second.text, "rev2");
+        let next = commit(&stale, &third.text, "rev3");
+        (
+            outcome(&stale, &second, REPEATED),
+            outcome(&next, &third, REPEATED),
+        )
+    });
+    assert_eq!(outcomes, [(StaleElsewhere, Wrong), (Stale, Stale)]);
+}
+
+// ---------------------------------------------------------------------------
+// Counts on random tables
+// ---------------------------------------------------------------------------
+
+/// SplitMix64: a fixed sequence for a seed, whatever the version of a dependency.
+struct Rng(u64);
+
+impl Rng {
+    /// The sequence for `name`, so that adding an edit doesn't change the others.
+    fn new(name: &str) -> Rng {
+        let seed = 74; // The issue that asked for these counts.
+        Rng(name.bytes().fold(seed, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        }))
+    }
+
+    /// A number in `range`, which must not be empty.
+    fn pick(&mut self, range: Range<usize>) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        range.start + (z % range.len() as u64) as usize
+    }
+
+    fn of<T: Copy>(&mut self, items: &[T]) -> Option<T> {
+        (!items.is_empty()).then(|| items[self.pick(0..items.len())])
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.pick(0..i + 1));
+        }
+    }
+}
+
+/// Names for the first column, where no two rows are the same.
+const KEYS: &[&str] = &[
+    "auth", "billing", "search", "export", "import", "audit", "mailer", "queue", "cache", "proxy",
+    "backup", "metrics", "login", "invoices", "uploads", "reports", "webhooks", "café", "sync",
+    "archive",
+];
+
+/// The other columns: a header, and values of which most occur in several rows.
+const COLUMNS: &[(&str, &[&str])] = &[
+    ("Ready", &["Yes", "No"]),
+    ("Public", &["Yes", "No", "n/a"]),
+    ("Limit", &["10", "20", "50", "100", "n/a"]),
+    ("Days", &["1", "5", "10", "30"]),
+    ("Status", &["open", "done", "in progress"]),
+    (
+        "Owner",
+        &[
+            "Ana", "Ben", "Cho", "Dee", "Eli", "Fay", "Zoë", "Ola", "Ravi", "Uma",
+        ],
+    ),
+    (
+        "Notes",
+        &[
+            "needs a review",
+            "waits for legal",
+            "runs every night",
+            "see the runbook",
+            "moved in May",
+            "no known issues",
+            "to be replaced",
+            "only used in tests",
+            "ask before restart",
+            "owned by two teams",
+        ],
+    ),
+];
+
+/// A random table, and what is needed to make more rows and columns for it.
+struct Sample {
+    table: Table,
+    /// The index in [`COLUMNS`] by column ID, from ID 1 on.
+    kinds: Vec<usize>,
+    unused_kinds: Vec<usize>,
+    unused_keys: Vec<&'static str>,
+}
+
+impl Sample {
+    fn new(rng: &mut Rng) -> Sample {
+        let mut unused_kinds: Vec<usize> = (0..COLUMNS.len()).collect();
+        let mut unused_keys = KEYS.to_vec();
+        rng.shuffle(&mut unused_kinds);
+        rng.shuffle(&mut unused_keys);
+        let kinds = unused_kinds.split_off(COLUMNS.len() - rng.pick(2..6));
+        let paragraph = "Some text that is next to the table, but not part of it.\n";
+        let mut sample = Sample {
+            table: Table {
+                before: format!(
+                    "# Title\n\n{}",
+                    format!("{paragraph}\n").repeat(rng.pick(0..4))
+                ),
+                after: format!("\n{paragraph}").repeat(rng.pick(0..4)),
+                cols: (0..=kinds.len()).collect(),
+                rows: Vec::new(),
+                padded: rng.pick(0..2) == 1,
+            },
+            kinds,
+            unused_kinds,
+            unused_keys,
+        };
+        let mut header = vec!["Service".to_string()];
+        header.extend(sample.kinds.iter().map(|&kind| COLUMNS[kind].0.to_string()));
+        sample.table.rows.push(Row {
+            id: HEADER,
+            cells: header,
+        });
+        for id in 1..rng.pick(4..13) {
+            let cells = sample.new_row(rng);
+            sample.table.rows.push(Row { id, cells });
+        }
+        sample
+    }
+
+    fn new_row(&mut self, rng: &mut Rng) -> Vec<String> {
+        let key = self.unused_keys.pop().unwrap();
+        let mut row = vec![key.to_string()];
+        let values = self
+            .kinds
+            .iter()
+            .map(|&kind| rng.of(COLUMNS[kind].1).unwrap());
+        row.extend(values.map(String::from));
+        row
+    }
+
+    /// Another value for a cell of column `col`.
+    fn other_value(&mut self, col: usize, old: &str, rng: &mut Rng) -> String {
+        if col == 0 {
+            return self.unused_keys.pop().unwrap().to_string();
+        }
+        let values = COLUMNS[self.kinds[col - 1]].1.iter().copied();
+        let others: Vec<&str> = values.filter(|&value| value != old).collect();
+        rng.of(&others).unwrap().to_string()
+    }
+
+    /// Change the cell at `row` and `col`, by ID.
+    fn edit_cell(&mut self, table: &mut Table, row: usize, col: usize, rng: &mut Rng) {
+        let cell = table.cell(row, col);
+        *cell = if row == HEADER {
+            format!("New {}", cell.to_lowercase())
+        } else {
+            self.other_value(col, cell, rng)
+        };
+    }
+}
+
+/// What a random anchor is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Repeated,
+    Once,
+    Line,
+    Selection,
+    Header,
+}
+
+const KINDS: [Kind; 5] = [
+    Kind::Repeated,
+    Kind::Once,
+    Kind::Line,
+    Kind::Selection,
+    Kind::Header,
+];
+
+impl Kind {
+    fn pick(self, table: &Table, rng: &mut Rng) -> Option<Target> {
+        let row = rng.pick(1..table.rows.len());
+        let count = |cell: &String| {
+            let all = table.rows.iter().flat_map(|row| &row.cells);
+            all.filter(|other| *other == cell).count()
+        };
+        let cells = |wanted: fn(usize) -> bool| -> Vec<Target> {
+            let body = table.rows[1..].iter();
+            body.flat_map(|row| {
+                row.cells
+                    .iter()
+                    .zip(&table.cols)
+                    .map(move |cell| (row.id, cell))
+            })
+            .filter(|(_, (cell, _))| wanted(count(cell)))
+            .map(|(row, (_, &col))| Target::Cell(row, col))
+            .collect()
+        };
+        match self {
+            Kind::Repeated => rng.of(&cells(|count| count > 1)),
+            Kind::Once => rng.of(&cells(|count| count == 1)),
+            Kind::Line => Some(Target::Line(row)),
+            Kind::Selection => Some(Target::Selection(row)),
+            Kind::Header => Some(Target::Cell(HEADER, rng.pick(0..table.cols.len()))),
+        }
+    }
+}
+
+/// Makes the edited table, or `None` if the edit doesn't apply to the target. It may
+/// change `sample.table`, the old one, first.
+type Edit = fn(&mut Sample, Target, &mut Rng) -> Option<Table>;
+
+/// Insert a row at one of the places `at` gives for the index of the anchored row
+/// and the number of rows.
+fn insert_at(
+    sample: &mut Sample,
+    target: Target,
+    rng: &mut Rng,
+    at: fn(usize, usize) -> Range<usize>,
+) -> Option<Table> {
+    let mut new = sample.table.clone();
+    let places = at(new.row_index(target.row()), new.rows.len());
+    // Nothing goes above the header.
+    let places = places.start.max(1)..places.end;
+    if places.is_empty() {
+        return None;
+    }
+    let row = sample.new_row(rng);
+    new.insert_row(rng.pick(places), row);
+    Some(new)
+}
+
+/// Remove one of the rows at the indexes that `of` gives, like [`insert_at`].
+fn remove_from(
+    sample: &Sample,
+    target: Target,
+    rng: &mut Rng,
+    of: fn(usize, usize) -> Range<usize>,
+) -> Option<Table> {
+    let mut new = sample.table.clone();
+    let rows = of(new.row_index(target.row()), new.rows.len());
+    let rows = rows.start.max(1)..rows.end;
+    if rows.is_empty() {
+        return None;
+    }
+    new.rows.remove(rng.pick(rows));
+    Some(new)
+}
+
+/// Copy the anchored row to another place in the old table. Then remove the copy, or
+/// the anchored row itself.
+fn remove_one_of_two(
+    sample: &mut Sample,
+    target: Target,
+    rng: &mut Rng,
+    removes_anchored: bool,
+) -> Option<Table> {
+    if target.row() == HEADER {
+        return None;
+    }
+    let table = &mut sample.table;
+    let copy = table.unused_row_id();
+    let row = table.rows[table.row_index(target.row())].cells.clone();
+    let at = rng.pick(1..table.rows.len() + 1);
+    table.insert_row(at, row);
+    let mut new = table.clone();
+    new.remove_row(if removes_anchored { target.row() } else { copy });
+    Some(new)
+}
+
+const EDITS: &[(&str, Edit)] = &[
+    ("Row inserted further above", |s, t, rng| {
+        insert_at(s, t, rng, |row, _| 1..row)
+    }),
+    ("Row inserted directly above", |s, t, rng| {
+        insert_at(s, t, rng, |row, _| row..row + 1)
+    }),
+    ("Row inserted directly below", |s, t, rng| {
+        insert_at(s, t, rng, |row, _| row + 1..row + 2)
+    }),
+    ("Row inserted further below", |s, t, rng| {
+        insert_at(s, t, rng, |row, rows| row + 2..rows + 1)
+    }),
+    ("Another row above removed", |s, t, rng| {
+        remove_from(s, t, rng, |row, _| 1..row)
+    }),
+    ("Another row below removed", |s, t, rng| {
+        remove_from(s, t, rng, |row, rows| row + 1..rows)
+    }),
+    ("Anchored row removed", |s, t, rng| {
+        remove_from(s, t, rng, |row, _| row..row + 1)
+    }),
+    ("Rows sorted by a column", |s, _, rng| {
+        let mut new = s.table.clone();
+        new.sort_by(rng.of(&new.cols)?);
+        Some(new)
+    }),
+    ("Rows shuffled", |s, _, rng| {
+        let mut new = s.table.clone();
+        rng.shuffle(&mut new.rows[1..]);
+        Some(new)
+    }),
+    ("Anchored row moved", |s, t, rng| {
+        if t.row() == HEADER {
+            return None;
+        }
+        let mut new = s.table.clone();
+        let row = new.rows.remove(new.row_index(t.row()));
+        new.rows.insert(rng.pick(1..new.rows.len() + 1), row);
+        Some(new)
+    }),
+    ("Column added", |s, _, rng| {
+        let mut new = s.table.clone();
+        let (header, values) = COLUMNS[*s.unused_kinds.first()?];
+        let mut col = vec![header.to_string()];
+        col.extend(
+            new.rows[1..]
+                .iter()
+                .map(|_| rng.of(values).unwrap().to_string()),
+        );
+        new.insert_col(rng.pick(0..new.cols.len() + 1), col);
+        Some(new)
+    }),
+    ("Another column removed", |s, t, rng| {
+        let mut new = s.table.clone();
+        new.remove_col(rng.of(&new.other_cols(t))?);
+        Some(new)
+    }),
+    ("Anchored column removed", |s, t, _| {
+        let Target::Cell(_, col) = t else { return None };
+        let mut new = s.table.clone();
+        new.remove_col(col);
+        Some(new)
+    }),
+    ("Column moved", |s, _, rng| {
+        let mut new = s.table.clone();
+        let col = rng.of(&new.cols)?;
+        new.move_col(col, rng.pick(0..new.cols.len()));
+        Some(new)
+    }),
+    ("Column widths changed", |s, _, _| {
+        let mut new = s.table.clone();
+        new.padded = !new.padded;
+        Some(new)
+    }),
+    ("Another cell of the row edited", |s, t, rng| {
+        let mut new = s.table.clone();
+        let col = rng.of(&new.other_cols(t))?;
+        s.edit_cell(&mut new, t.row(), col, rng);
+        Some(new)
+    }),
+    ("Anchored cell edited", |s, t, rng| {
+        let Target::Cell(row, col) = t else {
+            return None;
+        };
+        let mut new = s.table.clone();
+        s.edit_cell(&mut new, row, col, rng);
+        Some(new)
+    }),
+    ("Two identical rows, other one removed", |s, t, rng| {
+        remove_one_of_two(s, t, rng, false)
+    }),
+    ("Two identical rows, anchored one removed", |s, t, rng| {
+        remove_one_of_two(s, t, rng, true)
+    }),
+];
+
+/// Tables for each edit and [`Kind`] that it applies to.
+const TABLES: usize = 100;
+
+/// The smallest old and new table, and target, for which a comment is on a wrong cell.
+type Example = (Table, Table, Target);
+
+/// How often each outcome occurs for `edit`, by kind of anchor.
+struct Counts {
+    comments: Vec<(Kind, Vec<Outcome>)>,
+    suggestions: Vec<(Kind, Vec<Outcome>)>,
+    example: Option<Example>,
+}
+
+fn count(name: &str, edit: Edit) -> Counts {
+    let mut rng = Rng::new(name);
+    let mut counts = Counts {
+        comments: Vec::new(),
+        suggestions: Vec::new(),
+        example: None,
+    };
+    let size = |(old, new, _): &Example| old.render().text.len() + new.render().text.len();
+    for kind in KINDS {
+        let (mut comments, mut suggestions) = (Vec::new(), Vec::new());
+        // Some edits don't apply to every table, or change nothing in it.
+        for _ in 0..TABLES * 10 {
+            if comments.len() == TABLES {
+                break;
+            }
+            let mut sample = Sample::new(&mut rng);
+            let Some(target) = kind.pick(&sample.table, &mut rng) else {
+                continue;
+            };
+            let Some(new) = edit(&mut sample, target, &mut rng) else {
+                continue;
+            };
+            let old = sample.table;
+            if new.render().text == old.render().text {
+                continue;
+            }
+            let [comment, suggestion] = reanchor_both(&old, &new, target);
+            comments.push(comment);
+            suggestions.push(suggestion);
+            if comment == Wrong {
+                let example = (old, new, target);
+                if counts
+                    .example
+                    .as_ref()
+                    .is_none_or(|e| size(&example) < size(e))
+                {
+                    counts.example = Some(example);
+                }
+            }
+        }
+        if !comments.is_empty() {
+            assert_eq!(comments.len(), TABLES, "{name}, {kind:?}: too few tables");
+            counts.comments.push((kind, comments));
+            counts.suggestions.push((kind, suggestions));
+        }
+    }
+    counts
+}
+
+fn describe((old, new, target): &Example) -> String {
+    let (old, new) = (old.render(), new.render());
+    let [comment, _] = records(&old, *target);
+    let (was, now) = (
+        anchor_of(&comment),
+        anchor_of(&commit(&comment, &new.text, "rev2")),
+    );
+    let mark = |text: &str, at: &Anchor| -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let part = |range: Range<usize>| chars[range].iter().collect::<String>();
+        let (before, after) = (part(0..at.start), part(at.end..chars.len()));
+        format!("{before}[[{}]]{after}", part(at.start..at.end))
+    };
+    format!(
+        "{target:?}\n{}\n=>\n\n{}",
+        mark(&old.text, &was),
+        mark(&new.text, &now)
+    )
+}
+
+/// Edit | anchors | comments: right, stale on the target, stale elsewhere, orphaned,
+/// **wrong** | suggestions: right, stale, orphaned, **wrong**.
+///
+/// If the anchored text was removed or replaced, "right" can't occur, and stale or
+/// orphaned is the best outcome.
+const OUTCOMES: &str = "\
+| Row inserted further above | 400 | 398 | 0 | 0 | 0 | 2 | 398 | 0 | 0 | 2 |
+| Row inserted directly above | 400 | 393 | 0 | 6 | 0 | 1 | 393 | 6 | 0 | 1 |
+| Row inserted directly below | 500 | 497 | 3 | 0 | 0 | 0 | 497 | 3 | 0 | 0 |
+| Row inserted further below | 500 | 500 | 0 | 0 | 0 | 0 | 500 | 0 | 0 | 0 |
+| Another row above removed | 400 | 399 | 0 | 1 | 0 | 0 | 399 | 1 | 0 | 0 |
+| Another row below removed | 500 | 496 | 3 | 0 | 1 | 0 | 496 | 3 | 1 | 0 |
+| Anchored row removed | 400 | 0 | 0 | 89 | 290 | 21 | 0 | 89 | 290 | 21 |
+| Rows sorted by a column | 500 | 237 | 221 | 13 | 23 | 6 | 237 | 234 | 23 | 6 |
+| Rows shuffled | 500 | 194 | 254 | 16 | 30 | 6 | 194 | 270 | 30 | 6 |
+| Anchored row moved | 400 | 41 | 287 | 22 | 40 | 10 | 41 | 309 | 40 | 10 |
+| Column added | 500 | 106 | 345 | 4 | 43 | 2 | 105 | 350 | 43 | 2 |
+| Another column removed | 500 | 53 | 277 | 29 | 141 | 0 | 53 | 306 | 141 | 0 |
+| Anchored column removed | 300 | 0 | 0 | 9 | 290 | 1 | 0 | 9 | 290 | 1 |
+| Column moved | 500 | 52 | 279 | 28 | 140 | 1 | 51 | 308 | 140 | 1 |
+| Column widths changed | 500 | 414 | 0 | 1 | 85 | 0 | 414 | 1 | 85 | 0 |
+| Another cell of the row edited | 500 | 371 | 89 | 10 | 30 | 0 | 282 | 188 | 30 | 0 |
+| Anchored cell edited | 300 | 0 | 99 | 43 | 149 | 9 | 0 | 142 | 149 | 9 |
+| Two identical rows, other one removed | 400 | 400 | 0 | 0 | 0 | 0 | 400 | 0 | 0 | 0 |
+| Two identical rows, anchored one removed | 400 | 0 | 0 | 232 | 15 | 153 | 0 | 232 | 15 | 153 |
+";
+
+/// Edit | comments on a wrong cell or row, of 100 for each of [`KINDS`]. `-` is where
+/// the edit doesn't apply.
+const WRONG_BY_KIND: &str = "\
+| Row inserted further above | 2 | 0 | 0 | 0 | - |
+| Row inserted directly above | 1 | 0 | 0 | 0 | - |
+| Row inserted directly below | 0 | 0 | 0 | 0 | 0 |
+| Row inserted further below | 0 | 0 | 0 | 0 | 0 |
+| Another row above removed | 0 | 0 | 0 | 0 | - |
+| Another row below removed | 0 | 0 | 0 | 0 | 0 |
+| Anchored row removed | 21 | 0 | 0 | 0 | - |
+| Rows sorted by a column | 6 | 0 | 0 | 0 | 0 |
+| Rows shuffled | 6 | 0 | 0 | 0 | 0 |
+| Anchored row moved | 10 | 0 | 0 | 0 | - |
+| Column added | 2 | 0 | 0 | 0 | 0 |
+| Another column removed | 0 | 0 | 0 | 0 | 0 |
+| Anchored column removed | 1 | 0 | - | - | 0 |
+| Column moved | 1 | 0 | 0 | 0 | 0 |
+| Column widths changed | 0 | 0 | 0 | 0 | 0 |
+| Another cell of the row edited | 0 | 0 | 0 | 0 | 0 |
+| Anchored cell edited | 9 | 0 | - | - | 0 |
+| Two identical rows, other one removed | 0 | 0 | 0 | 0 | - |
+| Two identical rows, anchored one removed | 41 | 46 | 21 | 45 | - |
+";
+
+#[test]
+fn counts_on_random_tables() {
+    let n = |outcomes: &[(Kind, Vec<Outcome>)], wanted: Outcome| {
+        let all = outcomes.iter().flat_map(|(_, outcomes)| outcomes);
+        all.filter(|&&outcome| outcome == wanted).count()
+    };
+    let mut all = String::new();
+    let mut wrong = String::new();
+    let counted: Vec<Counts> = std::thread::scope(|scope| {
+        let threads: Vec<_> = EDITS
+            .iter()
+            .map(|&(name, edit)| scope.spawn(move || count(name, edit)))
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for (&(name, _), counts) in EDITS.iter().zip(&counted) {
+        let (c, s) = (&counts.comments, &counts.suggestions);
+        writeln!(
+            all,
+            "| {name} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            c.len() * TABLES,
+            n(c, Right),
+            n(c, Stale),
+            n(c, StaleElsewhere),
+            n(c, Orphaned),
+            n(c, Wrong),
+            n(s, Right),
+            n(s, Stale),
+            n(s, Orphaned),
+            n(s, Wrong),
+        )
+        .unwrap();
+        write!(wrong, "| {name} |").unwrap();
+        for kind in KINDS {
+            let of_kind: Vec<_> = c.iter().filter(|(k, _)| *k == kind).cloned().collect();
+            if of_kind.is_empty() {
+                wrong.push_str(" - |");
+            } else {
+                write!(wrong, " {} |", n(&of_kind, Wrong)).unwrap();
+            }
+        }
+        wrong.push('\n');
+        if let Some(example) = &counts.example {
+            println!(
+                "## {name}: the smallest wrong example\n\n{}\n",
+                describe(example)
+            );
+        }
+    }
+    println!("{all}\n{wrong}");
+    assert_eq!(all, OUTCOMES, "the outcomes changed:\n{all}");
+    assert_eq!(wrong, WRONG_BY_KIND, "the wrong cells changed:\n{wrong}");
+}
