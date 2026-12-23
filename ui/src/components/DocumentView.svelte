@@ -1278,7 +1278,8 @@
     if (!prose || !rendered || renderFallback) return;
     syncTaskBoxes(prose, {
       content: rendered.content,
-      shown: taskToggles.shown(rendered.content),
+      // A tick not saved yet is in the latest text, not in a revision with the same text.
+      shown: isViewingFixedRevision() ? rendered.content : taskToggles.shown(rendered.content),
       blocked: get(doc)?.read_only ? 'Read-only document' : isViewingFixedRevision() ? EDIT_BLOCKED_REASON : null,
     });
   }

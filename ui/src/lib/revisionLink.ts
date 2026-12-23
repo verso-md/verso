@@ -1,5 +1,5 @@
 // Fetching the revision that a link names (see revisionAddress.ts for the link itself).
-import { BASE, getRevision, HttpError } from './api';
+import { BASE, getRevision, HttpError, UnreadableReplyError } from './api';
 import type { Revision, RevisionWithContent } from './types';
 
 /** Why the revision a link names can't be shown. */
@@ -33,7 +33,8 @@ export async function fetchLinkedRevision(
     // holds only HEAD's history.
     revision = await getRevision(id, docId).catch(e => {
       const unread = e instanceof HttpError && (e.status === 400 || e.status === 404) && !saysAmbiguous(e);
-      // A server that takes only full IDs.
+      // A server that takes only full IDs. It takes only fast-forward pushes, so its
+      // revisions are normally all in HEAD's history, and one match there is the one.
       if (unread && matches.length === 1) return getRevision(matches[0].rev_id, docId);
       throw e;
     });
@@ -52,7 +53,8 @@ function saysAmbiguous(e: HttpError): boolean {
 }
 
 function linkError(e: unknown): unknown {
-  if (!(e instanceof HttpError)) return e;
+  if (e instanceof UnreadableReplyError) return new RevisionLinkError('failed', "Its reply can't be read.");
+  if (!(e instanceof HttpError)) return new RevisionLinkError('failed', 'The connection was lost.');
   // On a local server, a 401 is about this browser's session, not the revision.
   if (e.status === 401 && !BASE) return e;
   if (saysAmbiguous(e)) return new RevisionLinkError('ambiguous');

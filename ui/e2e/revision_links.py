@@ -57,7 +57,7 @@ def write(text):
 
 def body(marker):
     filler = "".join(f"Paragraph {i}.\n\n" for i in range(40))
-    return f"# Plan\n\n{marker} text.\n\n![chart](assets/chart.svg)\n\n{filler}## Details\n\nThe {marker} details.\n"
+    return f"# Plan\n\n{marker} text.\n\n- [ ] Call the printer\n\n![chart](assets/chart.svg)\n\n{filler}## Details\n\nThe {marker} details.\n"
 
 
 def ok(what):
@@ -217,7 +217,20 @@ try:
         shows("FIRST", "There is a newer revision.")
         page.evaluate("history.pushState(null, '', '?rev=ffffffff'); dispatchEvent(new PopStateEvent('popstate'))")
         expect(error).to_contain_text("no such revision")
+        # The outline is open since above, and mustn't keep the last view's headings.
+        expect(page.locator(".outline-pane")).to_be_visible()
+        expect(page.locator(".outline-pane")).not_to_contain_text("Details")
         page.go_back()
+        shows("FIRST", "There is a newer revision.")
+        expect(page.locator(".outline-pane")).to_contain_text("Details")
+        # The document loads, but the request for the revision is cut off.
+        cut = lambda route: route.abort()
+        page.route("**/api/revisions/*", cut)
+        page.reload()
+        expect(error).to_contain_text("The connection was lost.")
+        expect(page.get_by_role("button", name="Open the latest revision")).to_be_visible()
+        page.unroute("**/api/revisions/*", cut)
+        page.get_by_role("button", name="Retry").click()
         shows("FIRST", "There is a newer revision.")
         ok("a revision that isn't there gives an error, which offers the latest")
 
@@ -234,6 +247,29 @@ try:
         expect(page.locator(".popover")).to_contain_text("Is this right?")
         address(f"{LOCAL}/#comment={comment}")
         ok("a link to a comment opens the latest revision")
+
+        # A tick that isn't saved yet belongs to the latest text only.
+        head = api("doc")["head"]
+        page.goto("about:blank")
+        page.goto(f"{LOCAL}/?rev={head}")
+        box = prose.locator("input[type=checkbox]")
+        expect(strip).to_contain_text("This is the latest revision.")
+        back.click()
+        expect(strip).to_have_count(0)
+        box.click()
+        expect(box).to_be_checked()
+        page.go_back()
+        expect(strip).to_be_visible()
+        expect(box).to_be_disabled()
+        expect(box).not_to_be_checked()
+        assert api("doc")["head"] == head, "saved too early to check anything"
+        page.goto("about:blank")  # Leaving saves the tick.
+        for _ in range(100):
+            if api("doc")["head"] != head:
+                break
+            time.sleep(0.05)
+        assert "- [x] Call the printer" in api("doc")["content"]
+        ok("a tick that isn't saved yet doesn't show on the linked revision")
 
         # ---- Hosted ----
         with urllib.request.urlopen(urllib.request.Request(LOCAL, headers={"Accept": "text/html"})) as r:

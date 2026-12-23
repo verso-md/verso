@@ -346,6 +346,9 @@
         revisions.set([]);
         comments.set([]);
         suggestions.set([]);
+        // The outline stays open beside the loading text, or an error.
+        outlineItems.set([]);
+        activeHeadingId.set(null);
       } else if (suggestionsDocId === docId) {
         // It's on screen, and doesn't change (a click on a heading's link, say).
         // Drop a load for wherever the reader has come back from.

@@ -80,9 +80,14 @@ describe('fetchLinkedRevision', () => {
     expect(await problem([A])).toBe('failed');
   });
 
-  it('leaves a lost connection and an ended session to the page', async () => {
+  it('says when the connection was lost or the reply is not JSON', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
-    expect(await problem([A])).toBeInstanceOf(TypeError);
+    await expect(fetchLinkedRevision([A], null, list(A))).rejects.toMatchObject({ problem: 'failed', reason: 'The connection was lost.' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>')));
+    await expect(fetchLinkedRevision([A], null, list(A))).rejects.toMatchObject({ problem: 'failed', reason: "Its reply can't be read." });
+  });
+
+  it('leaves an ended session to the page', async () => {
     serve({ [A]: [401] });
     expect(await problem([A])).toMatchObject({ status: 401 });
   });
