@@ -41,6 +41,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/search/` — Full-text search index over local working copies (Markdown chunker, manifest, Tantivy index), a disposable cache in `~/.verso/search/`. No command uses it yet
 - `src/index.rs` — The index of documents used on this machine: lookups and updates in `state.db`
 - `src/state.rs` — Opens `~/.verso/state.db` (SQLite): schema migrations, `index.jsonl` import, change detection for the daemon
+- `src/error_code.rs` — The sync server error codes the CLI acts on; each must be listed in protocol §3.4
 - `src/graphql.rs` — The daemon's `/graphql` schema and WebSocket transport
 - `src/main.rs` — Entry point
 

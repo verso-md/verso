@@ -8,6 +8,7 @@ use std::process;
 
 use crate::consent;
 use crate::daemon;
+use crate::error_code::ErrorCode;
 use crate::heading_links;
 use crate::index;
 use crate::ops::{
@@ -4937,16 +4938,21 @@ pub(crate) async fn graphql_post(
                 // what to do next (run `verso pack`, or when to try again).
                 if let Some(full) = arr.iter().find(|e| {
                     matches!(
-                        e.pointer("/extensions/code").and_then(|c| c.as_str()),
-                        Some("DOCUMENT_FULL" | "STORAGE_FULL" | "RATE_LIMITED")
+                        ErrorCode::of(e),
+                        Some(
+                            ErrorCode::DocumentFull
+                                | ErrorCode::StorageFull
+                                | ErrorCode::RateLimited
+                        )
                     )
                 }) {
                     let msg = full.get("message").and_then(|m| m.as_str()).unwrap_or("");
                     bail!("{}", msg);
                 }
-                if let Some(e) = arr.iter().find(|e| {
-                    e.pointer("/extensions/code").and_then(|c| c.as_str()) == Some("PULL_TOO_LARGE")
-                }) {
+                if let Some(e) = arr
+                    .iter()
+                    .find(|e| ErrorCode::of(e) == Some(ErrorCode::PullTooLarge))
+                {
                     return Err(PullTooLarge {
                         message: e["message"].as_str().unwrap_or_default().to_string(),
                         limit: e.pointer("/extensions/limit").and_then(|l| l.as_u64()),

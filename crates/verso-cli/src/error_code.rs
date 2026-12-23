@@ -1,0 +1,117 @@
+//! The error codes of a sync server that the CLI acts on (protocol §3.4).
+//!
+//! Read a code only with [`ErrorCode::of`]: the tests check that every code
+//! here is in the spec, and that no other file reads `extensions.code`.
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorCode {
+    DocumentFull,
+    StorageFull,
+    RateLimited,
+    PullTooLarge,
+}
+
+impl ErrorCode {
+    /// A code missing here is never recognized.
+    const ALL: [ErrorCode; 4] = [
+        ErrorCode::DocumentFull,
+        ErrorCode::StorageFull,
+        ErrorCode::RateLimited,
+        ErrorCode::PullTooLarge,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::DocumentFull => "DOCUMENT_FULL",
+            ErrorCode::StorageFull => "STORAGE_FULL",
+            ErrorCode::RateLimited => "RATE_LIMITED",
+            ErrorCode::PullTooLarge => "PULL_TOO_LARGE",
+        }
+    }
+
+    /// The code of one entry of a response's `errors`. `None` if it has none
+    /// or the CLI doesn't know it: both are ordinary errors.
+    pub(crate) fn of(error: &Value) -> Option<ErrorCode> {
+        let code = error.pointer("/extensions/code")?.as_str()?;
+        Self::ALL.into_iter().find(|c| c.as_str() == code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// The codes in the table of the spec's "Error Codes" section.
+    fn spec_codes() -> Vec<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/verso-protocol.md");
+        let spec = std::fs::read_to_string(path).unwrap();
+        spec.lines()
+            .skip_while(|l| *l != "## 3.4 Error Codes")
+            .skip(1)
+            .take_while(|l| !l.starts_with('#'))
+            .filter_map(|l| l.strip_prefix("| `")?.split_once('`'))
+            .map(|(code, _)| code.to_string())
+            .collect()
+    }
+
+    fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, files);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn test_every_code_is_in_the_spec() {
+        let spec = spec_codes();
+        for code in ErrorCode::ALL {
+            assert!(
+                spec.iter().any(|c| c == code.as_str()),
+                "{} is not in spec/verso-protocol.md, section 3.4 (found {spec:?})",
+                code.as_str()
+            );
+        }
+    }
+
+    /// Reading a code anywhere else would bypass the test above.
+    #[test]
+    fn test_codes_are_read_only_here() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(files.contains(&src.join("cli.rs")));
+        files.retain(|f| *f != src.join("error_code.rs"));
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for access in [
+                "/extensions/code",
+                "[\"extensions\"]",
+                "get(\"extensions\")",
+            ] {
+                assert!(
+                    !text.contains(access),
+                    "{} reads an error code with `{access}`; use ErrorCode::of",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_of() {
+        let error = |code: Value| serde_json::json!({ "extensions": { "code": code } });
+        for code in ErrorCode::ALL {
+            assert_eq!(ErrorCode::of(&error(code.as_str().into())), Some(code));
+        }
+        assert_eq!(ErrorCode::of(&error("SOMETHING_NEW".into())), None);
+        assert_eq!(ErrorCode::of(&error(42.into())), None);
+        assert_eq!(ErrorCode::of(&serde_json::json!({ "message": "x" })), None);
+    }
+}
