@@ -854,6 +854,39 @@ fn another_cell_of_the_row_edited() {
     );
 }
 
+/// A comment that doesn't move isn't rewritten, so it keeps the context of the revision that
+/// it was made for, and edits after it add up over several commits. A suggestion is
+/// rewritten by each commit.
+#[test]
+fn edits_after_a_comment_add_up_over_commits() {
+    let mut table = Table::parse(&[
+        "Task | Owner | Status | Notes",
+        "Login | Ann | open | none",
+        "Search | Bob | open | none",
+        "Export | Cat | open | none",
+    ]);
+    let old = table.render();
+    *table.cell(3, 2) = "done".to_string();
+    let second = table.render();
+    *table.cell(2, 2) = "done".to_string();
+    let third = table.render();
+    for col in [0, 1] {
+        let target = Target::Cell(2, col);
+        let outcomes = records(&old, target).map(|record| {
+            let next = commit(&record, &second.text, "rev2");
+            let last = commit(&next, &third.text, "rev3");
+            [
+                outcome(&next, &second, target),
+                outcome(&last, &third, target),
+            ]
+        });
+        assert_eq!(outcomes, [[Right, Stale], [Right, Right]]);
+        // The same as with one commit for both edits.
+        let outcomes = reanchor_rendered(&old, &third, target);
+        assert_eq!(outcomes, [Stale, Stale]);
+    }
+}
+
 #[test]
 fn anchored_cell_edited() {
     check(
@@ -1120,6 +1153,22 @@ fn wrong_today_long_row_before_a_similar_one_is_removed() {
     ];
     let edit = |t: &mut Table| t.remove_row(1);
     check_small(rows, edit, Target::Cell(1, 0), [Wrong; 2]);
+}
+
+/// All that is stored around the anchored cell is the padding of the columns next to it. In
+/// an aligned table, all rows are equally long, so when a row above is removed, the next row
+/// is where the anchored one was, with the same padding. This looks as if nothing had
+/// changed.
+#[test]
+fn wrong_today_cell_between_wide_columns_when_a_row_above_is_removed() {
+    let wide = |name: &str| format!("{name}{}", "x".repeat(80 - name.len()));
+    let header = format!("{} | Ready | {}", wide("Name"), wide("Notes"));
+    let mut old = Table::parse(&[&header, "Alpha | No | ", "Gamma | No | ", "Delta | No | "]);
+    old.padded = true;
+    let mut new = old.clone();
+    new.remove_row(1);
+    let outcomes = reanchor_both(&old, &new, Target::Cell(2, 1));
+    assert_eq!(outcomes, [Wrong; 2]);
 }
 
 /// The text of the row stays the same here, so it doesn't tell which cell is which.
