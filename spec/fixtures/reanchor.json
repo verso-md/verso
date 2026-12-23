@@ -2171,6 +2171,86 @@
         "prefix": "New.\n\n| Task | Done |\n| --- | --- |\n| a | ",
         "suffix": " |\n\nText.\n\n| Task | Done |\n| --- | --- |\n| a | Yes |\n"
       }
+    },
+    {
+      "id": "table/cell-of-dashes",
+      "section": "14.8",
+      "description": "a cell of nothing but dashes, whose number doesn't count",
+      "anchor": {
+        "rev": "rev1",
+        "start": 46,
+        "end": 48,
+        "exact": "--",
+        "prefix": "| Name | Size |\n| --- | --- |\n| a | 1 |\n| b | ",
+        "suffix": " |\n| c | 3 |"
+      },
+      "content": "| Name  | Size  |\n| ----- | ----- |\n| a     | 1     |\n| b     | --    |\n| c     | 3     |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 64,
+        "end": 66,
+        "prefix": "| Name  | Size  |\n| ----- | ----- |\n| a     | 1     |\n| b     | ",
+        "suffix": "    |\n| c     | 3     |\n"
+      }
+    },
+    {
+      "id": "table/cell-of-dashes-replaced",
+      "section": "14.8",
+      "description": "a cell of dashes is not the same as the `-` of `-1`, which is newly there",
+      "anchor": {
+        "rev": "rev1",
+        "start": 46,
+        "end": 48,
+        "exact": "--",
+        "prefix": "| Name | Size |\n| --- | --- |\n| a | 1 |\n| b | ",
+        "suffix": " |\n| c | 3 |"
+      },
+      "content": "| Name  | Size  |\n| ----- | ----- |\n| a     | 1     |\n| b     | -1    |\n| c     | 3     |\n",
+      "expected": {
+        "state": "ORPHANED"
+      }
+    },
+    {
+      "id": "table/dashes-in-text",
+      "section": "14.8",
+      "description": "the dashes are only a part of the cell, so their number counts",
+      "anchor": {
+        "rev": "rev1",
+        "start": 54,
+        "end": 56,
+        "exact": "--",
+        "prefix": "| Name | Size |\n| --- | --- |\n| a | 1 -- |\n| b | none ",
+        "suffix": " |\n| c | - |"
+      },
+      "content": "| Name  | Size    |\n| ----- | ------- |\n| a     | 1 --    |\n| b     | none -- |\n| c     | -       |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 75,
+        "end": 77,
+        "prefix": "ize    |\n| ----- | ------- |\n| a     | 1 --    |\n| b     | none ",
+        "suffix": " |\n| c     | -       |\n"
+      }
+    },
+    {
+      "id": "table/cut-in-quote-markers",
+      "section": "14.8",
+      "description": "the stored suffix ends in the `> ` of a row: the last character that counts is the `|` before it, so the row below can go on after that",
+      "anchor": {
+        "rev": "rev1",
+        "start": 71,
+        "end": 72,
+        "exact": "5",
+        "prefix": "m | Size | Note |\n> | --- | --- | --- |\n> | a | 1 | x |\n> | b | ",
+        "suffix": " | not measured yet |\n> | c | needs a new review by May | d |\n> "
+      },
+      "content": "> | Item | Size | Note |\n> | --- | --- | --- |\n> | new | 1 | x |\n> | b | 5 | not measured yet |\n> | c | needs a new review by May | d | more |\n> | e | 7 | f |\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 73,
+        "end": 74,
+        "prefix": "| Size | Note |\n> | --- | --- | --- |\n> | new | 1 | x |\n> | b | ",
+        "suffix": " | not measured yet |\n> | c | needs a new review by May | d | mo"
+      }
     }
   ]
 }

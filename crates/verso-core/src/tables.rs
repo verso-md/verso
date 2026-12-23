@@ -14,6 +14,10 @@ use std::ops::Range;
 /// that many, there can have been more.
 const MAX_CONTEXT: usize = 64;
 
+/// A cell of dashes in the normal form: a `-` that isn't the same as one in other text.
+/// There, U+0020 is the only other whitespace within a line.
+const DASHES: char = '\t';
+
 /// The tables of a text, in normal form.
 pub(crate) struct Tables {
     /// Each row is followed by a line break, and each table by another.
@@ -21,6 +25,9 @@ pub(crate) struct Tables {
     chars: Vec<char>,
     /// Where in the source each of `chars` is from.
     source: Vec<Range<usize>>,
+    /// For each place in `chars`, where the text that [`trim_dashes`] keeps goes on from
+    /// there, and where it ends before there.
+    kept: Vec<(usize, usize)>,
     rows: Vec<Row>,
 }
 
@@ -40,6 +47,7 @@ impl Tables {
             text: String::new(),
             chars: Vec::new(),
             source: Vec::new(),
+            kept: Vec::new(),
             rows: Vec::new(),
         };
         let mut begin = 0;
@@ -56,7 +64,19 @@ impl Tables {
             begin = end;
         }
         tables.text = tables.chars.iter().collect();
+        tables.kept = kept(&tables.chars);
         tables
+    }
+
+    /// The part `at` of the normal form, like [`trim_dashes`] but in constant time: there
+    /// can be many matches, with many rows of nothing but dashes next to them.
+    fn trimmed(&self, at: Range<usize>) -> &[char] {
+        let (start, end) = (self.kept[at.start].0, self.kept[at.end].1);
+        if start < end {
+            &self.chars[start..end]
+        } else {
+            &[]
+        }
     }
 
     fn push(&mut self, text: &[char], lines: &[Range<usize>]) {
@@ -65,7 +85,7 @@ impl Tables {
         for line in lines {
             let row_start = self.chars.len();
             let content = line.start + markers(&text[line.clone()])..line.end;
-            normalize(text, content, true, |c, source| {
+            normalize(text, content, (true, true), |c, source| {
                 self.chars.push(c);
                 self.source.push(source);
             });
@@ -113,14 +133,15 @@ impl Tables {
         let row = |at: usize| self.rows.partition_point(|row| row.at.start <= at) - 1;
         let (index, last) = (row(at.start), &self.rows[row(at.end)]);
         let first = &self.rows[index];
-        let part = |at: Range<usize>| trim_dashes(&self.chars[at]);
         let rows_below = (last.at.end + 1).min(last.table.end)..last.table.end;
 
-        let before = stored.before.compare(part(first.at.start..at.start));
-        let after = stored.after.compare(part(at.end..last.at.end));
+        let before = stored
+            .before
+            .compare(self.trimmed(first.at.start..at.start));
+        let after = stored.after.compare(self.trimmed(at.end..last.at.end));
         let rows_above = first.table.start..first.at.start;
-        let above = stored.above.compare(part(rows_above), before);
-        let below = stored.below.compare(part(rows_below), after);
+        let above = stored.above.compare(self.trimmed(rows_above), before);
+        let below = stored.below.compare(self.trimmed(rows_below), after);
 
         let parts = [above, before, after, below];
         let count = |wanted: Part| parts.iter().filter(|&&part| part == wanted).count();
@@ -252,7 +273,10 @@ impl Stored {
         let (last, beyond) = if is_before {
             (part.get(start), part[..start].last())
         } else {
-            let end = trim_span(part, 0..part.len()).end;
+            // The last line may have been cut in its markers, which don't count.
+            let line_break = part.iter().rposition(|&c| c == '\n');
+            let end = line_break.filter(|&at| is_blank(&part[at..]));
+            let end = trim_span(part, 0..end.unwrap_or(part.len())).end;
             (part[..end].last(), part.get(end))
         };
         // Next to a border or in dashes, whitespace says nothing.
@@ -405,8 +429,16 @@ impl TableContext {
         let is_whole_row = [&before, &after]
             .iter()
             .all(|cells| !cells.is_cut && !cells.has_text());
+        // Whether its first and last cell are whole. More whitespace than is stored can only
+        // be padding.
+        let outside =
+            [begin(first)..at.start, at.end..lines[last].end].map(|part| trim(&old[part]));
+        let is_whole = (
+            outside[0].is_empty() || is_border(outside[0], outside[0].len() - 1),
+            outside[1].is_empty() || is_border(outside[1], 0),
+        );
         let mut exact = String::new();
-        normalize(old, at.clone(), false, |c, _| exact.push(c));
+        normalize(old, at.clone(), is_whole, |c, _| exact.push(c));
         Some(TableContext {
             above,
             before,
@@ -560,17 +592,17 @@ fn quote_depth(line: &[char]) -> usize {
 /// The normal form of a part of the context, `at` in `old`.
 fn normal_part(old: &[char], at: Range<usize>) -> Vec<char> {
     let mut normal = Vec::with_capacity(at.len());
-    normalize(old, at, false, |c, _| normal.push(c));
+    normalize(old, at, (false, false), |c, _| normal.push(c));
     trim_dashes(&normal).to_vec()
 }
 
 /// Call `push` for each character of the normal form of `text[part]`, with the range of
-/// `text` that it stands for. `is_row` is whether `part` is a whole row, so that its first
-/// and last cell are whole too.
+/// `text` that it stands for. `is_whole` is whether the first and the last cell of `part`
+/// are whole cells.
 fn normalize(
     text: &[char],
     part: Range<usize>,
-    is_row: bool,
+    is_whole: (bool, bool),
     mut push: impl FnMut(char, Range<usize>),
 ) {
     let mut begin = part.start;
@@ -582,13 +614,14 @@ fn normalize(
         }
         let mut cell = begin;
         while let Some(border) = (cell..end).find(|&at| is_border(text, at)) {
-            let is_whole = is_row || !is_first_line || cell > begin;
-            normalize_cell(text, cell..border, is_whole, &mut push);
+            let is_whole_cell = is_whole.0 || !is_first_line || cell > begin;
+            normalize_cell(text, cell..border, is_whole_cell, &mut push);
             push('|', border..border + 1);
             cell = border + 1;
         }
-        let is_whole = (is_row || !is_first_line || cell > begin) && (is_row || end < part.end);
-        normalize_cell(text, cell..end, is_whole, &mut push);
+        let is_whole_cell =
+            (is_whole.0 || !is_first_line || cell > begin) && (is_whole.1 || end < part.end);
+        normalize_cell(text, cell..end, is_whole_cell, &mut push);
         if end == part.end {
             return;
         }
@@ -605,7 +638,7 @@ fn normalize_cell(
 ) {
     let cell = trim_span(text, cell);
     if is_whole && is_dashes(&text[cell.clone()]) {
-        push('-', cell);
+        push(DASHES, cell);
         return;
     }
     let mut at = cell.start;
@@ -624,7 +657,31 @@ fn normalize_cell(
 /// `text` without whitespace, `-` and `:` at its ends. At the end of what is stored, the
 /// rest of a delimiter cell can't be told from other text.
 fn trim_dashes(text: &[char]) -> &[char] {
-    trim_matches(text, |c| matches!(c, '-' | ':') || c.is_whitespace())
+    trim_matches(text, is_dash_or_space)
+}
+
+fn is_dash_or_space(c: char) -> bool {
+    matches!(c, '-' | ':') || c.is_whitespace()
+}
+
+/// What [`Tables::trimmed`] needs, for each place in `text` and its end.
+fn kept(text: &[char]) -> Vec<(usize, usize)> {
+    let mut kept = vec![(text.len(), 0); text.len() + 1];
+    for (at, &c) in text.iter().enumerate() {
+        kept[at + 1].1 = if is_dash_or_space(c) {
+            kept[at].1
+        } else {
+            at + 1
+        };
+    }
+    for (at, &c) in text.iter().enumerate().rev() {
+        kept[at].0 = if is_dash_or_space(c) {
+            kept[at + 1].0
+        } else {
+            at
+        };
+    }
+    kept
 }
 
 fn trim(text: &[char]) -> &[char] {
@@ -732,9 +789,13 @@ mod tests {
         assert!(found("a | b\n- | -\n").is_empty());
     }
 
+    fn readable(normal: &[char]) -> String {
+        normal.iter().collect::<String>().replace(DASHES, "-")
+    }
+
     fn normal(text: &str) -> String {
         let chars: Vec<char> = text.chars().collect();
-        normal_part(&chars, 0..chars.len()).iter().collect()
+        readable(&normal_part(&chars, 0..chars.len()))
     }
 
     #[test]
@@ -798,14 +859,13 @@ mod tests {
         let at = old.find('5').unwrap();
         let old: Vec<char> = old.chars().collect();
         let stored = TableContext::new(&old, at..at + 1).unwrap();
-        let text = |chars: &[char]| chars.iter().collect::<String>();
         let rows = |rows: &Rows| match rows {
-            Rows::Stored(stored) => text(&stored.text),
+            Rows::Stored(stored) => readable(&stored.text),
             _ => panic!("the rows are stored"),
         };
         assert_eq!(rows(&stored.above), "|a|b|\n|-|-|");
-        assert_eq!(text(&stored.before.stored.text), "|c|");
-        assert_eq!(text(&stored.after.stored.text), "|");
+        assert_eq!(readable(&stored.before.stored.text), "|c|");
+        assert_eq!(readable(&stored.after.stored.text), "|");
         assert_eq!(rows(&stored.below), "|d|e|");
     }
 

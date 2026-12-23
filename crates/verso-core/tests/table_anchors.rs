@@ -983,6 +983,80 @@ fn last_cell_when_only_column_widths_change() {
     check_small(rows, |t| t.padded = true, Target::Cell(4, 2), [Right; 2]);
 }
 
+/// A cell of nothing but dashes is one like any other, however many it has.
+#[test]
+fn cells_of_dashes_when_only_column_widths_change() {
+    let rows = &[
+        "Name | Size | Days",
+        "a | 1 | --",
+        "b | -- | 5",
+        "--- | - | --",
+    ];
+    for (row, col) in [(1, 2), (2, 1), (3, 0), (3, 1), (3, 2)] {
+        let edit = |t: &mut Table| {
+            t.padded = true;
+            *t.cell(HEADER, 1) = "Size in MB".to_string();
+        };
+        check_small(rows, edit, Target::Cell(row, col), [Right; 2]);
+    }
+    let edit = |t: &mut Table| t.padded = true;
+    check_small(rows, edit, Target::Selection(3), [Right; 2]);
+    // Without a `|` at the ends of the row, and with more padding than is stored.
+    let wide = "-".repeat(70);
+    let (old, new) = (
+        "a | b\n--- | ---\n[[--]] | 1\n",
+        "a | b\n---- | ---\n[[--]]   | 1\n",
+    );
+    check_marked(old, new, "attached");
+    let table =
+        |pad: &str| format!("| a | {pad}b |\n| - | {wide} |\n| c | [[--]]{pad} |\n| d | 1 |\n");
+    let pads = [" ".repeat(68), " ".repeat(69)];
+    check_marked(&table(&pads[0]), &table(&pads[1]), "attached");
+}
+
+/// Dashes can also be only a part of a cell, or of the anchored text.
+#[test]
+fn dashes_next_to_other_text_when_only_column_widths_change() {
+    for cells in [
+        "[[--]] x | 1",
+        "x [[--]] | 1",
+        "[[-- | 1]]",
+        "x [[-- | 1]]",
+        "1 | [[--]] x",
+        "1 | x [[--]]",
+        "[[1 | --]]",
+        "[[1 | --]] x",
+    ] {
+        // Another row has the same text, and so much padding is new that nothing but the
+        // cells and rows around it tell which one it is.
+        let same = cells.replace("[[", "").replace("]]", "");
+        let table = |pad: &str| {
+            let dashes = pad.replace(' ', "-");
+            format!(
+                "| K{pad} | A | B | L{pad} |\n| -{dashes} | - | - | -{dashes} |\n\
+                 | a{pad} | {same} | c{pad} |\n| b{pad} | {cells} | d{pad} |\n| e{pad} | 5 | 6 | f{pad} |\n"
+            )
+        };
+        let (old, new) = (table(""), table(&" ".repeat(40)));
+        check_marked(&old, &new, "attached");
+    }
+    // The cells of dashes at the start and the end of a row, with no `|` outside of them.
+    let old = "a | b | c\n--- | --- | ---\n-- | [[No]] | --\n-- | No | 1\n1 | No | --\n";
+    let new = "a   | b   | c\n--- | --- | ---\n--  | [[No]]  | --\n--  | No  | 1\n1   | No  | --\n";
+    check_marked(old, new, "attached");
+}
+
+/// The dashes of a cell stand for no value, so they aren't the `-` of a negative number.
+#[test]
+fn cell_of_dashes_when_it_is_edited() {
+    let rows = &["Name | Size", "a | 1", "b | --", "c | 3"];
+    let edit = |t: &mut Table| {
+        t.padded = true;
+        *t.cell(2, 1) = "-1".to_string();
+    };
+    check_small(rows, edit, Target::Cell(2, 1), [Orphaned; 2]);
+}
+
 /// Away from the end of the table, the row above has the same value, and after the
 /// edit also the same text after it.
 #[test]
