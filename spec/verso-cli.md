@@ -546,7 +546,7 @@ Comments, suggestions, revisions, and decisions on comments and suggestions are 
 
 ## `verso licenses`
 
-Print verso's own license, then the licenses and copyright notices of the other projects' code that the program contains. The text is part of the program, so this works offline and wherever `verso` was installed from.
+Print verso's own license, then the licenses and copyright notices of the other projects' code that the program contains. The text is part of the program, so this works offline and wherever `verso` was installed from. It is for the dependency versions in verso's `Cargo.lock`. A program built with others, which `cargo install` does without `--locked`, can contain code that the text doesn't cover.
 
 # 5. Exit Codes
 

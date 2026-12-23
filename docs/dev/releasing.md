@@ -70,6 +70,12 @@ in, so that every way to get `verso` has the same file:
   only the binary.
 - The `verso-cli` package on crates.io, which contains the built UI, has it too.
 
+The file is for the versions in `Cargo.lock` and `ui/package-lock.json`, which the
+releases are built with. `cargo install` ignores the `Cargo.lock` in a package
+unless it gets `--locked`, and no package can change that. A binary built without it
+can contain other versions of crates than the file says, and the file says so at the
+top. So tell people to use `cargo install --locked verso-cli`.
+
 A release needs no step for it. CI's "Third-party notices" job runs
 `just notices-check` on every pull request and on `main`, and fails if the file
 is out of date. After changing a dependency, run `just notices` and commit the
@@ -83,7 +89,9 @@ just notices
 `scripts/notices/generate.mjs` puts the file together:
 
 - **Rust crates:** from [cargo-about](https://github.com/EmbarkStudios/cargo-about),
-  for all release targets, without crates used only for building or testing.
+  for all release targets, and for Linux with glibc and Windows, for which people
+  can build `verso` with cargo. Crates used only for building or testing are left
+  out.
 - **npm packages:** from Vite's own license report on the built UI. Some packages
   contain others that they were built with, such as `langium` in Mermaid's
   parser. The script finds those by the comments their bundler leaves, or in its
@@ -105,6 +113,16 @@ It fails, and says what to do, if something needs a decision:
   cover packages used only for building or testing, which aren't given out.
 - **A license text is missing,** or is a template without the copyright line.
   Find it in the project's repository, and add it to `about.toml` or `texts/`.
+- **Nobody has read a license text.** A package can declare the MIT license and
+  still have other terms in its files. So the license files of a package, and notices
+  and other licenses next to them, have to be texts that are in the list
+  `READ_TEXTS`, by checksum. The usual texts are in it, and lines with only a title
+  or a copyright don't count. Read a new one to the end before adding it. Comments in
+  source code aren't checked like this, only for the names of licenses that aren't
+  permissive. All of them that go into the file show up in its diff.
+- **A crate in `about.toml` declares another license.** cargo-about uses the license
+  that a `clarify` entry has, whatever the crate declares. The list `CLARIFIED` has
+  what each crate declared when its entry was written. Check both.
 - **A package contains something else:** another license file, a mention of a
   license like the GPL, C code, or other packages. Check whether it is in the
   binary, add its notice if so, and then add it to the list the message names,
@@ -164,8 +182,9 @@ gh release download v0.2.0-rc.1 --pattern SHA256SUMS --dir /tmp/sums
 ## crates.io
 
 After the GitHub Release is published, the `crates` job publishes
-`verso-core` and then `verso-cli`, so `cargo install verso-cli` installs the
-same version.
+`verso-core` and then `verso-cli`, so `cargo install --locked verso-cli` installs
+the same version. Without `--locked`, cargo uses the newest compatible version of
+each dependency.
 
 It needs a crates.io API token with the `publish-new` and `publish-update`
 scopes, stored as the `CARGO_REGISTRY_TOKEN` secret of the `crates-io`

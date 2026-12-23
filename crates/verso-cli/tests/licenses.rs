@@ -24,6 +24,9 @@ fn prints_versos_license_and_the_notices_of_everything_in_the_binary() {
         "\nSQLite 3.",
         "\nRust standard library\n",
         "\n  musl 1.",
+        // Only in builds for Windows: a crate, and what another one is based on.
+        "\n  windows-sys 0.",
+        "https://github.com/piscisaureus/wepoll",
         // An npm package, and one that another package contains.
         "\n  svelte 5.",
         "\n  langium 4.",

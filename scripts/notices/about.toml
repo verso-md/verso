@@ -16,25 +16,31 @@ accepted = [
     "CC0-1.0",
 ]
 
-# The targets .github/workflows/release.yml builds for.
+# The targets that .github/workflows/release.yml builds for, and others that people
+# build `verso` for with cargo: Linux with glibc, and Windows with MSVC, which is
+# Rust's default there.
 targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
 ]
 
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
-
-# ring describes its licenses in prose, which cargo-about can't read by itself.
-workarounds = ["ring"]
 
 # Below are crates whose license text cargo-about doesn't find by itself. For
 # those it would use a template without the copyright line, which generate.mjs
 # rejects. `git` files are read from the crate's repository, at the commit it was
 # published from. If a checksum no longer matches, read the new text, then update
 # the checksum (`shasum -a 256`).
+#
+# cargo-about uses the `license` here whatever the crate declares. So CLARIFIED in
+# generate.mjs has what each of these declares, and a change is looked at again.
 
 # One file with both licenses.
 [chrono.clarify]

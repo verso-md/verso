@@ -10,10 +10,10 @@
 //
 // It fails, rather than leave something out, on anything new that needs a
 // person to look at it: a license that isn't allowed, or a package with none, a
-// missing license text, license files and C code inside a package, mentions of a
-// license that isn't permissive, packages inside other packages, fonts and
-// images, web workers, or a library that Rust's toolchain links. Each message
-// says what to do.
+// license text that is missing or that nobody has read, license files and C code
+// inside a package, mentions of a license that isn't permissive, packages inside
+// other packages, fonts and images, web workers, or a library that Rust's
+// toolchain links. Each message says what to do.
 
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -39,6 +39,23 @@ const CARGO_ABOUT = '0.9.3';
 // license. MIT also asks for the copyright line, which we would have to make up.
 const NO_TEXT_USE_APACHE = ['htmlescape', 'objc2-core-foundation', 'objc2-core-services'];
 
+// What the crates that have a `clarify` entry in about.toml declare. cargo-about
+// uses the license of the entry instead, so if a crate declares another one, look
+// at both again.
+const CLARIFIED = {
+  chrono: 'MIT OR Apache-2.0',
+  include_dir: 'MIT',
+  ownedbytes: 'MIT',
+  rmcp: 'Apache-2.0',
+  'tantivy-bitpacker': 'MIT',
+  'tantivy-columnar': 'MIT',
+  'tantivy-common': 'MIT',
+  'tantivy-query-grammar': 'MIT',
+  'tantivy-sstable': 'MIT',
+  'tantivy-stacker': 'MIT',
+  'tantivy-tokenizer-api': 'MIT',
+};
+
 // Crates that are ports of other projects, or have code from them, without a
 // copyright notice that the script could find. For each, files in texts/ that say
 // whose code it is.
@@ -54,8 +71,7 @@ const NO_TEXT_USE_APACHE = ['htmlescape', 'objc2-core-foundation', 'objc2-core-s
 //   libc         `_IOC` is adapted from GPL-2.0 code of Linux, but only calculates
 //                constants, and no crate in the binary calls it
 //   lz4_flex     a complete rewrite of the crate it was based on
-//   rustls-platform-verifier
-//                its code from Chromium is for Windows and Android
+//   polling      wrote its own code for Windows, instead of using wepoll
 //   security-framework
 //                its code based on libcurl is for TLS streams, which aren't used
 //   spin, tower-http
@@ -72,9 +88,12 @@ const PORTS = {
   'fastrand@2.5.0': ['fastrand.txt'],
   'hashbrown@0.17.1': ['hashbrown.txt'],
   'hyper-rustls@0.27.10': ['hyper-rustls.txt'],
+  'jiff@1.1.1': ['jiff.txt'],
   'minimal-lexical@0.2.1': ['minimal-lexical.txt'],
+  'mio@1.2.5': ['mio.txt'],
   'open@5.4.5': ['open.txt'],
   'rand@0.9.5': ['rand.txt'],
+  'rustls-platform-verifier@0.7.1': ['rustls-platform-verifier.txt'],
   'similar@2.7.0': ['similar.txt'],
   'simdutf8@0.1.5': ['simdutf8.txt'],
   'sketches-ddsketch@0.4.2': ['sketches-ddsketch.txt'],
@@ -100,6 +119,56 @@ const TOOLCHAIN_LIBRARIES = new Set(
 );
 
 // --- Both ---
+
+// The license texts that someone has read, and found that they ask for nothing but
+// their notice. A text that isn't here fails, whatever license the package
+// declares. The key is the checksum of its words, as `termsChecksum` calculates it.
+const READ_TEXTS = {
+  // The usual texts.
+  '0cf21bdfd1964a97': 'MIT',
+  '217da0747cec63a2': 'ISC',
+  '30fe7ddd14f7f6d7': 'ISC, with "authors" for "author"',
+  '5451ebe8a5e3be31': 'BSD-2-Clause',
+  '60839f2dbdfbd042': 'BSD-3-Clause',
+  '9b83d3dee0616d07': 'BSD-3-Clause, in other words',
+  'c1c0704caa0bece8': 'Apache-2.0',
+  '1b8c5cd52eceb19a': 'Zlib',
+  '53113a39b7925101': 'Unicode-3.0',
+  'c87c6a77681a98fe': 'CC0-1.0',
+  // The usual texts, with more that asks for nothing else, such as whose code it is.
+  '06dd87a08346a080': 'd3-scale-chromatic: ISC, and Apache-2.0 for ColorBrewer',
+  '09a19d4f7fca2720': 'rustls-webpki: ISC, except for files that are only for tests',
+  '15554edf1c4199a4': 'zstd-sys: BSD-3-Clause for the bindings',
+  '29e4e2398ccb6fb6': 'vite: MIT',
+  '42f156585780b650': 'rmcp: Apache-2.0 and MIT; CC-BY-4.0 is only for documentation',
+  '444153de48cd1055': 'zstd: BSD-3-Clause',
+  '63c7f05ed888a7b3': 'zstd-sys: BSD-2-Clause for old formats',
+  '7189abe44ea4c834': 'ICU4X: Unicode-3.0',
+  '84f86420d5fcfb00': 'datasketches: Apache-2.0, and an empty list of other licenses',
+  '88674fa0107a9a49': "ring: Apache-2.0 for BoringSSL's code; the others are only for tests and tools",
+  '980e1dfd857f9dad': 'rolldown: MIT; it links to THIRD-PARTY-LICENSE, below',
+  '9efb7d6dd90a03bc': 'measure_time: MIT',
+  'b321d84ebc831301': 'lodash: MIT; CC0 is only for examples in the documentation',
+  'c05f049443ecc231': 'atomic-waker, futures-lite: MIT and Apache-2.0, from other crates',
+  'e2e177f0184dabb4': 'chrono: MIT or Apache-2.0',
+  'ec5f61264f4904d1': 'marked: MIT, and BSD-3-Clause for Markdown',
+  'fe9dc2ad80da41e2': 'dagre-d3-es: MIT',
+  // Files that say which licenses apply, or whose code it is.
+  '03e90c160423685f': 'datasketches',
+  '0c0477a8c5929d5f': 'utf_types',
+  '3bcdd7755ffb957f': 'ring',
+  '3cd1a22d942b8b67': 'rustls-native-certs',
+  '65e2a1d8464d9999': 'parking, unicode-normalization',
+  '6da6244f094a341c': 'utf8_iter',
+  '873ef84286d65485': 'encoding_rs',
+  '89dc6f8c8ff42ffd': 'aho-corasick and others: MIT or Unlicense',
+  '95871e002470ddbd': 'rustix',
+  'a146f9f2c990e85e': 'typenum',
+  'a488a7cfe1cbf3a5': "es-toolkit: lodash's, as above",
+  'bfcf3e73cbc95d52': 'fastdivide',
+  'd173949bf57df390': 'rand, rand_chacha, rand_core',
+  'ef96696092298e06': 'linux-raw-sys',
+};
 
 // License files other than a package's own, and what was decided about them.
 // Each applies to the text with this checksum (`shasum -a 256`, the first 16
@@ -292,6 +361,34 @@ function clean(text) {
 /** To recognize a text that is only wrapped or indented differently. */
 const words = (text) => text.replace(/\s+/g, ' ').trim();
 
+const checksum = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+
+// Lines that differ between copies of the same license: its name, and whose
+// copyright it is. SAYS_MORE finds copyright lines that go on, for example with
+// what the code may be used for. Those count like the rest of the text.
+const TITLE = /^\W*((the )?(mit|isc|(\d-clause )?bsd( \d-clause)?|apache)( licen[cs]e)?\W*((mit|isc)\W*)?|all rights reserved\W*)$/i;
+const COPYRIGHT = /^\W*(Copyright|COPYRIGHT|\([Cc]\) \d{4})\b/;
+const SAYS_MORE =
+  /(?<!\b[A-Z])[.;:]\s+(?!all rights|and |inc\b)\w|\b(for|only|us(e[ds]?|ing)|may|must|shall|not?|terms|notice|under|(un)?licen[cs]\w*|permi\w+|\w*commercial\w*)\b/i;
+
+/** The checksum of a license text's words, without lines that only have a title or a copyright. */
+function termsChecksum(text) {
+  const lines = clean(text).split('\n');
+  const terms = lines.filter((l) => !TITLE.test(l) && !(COPYRIGHT.test(l) && !SAYS_MORE.test(l)));
+  return checksum(terms.join(' ').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim());
+}
+
+/** Whether someone has read this text. `what` names it in the message if not. */
+function wasRead(what, text) {
+  const sum = termsChecksum(text);
+  if (Object.hasOwn(READ_TEXTS, sum)) return true;
+  problem(
+    `${what} isn't one of the license texts that were read. Read all of it. If it asks for nothing but its ` +
+      `notice, add ${sum} to READ_TEXTS in generate.mjs; otherwise ask a maintainer.`,
+  );
+  return false;
+}
+
 const RUN = { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28 };
 
 function run(command, args, options = {}) {
@@ -421,18 +518,17 @@ function addLicenseFiles(notices, { name, version, declared }, dir, files) {
     if (SOURCE_CODE.test(file) || !(LICENSE_FILE.test(base) || /(^|\/)licen[cs]es\//i.test(file))) continue;
     const text = fs.readFileSync(path.join(dir, file), 'utf8');
     const key = `${name} ${file}`;
-    const checksum = createHash('sha256').update(text).digest('hex').slice(0, 16);
+    const sum = checksum(text);
     if (Object.hasOwn(LICENSE_FILES, key)) {
       const [reviewed, license] = LICENSE_FILES[key];
-      if (reviewed !== checksum) problem(`${key} (version ${version}) changed. Check its entry in LICENSE_FILES in generate.mjs; its checksum is ${checksum}.`);
+      if (reviewed !== sum) problem(`${key} (version ${version}) changed. Check its entry in LICENSE_FILES in generate.mjs; its checksum is ${sum}.`);
       else if (license) notices.add({ name, version, license, text });
       continue;
     }
     if (notices.addToLicense({ name, version }, text) || isOffered(file, declared)) continue;
-    // Notices, and short files that say which licenses apply.
-    const isNotice = /^(notice|copyright)/i.test(base) || text.length < 1000;
-    if (isNotice && !NOT_PERMISSIVE.test(text)) notices.add({ name, version, about: `${file} of`, text });
-    else problem(`${key} (version ${version}) is another license. Read it, then add it to LICENSE_FILES in generate.mjs; its checksum is ${checksum}.`);
+    // Another license or a notice, or a file that says which licenses apply. If it
+    // shouldn't be in the notices, or not like this, it goes into LICENSE_FILES.
+    if (wasRead(`${key} (version ${version}; ${sum} in LICENSE_FILES)`, text)) notices.add({ name, version, about: `${file} of`, text });
   }
 }
 
@@ -516,10 +612,17 @@ async function rustCrates() {
       ...['-c', ABOUT_TOML, '-m', manifest],
     ]),
   );
-  const targets = fs
-    .readFileSync(ABOUT_TOML, 'utf8')
-    .match(/^targets = \[([^\]]*)\]/m)[1]
-    .match(/[\w-]+/g);
+  const config = fs.readFileSync(ABOUT_TOML, 'utf8');
+  for (const [, name] of config.matchAll(/^\[([\w-]+)\.clarify\]/gm)) {
+    const declared = [...new Set(report.crates.filter((c) => c.package.name === name).map((c) => c.package.license))];
+    if (declared.some((license) => license !== CLARIFIED[name])) {
+      problem(
+        `${name} declares ${declared.join(' and ') || 'no license'}, and CLARIFIED in generate.mjs has ${CLARIFIED[name] ?? 'no entry for it'}. ` +
+          `Check its \`clarify\` entry in scripts/notices/about.toml, then update CLARIFIED.`,
+      );
+    }
+  }
+  const targets = config.match(/^targets = \[([^\]]*)\]/m)[1].match(/[\w-]+/g);
   const linked = new Set(
     run('cargo', [
       ...['tree', '-p', 'verso-cli', '--locked', '-e', 'normal,no-proc-macro'],
@@ -555,8 +658,14 @@ async function rustCrates() {
   }
 
   const apache = report.licenses.find((l) => l.id === 'Apache-2.0' && !l.source_path)?.text;
-  for (const { crate, text, source_path, ids } of files.values()) {
+  for (let { crate, text, source_path, ids } of files.values()) {
     const license = [...ids].sort(compare).join(' AND ');
+    if (!source_path && TEMPLATE.test(text)) {
+      // cargo-about doesn't see files with names like `license-mit`, in lower case.
+      const dir = path.dirname(crate.manifest_path);
+      const file = filesIn(dir).find((f) => /^licen[cs]e-/.test(f) && FILE_NAMES.some(([name, id]) => name.test(f) && id.test(license)));
+      if (file) text = fs.readFileSync(path.join(dir, file), 'utf8');
+    }
     const entry = { name: crate.name, version: crate.version, declared: crate.license };
     if (NO_TEXT_USE_APACHE.includes(crate.name)) {
       if (!apache) problem(`${crate.name}: no plain Apache-2.0 text to use`);
@@ -569,6 +678,8 @@ async function rustCrates() {
           `Find it in ${crate.repository}, and add a \`clarify\` entry to scripts/notices/about.toml.`,
       );
     } else {
+      // From source code, this is a comment and the code after it.
+      if (!SOURCE_CODE.test(source_path ?? '')) wasRead(`The ${license} text of ${crate.name} ${crate.version}`, text);
       notices.add({ ...entry, license, text });
     }
   }
@@ -635,6 +746,7 @@ function addNpmPackage(notices, { name, version, license: declared, text }) {
   if (!text || TEMPLATE.test(text)) {
     return problem(`${id}: no license text. Add one with an entry in NPM_PACKAGES in generate.mjs.`);
   }
+  if (!known?.text && !known?.preface) wasRead(`The ${license} text of ${id}`, text);
   if (known?.preface) text = `${readText(known.preface)}\n\n${clean(text)}`;
   notices.add({ name, version, declared, license, text });
 }
@@ -889,6 +1001,11 @@ async function main() {
   const file = [
     `The \`verso\` program contains code from the projects below, under their own
 licenses. verso itself is under the MIT license, in LICENSE.
+
+This covers verso's releases, and builds for macOS, Linux and Windows with the
+versions in verso's Cargo.lock. \`cargo install\` only uses those versions with
+\`--locked\`. Without it, a build can contain other versions of the Rust crates,
+or other crates.
 
 Each license is followed by the projects it applies to. What a project declares
 is in parentheses if it differs, such as a choice of several licenses.
