@@ -438,6 +438,42 @@ Its responses, like the daemon's, can't be shown in a frame.
 
 No credentials are needed by default. With `--auth`, requests need them as on the daemon; the token is new on each run, and is printed at startup along with a sign-in link that works once.
 
+## `verso mcp [--author "<name> <<email>>"]`
+
+Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read and review documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr. The tools MUST keep working if the client doesn't read stderr; notes may then be dropped. There is no note about uncommitted changes, as `read` returns `modified`.
+
+| Tool | Arguments | Result |
+|------|-----------|--------|
+| `guide` | `topic?` | The text of `verso guide <topic>`, or the list of topics |
+| `read` | `path`, `offset?`, `limit?`, `max_block_chars?`, `grep?` | As `verso read --json`, with `remaining_blocks` (how many blocks follow) and, if there are any, `next_offset` (the `offset` that continues) |
+| `status` | `path` | `head`, `modified` (whether there are uncommitted changes), `open_comments` (unresolved threads) and `pending_suggestions` |
+| `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
+| `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
+| `list_annotations` | `path`, `include_closed?` | `head`, `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
+
+- No tool changes the `.md` file or creates a revision. Only `comment` and `suggest` write to the document's store or the document index.
+- `path` is absolute, or relative to the server's working directory.
+- `read` returns at most 50 blocks, of at most 2000 characters each, unless `limit` (at least 1) and `max_block_chars` say otherwise.
+- `text` must not be blank.
+- `anchor`, and `exact` with `occurrence?`, are the targets `--anchor`, and `--quote` with `--occurrence`, of `comment add` and `suggest create`, with the same rules.
+- A comment has `id`, `status`, `author`, `text` and `created_at`, and a reply also `reply_to`. A suggestion has `replacement` instead of `text`, and `rejection_reason` if one was given. If they are on some text, `exact` is that text, `prefix` and `suffix` are the text around it, and `anchor_state` is `attached`, `stale` or `orphaned` (only while open or pending).
+- In `list_annotations`, a thread or suggestion whose anchor is for `head` also has `line`, the line it starts on in the text of `head` (1-based), and `token`, the token of the block it starts in (`null` outside of any block).
+
+Results are given as structured content, and as the same JSON in a text block; `guide` returns only text. A failed call is a tool error (`isError`) with an object `error`, and the server keeps running. The object has a `code`, a `message`, sometimes a `hint`, and, where `comment add` or `suggest create` would list places in the document (see **Targets** above), `candidates`: those places, each with `token` (`null` outside of any block), `line` and `text`, which may be cut. Each match of an ambiguous `exact` also has the `occurrence` that picks it; its `token` is for the whole block. The codes are:
+
+| Code | Meaning |
+|------|---------|
+| `not_a_document` | The path isn't a verso document |
+| `dirty_working_copy` | The target can't be used because of uncommitted changes |
+| `working_copy_changed`, `busy` | Another program was using the document. Trying again may work |
+| `no_match` | No such text, block or comment |
+| `ambiguous` | The text or ID prefix matches more than once, or the number of identical blocks changed |
+| `no_author` | No author can be resolved (Section 8) |
+| `invalid_input` | An argument is missing, unknown, malformed or out of range |
+| `other` | Anything else, such as an I/O error |
+
+Comments and suggestions are by the contributor that Section 8 resolves, with the agent of `--agent` or `VERSO_AGENT` (Section 8.1). `--author` names another person instead. That author is recorded as a contributor of the document, but MUST NOT be written to its `config.toml`. If `--author` or the agent name is malformed, the server doesn't start (exit 1).
+
 # 5. Exit Codes
 
 | Code | Meaning |
@@ -473,7 +509,7 @@ A contributor's name and email are resolved from the following sources, in prece
 1. Command-line options (if applicable)
 2. Environment variables (`VERSO_AUTHOR_NAME`, `VERSO_AUTHOR_EMAIL`)
 3. Global config (`~/.verso/config.toml`, see Section 9)
-4. Git config fallback (`user.name`, `user.email`)
+4. Git config fallback (`user.name`, `user.email`), as it applies in the document's directory, whatever the working directory
 
 Implementations MAY cache the resolved identity in an `[author]` section of the document's `.verso.<stem>/config.toml`. A cached identity takes precedence over sources 2–4, so later changes to the environment or global config do not affect a document that already has one. The cache is local CLI state, not part of the document format (spec Appendix E).
 

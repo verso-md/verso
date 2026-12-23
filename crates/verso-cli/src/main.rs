@@ -10,6 +10,7 @@ mod guide;
 mod heading_links;
 mod home;
 mod index;
+mod mcp;
 mod ops;
 mod remote_api;
 mod search;

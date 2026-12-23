@@ -712,6 +712,16 @@ enum Command {
     /// title, headings, text or path. Uncommitted edits are searched too. The
     /// index is kept in ~/.verso/search/ and updated by each search.
     Search(SearchArgs),
+    /// Run an MCP server, for AI apps to read and review documents
+    ///
+    /// Speaks the Model Context Protocol on stdin and stdout; the app starts it.
+    /// Its tools read documents, comment and suggest changes, and never change
+    /// a document's text. See `verso guide mcp`.
+    Mcp {
+        /// Who comments and suggestions are by, if not the configured author
+        #[arg(long, value_name = "NAME <EMAIL>")]
+        author: Option<String>,
+    },
     /// Print workflow notes for a topic (run with no topic to list them)
     Guide {
         /// Topic name; omit to list the topics
@@ -1298,6 +1308,16 @@ pub async fn run(cli: Cli) -> Result<()> {
         },
         Command::Recent => cmd_recent(),
         Command::Search(args) => search::command::run(args, cli.quiet).await,
+        Command::Mcp { author } => {
+            let agent = current_agent();
+            let quiet = cli.quiet;
+            crate::mcp::run(crate::mcp::Identity {
+                author,
+                agent,
+                quiet,
+            })
+            .await
+        }
         Command::Guide { topic } => crate::guide::run(topic.as_deref()),
         Command::Completions { shell } => {
             let mut command = Cli::command();
@@ -1615,7 +1635,7 @@ fn current_agent() -> ops::Agent<'static> {
 /// Show what `ops` had to say on stderr. `quiet` hides all but what the user
 /// has to know. Write errors (e.g. closed stderr) are ignored rather than
 /// panicking, as the operation has already taken effect.
-fn show_notices(notices: &[Notice], quiet: bool) {
+pub(crate) fn show_notices(notices: &[Notice], quiet: bool) {
     use std::io::Write as _;
     for Notice { kind, message } in notices {
         let label = match kind {
@@ -2809,7 +2829,7 @@ fn cmd_suggest_create(
     quiet: bool,
 ) -> Result<()> {
     let store = open_document(&file)?;
-    let created = ops::create_suggestion(&store, target, replacement, current_agent());
+    let created = ops::create_suggestion(&store, target, replacement, None, current_agent());
     let suggestion = finish(created, quiet)?;
     if !quiet {
         println!("Created suggestion {}", suggestion.id);

@@ -278,6 +278,22 @@ verso status
 
 Shows the current revision, whether the working copy has uncommitted changes, and counts of comments and suggestions.
 
+### Use verso from an AI app
+
+`verso mcp` lets an app that supports the [Model Context Protocol](https://modelcontextprotocol.io) read and review documents. Add it to the app's MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "verso": { "command": "verso", "args": ["mcp"] }
+  }
+}
+```
+
+If the app doesn't find `verso`, use its full path as `command`. The tools read documents, list comments and suggestions, and add new ones; they never change the text of a document. New comments and suggestions stay on your machine until you run `verso push`, unless the daemon is syncing the document.
+
+They are recorded as yours. Use `"args": ["mcp", "--agent", "claude"]` to record which agent made them for you, or `["mcp", "--author", "Review Bot <bot@example.com>"]` for an identity of its own.
+
 ### Other commands
 
 | Command | What it does |
@@ -287,7 +303,8 @@ Shows the current revision, whether the working copy has uncommitted changes, an
 | `verso validate <FILE> [--strict] [--json]` | Check the store's structure, config, objects, HEAD, assets and comments, and warn about referenced assets missing from disk and `#fragment` links to missing headings. `--strict` fails on warnings; `--json` prints findings for CI |
 | `verso search <QUERY> [--dir <PATH>] [--json]` | Search the text of the documents you've used on this machine, or of those under a directory. Tolerates typos and shows the matching section and line. Quote phrases: `verso search '"token refresh"'` |
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |
-| `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge` |
+| `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge`, `mcp` |
+| `verso mcp [--author "<NAME> <<EMAIL>>"]` | Run an [MCP server](#use-verso-from-an-ai-app) for AI apps |
 | `verso gc --assets` | Permanently delete attachment blobs that HEAD doesn't reference, including ones older revisions still use. Asks for confirmation first; `--keep-recent <N>` also keeps blobs used by the N revisions nearest HEAD |
 | `verso migrate <FILE>` | Convert a `.verso/` store from an early pre-release build to the per-file format |
 
