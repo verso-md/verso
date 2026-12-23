@@ -11,8 +11,6 @@ mod heading_links;
 mod home;
 mod index;
 mod ops;
-// Nothing calls this until the `verso search` command is added.
-#[allow(dead_code)]
 mod search;
 mod serve;
 mod state;
