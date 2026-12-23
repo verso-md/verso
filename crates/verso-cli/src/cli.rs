@@ -17655,7 +17655,8 @@ mod tests {
                     let q = req["query"].as_str().unwrap_or("").to_string();
                     log.lock().unwrap().push(req);
                     let data = if q.contains("document(") {
-                        serde_json::json!({ "document": { "head": server_head } })
+                        let document = server_head.map(|head| serde_json::json!({ "head": head }));
+                        serde_json::json!({ "document": document })
                     } else if q.contains("push(") {
                         serde_json::json!({ "push": { "head": "h", "revisionCount": 1 } })
                     } else if q.contains("createDocument(") {

@@ -348,7 +348,7 @@ fn answer(remote: &Remote, req: &Value) -> Value {
         state.pulls += 1;
         json!({ "data": { "pull": pull(&state.store, input) } })
     } else {
-        let head = state.store.read_head().unwrap();
+        let head = state.store.read_head().unwrap().unwrap_or_default();
         json!({ "data": { "document": { "head": head } } })
     }
 }

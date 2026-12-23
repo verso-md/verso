@@ -93,10 +93,9 @@ The wire protocol uses GraphQL over HTTP. All operations are sent as POST reques
 
 The schema below is also in [`sync.graphql`](sync.graphql); the two are identical. It covers only the operations in this section.
 
-- An operation that is valid against this schema MUST also be valid against the server's, with one exception: a server MAY leave out `documentSyncStates` (see "What a server needs" in Known gaps).
-- The names of the input types are part of the protocol, because operations name them (`$input: PushInput!`). The names of the output types are not.
+- A server MUST have every field, argument and input field in this schema, with the type given here, including whether it can be `null`. It MAY leave out `documentSyncStates` (see "What a server needs" in Known gaps).
+- The names of input types and scalars are part of the protocol, because operations name them (`$input: PushInput!`). The names of the output types and of the two root types are not, so a client MUST NOT use them, for example in a fragment.
 - A server MAY have more types, fields and arguments. An argument or input field it adds MUST be optional.
-- A server MUST NOT return `null` for a field that is non-null here.
 
 ### Schema Overview
 
@@ -473,17 +472,18 @@ A server MUST merge the `contributors` of a `push` or `createDocument` into the 
 1. **New ID:** add the record.
 2. **Known ID:** the incoming record replaces the stored one, except that if the incoming record has no `agent` and the stored one does, the result keeps the stored `agent`.
 
-An `agent` that is `null` or breaks the rules of spec §5.1.2 counts as absent, and the server MUST NOT store it. This makes spec §5.1.4, which lets an implementation keep either record, stricter for servers.
+An `agent` that is `null` or breaks the rules of spec §5.1.2 counts as absent, and the server MUST NOT store it. Spec §5.1.4 lets an implementation keep either record; in sync, the incoming one wins.
 
 - Contributor records have no timestamp: the last record the server receives wins. The server MUST NOT merge `name` and `email` separately.
 - A stored record that the request does not include is unchanged. Clients cannot delete one.
 - The server MUST reject a request with a record whose `id`, `name` or `email` is missing or not a string, or whose `agent` is neither a string nor `null`. The CLI fails every pull that returns such a record.
-- The server MUST NOT reject a record because its `id` differs from the one computed from its `email` and `agent` (spec §5.1.1). An existing ID is used as stored.
+- The server MUST reject a request with a record whose `id` is a reserved identity (spec §5.5), since those are never registered.
+- The server MUST NOT reject any other record because its `id` differs from the one computed from its `email` and `agent` (spec §5.1.1). An existing ID is used as stored.
 - When the server rejects a request, it MUST NOT store any of its contributor records.
 
-`pull` SHOULD return every stored record, not only those that comments and suggestions name. Revisions name contributors too, and the CLI's background sync pushes when the server's `contributors` lack a record it has.
+`pull` SHOULD return every stored record, not only those that comments and suggestions name. Revisions name contributors too, and when the server's `contributors` lack a record the CLI has, its background sync pushes again, possibly on every sync.
 
-Clients MUST merge the records a pull returns by rules 1 and 2, except for the replica's own author in a background sync (Section 2.2, rule 2).
+Clients MUST also merge the records a pull returns by rules 1 and 2, except for the replica's own author in a background sync (Section 2.2, rule 2).
 
 ---
 
