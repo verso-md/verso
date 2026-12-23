@@ -174,6 +174,15 @@ export function linkBase(docId: string | null, doc: Doc | null): LinkBase {
   return docId ? { prefix: docBase(docId), path: doc?.path ?? '' } : BASE;
 }
 
+/**
+ * What a revision's own images resolve against. As `linkBase`, but the document's own
+ * address also where the page is at the local server's root: only `/assets/` is served
+ * there, and a document can have its images in other directories.
+ */
+export function revisionImageBase(docId: string | null, doc: Doc | null): LinkBase {
+  return linkBase(docId ?? (BASE ? null : doc?.local_id ?? null), doc);
+}
+
 /** Who a write is from; `configured` marks the local server's config.toml author. */
 export type WriteIdentity = ContributorIdentity & { configured?: boolean };
 

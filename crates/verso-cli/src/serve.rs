@@ -1320,6 +1320,18 @@ struct RevisionDetailResponse {
     content: String,
 }
 
+/// The answer of `GET /api/revisions/{id}`.
+#[derive(Serialize)]
+struct RevisionApiResponse {
+    #[serde(flatten)]
+    detail: RevisionDetailResponse,
+    /// That the address of an asset can name this revision with `?rev=` on this
+    /// server. The web page asks for a revision's own images only if this is
+    /// true: a server that doesn't know `rev` there sends the latest file, and
+    /// nothing in that answer tells.
+    assets_by_rev: bool,
+}
+
 /// The JSON answer at a document's address that names a revision (`?rev=`). It
 /// has no `head` and no `author`, as [`DocResponse`] does: those are about the
 /// document now, and could be taken for the revision's.
@@ -2520,15 +2532,17 @@ async fn get_revisions(Doc(doc): Doc) -> Result<Json<Vec<RevisionResponse>>, App
 async fn get_revision(
     Doc(doc): Doc,
     AxumPath(ItemPath { id }): AxumPath<ItemPath>,
-) -> Result<Json<RevisionDetailResponse>, AppError> {
-    Ok(Json(build_revision_detail_response(&doc.store, &id)?))
+) -> Result<Json<RevisionApiResponse>, AppError> {
+    Ok(Json(RevisionApiResponse {
+        detail: build_revision_detail_response(&doc.store, &id)?,
+        assets_by_rev: true,
+    }))
 }
 
 fn build_revision_detail_response(store: &Store, id: &str) -> Result<RevisionDetailResponse> {
     run_blocking_store(|| {
         let _guard = store.read_lock()?;
-        let rev_id = resolve_rev_id(store, id)?;
-        let rev = store.read_revision(&rev_id)?;
+        let rev = resolve_revision(store, id)?;
         let content_bytes = store.read_object(&rev.content_hash)?;
         let content = String::from_utf8(content_bytes).context("content is not valid UTF-8")?;
 
@@ -4663,16 +4677,60 @@ async fn serve_asset(
 ) -> Response {
     // The embedded UI's JS and CSS share the /assets/ prefix, and win: a
     // document from someone else could otherwise ship a file named like the
-    // app's script and have it run as the app.
+    // app's script and have it run as the app. The app never asks with `rev`.
+    let doc = registry.default_doc();
+    let path_in_doc = format!("assets/{path}");
+    let asset = match doc {
+        Some(doc) => revision_asset(&doc.store, &uri, &path_in_doc),
+        // No document's assets are here, so no revision's are.
+        None => named_revision(&uri).transpose().map(|rev| {
+            let rev = rev?;
+            let message = format!("revision {rev}: no document has its files at this address");
+            Err(NotFoundError(message).into())
+        }),
+    };
+    if let Some(asset) = asset {
+        return asset.unwrap_or_else(|e| AppError(e).into_response());
+    }
     let embedded = UI_DIST.get_file(format!("assets/{path}")).is_some();
     if !embedded {
-        if let Some(doc) = registry.default_doc() {
+        if let Some(doc) = doc {
             if let Some(response) = try_serve_doc_asset(&path, &doc.store).await {
                 return response;
             }
         }
     }
     serve_spa_files(uri).await
+}
+
+/// The file at `path`, relative to the document's directory, as the revision that
+/// `uri` names recorded it (protocol §5.6), or `None` if `uri` names none. That
+/// revision's asset list decides, not `assets_dirs` or what is on disk now, and
+/// the file comes from the store's blobs. An error if there is none: the caller
+/// must not send the file on disk instead.
+fn revision_asset(store: &Store, uri: &axum::http::Uri, path: &str) -> Option<Result<Response>> {
+    let rev = named_revision(uri).transpose()?;
+    // `commit` records `assets/./a.png` as it is written, and browsers ask for
+    // `assets/a.png`, which is the same file.
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|segment| *segment != ".")
+    }
+    // No lock, as for files on disk (see `configured_assets_dirs`): revisions and
+    // blobs are never changed, only added or removed.
+    let read = |rev: String| -> Result<Response> {
+        let rev = resolve_revision(store, &rev)?;
+        let not_found = |what| NotFoundError(format!("revision {}: {what}: {path}", rev.rev_id));
+        let mut assets = rev.assets.iter();
+        let asset = assets.find(|asset| segments(&asset.path).eq(segments(path)));
+        let asset = asset.ok_or_else(|| not_found("no such file"))?;
+        // Checked, as a blob can be damaged or only half written.
+        let is_intact = |bytes: &Vec<u8>| objects::compute_asset_hash(bytes).0 == asset.hash;
+        let bytes = store.read_asset_blob(&asset.hash).ok().filter(is_intact);
+        let bytes = bytes.ok_or_else(|| not_found("the file isn't in this copy"))?;
+        let rev_id = [(REVISION_HEADER, rev.rev_id.clone())];
+        Ok((rev_id, document_file_response(guess_mime(path), bytes)).into_response())
+    };
+    Some(rev.and_then(|rev| run_blocking_store(|| read(rev))))
 }
 
 async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
@@ -4748,16 +4806,21 @@ async fn serve_doc_subpath(
         Some((dir, _)) => format!("{dir}/{rest}"),
         None => rest.clone(),
     };
-    let file = try_serve_linked_file(&doc.store, &rest).await;
-    // An assets directory can hold documents. Their files have the latest text,
-    // so with `rev` the document goes first.
-    if file.is_none() || !rev_query(&uri).is_empty() {
-        if let Some(target) = registry.find_by_path_refreshing(&target).await {
-            return redirect_to_doc(&target, &uri);
-        }
+    let no_asset = match revision_asset(&doc.store, &uri, &rest) {
+        Some(Ok(asset)) => return asset,
+        Some(Err(e)) => Some(e),
+        None => match try_serve_linked_file(&doc.store, &rest).await {
+            Some(file) => return file,
+            None => None,
+        },
+    };
+    // Also if `rest` is a file on disk but `rev` isn't a revision that has it: an
+    // assets directory can hold documents, and `rev` may be one of theirs.
+    if let Some(target) = registry.find_by_path_refreshing(&target).await {
+        return redirect_to_doc(&target, &uri);
     }
-    match file {
-        Some(response) => response,
+    match no_asset {
+        Some(e) => AppError(e).into_response(),
         None => not_found_page(uri, &headers).await,
     }
 }
@@ -4808,6 +4871,7 @@ async fn serve_by_path(
     if let Some(doc) = registry.find_by_path_refreshing(path).await {
         return redirect_to_doc(&doc, &uri);
     }
+    let names_revision = !rev_query(&uri).is_empty();
     for doc in registry.list() {
         let rest = match doc.path.rsplit_once('/') {
             Some((dir, _)) => match path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
@@ -4816,11 +4880,18 @@ async fn serve_by_path(
             },
             None => path,
         };
-        if let Some(response) = try_serve_linked_file(&doc.store, rest).await {
+        let file = match revision_asset(&doc.store, &uri, rest) {
+            Some(asset) => asset.ok(),
+            None => try_serve_linked_file(&doc.store, rest).await,
+        };
+        if let Some(response) = file {
             return response;
         }
     }
-    let file = if registry.scope == ServeScope::Daemon {
+    let file = if names_revision {
+        // What follows finds files on disk, which no revision here has.
+        None
+    } else if registry.scope == ServeScope::Daemon {
         try_serve_referenced_file(&registry, path).await
     } else if let Some(root) = &registry.workspace_root {
         serve_file_in_tree(root, &registry.list(), path).await
@@ -4830,7 +4901,12 @@ async fn serve_by_path(
     if let Some(response) = file {
         return response;
     }
-    not_found_page(uri, &headers).await
+    let mut response = not_found_page(uri, &headers).await;
+    if names_revision {
+        // Also for a browser, which gets a page: it isn't the file (protocol §5.6).
+        *response.status_mut() = StatusCode::NOT_FOUND;
+    }
+    response
 }
 
 /// [`serve_file_in_tree`] for the daemon, whose documents share no tree.
@@ -5462,10 +5538,10 @@ async fn serve_spa_files(uri: axum::http::Uri) -> Response {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve a full revision ID or a unique prefix of one (at least 4 lowercase
+/// Read a revision by its full ID or a unique prefix of one (at least 4 lowercase
 /// hex characters). The ID comes from the URL, so it is validated before it
 /// touches the filesystem.
-fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
+fn resolve_revision(store: &Store, prefix: &str) -> Result<Revision> {
     let is_hex = prefix
         .bytes()
         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -5476,13 +5552,11 @@ fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
     // objects/ also holds content blobs, so a name only counts if it parses
     // as a revision. Otherwise a content hash would 500 in read_revision, and
     // a blob sharing a prefix with a revision would make the prefix ambiguous.
-    let is_revision = |name: &str| store.read_revision(name).is_ok();
+    let read = |name: &str| store.read_revision(name).ok();
 
     if prefix.len() == 64 {
-        if is_revision(prefix) {
-            return Ok(prefix.to_string());
-        }
-        return Err(RevisionLookupError::NotFound(prefix.to_string()).into());
+        return read(prefix)
+            .ok_or_else(|| RevisionLookupError::NotFound(prefix.to_string()).into());
     }
 
     let mut matches = Vec::new();
@@ -5490,8 +5564,8 @@ fn resolve_rev_id(store: &Store, prefix: &str) -> Result<String> {
     if let Ok(entries) = std::fs::read_dir(store.verso_dir().join("objects")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(prefix) && is_revision(&name) {
-                matches.push(name);
+            if name.starts_with(prefix) {
+                matches.extend(read(&name));
             }
         }
     }
@@ -6860,6 +6934,157 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// `?rev=` at an asset's address: the file as that revision recorded it, at
+    /// every address that has assets, and never the one on disk.
+    #[tokio::test]
+    async fn test_asset_of_revision() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        init_named_doc(&root, "readme", "# Readme\n");
+        let store = Arc::new(Store::open_for_file(&root.join("readme.md")).unwrap());
+        let content_hash = canon::content_hash("# Readme\n");
+        store.store_object(&content_hash, b"# Readme\n").unwrap();
+        let commit = |files: &[(&str, &str)]| {
+            let mut assets = Vec::new();
+            for (path, bytes) in files {
+                let (hash, size) = objects::compute_asset_hash(bytes.as_bytes());
+                store.store_asset_blob(&hash, bytes.as_bytes()).unwrap();
+                let path = path.to_string();
+                assets.push(objects::AssetEntry { path, hash, size });
+            }
+            let rev = Revision {
+                rev_id: Revision::compute_id(&[], "test", None, &content_hash, &assets),
+                parents: vec![],
+                contributor: "test".to_string(),
+                message: None,
+                content_hash: content_hash.clone(),
+                assets,
+                created_at: "2025-01-02T00:00:00.000Z".to_string(),
+                session: None,
+            };
+            store.store_revision(&rev).unwrap();
+            rev.rev_id
+        };
+        let old = commit(&[
+            ("assets/./dot.png", "dot"),
+            ("assets/a b.svg", "<svg>old</svg>"),
+            ("assets/lost.png", "lost"),
+            ("assets/page.html", "<script>"),
+            ("assets/removed.png", "removed"),
+        ]);
+        let head = commit(&[("assets/a b.svg", "<svg>new</svg>")]);
+        store.write_head(&head).unwrap();
+        let blob =
+            |text: &str| store.asset_blob_path(&objects::compute_asset_hash(text.as_bytes()).0);
+        fs::remove_file(blob("lost")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/a b.svg"), "<svg>uncommitted</svg>").unwrap();
+        for name in ["lost.png", "untracked.png"] {
+            fs::write(root.join("assets").join(name), "on disk").unwrap();
+        }
+
+        let single = build_router(DocRegistry::single(store.clone()));
+        let workspace = DocRegistry::workspace(discover_workspace(&root).unwrap(), &root);
+        let page = doc_at(&workspace, "readme").page_path();
+        let workspace = build_router(workspace);
+        let addresses = [
+            (single, "/assets".to_string()),
+            (workspace.clone(), format!("{page}/assets")),
+            (workspace, "/d/assets".to_string()),
+        ];
+        let get = |router: &Router, uri: String| {
+            let router = crate::guard::protect_for_test(router.clone());
+            async move {
+                let req = Request::get(&uri)
+                    .header("Host", "localhost:4900")
+                    .header("Accept", "image/png,image/*;q=0.8,*/*;q=0.5")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let (parts, body) = router.oneshot(req).await.unwrap().into_parts();
+                let body = to_bytes(body, usize::MAX).await.unwrap();
+                let body = String::from_utf8_lossy(&body).to_string();
+                (parts.status, parts.headers, body)
+            }
+        };
+        for (router, base) in &addresses {
+            for (file, rev, id, text, sandboxed) in [
+                ("a%20b.svg", &old[..], &old, "<svg>old</svg>", true),
+                ("a%20b.svg", &old[..8], &old, "<svg>old</svg>", true),
+                ("a%20b.svg", &head[..], &head, "<svg>new</svg>", true),
+                ("page.html", &old[..], &old, "<script>", true),
+                ("removed.png", &old[..], &old, "removed", false),
+                // Recorded as `assets/./dot.png`. Browsers drop the `.`.
+                ("dot.png", &old[..], &old, "dot", false),
+                ("./dot.png", &old[..], &old, "dot", false),
+            ] {
+                let uri = format!("{base}/{file}?x=1&rev={rev}");
+                let (status, headers, body) = get(router, uri.clone()).await;
+                assert_eq!((status, body.as_str()), (StatusCode::OK, text), "{uri}");
+                assert_eq!(headers[REVISION_HEADER], id.as_str(), "{uri}");
+                assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+                assert_eq!(csp.starts_with(SANDBOX_CSP), sandboxed, "{uri}: {csp}");
+            }
+            let twice = format!("{old}&rev={old}");
+            for (file, rev, expected) in [
+                ("removed.png", &head[..], StatusCode::NOT_FOUND),
+                ("untracked.png", &old[..], StatusCode::NOT_FOUND),
+                ("lost.png", &old[..], StatusCode::NOT_FOUND),
+                ("a%20b.svg", "ffffffff", StatusCode::NOT_FOUND),
+                ("a%20b.svg", &content_hash[..], StatusCode::NOT_FOUND),
+                ("a%20b.svg", &old[..7], StatusCode::BAD_REQUEST),
+                ("a%20b.svg", "", StatusCode::BAD_REQUEST),
+                ("a%20b.svg", &twice[..], StatusCode::BAD_REQUEST),
+            ] {
+                let uri = format!("{base}/{file}?rev={rev}");
+                let (status, _, body) = get(router, uri.clone()).await;
+                // An address by path names no document, whose error it could give.
+                let expected = match base.as_str() {
+                    "/d/assets" => StatusCode::NOT_FOUND,
+                    _ => expected,
+                };
+                assert_eq!(status, expected, "{uri}: {body}");
+                assert!(
+                    !body.contains("<svg>") && !body.contains("on disk"),
+                    "{body}"
+                );
+            }
+            let (_, headers, body) = get(router, format!("{base}/a%20b.svg?x=1")).await;
+            assert_eq!(body, "<svg>uncommitted</svg>");
+            assert!(headers.get(REVISION_HEADER).is_none());
+        }
+
+        // A browser that opens the address itself.
+        for (_, base) in &addresses[1..] {
+            let uri = format!("{base}/untracked.png?rev={old}");
+            let req = Request::get(uri).header("Accept", "text/html");
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            let resp = addresses[1].0.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{base}");
+        }
+
+        // The revision's list decides, whatever directories are configured now.
+        let (router, base) = &addresses[1];
+        let mut config = store.read_config().unwrap();
+        config.document.assets_dirs = Some(vec!["media".to_string()]);
+        store.write_config(&config).unwrap();
+        let uri = format!("{base}/removed.png?rev={old}");
+        assert_eq!(get(router, uri.clone()).await.2, "removed");
+        // A damaged blob is as good as none.
+        fs::write(blob("removed"), "remo").unwrap();
+        assert_eq!(get(router, uri).await.0, StatusCode::NOT_FOUND);
+
+        // How the web page knows that it can ask for these.
+        let (_, _, body) = get(router, format!("{page}/api/revisions/{old}")).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["assets_by_rev"], true);
+        assert_eq!(json["rev_id"], old.as_str());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A document's asset can't replace the app's own script by having its name.
     #[tokio::test]
     async fn test_document_asset_cannot_replace_app_script() {
@@ -7742,9 +7967,14 @@ mod tests {
             resp.headers()[header::LOCATION],
             format!("{spec}?rev=0123456789")
         );
-        for file in ["spec.md", "a.svg?rev=0123456789"] {
+        // A file that isn't a document has no other revision to give.
+        for (file, status) in [
+            ("spec.md", StatusCode::OK),
+            ("a.svg", StatusCode::OK),
+            ("a.svg?rev=0123456789", StatusCode::NOT_FOUND),
+        ] {
             let resp = get(format!("{readme}/assets/{file}")).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+            assert_eq!(resp.status(), status, "{file}");
         }
         fs::remove_dir_all(&root).unwrap();
     }

@@ -1,12 +1,14 @@
 // A quiet "image not found" note in place of the browser's broken-image icon
 //, for images whose file isn't served (outside the assets directory,
 // misspelled, or never uploaded).
+import { isRemote } from './markdown';
 
 /**
  * The note shown for a missing image: its file name, decoded, e.g.
  * `image not found: mark.svg`. The rendered `src` carries the document's
  * base path (`/d/<id>/mark.svg`), which means nothing to the author, so only
- * the last path segment is kept.
+ * the last path segment is kept. An image asked for as one revision had it (`rev`, see
+ * `imageParameter`) may well be there now: the note says that it is the revision's that isn't.
  */
 export function missingImageLabel(src: string): string {
   const path = src.split(/[?#]/)[0];
@@ -17,7 +19,8 @@ export function missingImageLabel(src: string): string {
   } catch {
     // Not valid percent-encoding: show it as written.
   }
-  return decoded ? `image not found: ${decoded}` : 'image not found';
+  const note = /[?&]rev=/.test(src) && !isRemote(src) ? 'image not available for this revision' : 'image not found';
+  return decoded ? `${note}: ${decoded}` : note;
 }
 
 /**

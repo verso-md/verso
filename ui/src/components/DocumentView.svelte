@@ -13,7 +13,7 @@
   import rehypeStringify from 'rehype-stringify';
   import { doc, comments, suggestions, contributors, outlineItems, activeHeadingId, titleHeadingInView, scrollToAnchorRequest, showSuggestionHistory, reviewPanelOpen, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, showResolvedComments, sidebarOpen, outlinePaneOpen, openThreadRequest, selectedRevision, takeModeSwitchAnchor, currentDocId, savesSettling } from '../lib/stores';
   import { restoreReadAnchor, type ModeSwitchAnchor } from '../lib/modeSwitchAnchor';
-  import { viewRevision } from '../lib/revisionView';
+  import { imageParameter, viewRevision } from '../lib/revisionView';
   import { activeHeadingAt } from '../lib/outlineTracking';
   import { glideOnChange } from '../lib/columnGlide';
   import type { OutlineItem } from '../lib/types';
@@ -45,8 +45,8 @@
   } from '../lib/nestedHighlights';
   import type { Anchor, Comment, Suggestion } from '../lib/types';
   import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
-  import { linkBase } from '../lib/api';
-  import { addDirAuto, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
+  import { linkBase, revisionImageBase } from '../lib/api';
+  import { addDirAuto, addImageParameter, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
   import { clickedMarker, onTaskBox, renderedMarkers, retargetToNearestBox, syncTaskBoxes } from '../lib/taskBoxes';
   import { sameExceptTicks } from '../lib/taskList';
   import { taskToggles } from '../lib/taskSaving';
@@ -753,6 +753,7 @@
     .use(addSourcePositions)
     .use(rehypeSlug)
     .use(rehypeAutolinkHeadings, headingAnchorOptions)
+    .use(addImageParameter(imageParameter, () => revisionImageBase(get(currentDocId), get(doc))))
     .use(rewriteRelativeUrls(() => linkBase(get(currentDocId), get(doc))))
     .use(rehypeSanitize, sanitizeSchema)
     .use(headingAnchorsOutOfTabOrder)
@@ -1270,7 +1271,7 @@
   }
 
   // The text the DOM shows, and which document it is.
-  let rendered: { content: string; docId: string | null } | null = null;
+  let rendered: { content: string; docId: string | null; images: string } | null = null;
 
   /** Show the reader's ticks, saved or not, and whether boxes can be clicked. */
   function updateTaskBoxes() {
@@ -1316,12 +1317,14 @@
     return doc.subscribe(async d => {
       if (!d) return;
       const docId = get(currentDocId);
+      // Two revisions can have the same text and other images.
+      const images = imageParameter();
       const prose = contentEl?.querySelector('.prose');
       // Only ticks changed, usually the reader's own being saved: set the boxes rather
       // than render again, which would flash, redraw diagrams and drop focus.
-      if (prose && rendered && !renderFallback && rendered.docId === docId
+      if (prose && rendered && !renderFallback && rendered.docId === docId && rendered.images === images
         && sameExceptTicks(rendered.content, d.content, renderedMarkers(prose))) {
-        rendered = { content: d.content, docId };
+        rendered = { content: d.content, docId, images };
         updateTaskBoxes();
         highlightComments();
         void scheduleHighlightSuggestions();
@@ -1336,7 +1339,7 @@
       }
       renderedHtml = result.html;
       renderFallback = result.fallback;
-      rendered = { content: d.content, docId };
+      rendered = { content: d.content, docId, images };
       if (contentEl) {
         flashClass = '';
         requestAnimationFrame(() => { flashClass = 'updated-flash'; });

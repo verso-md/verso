@@ -152,7 +152,8 @@ try:
         write(body("LATEST"))
         verso("commit", DOC, "-m", "after review")
         expect(strip).to_contain_text("There is a newer revision.")
-        shows("REVIEWED", "Images may be newer than this revision.")
+        shows("REVIEWED", "There is a newer revision.")
+        expect(strip).not_to_contain_text("Images")
         shot("local-newer")
         ok("a commit doesn't replace the revision on screen, and is announced")
 
@@ -289,7 +290,10 @@ try:
             if path == f"{HOSTED_DOC}/api/workspace" or path.endswith("/sync-status"):
                 return route.fulfill(status=404, json={})
             # Without the page's own headers: `verso serve` refuses another site's Origin.
-            return route.fulfill(response=route.fetch(url=LOCAL + path.removeprefix(HOSTED_DOC), headers={"accept": "*/*"}))
+            response = route.fetch(url=LOCAL + path.removeprefix(HOSTED_DOC), headers={"accept": "*/*"})
+            if rev:  # A server that doesn't take `rev` for assets.
+                return route.fulfill(json={k: v for k, v in response.json().items() if k != "assets_by_rev"})
+            return route.fulfill(response=response)
 
         context.route(f"{HOSTED}/**", answer)
         context.route_web_socket(re.compile(r"verso\.test"), lambda ws: sockets.append(ws))

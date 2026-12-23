@@ -1,4 +1,6 @@
 export interface Doc {
+  /** Local server: names the document in `/d/<local_id>` URLs. */
+  local_id?: string;
   /** Local server: path within the served directory, without `.md`. */
   path?: string;
   content: string;
@@ -21,6 +23,10 @@ export interface Revision {
 
 export interface RevisionWithContent extends Revision {
   content: string;
+  /** The server takes `?rev=` at an asset's address (protocol §5.6). Absent from servers
+   *  that don't: they ignore `rev` there and send the latest file, with nothing in the
+   *  answer to tell, so only this says that an old revision's own images can be had. */
+  assets_by_rev?: boolean;
 }
 
 export interface Contributor {

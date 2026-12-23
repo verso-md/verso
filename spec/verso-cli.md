@@ -485,6 +485,10 @@ Its responses, like the daemon's, can't be shown in a frame.
 - If `rev` is invalid, ambiguous, empty or there more than once, the answer is `400`, and `404` if there is no such revision, with a JSON object that has the message as `error`.
 - A redirect from a document's path to its address keeps `rev`.
 
+The address of a file in an assets directory can name a revision in the same way (protocol §5.6). The answer is then the file that the revision recorded under that path, from `asset-blobs/` and not from disk, whatever `assets_dirs` says now, also with `X-Verso-Revision`. It is `404` if the revision has no such file, or its blob is missing or damaged; other errors are as above. An address by path (`/d/<path>`) names no document, so every error there is `404`. Without `rev`, the answer is the file on disk.
+
+The JSON of a revision, `/api/revisions/<rev_id>` at a document's address, has `assets_by_rev` as `true` to say that the server does this. The web page asks for an old revision's own images only then. If the field isn't there, as with a server that would ignore `rev`, it shows the current images and says that they may be newer.
+
 `--allow-origin <origin>` (repeatable) also accepts requests from that origin, and sends it CORS headers. They don't allow credentials, so where a token is required, pages of that origin can read responses only by sending the token, not with the session cookie.
 
 No credentials are needed by default. With `--auth`, requests need them as on the daemon; the token is new on each run, and is printed at startup along with a sign-in link that works once.

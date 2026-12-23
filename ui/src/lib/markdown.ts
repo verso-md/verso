@@ -94,6 +94,82 @@ export function rewriteRelativeUrls(base: LinkBase | (() => LinkBase)) {
   };
 }
 
+/**
+ * A src fetched from somewhere other than this server. Resolved with the URL parser,
+ * as the browser would, so spellings it normalizes (`\\host/x`, `/\host`, tabs or
+ * newlines inside `//`, mixed-case schemes) can't pass for relative. Anything that
+ * doesn't parse counts as remote. `http:host/x` is relative to an http page and remote to
+ * an https one, so only what is on this server for both is taken for that.
+ */
+export function isRemote(src: unknown): boolean {
+  if (typeof src !== 'string') return false;
+  return ['http:', 'https:'].some(protocol => {
+    try {
+      // Stands in for this server; `.invalid` never resolves.
+      const url = new URL(src, `${protocol}//verso.invalid/d/doc/`);
+      return url.protocol !== protocol || url.host !== 'verso.invalid';
+    } catch {
+      return true;
+    }
+  });
+}
+
+/** `src` with `parameter` in its query, unless it already names a revision itself. */
+function withParameter(src: string, parameter: string): string {
+  const [, path, query = '', fragment = ''] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(src)!;
+  if (!path || new URLSearchParams(query).has('rev')) return src;
+  return `${path}${query ? `${query}&` : '?'}${parameter}${fragment}`;
+}
+
+/** `src` without scheme and host if they are this page's own, else as it is. */
+function withoutOwnOrigin(src: string): string {
+  if (!isRemote(src)) return src;
+  try {
+    const url = new URL(src, window.location.href);
+    const path = url.pathname + url.search + url.hash;
+    // The path of `http://this//other/x` alone would name another host.
+    return url.origin === window.location.origin && !isRemote(path) ? path : src;
+  } catch {
+    return src;
+  }
+}
+
+/**
+ * Rehype plugin, run before `rewriteRelativeUrls`: add `parameter()` (see `imageParameter`),
+ * if it isn't empty, to the addresses of the images on this server. With `rev=<rev_id>`, an
+ * image that the revision didn't record fails to load, rather than showing the file as it
+ * is now (protocol §5.6).
+ *
+ * A revision's own images are asked for below `base()`, the document's address (see
+ * `revisionImageBase`). That goes for `/assets/a.png` too, which `verso commit` records as
+ * `assets/a.png`: the server's root may be another document's, without this revision.
+ */
+export function addImageParameter(parameter: () => string, base: () => LinkBase) {
+  return () => (tree: any) => {
+    const added = parameter();
+    if (!added) return;
+    const ofRevision = added.startsWith('rev=');
+    function visit(node: any) {
+      const src = node.properties?.src;
+      const own = node.tagName === 'img' && typeof src === 'string' ? withoutOwnOrigin(src) : null;
+      if (own !== null && !isRemote(own)) {
+        let named = withParameter(own, added);
+        if (named === own) named = src;
+        else if (ofRevision) {
+          // `./` and not nothing, so that what follows can't become a scheme or a host.
+          named = named.replace(/^\/(?!d\/)/, './');
+          if (isRelativeUrl(named)) named = rewriteUrl(named, 'src', base());
+        }
+        node.properties.src = named;
+      }
+      // A <picture>'s alternatives (srcset) aren't recorded in revisions: show its <img>.
+      if (ofRevision && node.children) node.children = node.children.filter((c: any) => c.tagName !== 'source');
+      node.children?.forEach(visit);
+    }
+    visit(tree);
+  };
+}
+
 /** Rehype plugin: record each element's source range in data-source-start and -end. */
 export function addSourcePositions() {
   return (tree: any) => {

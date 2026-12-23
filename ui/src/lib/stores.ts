@@ -87,6 +87,9 @@ export const reviewPanelOpen = writable(false);
 /** The one revision on screen, picked in the sidebar or named by a link, or null for the
  *  latest text. A linked one can be HEAD. */
 export const selectedRevision = writable<string | null>(null);
+/** The revision whose own images the text on screen gets: `selectedRevision`, or null if
+ *  the server can only send the latest ones. */
+export const imageRevision = writable<string | null>(null);
 export const diffRevisions = writable<[string, string] | null>(null);
 /** How many revisions are picked in the sidebar's compare mode (0-2), so the
  *  diff area's empty state can name the same step as the sidebar. */

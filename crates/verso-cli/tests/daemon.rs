@@ -1514,6 +1514,53 @@ fn a_session_relocates_a_document_only_to_the_same_one() {
     assert!(error.contains("no document in the list was at"), "{error}");
 }
 
+/// What `verso commit` records for an image is what the page asks for later.
+#[test]
+fn the_daemon_sends_the_image_that_a_revision_was_committed_with() {
+    let env = Env::new();
+    let doc = env.doc("a", "doc");
+    let assets = Path::new(&doc).with_file_name("assets");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(&doc, "![x](./assets/\u{e9}.svg)\n").unwrap();
+    for text in ["old", "new"] {
+        std::fs::write(assets.join("\u{e9}.svg"), text).unwrap();
+        env.ok(&["commit", &doc, "-m", text]);
+    }
+    std::fs::write(assets.join("\u{e9}.svg"), "on disk").unwrap();
+    let (port, page) = split_url(&env.ok(&["open", "--no-open", &doc]));
+    let auth = env.bearer();
+    let image = |query: &str| {
+        let path = format!("{page}/assets/%C3%A9.svg{query}");
+        http(port, "GET", &path, &auth)
+    };
+    let revisions = get_json(port, &format!("{page}/api/revisions"), &auth);
+    for text in ["old", "new"] {
+        let mut list = revisions.as_array().unwrap().iter();
+        let revision = list.find(|r| r["message"] == text).unwrap();
+        let rev_id = revision["rev_id"].as_str().unwrap();
+        assert_eq!(image(&format!("?rev={rev_id}")), (200, text.to_string()));
+    }
+    assert_eq!(image(""), (200, "on disk".to_string()));
+    assert_eq!(image("?rev=ffffffff").0, 404);
+
+    // The daemon has no document at `/assets/`, so there is no revision of one.
+    let rev_id = revisions[0]["rev_id"].as_str().unwrap();
+    for accept in ["image/*", "text/html"] {
+        let headers = format!("{auth}Accept: {accept}\r\n");
+        let status = |query| {
+            http(
+                port,
+                "GET",
+                &format!("/assets/%C3%A9.svg?{query}"),
+                &headers,
+            )
+            .0
+        };
+        assert_eq!(status(format!("rev={rev_id}")), 404, "{accept}");
+        assert_eq!(status("rev=nope".to_string()), 400, "{accept}");
+    }
+}
+
 /// The list is where an archived or missing document can be brought back.
 #[test]
 fn the_daemons_root_is_the_list_unless_there_is_one_document_to_show() {

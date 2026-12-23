@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { applyLatest, cancelRevisionRequest, clearRevisionSelection, fixedRevisionView, latestDocument, showLinkedRevision, shownRevision, showsLinkedRevision, viewRevision } from './revisionView';
-import { currentDocId, doc, selectedRevision } from './stores';
+import { applyLatest, cancelRevisionRequest, clearRevisionSelection, fixedRevisionView, imageParameter, latestDocument, showLinkedRevision, shownRevision, showsLinkedRevision, viewRevision } from './revisionView';
+import { currentDocId, doc, imageRevision, selectedRevision } from './stores';
 import type { Doc, Revision } from './types';
 
 vi.mock('./api', () => ({
@@ -75,6 +75,32 @@ describe('viewRevision', () => {
     expect(get(doc)).toMatchObject({ content: 'old content', head: 'head2' });
     await viewRevision(null);
     expect(get(doc)).toMatchObject({ content: 'pushed content', head: 'head2' });
+  });
+
+  it('asks for the revision’s own images only if the server has them, and for the latest anew after that', async () => {
+    // What a view that renders `doc` finds at each change of it.
+    const seen: string[][] = [];
+    const stop = doc.subscribe(d => { if (d) seen.push([d.content, imageParameter()]); });
+    doc.set(baseDoc);
+    vi.mocked(getRevision).mockResolvedValueOnce({ ...rev('old1'), content: 'live content', assets_by_rev: true });
+    await viewRevision('old1');
+    await viewRevision(null);
+    applyLatest('edited', 'head1');
+    showLinkedRevision(baseDoc, { ...rev('head1'), content: 'committed', assets_by_rev: true }, null, 'head1');
+    // Another server answers now, one that doesn't know `rev` there.
+    vi.mocked(getRevision).mockResolvedValueOnce({ ...rev('old1'), content: 'old content' });
+    await viewRevision('old1');
+    stop();
+    const [before, back] = [seen[0][1], seen[2][1]];
+    expect(back).toMatch(/^reload=\d+$/);
+    expect(back).not.toBe(before);
+    expect(seen).toEqual([
+      ['live content', before], ['live content', 'rev=old1'], ['live content', back],
+      ['edited', back], ['committed', 'rev=head1'], ['old content', back],
+    ]);
+    showLinkedRevision(baseDoc, { ...rev('old1'), content: 'x', assets_by_rev: true }, null, 'old1');
+    clearRevisionSelection();
+    expect(get(imageRevision)).toBeNull();
   });
 
   it('keeps the current view until the revision has loaded', async () => {

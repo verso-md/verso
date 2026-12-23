@@ -11,6 +11,11 @@ describe('missingImageLabel', () => {
     expect(missingImageLabel('/d/x/my%20logo.png?v=2#top')).toBe('image not found: my logo.png');
   });
 
+  it('says when it is a revision’s image that is missing', () => {
+    expect(missingImageLabel('/d/x/a%20b.png?v=2&rev=0123abcd')).toBe('image not available for this revision: a b.png');
+    expect(missingImageLabel('https://cdn.example/a.png?rev=12')).toBe('image not found: a.png');
+  });
+
   it('keeps a name that is not valid percent-encoding', () => {
     expect(missingImageLabel('/d/x/100%.png')).toBe('image not found: 100%.png');
   });

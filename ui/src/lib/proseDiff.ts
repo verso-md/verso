@@ -18,7 +18,7 @@ import rehypeSlug from 'rehype-slug';
 import rehypeSanitize from 'rehype-sanitize';
 import rehypeStringify from 'rehype-stringify';
 import { diffSequences, similarity, tokenize, trimMarks, wordDiff, type DiffOp } from './diff';
-import { addDirAuto, diffSanitizeSchema, rewriteRelativeUrls, wrapTables, type LinkBase } from './markdown';
+import { addDirAuto, diffSanitizeSchema, isRemote, rewriteRelativeUrls, wrapTables, type LinkBase } from './markdown';
 
 // hast nodes; kept loose to avoid depending on @types/hast directly.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1518,25 +1518,6 @@ function inertTree(node: HNode) {
   // <picture> sources are srcsets the preview doesn't vet; its <img> fallback stays.
   if (node.children) node.children = node.children.filter((c: HNode) => !(c.type === 'element' && c.tagName === 'source'));
   node.children?.forEach(inertTree);
-}
-
-/** Stands in for this server when resolving a src; `.invalid` never resolves. */
-const LOCAL = 'http://verso.invalid/d/doc/';
-
-/**
- * A src fetched from somewhere other than this server. Resolved with the URL parser,
- * as the browser would, so spellings it normalizes (`\\host/x`, `/\host`, tabs or
- * newlines inside `//`, mixed-case schemes) can't pass for relative. Anything that
- * doesn't parse counts as remote.
- */
-function isRemote(src: unknown): boolean {
-  if (typeof src !== 'string') return false;
-  try {
-    const url = new URL(src, LOCAL);
-    return url.protocol !== 'http:' || url.host !== 'verso.invalid';
-  } catch {
-    return true;
-  }
 }
 
 // One finisher per base: every review card renders two or three passages.
