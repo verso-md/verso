@@ -1768,16 +1768,16 @@ pub(crate) fn apply_edits(
         let write = || replace_working_copy(store, Some(&working), &text).map(|()| true);
         let message = options.message;
         let commit = commit_text(store, &text, write, message, agent, notices, changed);
-        let commit = commit.or_else(|e| {
+        let commit = commit.map_err(|e| {
             if !store.read_head().is_ok_and(|now| now == Some(head)) {
-                return Err(e);
+                return e;
             }
             // Take the edits back out of the file, if they got there.
             match store.replace_working_copy(Some(&text), &working) {
                 Err(undo) if !is_working_copy_changed(&undo) => {
-                    Err(e.context("the edits may still be in the file, uncommitted"))
+                    e.context("the edits may still be in the file, uncommitted")
                 }
-                _ => Err(e),
+                _ => e,
             }
         })?;
         Ok(AppliedEdits {
