@@ -1531,8 +1531,9 @@ const OUTCOMES: &str = "\
 /// elsewhere/orphaned/**wrong**. `-` is where the edit doesn't apply.
 ///
 /// If another cell of the row is edited, or a column changes, that also changes the text
-/// of an anchor on the whole row, but not that of an anchor on a cell. With two identical
-/// rows, a value that occurred once occurs twice.
+/// of an anchor on the whole row, but not that of an anchor on a cell, apart from the
+/// spaces in [`Kind::HeaderSelection`]. With two identical rows, a value that occurred
+/// once occurs twice.
 const BY_KIND: &str = "\
 | Row inserted further above | 99/0/0/1/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
 | Row inserted directly above | 96/0/1/1/2 | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | - | - |
