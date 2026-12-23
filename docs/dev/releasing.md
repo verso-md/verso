@@ -240,11 +240,11 @@ cargo sees the gitignored copy as an uncommitted change, publishing uses
 modified.
 
 `crates/verso-core/LICENSE` and `crates/verso-cli/LICENSE` are symlinks to
-the root `LICENSE`, so both packages ship it. `verso licenses` prints the same
-file. On a checkout with
+the root `LICENSE`, so both packages ship it. On a checkout with
 `core.symlinks=false` (the Git for Windows default), each becomes a text
 file containing `../../LICENSE`, and a package built there would ship that
-instead. Package and publish from macOS or Linux.
+instead. Package and publish from macOS or Linux. `verso licenses` works in such a
+checkout too, since `crates/verso-cli/build.rs` uses the root `LICENSE` in the repo.
 
 CI runs `just publish-check` on every PR, which stages the UI and runs
 `cargo publish --dry-run` for both crates. `--dry-run` doesn't apply

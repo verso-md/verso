@@ -16,6 +16,11 @@
 //! `ui-dist/` left in a checkout never shadows a fresh `just ui-build`.
 //!
 //! The chosen path reaches `include_dir!` through `VERSO_UI_DIST`.
+//!
+//! It also picks the `LICENSE` that `verso licenses` prints. The one in this crate
+//! is a symlink to the one at the workspace root, and a checkout without symlinks
+//! (the default of Git for Windows) has a file with only the path in its place. So
+//! in the repo, `VERSO_LICENSE` is the one at the root.
 
 use std::path::Path;
 
@@ -72,4 +77,11 @@ fn main() {
     }
 
     println!("cargo:rustc-env=VERSO_UI_DIST={}", dist.display());
+
+    let license = if in_repo {
+        manifest_dir.join("../../LICENSE")
+    } else {
+        manifest_dir.join("LICENSE")
+    };
+    println!("cargo:rustc-env=VERSO_LICENSE={}", license.display());
 }
