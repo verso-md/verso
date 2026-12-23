@@ -30,13 +30,19 @@ replace them; commit and pull again.
 
 ```
 verso merge doc.md 5e8d21f0aa3c
-verso merge doc.md ../colleague-copy/
+verso merge doc.md --from ../colleague-copy/
+verso merge doc.md --from doc-from-ben.verso
 verso merge doc.md 5e8d21f0aa3c --no-auto-resolve
 ```
 
-- The argument is a revision ID (a unique prefix of at least 8 characters works), or a directory
-  holding another copy of the document.
-- Commit first: merge refuses to run with uncommitted changes.
+- Give a revision ID (a unique prefix of at least 8 characters works), or
+  `--from` with another copy of the document: a `.verso` bundle, or the
+  directory that holds the copy. `--from` also brings in the other copy's
+  comments, suggestions, contributors and assets.
+- If you were only behind, merge fast-forwards. If you already have the other
+  side's revisions, the text stays as it is. Neither writes a merge revision.
+- Commit first: merge refuses to change the text while you have uncommitted
+  changes, and imports nothing.
 - Every merge produces clean text; there are no conflict markers to edit.
   Overlapping edits are auto-resolved where possible (both inserted, whitespace,
   non-overlapping edits on one line). The rest go to last-writer-wins: the
@@ -52,9 +58,18 @@ verso merge doc.md 5e8d21f0aa3c --no-auto-resolve
 - The merge revision's author is `verso-merge` and its message is
   `auto-merge`, so two people merging the same pair get the same revision ID.
 
+## Exchanging bundles
+
+Without a server, send a bundle and merge the one that comes back:
+
+```
+verso pack doc.md --output for-ben.verso
+verso merge doc.md --from doc-from-ben.verso
+```
+
 ## Recovering discarded text
 
-When last-writer-wins drops text, merge, bundle-pull and daemon sync print
+When last-writer-wins drops text, merge and daemon sync print
 the losing revision and the command to see it:
 
 ```

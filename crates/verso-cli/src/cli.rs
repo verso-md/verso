@@ -493,13 +493,21 @@ enum Command {
         #[arg(long, requires = "assets", value_name = "DIR")]
         out: Option<PathBuf>,
     },
-    /// Merge a revision into HEAD
+    /// Merge a revision, or another copy of the document, into HEAD
+    #[command(
+        override_usage = "verso merge [OPTIONS] [FILE] <REV_ID>\n       verso merge [OPTIONS] [FILE] --from <BUNDLE_OR_DIR>"
+    )]
     Merge {
-        /// Usage: `[<file>] <rev_id>`. File is inferred when the current
-        /// directory contains exactly one verso document. `<rev_id>` may also
-        /// be a path to another verso repo.
-        #[arg(required = true, num_args = 1..=2, value_name = "[FILE] REV_ID")]
+        /// The .md file to merge into, and the revision to merge (not with
+        /// --from). The file is inferred when the current directory contains
+        /// exactly one verso document.
+        #[arg(required_unless_present = "from", num_args = 1..=2, value_name = "[FILE] REV_ID")]
         args: Vec<std::ffi::OsString>,
+        /// Merge another copy of the document: a .verso bundle, or a directory
+        /// that holds the copy. Also brings in its comments, suggestions,
+        /// contributors and assets
+        #[arg(long, value_name = "BUNDLE_OR_DIR")]
+        from: Option<PathBuf>,
         /// Disable automatic conflict resolution
         #[arg(long)]
         no_auto_resolve: bool,
@@ -539,7 +547,11 @@ enum Command {
     Pack {
         /// Path to the .md file (inferred when the current directory contains exactly one verso document)
         file: Option<PathBuf>,
-        /// Overwrite existing bundle
+        /// Write the bundle to this path instead of <stem>.verso next to the
+        /// document
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Pack even if the working copy has uncommitted changes
         #[arg(long)]
         force: bool,
         /// Asset transfer scope: all (default), recent:<N>, or head
@@ -553,28 +565,6 @@ enum Command {
         /// Overwrite existing store if present
         #[arg(long)]
         force: bool,
-    },
-    /// Push the document to a .verso bundle file
-    #[command(name = "bundle-push")]
-    BundlePush {
-        /// Path to the .md file
-        file: PathBuf,
-        /// Output bundle file path
-        output: PathBuf,
-    },
-    /// Pull from a .verso bundle file and merge into local document
-    #[command(name = "bundle-pull")]
-    BundlePull {
-        /// Path to the .md file
-        file: PathBuf,
-        /// Path to the .verso bundle file
-        bundle: PathBuf,
-        /// Disable automatic conflict resolution
-        #[arg(long)]
-        no_auto_resolve: bool,
-        /// Merge even if the two histories share no common ancestor
-        #[arg(long)]
-        allow_unrelated: bool,
     },
     /// Share the document to a remote server
     Share {
@@ -1096,14 +1086,19 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::Merge {
             args,
+            from,
             no_auto_resolve,
             allow_unrelated,
         } => {
-            let (file, rev_id) = split_file_and_required(args, "merge")?;
-            let file = resolve_document(file, DocUsage::with_suffix("merge", " <rev_id>"))?;
+            let (file, source) = merge_args(args, from).unwrap_or_else(|e| e.exit());
+            let suffix = match source {
+                MergeSource::Revision(_) => " <rev_id>",
+                MergeSource::Copy(_) => " --from <bundle-or-dir>",
+            };
+            let file = resolve_document(file, DocUsage::with_suffix("merge", suffix))?;
             cmd_merge(
                 file.clone(),
-                rev_id,
+                source,
                 MergeOptions {
                     no_auto_resolve,
                     allow_unrelated,
@@ -1126,34 +1121,17 @@ pub async fn run(cli: Cli) -> Result<()> {
         ),
         Command::Pack {
             file,
+            output,
             force,
             assets,
         } => cmd_pack(
             resolve_document(file, DocUsage::new("pack"))?,
+            output,
             force,
             assets,
             cli.quiet,
         ),
         Command::Unpack { bundle, force } => unpack(bundle, force, cli.quiet),
-        Command::BundlePush { file, output } => cmd_bundle_push(file, output, cli.quiet),
-        Command::BundlePull {
-            file,
-            bundle,
-            no_auto_resolve,
-            allow_unrelated,
-        } => {
-            cmd_bundle_pull(
-                file.clone(),
-                bundle,
-                MergeOptions {
-                    no_auto_resolve,
-                    allow_unrelated,
-                },
-                cli.quiet,
-            )?;
-            record_write(&file);
-            Ok(())
-        }
         Command::Share {
             file,
             url,
@@ -1408,6 +1386,60 @@ fn split_file_and_required(
             Ok((Some(PathBuf::from(first)), rev_id))
         }
     }
+}
+
+/// What `verso merge` merges into HEAD.
+#[derive(Debug, PartialEq)]
+pub(crate) enum MergeSource {
+    /// A revision in the document's own store, by ID or unique prefix.
+    Revision(String),
+    /// Another copy of the document: a `.verso` bundle, or the directory
+    /// that holds the copy.
+    Copy(PathBuf),
+}
+
+/// The document and the source that `verso merge`'s arguments name. What a
+/// positional argument means never depends on which files exist. Every error
+/// is a usage error (exit code 2).
+fn merge_args(
+    args: Vec<std::ffi::OsString>,
+    from: Option<PathBuf>,
+) -> std::result::Result<(Option<PathBuf>, MergeSource), clap::Error> {
+    use clap::error::ErrorKind;
+    let usage_error = |kind, message: String| {
+        let mut cli = Cli::command();
+        cli.build();
+        let merge = cli.find_subcommand_mut("merge");
+        merge.expect("merge is a subcommand").error(kind, message)
+    };
+
+    if let Some(from) = from {
+        let mut args = args.into_iter();
+        let file = args.next().map(PathBuf::from);
+        let is_md = |f: &PathBuf| f.to_string_lossy().to_ascii_lowercase().ends_with(".md");
+        if args.next().is_some() || !file.as_ref().is_none_or(is_md) {
+            return Err(usage_error(
+                ErrorKind::ArgumentConflict,
+                "give either <REV_ID> or --from, not both (with --from, the only other \
+                 argument is the .md file to merge into)"
+                    .to_string(),
+            ));
+        }
+        return Ok((file, MergeSource::Copy(from)));
+    }
+
+    let (file, rev_id) = split_file_and_required(args, "merge")
+        .map_err(|e| usage_error(ErrorKind::MissingRequiredArgument, e.to_string()))?;
+    if rev_id.is_empty() || !rev_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(usage_error(
+            ErrorKind::InvalidValue,
+            format!(
+                "{rev_id:?} is not a revision ID\n  hint: to merge a .verso bundle or a \
+                 directory with another copy of the document, use --from"
+            ),
+        ));
+    }
+    Ok((file, MergeSource::Revision(rev_id)))
 }
 
 fn resolve_document(file: Option<PathBuf>, usage: DocUsage<'_>) -> Result<PathBuf> {
@@ -2778,7 +2810,7 @@ fn cmd_suggest_reject(
     Ok(())
 }
 
-/// Flags shared by `verso merge` and `verso bundle-pull`.
+/// Flags of `verso merge`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MergeOptions {
     /// Use last-writer-wins instead of the configured auto-resolution.
@@ -2852,8 +2884,8 @@ pub(crate) fn unrelated_histories_error(a: &str, b: &str, hint: &str) -> anyhow:
 /// store before copying its objects in. A revision present in `primary` but
 /// unreadable is an error, not a reason to consult `fallback` (spec §9.2).
 ///
-/// `fallback` is another repo or an unpacked bundle, so its objects get the
-/// same filter `Store::copy_objects_from` applies: only a regular file with
+/// `fallback` is another copy of the document or an unpacked bundle, so its
+/// objects get the same filter `Store::copy_objects_from` applies: only a regular file with
 /// a valid object name is read. A FIFO there would otherwise block forever.
 fn two_store_parents<'a>(
     primary: &'a Store,
@@ -2882,84 +2914,143 @@ fn two_store_parents<'a>(
     }
 }
 
+/// Another copy of a document, opened to merge from.
+struct OtherCopy {
+    store: Store,
+    /// Holds the store if it came out of a bundle. Deleted on drop.
+    _unpacked: Option<tempfile::TempDir>,
+}
+
+/// Open the copy of `local` that `from` names: a `.verso` bundle, or a
+/// directory that holds the copy.
+fn open_other_copy(from: &Path, local: &Store) -> Result<OtherCopy> {
+    if !from.exists() {
+        bail!("no bundle or directory at {}", from.display());
+    }
+    if !from.is_dir() {
+        let unpacked = unpack_to_temp(from)?;
+        let store = Store::open_for_file(&unpacked.path().join("document.md"))
+            .context("bundle does not contain a valid verso document")?;
+        return Ok(OtherCopy {
+            store,
+            _unpacked: Some(unpacked),
+        });
+    }
+
+    let stem = find_copy_in_dir(from, &local.stem)?;
+    let store = Store::open_for_file(&from.join(format!("{stem}.md")))
+        .with_context(|| format!("failed to open the verso document at {}", from.display()))?;
+    if store.verso_dir().canonicalize()? == local.verso_dir().canonicalize()? {
+        bail!("cannot merge a document with itself");
+    }
+    Ok(OtherCopy {
+        store,
+        _unpacked: None,
+    })
+}
+
+/// Extract `bundle` into a new temporary directory, as the store of a
+/// `document.md` (which isn't written).
+fn unpack_to_temp(bundle: &Path) -> Result<tempfile::TempDir> {
+    let (_, entries) = read_bundle(bundle)
+        .with_context(|| format!("failed to read bundle {}", bundle.display()))?;
+    let tmp_dir = tempfile::tempdir().context("failed to create temporary directory")?;
+    let verso_dir = tmp_dir.path().join(".verso.document");
+    fs::create_dir_all(&verso_dir)?;
+    for (path, data) in &entries {
+        if path == "manifest.json" || is_store_file(path, "lock") {
+            continue;
+        }
+        let dest = verso_dir.join(path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, data).with_context(|| format!("failed to extract {path:?}"))?;
+    }
+    Ok(tmp_dir)
+}
+
+/// The stem of the document in `dir` that is a copy of `local_stem`: the only
+/// document there, or else the one with the same name.
+fn find_copy_in_dir(dir: &Path, local_stem: &str) -> Result<String> {
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory: {}", dir.display()))?;
+    let mut stems: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let stem = name.to_str()?.strip_prefix(".verso.")?;
+            (!stem.is_empty()).then(|| stem.to_string())
+        })
+        .collect();
+    stems.sort();
+    if let Some(i) = stems.iter().position(|stem| stem == local_stem) {
+        return Ok(stems.swap_remove(i));
+    }
+    match stems.len() {
+        1 => Ok(stems.remove(0)),
+        0 if dir.join(".verso").is_dir() => bail!(
+            "found legacy .verso/ store in {} — run `verso migrate` on that document first",
+            dir.display()
+        ),
+        0 => bail!("not a verso document: {}", dir.display()),
+        _ => bail!(
+            "{} holds several documents, none of them named {local_stem}: {}\n  \
+             (pack the one to merge with `verso pack`, then merge the bundle)",
+            dir.display(),
+            stems.join(", ")
+        ),
+    }
+}
+
+/// Bring everything `other` has into `store`, without moving HEAD: revisions,
+/// asset blobs, contributors, comments and suggestions. The caller re-anchors
+/// the comments and suggestions.
+fn import_copy(store: &Store, other: &Store) -> Result<()> {
+    store.copy_objects_from(other)?;
+    // Whichever blobs the other copy has: it may have pruned some.
+    for hash in other.list_asset_blob_hashes()? {
+        if !store.asset_blob_exists(&hash) {
+            store.store_asset_blob(&hash, &other.read_asset_blob(&hash)?)?;
+        }
+    }
+    merge_contributors(store, other)?;
+    merge_annotations(store, other)
+}
+
+/// Combine `source` into HEAD: nothing if HEAD already has it, a fast-forward
+/// if HEAD is behind it, and otherwise a merge revision. Whatever can be
+/// refused is refused before the store changes.
 pub(crate) fn cmd_merge(
     file: PathBuf,
-    rev_id: String,
+    source: MergeSource,
     opts: MergeOptions,
     quiet: bool,
 ) -> Result<()> {
     let store = Store::open_for_file(&file)?;
+    let copy = match &source {
+        MergeSource::Copy(from) => Some(open_other_copy(from, &store)?),
+        MergeSource::Revision(_) => None,
+    };
+    let other_store = copy.as_ref().map(|copy| &copy.store);
 
-    // Detect if the argument is a path to another verso repo before acquiring
-    // locks so two-store merges always lock both stores in canonical order.
-    let other_store = {
-        let candidate = std::path::Path::new(&rev_id);
-        let has_verso_store = if candidate.is_dir() {
-            candidate.join(".verso").is_dir()
-                || std::fs::read_dir(candidate)
-                    .map(|entries| {
-                        entries.flatten().any(|e| {
-                            e.file_name().to_string_lossy().starts_with(".verso.")
-                                && e.path().is_dir()
-                        })
-                    })
-                    .unwrap_or(false)
-        } else {
-            false
-        };
-
-        if has_verso_store {
-            let stem = find_store_stem_in_dir(candidate)?;
-            let other_file = candidate.join(format!("{}.md", stem));
-            let other_store = Store::open_for_file(&other_file)
-                .with_context(|| format!("failed to open verso repo at {}", candidate.display()))?;
-            if other_store.root.canonicalize()? == store.root.canonicalize()? {
-                bail!("cannot merge a repo with itself");
-            }
-            Some(other_store)
-        } else if candidate.exists() && candidate.is_dir() {
-            bail!("not a verso repository: {}", candidate.display());
-        } else {
-            None
-        }
+    let _guards = match other_store {
+        Some(other) => verso_core::store::lock_write_and_read(&store, other)?,
+        None => (store.lock()?, None),
     };
 
-    let _guards = if let Some(ref other) = other_store {
-        verso_core::store::lock_write_and_read(&store, other)?
-    } else {
-        (store.lock()?, None)
+    let head = store
+        .read_head()?
+        .context("no HEAD revision (run `verso new` first)")?;
+    let other = match (&source, other_store) {
+        (MergeSource::Revision(rev_id), _) => resolve_rev_id(&store, rev_id)?,
+        (MergeSource::Copy(_), other) => other
+            .and_then(|o| o.read_head().transpose())
+            .context("the other document has no HEAD revision")??,
     };
 
-    let head = store.read_head()?.context("no HEAD revision")?;
-
-    // Refuse to merge if the working copy has uncommitted changes.
-    let wc_raw = store.read_working_copy()?;
-    let wc_content = canon::canonicalize(&wc_raw);
-    let wc_hash = canon::content_hash(&wc_content);
-    let head_rev = store.read_revision(&head)?;
-    if wc_hash != head_rev.content_hash {
-        bail!(
-            "working copy has uncommitted changes\n  (commit or discard changes before merging)\n{}",
-            crate::guide::hint("merge")
-        );
-    }
-
-    let (other, other_store) = if let Some(other_store) = other_store {
-        let other_head = other_store
-            .read_head()?
-            .context("other repo has no HEAD revision")?;
-        (other_head, Some(other_store))
-    } else {
-        (resolve_rev_id(&store, &rev_id)?, None)
-    };
-
-    if head == other {
-        bail!("cannot merge a revision with itself");
-    }
-
-    // Check before copying the other repo's objects so a refused merge
-    // leaves the store unchanged.
-    let base = match &other_store {
+    let base = match other_store {
         Some(o) => checked_merge_base(
             &head,
             &other,
@@ -2975,16 +3066,62 @@ pub(crate) fn cmd_merge(
             ALLOW_UNRELATED_HINT,
         )?,
     };
-    if let Some(o) = &other_store {
-        store.copy_objects_from(o)?;
-        merge_contributors(&store, o)?;
+    // A revision that is an ancestor of the other one is their merge base.
+    let already_merged = base.as_ref() == Some(&other);
+    let fast_forward = !already_merged && base.as_ref() == Some(&head);
+
+    // Uncommitted edits are only in the way if the text is about to change.
+    let seen = if already_merged {
+        None
+    } else {
+        read_clean_working_copy(
+            &store,
+            &head,
+            "merging",
+            "working copy has uncommitted changes\n  (commit or discard changes before merging)",
+        )?
+    };
+    if let Some(o) = other_store {
+        verify_asset_blob_hashes(o)?;
+        import_copy(&store, o)?;
+    }
+
+    if already_merged {
+        // Imported records may be anchored to an older revision, and `suggest
+        // apply` requires `anchor.rev == HEAD`.
+        let content = read_revision_text(&store, &store.read_revision(&head)?)?;
+        reanchor_comments_to_rev(&store, &content, &head, quiet)?;
+        if !quiet {
+            println!("No revision changes (comments may still have been updated).");
+        }
+        return Ok(());
+    }
+
+    let other_rev = store.read_revision(&other)?;
+    let right_content = read_revision_text(&store, &other_rev)?;
+
+    if fast_forward {
+        move_head(
+            &store,
+            seen.as_deref(),
+            &head,
+            &other,
+            &right_content,
+            quiet,
+        )?;
+        if !quiet {
+            println!(
+                "Fast-forward: {} -> {}",
+                abbreviate(&head),
+                abbreviate(&other)
+            );
+        }
+        return Ok(());
     }
 
     let (base_content, base_assets) = load_merge_base(&store, base)?;
-    let other_rev = store.read_revision(&other)?;
-    // wc_content matches HEAD (verified by the dirty check above), so reuse it.
-    let left_content = wc_content;
-    let right_content = String::from_utf8(store.read_object(&other_rev.content_hash)?)?;
+    let head_rev = store.read_revision(&head)?;
+    let left_content = read_revision_text(&store, &head_rev)?;
 
     // --no-auto-resolve flag overrides the config default.
     let auto_resolve = if opts.no_auto_resolve {
@@ -3046,17 +3183,7 @@ pub(crate) fn cmd_merge(
         session: None,
     };
     store.store_revision(&rev)?;
-    replace_working_copy(&store, Some(&wc_raw), &canonical)?;
-    store.write_head(&id)?;
-
-    // Asset files too, or the next commit would record the old bytes over
-    // the merge's. A file with uncommitted changes is kept.
-    if let Err(e) = restore_fast_forward_assets(&store, Some(&head), &id) {
-        warn_once(format!("failed to restore asset files: {e:#}"));
-    }
-
-    // Re-anchor comments and suggestions to the merged revision
-    reanchor_comments_to_rev(&store, &canonical, &id, quiet)?;
+    move_head(&store, seen.as_deref(), &head, &id, &canonical, quiet)?;
 
     if !quiet {
         print!("{}", text_merge_report(&auto_stats, &file));
@@ -3072,6 +3199,33 @@ pub(crate) fn cmd_merge(
     Ok(())
 }
 
+/// The text that `rev` records.
+fn read_revision_text(store: &Store, rev: &Revision) -> Result<String> {
+    Ok(String::from_utf8(store.read_object(&rev.content_hash)?)?)
+}
+
+/// Move HEAD from `old` to `new`, whose text is `content`, and bring the
+/// working copy, the asset files, and the comments and suggestions along.
+/// `seen` is the working copy as it was checked; if it has changed since, this
+/// fails and HEAD stays put.
+fn move_head(
+    store: &Store,
+    seen: Option<&str>,
+    old: &str,
+    new: &str,
+    content: &str,
+    quiet: bool,
+) -> Result<()> {
+    replace_working_copy(store, seen, content)?;
+    store.write_head(new)?;
+    // Asset files too, or the next commit would record the old bytes over
+    // the new ones. A file with uncommitted changes is kept.
+    if let Err(e) = restore_fast_forward_assets(store, Some(old), new) {
+        warn_once(format!("failed to restore asset files: {e:#}"));
+    }
+    reanchor_comments_to_rev(store, content, new, quiet)
+}
+
 /// How a merge over the edit distance cap is reported. Spec Section 8.2.1
 /// counts it as one resolution, but "1 overlapping edit" would hide that every
 /// edit on the losing side was dropped. The cap is on each side's distance
@@ -3080,8 +3234,7 @@ pub(crate) const WHOLE_DOCUMENT_KEPT: &str =
     "1 last-writer-wins resolution replaced the whole document: too many lines changed to combine \
      the two sides, so none of the losing side's edits were kept";
 
-/// What `verso merge` and `verso bundle-pull` print about how a merge settled
-/// the text of `file`. Empty if both sides' edits simply combined.
+/// What `verso merge` prints about how a merge settled the text of `file`. Empty if both sides' edits simply combined.
 fn text_merge_report(stats: &merge::AutoResolveStats, file: &Path) -> String {
     let lww = stats.lww;
     let mut out = match (stats.total() - lww, lww) {
@@ -3263,21 +3416,6 @@ fn cmd_gc(file: PathBuf, assets: bool, keep_recent: Option<usize>, yes: bool) ->
     Ok(())
 }
 
-/// Find the stem of a verso store in a directory (looks for .verso.<stem>/).
-fn find_store_stem_in_dir(dir: &Path) -> Result<String> {
-    let entries = std::fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory: {}", dir.display()))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(stem) = name.strip_prefix(".verso.") {
-            if !stem.is_empty() && entry.path().is_dir() {
-                return Ok(stem.to_string());
-            }
-        }
-    }
-    bail!("no .verso.<stem>/ store found in {}", dir.display())
-}
-
 /// Asset transfer scope shared by `pack` and (future) sync/gc commands (§23.5, §23.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AssetsMode {
@@ -3341,8 +3479,28 @@ fn parse_assets_mode(s: &str) -> Result<AssetsMode, String> {
     }
 }
 
-fn cmd_pack(file: PathBuf, force: bool, assets: AssetsMode, quiet: bool) -> Result<()> {
+fn cmd_pack(
+    file: PathBuf,
+    output: Option<PathBuf>,
+    force: bool,
+    assets: AssetsMode,
+    quiet: bool,
+) -> Result<()> {
     let store = Store::open_for_file(&file)?;
+    let output_path = output.unwrap_or_else(|| store.root.join(format!("{}.verso", store.stem)));
+    let is_document = match (
+        output_path.canonicalize(),
+        store.working_copy_path().canonicalize(),
+    ) {
+        (Ok(output), Ok(document)) => output == document,
+        _ => false,
+    };
+    if is_document {
+        bail!(
+            "--output {} is the document itself; choose another path for the bundle",
+            output_path.display()
+        );
+    }
     let _guard = store.read_lock()?;
 
     let head = store
@@ -3442,8 +3600,6 @@ fn cmd_pack(file: PathBuf, force: bool, assets: AssetsMode, quiet: bool) -> Resu
         );
     }
 
-    // Derive output path as <dir>/<stem>.verso
-    let output_path = store.root.join(format!("{}.verso", store.stem));
     let tmp_path = output_path.with_extension("verso.tmp");
 
     // Write to temp file first, then rename atomically.
@@ -3655,37 +3811,19 @@ impl Drop for ReplacedStore {
     }
 }
 
-fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
-    if !bundle.exists() {
-        bail!("bundle not found: {}", bundle.display());
-    }
+/// The path and content of each file in a bundle.
+type BundleEntries = Vec<(String, Vec<u8>)>;
 
-    // Derive stem from bundle filename (strip .verso extension)
-    let bundle_stem = bundle
-        .file_stem()
-        .ok_or_else(|| anyhow::anyhow!("bundle has no filename: {}", bundle.display()))?
-        .to_string_lossy()
-        .to_string();
-
-    let bundle_dir = bundle_parent_dir(&bundle);
-
-    let verso_dir_name = format!(".verso.{}", bundle_stem);
-    let verso_dir_path = bundle_dir.join(&verso_dir_name);
-
-    // If .verso.<stem>/ already exists, bail unless --force.
-    if verso_dir_path.exists() && !force {
-        bail!(
-            "{} already exists — use --force to overwrite",
-            verso_dir_path.display()
-        );
-    }
-
+/// Read a `.verso` bundle: its manifest, checked to be of a supported format
+/// (spec §22.6 step 1), and every entry with its path, which is relative and
+/// has no `..`. `manifest.json` is among the entries.
+fn read_bundle(bundle: &Path) -> Result<(serde_json::Value, BundleEntries)> {
     // Sniff magic bytes before attempting decompression to give a useful error
     // for legacy 1.0 ZIP bundles (magic: PK\x03\x04) that slip past the
     // manifest-level format_version check (which runs after zstd decode).
     {
         let mut magic = [0u8; 4];
-        let mut f = std::fs::File::open(&bundle)
+        let mut f = std::fs::File::open(bundle)
             .with_context(|| format!("failed to open bundle: {}", bundle.display()))?;
         if std::io::Read::read(&mut f, &mut magic).unwrap_or(0) >= 4
             && magic == [0x50, 0x4B, 0x03, 0x04]
@@ -3696,7 +3834,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
     }
 
-    let file = std::fs::File::open(&bundle)
+    let file = std::fs::File::open(bundle)
         .with_context(|| format!("failed to open bundle: {}", bundle.display()))?;
 
     let decoder = zstd::Decoder::new(file).with_context(|| {
@@ -3709,7 +3847,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
     // Read manifest first by extracting all entries
     let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut entries_data: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut entries_data = BundleEntries::new();
 
     for entry in archive
         .entries()
@@ -3721,6 +3859,19 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             .context("invalid path in archive")?
             .to_string_lossy()
             .to_string();
+        // Sanitize path to prevent path traversal
+        let normalized = std::path::Path::new(&path);
+        for component in normalized.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    bail!("archive contains unsafe path: {}", path);
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    bail!("archive contains absolute path: {}", path);
+                }
+                _ => {}
+            }
+        }
         let mut data = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut data)
             .context("failed to read archive entry data")?;
@@ -3780,21 +3931,38 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         );
     }
 
+    Ok((manifest, entries_data))
+}
+
+fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
+    if !bundle.exists() {
+        bail!("bundle not found: {}", bundle.display());
+    }
+
+    // Derive stem from bundle filename (strip .verso extension)
+    let bundle_stem = bundle
+        .file_stem()
+        .ok_or_else(|| anyhow::anyhow!("bundle has no filename: {}", bundle.display()))?
+        .to_string_lossy()
+        .to_string();
+
+    let bundle_dir = bundle_parent_dir(&bundle);
+
+    let verso_dir_name = format!(".verso.{}", bundle_stem);
+    let verso_dir_path = bundle_dir.join(&verso_dir_name);
+
+    // If .verso.<stem>/ already exists, bail unless --force.
+    if verso_dir_path.exists() && !force {
+        bail!(
+            "{} already exists — use --force to overwrite",
+            verso_dir_path.display()
+        );
+    }
+
+    let (manifest, mut entries_data) = read_bundle(&bundle)?;
+
     // Check what can be checked in memory before removing an existing store.
     for (path, data) in &entries_data {
-        // Sanitize path to prevent path traversal
-        let normalized = std::path::Path::new(path);
-        for component in normalized.components() {
-            match component {
-                std::path::Component::ParentDir => {
-                    bail!("archive contains unsafe path: {}", path);
-                }
-                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                    bail!("archive contains absolute path: {}", path);
-                }
-                _ => {}
-            }
-        }
         if is_store_file(path, "comments.jsonl") {
             check_comment_keys(data)?;
         }
@@ -4203,7 +4371,7 @@ fn verify_asset_blob_hashes(store: &Store) -> Result<()> {
         let actual_hash = hex::encode(Sha256::digest(&data));
         if actual_hash != name {
             bail!(
-                "corrupt asset blob in bundle: {} (expected hash {}, got {})",
+                "corrupt asset blob: {} (expected hash {}, got {})",
                 name,
                 name,
                 actual_hash
@@ -4385,373 +4553,6 @@ fn restore_asset_working_copy(
     }
 }
 
-fn cmd_bundle_push(file: PathBuf, output: PathBuf, quiet: bool) -> Result<()> {
-    let store = Store::open_for_file(&file)?;
-    let _guard = store.read_lock()?;
-
-    let head = store
-        .read_head()?
-        .context("no HEAD revision (run `verso new` first)")?;
-
-    // Collect all revisions
-    let mut queue = std::collections::VecDeque::new();
-    let mut visited = std::collections::HashSet::new();
-    let mut rev_data_cache: std::collections::HashMap<String, (Vec<u8>, String)> =
-        std::collections::HashMap::new();
-    let mut revision_count: u64 = 0;
-
-    queue.push_back(head.clone());
-    while let Some(rev_id) = queue.pop_front() {
-        if !visited.insert(rev_id.clone()) {
-            continue;
-        }
-        let rev = store.read_revision(&rev_id)?;
-        rev.validate_parents()
-            .with_context(|| {
-                format!("cannot bundle revision {}: the revision's parent list is malformed (legacy data), so it cannot be shared until that history is rewritten", rev_id)
-            })?;
-        let raw = store.read_object(&rev_id)?;
-        rev_data_cache.insert(rev_id.clone(), (raw, rev.content_hash.clone()));
-        revision_count += 1;
-        for parent in &rev.parents {
-            if !visited.contains(parent) {
-                queue.push_back(parent.clone());
-            }
-        }
-    }
-
-    let tmp_path = output.with_extension("verso.tmp");
-
-    // Flat archive layout per spec §22.2 (same as cmd_pack).
-    let pack_result = (|| -> Result<()> {
-        let tmp_file = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp bundle: {}", tmp_path.display()))?;
-
-        let encoder = zstd::Encoder::new(tmp_file, 3)
-            .context("failed to create zstd encoder")?
-            .auto_finish();
-        let mut builder = tar::Builder::new(encoder);
-
-        let manifest = serde_json::json!({
-            "format": "verso-bundle",
-            "format_version": "1.1",
-            "created_at": now_iso8601(),
-            "head": head,
-            "root": null,
-            "revision_count": revision_count,
-            "partial": false,
-        });
-        let manifest_bytes = serde_json::to_string_pretty(&manifest)?.into_bytes();
-        let mut header = tar::Header::new_gnu();
-        header.set_size(manifest_bytes.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder.append_data(&mut header, "manifest.json", manifest_bytes.as_slice())?;
-
-        // Write store files (flat layout — no .verso.<stem>/ prefix)
-        for filename in &[
-            "HEAD",
-            "config.toml",
-            "comments.jsonl",
-            "contributors.jsonl",
-        ] {
-            let path = store.verso_dir().join(filename);
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if *filename == "HEAD" || *filename == "config.toml" {
-                        return Err(
-                            anyhow::Error::new(e).context(format!("failed to read {}", filename))
-                        );
-                    }
-                    Vec::new()
-                }
-                Err(e) => {
-                    return Err(
-                        anyhow::Error::new(e).context(format!("failed to read {}", filename))
-                    )
-                }
-            };
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder.append_data(&mut header, filename, bytes.as_slice())?;
-        }
-
-        let mut blob_ids = std::collections::HashSet::new();
-        for (_, content_hash) in rev_data_cache.values() {
-            blob_ids.insert(content_hash.clone());
-        }
-        let mut all_object_ids: Vec<String> = visited.union(&blob_ids).cloned().collect();
-        all_object_ids.sort();
-
-        for object_id in &all_object_ids {
-            let obj_bytes = if let Some((raw, _)) = rev_data_cache.get(object_id) {
-                raw.clone()
-            } else {
-                store.read_object(object_id)?
-            };
-            let mut header = tar::Header::new_gnu();
-            header.set_size(obj_bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder.append_data(
-                &mut header,
-                format!("objects/{}", object_id),
-                obj_bytes.as_slice(),
-            )?;
-        }
-
-        builder.finish()?;
-        Ok(())
-    })();
-
-    if let Err(e) = pack_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, &output) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| format!("failed to finalize bundle: {}", output.display()));
-    }
-
-    if !quiet {
-        println!(
-            "Pushed {} revisions to {}",
-            revision_count,
-            output.display()
-        );
-    }
-    Ok(())
-}
-
-fn cmd_bundle_pull(file: PathBuf, bundle: PathBuf, opts: MergeOptions, quiet: bool) -> Result<()> {
-    if !bundle.exists() {
-        bail!("bundle not found: {}", bundle.display());
-    }
-
-    let store = Store::open_for_file(&file)?;
-    let _guard = store.lock()?;
-
-    let local_head = store
-        .read_head()?
-        .context("no HEAD revision (run `verso new` first)")?;
-
-    // Unpack the bundle into a temporary directory so we can open it as a Store.
-    // Bundles use flat layout (spec §22.2): entries like HEAD, config.toml,
-    // objects/<hash> are at the archive root. We route them into .verso.<stem>/
-    // in the temp dir to reconstruct the on-disk store layout.
-    let tmp_dir = tempfile::tempdir().context("failed to create temporary directory")?;
-
-    let tmp_stem = bundle
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "document".to_string());
-    let tmp_verso_dir = tmp_dir.path().join(format!(".verso.{}", tmp_stem));
-    std::fs::create_dir_all(&tmp_verso_dir)?;
-
-    {
-        let bundle_file = std::fs::File::open(&bundle)
-            .with_context(|| format!("failed to open bundle: {}", bundle.display()))?;
-        let decoder = zstd::Decoder::new(bundle_file).context("failed to decompress bundle")?;
-        let mut archive = tar::Archive::new(decoder);
-
-        for entry in archive
-            .entries()
-            .context("failed to read archive entries")?
-        {
-            let mut entry = entry.context("failed to read archive entry")?;
-            let path = entry
-                .path()
-                .context("invalid path in archive")?
-                .to_string_lossy()
-                .to_string();
-
-            // Sanitize
-            let normalized = std::path::Path::new(&path);
-            let mut safe = true;
-            for component in normalized.components() {
-                match component {
-                    std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_) => {
-                        safe = false;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !safe {
-                continue;
-            }
-
-            // manifest.json goes to the tmp dir root; everything else into .verso.<stem>/
-            let dest = if path == "manifest.json" {
-                tmp_dir.path().join(&path)
-            } else {
-                tmp_verso_dir.join(&path)
-            };
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut data = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut data)?;
-            std::fs::write(&dest, &data)?;
-        }
-    }
-
-    let tmp_md = tmp_dir.path().join(format!("{}.md", tmp_stem));
-    // Create a placeholder working copy file so open_for_file can locate the store
-    if !tmp_md.exists() {
-        std::fs::write(&tmp_md, "")?;
-    }
-
-    let remote_store =
-        Store::open_for_file(&tmp_md).context("bundle does not contain a valid verso document")?;
-    let remote_head = remote_store
-        .read_head()?
-        .context("bundle has no HEAD revision")?;
-
-    // Refuse before importing anything, so the local store is unchanged.
-    let base = checked_merge_base(
-        &local_head,
-        &remote_head,
-        two_store_parents(&store, &remote_store),
-        opts.allow_unrelated,
-        ALLOW_UNRELATED_HINT,
-    )?;
-
-    // Copy all objects from the remote store into the local store
-    store.copy_objects_from(&remote_store)?;
-
-    // Merge contributors (union by ID)
-    merge_contributors(&store, &remote_store)?;
-
-    // Merge comments and suggestions: last writer wins per record
-    merge_annotations(&store, &remote_store)?;
-
-    // If heads are the same, or remote_head is an ancestor of local_head
-    // (already merged in the revision history), HEAD does not move. Pulled
-    // records may still be anchored to an older revision, so re-anchor them
-    // to local HEAD: `suggest apply` requires `anchor.rev == HEAD`.
-    if local_head == remote_head || is_ancestor(&store, &remote_head, &local_head)? {
-        let rev = store.read_revision(&local_head)?;
-        let content = String::from_utf8(store.read_object(&rev.content_hash)?)?;
-        reanchor_comments_to_rev(&store, &content, &local_head, quiet)?;
-        if !quiet {
-            println!("No revision changes (comments may still have been updated).");
-        }
-        return Ok(());
-    }
-
-    // Check if local_head is an ancestor of remote_head (fast-forward)
-    if is_ancestor(&store, &local_head, &remote_head)? {
-        let seen = read_clean_for_pull(&store, &local_head)?;
-        let rev = store.read_revision(&remote_head)?;
-        let content = String::from_utf8(store.read_object(&rev.content_hash)?)?;
-        replace_working_copy(&store, seen.as_deref(), &content)?;
-        store.write_head(&remote_head)?;
-        reanchor_comments_to_rev(&store, &content, &remote_head, quiet)?;
-        if !quiet {
-            println!(
-                "Fast-forward: {} -> {}",
-                abbreviate(&local_head),
-                abbreviate(&remote_head)
-            );
-        }
-        return Ok(());
-    }
-
-    // Both sides have new revisions — trigger merge
-    let seen = read_clean_for_pull(&store, &local_head)?;
-    let (base_content, base_assets) = load_merge_base(&store, base)?;
-    let local_rev = store.read_revision(&local_head)?;
-    let remote_rev = store.read_revision(&remote_head)?;
-    let left_content = String::from_utf8(store.read_object(&local_rev.content_hash)?)?;
-    let right_content = String::from_utf8(store.read_object(&remote_rev.content_hash)?)?;
-
-    let auto_resolve = if opts.no_auto_resolve {
-        false
-    } else {
-        store.read_config()?.merge.auto_resolve
-    };
-
-    let (merged, auto_stats) = merge::three_way_merge_with_auto_resolve(
-        &base_content,
-        &left_content,
-        &right_content,
-        &local_head,
-        &remote_head,
-        &local_rev.created_at,
-        &remote_rev.created_at,
-        auto_resolve,
-    );
-
-    let canonical = canon::canonicalize(&merged);
-    let content_hash = canon::content_hash(&canonical);
-    store.store_object(&content_hash, canonical.as_bytes())?;
-
-    let mut parents = vec![local_head.clone(), remote_head.clone()];
-    parents.sort();
-
-    let (assets, asset_stats) = merge_revision_assets(
-        &store,
-        &canonical,
-        &base_assets,
-        &local_rev.assets,
-        &remote_rev.assets,
-        &local_head,
-        &remote_head,
-        &local_rev.created_at,
-        &remote_rev.created_at,
-    )?;
-
-    let id = Revision::compute_id(
-        &parents,
-        "verso-merge",
-        Some("auto-merge"),
-        &content_hash,
-        &assets,
-    );
-    let created_at = crate::time::merge_timestamp(&[
-        local_rev.created_at.as_str(),
-        remote_rev.created_at.as_str(),
-    ]);
-    let rev = Revision {
-        rev_id: id.clone(),
-        parents,
-        contributor: "verso-merge".to_string(),
-        message: Some("auto-merge".to_string()),
-        content_hash,
-        assets,
-        created_at,
-        session: None,
-    };
-    store.store_revision(&rev)?;
-    replace_working_copy(&store, seen.as_deref(), &canonical)?;
-    store.write_head(&id)?;
-    reanchor_comments_to_rev(&store, &canonical, &id, quiet)?;
-
-    if !quiet {
-        print!("{}", text_merge_report(&auto_stats, &file));
-        if asset_stats.conflicts > 0 {
-            println!(
-                "{} asset conflict(s) resolved (last-writer-wins)",
-                asset_stats.conflicts
-            );
-        }
-        println!(
-            "Pulled and merged {} into {}",
-            abbreviate(&remote_head),
-            abbreviate(&local_head)
-        );
-        println!("New revision: {}", abbreviate(&id));
-    }
-    Ok(())
-}
-
 /// Merge contributors from a remote store into the local store (union by ID).
 /// Builds a merged map (remote overwrites local for same ID, except that
 /// an `agent` only the local copy has is kept, spec §5.1.4), sorts by ID,
@@ -4844,19 +4645,33 @@ pub(crate) fn append_merged_annotations(
 /// have. The pulled revisions and comments are already stored; HEAD stays put,
 /// and pulling again after a commit merges instead of fast-forwarding.
 fn read_clean_for_pull(store: &Store, head: &str) -> Result<Option<String>> {
+    read_clean_working_copy(
+        store,
+        head,
+        "pulling",
+        "working copy has uncommitted changes that pulling would overwrite\n  \
+         (commit them, then pull again; the pulled revisions are already stored)",
+    )
+}
+
+/// Read the working copy, `None` if there is no file, or fail with `refusal`
+/// if it holds edits that `head` doesn't have. `doing` is what the caller is
+/// about to do, for the error if the file can't be read.
+fn read_clean_working_copy(
+    store: &Store,
+    head: &str,
+    doing: &str,
+    refusal: &str,
+) -> Result<Option<String>> {
     let Some(wc) = store
         .read_working_copy_if_exists()
-        .context("cannot check the working copy before pulling")?
+        .with_context(|| format!("cannot check the working copy before {doing}"))?
     else {
         return Ok(None);
     };
     let head_rev = store.read_revision(head)?;
     if canon::content_hash(&canon::canonicalize(&wc)) != head_rev.content_hash {
-        bail!(
-            "working copy has uncommitted changes that pulling would overwrite\n  \
-             (commit them, then pull again; the pulled revisions are already stored)\n{}",
-            crate::guide::hint("merge")
-        );
+        bail!("{refusal}\n{}", crate::guide::hint("merge"));
     }
     Ok(Some(wc))
 }
@@ -8306,7 +8121,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
-        // Create a base repo with shared ancestor
+        // Create a base document with shared ancestor
         init_in_dir(&base_dir);
         let base_store = Store::open_for_file(&base_dir.join("document.md")).unwrap();
         base_store
@@ -8335,7 +8150,7 @@ mod tests {
         // Merge d into c by path
         cmd_merge(
             c_dir.join("document.md"),
-            d_dir.to_string_lossy().to_string(),
+            MergeSource::Copy(d_dir.clone()),
             MergeOptions::default(),
             true,
         )
@@ -8380,7 +8195,7 @@ mod tests {
 
         cmd_merge(
             alice.join("doc.md"),
-            bob.to_string_lossy().to_string(),
+            MergeSource::Copy(bob.clone()),
             MergeOptions::default(),
             true,
         )
@@ -8455,7 +8270,7 @@ mod tests {
         for no_auto_resolve in [false, true] {
             let err = cmd_merge(
                 dir_a.join("document.md"),
-                dir_b.to_string_lossy().to_string(),
+                MergeSource::Copy(dir_b.clone()),
                 MergeOptions {
                     no_auto_resolve,
                     allow_unrelated: false,
@@ -8486,7 +8301,7 @@ mod tests {
 
         let err = cmd_merge(
             dir_a.join("document.md"),
-            head_b,
+            MergeSource::Revision(head_b),
             MergeOptions::default(),
             true,
         )
@@ -8533,10 +8348,10 @@ mod tests {
         fs::remove_dir_all(&dir_b).unwrap();
     }
 
-    /// A FIFO in the other repo's objects must fail the merge, not block it.
+    /// A FIFO in the other copy's objects must fail the merge, not block it.
     #[cfg(unix)]
     #[test]
-    fn test_merge_fifo_object_in_other_repo_fails_issue_780() {
+    fn test_merge_fifo_object_in_other_copy_fails_issue_780() {
         let (dir_a, dir_b) = unrelated_pair();
         let store_b = Store::open_for_file(&dir_b.join("document.md")).unwrap();
         let head_b = store_b.read_head().unwrap().unwrap();
@@ -8551,7 +8366,7 @@ mod tests {
 
         let err = cmd_merge(
             dir_a.join("document.md"),
-            dir_b.to_string_lossy().to_string(),
+            MergeSource::Copy(dir_b.clone()),
             MergeOptions::default(),
             true,
         )
@@ -8568,7 +8383,7 @@ mod tests {
 
     #[test]
     fn test_merge_missing_parent_is_error_not_unrelated_issue_780() {
-        // The other repo's history is truncated: its HEAD's parent is gone.
+        // The other copy's history is truncated: its HEAD's parent is gone.
         // The merge must fail on the missing revision, not report unrelated
         // histories (spec §9.2).
         let (dir_a, dir_b) = unrelated_pair();
@@ -8580,7 +8395,7 @@ mod tests {
 
         let err = cmd_merge(
             dir_a.join("document.md"),
-            dir_b.to_string_lossy().to_string(),
+            MergeSource::Copy(dir_b.clone()),
             MergeOptions::default(),
             true,
         )
@@ -8684,7 +8499,7 @@ mod tests {
 
         cmd_merge(
             dir_a.join("document.md"),
-            dir_b.to_string_lossy().to_string(),
+            MergeSource::Copy(dir_b.clone()),
             MergeOptions {
                 no_auto_resolve: false,
                 allow_unrelated: true,
@@ -8757,7 +8572,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bundle_pull_unrelated_histories_issue_780() {
+    fn test_merge_bundle_unrelated_histories_issue_780() {
         let (dir_a, dir_b) = unrelated_pair();
         let doc_a = dir_a.join("document.md");
         // A comment in the bundle must not be imported by a refused pull.
@@ -8772,17 +8587,29 @@ mod tests {
         )
         .unwrap();
         let bundle = tmp_dir().join("b.verso");
-        cmd_bundle_push(dir_b.join("document.md"), bundle.clone(), true).unwrap();
+        cmd_pack(
+            dir_b.join("document.md"),
+            Some(bundle.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let before = snapshot_dir(&dir_a);
 
-        let err = cmd_bundle_pull(doc_a.clone(), bundle.clone(), MergeOptions::default(), true)
-            .unwrap_err();
+        let err = cmd_merge(
+            doc_a.clone(),
+            MergeSource::Copy(bundle.clone()),
+            MergeOptions::default(),
+            true,
+        )
+        .unwrap_err();
         assert_unrelated_refusal(err);
         assert_eq!(snapshot_dir(&dir_a), before);
 
-        cmd_bundle_pull(
+        cmd_merge(
             doc_a.clone(),
-            bundle.clone(),
+            MergeSource::Copy(bundle.clone()),
             MergeOptions {
                 no_auto_resolve: false,
                 allow_unrelated: true,
@@ -8805,7 +8632,7 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_path_not_a_verso_repo() {
+    fn test_merge_from_dir_without_document() {
         let dir = tmp_dir();
         let not_verso = tmp_dir();
 
@@ -8816,15 +8643,15 @@ mod tests {
         // not_verso is just a directory, no .verso.<stem>/ inside
         let result = cmd_merge(
             dir.join("document.md"),
-            not_verso.to_string_lossy().to_string(),
+            MergeSource::Copy(not_verso.clone()),
             MergeOptions::default(),
             true,
         );
-        // Should fail with a clear "not a verso repository" error
+        // Should fail with a clear "not a verso document" error
         let err = result.unwrap_err();
         assert!(
-            err.to_string().contains("not a verso repository"),
-            "expected 'not a verso repository' error, got: {}",
+            err.to_string().contains("not a verso document"),
+            "expected 'not a verso document' error, got: {}",
             err
         );
 
@@ -8841,7 +8668,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
-        // Create a base repo with shared ancestor
+        // Create a base document with shared ancestor
         init_in_dir(&base_dir);
         let base_store = Store::open_for_file(&base_dir.join("document.md")).unwrap();
         base_store
@@ -8869,7 +8696,7 @@ mod tests {
         // Merge should fail because c has uncommitted changes
         let result = cmd_merge(
             c_dir.join("document.md"),
-            d_dir.to_string_lossy().to_string(),
+            MergeSource::Copy(d_dir.clone()),
             MergeOptions::default(),
             true,
         );
@@ -8924,7 +8751,7 @@ mod tests {
 
         cmd_merge(
             c_dir.join("document.md"),
-            d_dir.to_string_lossy().to_string(),
+            MergeSource::Copy(d_dir.clone()),
             MergeOptions::default(),
             true,
         )
@@ -8992,7 +8819,7 @@ mod tests {
 
         cmd_merge(
             c_dir.join("document.md"),
-            d_dir.to_string_lossy().to_string(),
+            MergeSource::Copy(d_dir.clone()),
             MergeOptions::default(),
             true,
         )
@@ -9054,7 +8881,7 @@ mod tests {
 
         cmd_merge(
             c_dir.join("document.md"),
-            d_dir.to_string_lossy().to_string(),
+            MergeSource::Copy(d_dir.clone()),
             MergeOptions::default(),
             true,
         )
@@ -11151,10 +10978,17 @@ mod tests {
             store.write_head(&rev_id).unwrap();
             assert!(store.read_revision(&rev_id).is_ok(), "{label}");
 
-            let err = cmd_pack(file.clone(), true, AssetsMode::Head, true).expect_err(label);
+            let err = cmd_pack(file.clone(), None, true, AssetsMode::Head, true).expect_err(label);
             assert!(format!("{err:#}").contains(expected), "{label}: {err:#}");
 
-            let err = cmd_bundle_push(file.clone(), dir.join("out.bundle"), true).unwrap_err();
+            let err = cmd_pack(
+                file.clone(),
+                Some(dir.join("out.bundle")),
+                false,
+                AssetsMode::All,
+                true,
+            )
+            .unwrap_err();
             assert!(format!("{err:#}").contains(expected), "{label}: {err:#}");
 
             let err = collect_revision_objects(&store, &rev_id, None).unwrap_err();
@@ -11186,7 +11020,7 @@ mod tests {
         let orig_content = store.read_working_copy().unwrap();
 
         // Pack
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
         let bundle_path = dir.join("document.verso");
         assert!(bundle_path.exists());
 
@@ -11243,7 +11077,7 @@ mod tests {
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         store.append_contributor(&alice(Some("claude"))).unwrap();
 
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
         let dest_bundle = dest_dir.join("document.verso");
         fs::copy(dir.join("document.verso"), &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
@@ -11256,7 +11090,7 @@ mod tests {
         fs::remove_dir_all(&dest_dir).unwrap();
     }
 
-    /// `verso merge <other-repo>` takes the other store's contributors too.
+    /// `verso merge --from <dir>` takes the other store's contributors too.
     #[test]
     fn test_merge_path_keeps_agent_in_either_order() {
         for (ours, theirs) in [(Some("claude"), None), (None, Some("claude"))] {
@@ -11280,7 +11114,7 @@ mod tests {
 
             cmd_merge(
                 dir.join("document.md"),
-                other_dir.display().to_string(),
+                MergeSource::Copy(other_dir.clone()),
                 MergeOptions::default(),
                 true,
             )
@@ -11337,7 +11171,7 @@ mod tests {
             )
             .unwrap();
 
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
         let bundle_path = dir.join("document.verso");
 
         // Unpack into a new directory
@@ -11372,7 +11206,7 @@ mod tests {
             let store = Store::open_for_file(&dir.join("document.md")).unwrap();
             store.append_comment(r#"{"id":"c0"}"#).unwrap();
             store.append_comment(&line).unwrap();
-            cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+            cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
 
             let dest = tmp_dir();
             let bundle = dest.join("document.verso");
@@ -11472,7 +11306,7 @@ mod tests {
             .unwrap();
         cmd_commit(dir.join("document.md"), Some("add asset"), true).unwrap();
 
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
         let bundle_path = dir.join("document.verso");
 
         // Simulate "pack -> delete the directory -> unpack" by extracting
@@ -11510,7 +11344,7 @@ mod tests {
         let blob_path = store.asset_blob_path(&rev.assets[0].hash);
         fs::remove_file(&blob_path).unwrap();
 
-        let result = cmd_pack(dir.join("document.md"), false, AssetsMode::All, true);
+        let result = cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true);
         assert!(result.is_err());
         assert!(!dir.join("document.verso").exists());
 
@@ -11540,7 +11374,7 @@ mod tests {
         // directory.
         fs::write(store.asset_blobs_dir().join("README.txt"), b"not a blob").unwrap();
 
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
 
         let dest_dir = tmp_dir();
         let dest_bundle = dest_dir.join("document.verso");
@@ -11579,7 +11413,7 @@ mod tests {
         // unexpectedly (or emitting a bogus entry).
         fs::create_dir_all(store.asset_blobs_dir().join("d".repeat(64))).unwrap();
 
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -11632,7 +11466,7 @@ mod tests {
         );
 
         // --assets all: both blobs travel.
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
         let dest_all = tmp_dir();
         let bundle_all = dest_all.join("document.verso");
         fs::copy(dir.join("document.verso"), &bundle_all).unwrap();
@@ -11642,7 +11476,7 @@ mod tests {
         assert!(unpacked_all.asset_blob_exists(&hash_two));
 
         // --assets head: only the current head's own asset blob travels.
-        cmd_pack(dir.join("document.md"), true, AssetsMode::Head, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, true, AssetsMode::Head, true).unwrap();
         let dest_head = tmp_dir();
         let bundle_head = dest_head.join("document.verso");
         fs::copy(dir.join("document.verso"), &bundle_head).unwrap();
@@ -11706,7 +11540,14 @@ mod tests {
             .clone();
 
         // recent:1 -> only HEAD's own blob (three).
-        cmd_pack(dir.join("document.md"), true, AssetsMode::Recent(1), true).unwrap();
+        cmd_pack(
+            dir.join("document.md"),
+            None,
+            true,
+            AssetsMode::Recent(1),
+            true,
+        )
+        .unwrap();
         let dest1 = tmp_dir();
         let bundle1 = dest1.join("document.verso");
         fs::copy(dir.join("document.verso"), &bundle1).unwrap();
@@ -11718,7 +11559,14 @@ mod tests {
 
         // recent:2 -> HEAD + its immediate parent (three, two), not the
         // oldest ancestor (one).
-        cmd_pack(dir.join("document.md"), true, AssetsMode::Recent(2), true).unwrap();
+        cmd_pack(
+            dir.join("document.md"),
+            None,
+            true,
+            AssetsMode::Recent(2),
+            true,
+        )
+        .unwrap();
         let dest2 = tmp_dir();
         let bundle2 = dest2.join("document.verso");
         fs::copy(dir.join("document.verso"), &bundle2).unwrap();
@@ -11747,7 +11595,7 @@ mod tests {
             .overwrite_working_copy("# Probe\n\n![a picture](assets/pic.png)\n")
             .unwrap();
         cmd_commit(dir.join("document.md"), Some("add asset"), true).unwrap();
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
 
         let dest_dir = tmp_dir();
         let dest_bundle = dest_dir.join("document.verso");
@@ -11784,7 +11632,7 @@ mod tests {
             .overwrite_working_copy("# Probe\n\n![a picture](assets/pic.png)\n")
             .unwrap();
         cmd_commit(dir.join("document.md"), Some("add asset"), true).unwrap();
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
 
         let dest_dir = tmp_dir();
         let dest_bundle = dest_dir.join("document.verso");
@@ -11828,7 +11676,7 @@ mod tests {
             .overwrite_working_copy("# Probe\n\n![a picture](assets/pic.png)\n")
             .unwrap();
         cmd_commit(dir.join("document.md"), Some("add asset"), true).unwrap();
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
 
         // Re-encode the bundle with the asset-blobs/<hash> entry's bytes
         // swapped for garbage, keeping the same (now-mismatched) filename,
@@ -11894,7 +11742,7 @@ mod tests {
             .overwrite_working_copy("![a](assets/adir/one.png)\n![b](assets/bdir/two.png)\n")
             .unwrap();
         cmd_commit(dir.join("document.md"), Some("two assets"), true).unwrap();
-        cmd_pack(dir.join("document.md"), false, AssetsMode::All, true).unwrap();
+        cmd_pack(dir.join("document.md"), None, false, AssetsMode::All, true).unwrap();
 
         // Rebuild the bundle with the second asset's asset-blobs/<hash>
         // entry dropped entirely (not corrupted — just absent), so
@@ -13134,7 +12982,14 @@ mod tests {
         cmd_commit(dir.join("document.md"), Some("edit"), true).unwrap();
 
         let bundle_path = dir.join("shared.verso");
-        cmd_bundle_push(dir.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         assert!(bundle_path.exists());
 
         // Verify it's a valid bundle by unpacking into a new dir
@@ -13275,13 +13130,20 @@ mod tests {
         let dir_b = tmp_dir();
         let doc_a = dir_a.join("document.md");
         let bundle = dir_a.join("shared.verso");
-        cmd_bundle_push(doc_a.clone(), bundle.clone(), true).unwrap();
+        cmd_pack(
+            doc_a.clone(),
+            Some(bundle.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         fs::copy(&bundle, dir_b.join("document.verso")).unwrap();
         cmd_unpack(dir_b.join("document.verso"), false, true).unwrap();
         fs::write(&doc_a, "one from A\n\ntwo\n\nthree\n").unwrap();
         cmd_commit(doc_a.clone(), Some("from A"), true).unwrap();
         fs::remove_file(&bundle).unwrap();
-        cmd_bundle_push(doc_a, bundle.clone(), true).unwrap();
+        cmd_pack(doc_a, Some(bundle.clone()), false, AssetsMode::All, true).unwrap();
         (dir_a, dir_b, bundle)
     }
 
@@ -13299,8 +13161,14 @@ mod tests {
             }
             let head = store.read_head().unwrap();
             let outside = format!("{}\noutside\n", fs::read_to_string(&doc).unwrap());
-            let pull =
-                || cmd_bundle_pull(doc.clone(), bundle.clone(), MergeOptions::default(), true);
+            let pull = || {
+                cmd_merge(
+                    doc.clone(),
+                    MergeSource::Copy(bundle.clone()),
+                    MergeOptions::default(),
+                    true,
+                )
+            };
 
             let edit = outside_edit::before_next_write(&outside);
             let err = pull().unwrap_err();
@@ -13322,7 +13190,13 @@ mod tests {
                 .read_head()
                 .unwrap()
                 .unwrap();
-            let err = cmd_merge(doc.clone(), other, MergeOptions::default(), true).unwrap_err();
+            let err = cmd_merge(
+                doc.clone(),
+                MergeSource::Revision(other),
+                MergeOptions::default(),
+                true,
+            )
+            .unwrap_err();
             assert!(is_working_copy_changed(&err), "{err:#}");
             assert_eq!(fs::read_to_string(&doc).unwrap(), newer);
             assert_eq!(store.read_head().unwrap(), head);
@@ -13352,7 +13226,14 @@ mod tests {
         let bundle_path = dir_a.join("shared.verso");
 
         // Push A's initial state, unpack into B
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         // Unpack into dir_b
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
@@ -13367,12 +13248,19 @@ mod tests {
 
         // Push A again
         let _ = fs::remove_file(&bundle_path);
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
 
         // Pull into B — should fast-forward
-        cmd_bundle_pull(
+        cmd_merge(
             dir_b.join("document.md"),
-            bundle_path,
+            MergeSource::Copy(bundle_path),
             MergeOptions::default(),
             true,
         )
@@ -13392,7 +13280,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bundle_pull_fast_forward_reanchors_local_suggestion() {
+    fn test_merge_bundle_fast_forward_reanchors_local_suggestion() {
         // B suggests on rev 1, then fast-forwards to A's rev 2, which
         // only appends text after the anchor. The suggestion must move to
         // rev 2 so `suggest apply` passes the `anchor.rev == HEAD` check.
@@ -13408,7 +13296,14 @@ mod tests {
         cmd_commit(doc_a.clone(), Some("rev 1"), true).unwrap();
 
         let bundle_path = dir_a.join("shared.verso");
-        cmd_bundle_push(doc_a.clone(), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            doc_a.clone(),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
@@ -13422,9 +13317,22 @@ mod tests {
         cmd_commit(doc_a.clone(), Some("rev 2"), true).unwrap();
         let rev_2 = store_a.read_head().unwrap().unwrap();
         let _ = fs::remove_file(&bundle_path);
-        cmd_bundle_push(doc_a, bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            doc_a,
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
 
-        cmd_bundle_pull(doc_b.clone(), bundle_path, MergeOptions::default(), true).unwrap();
+        cmd_merge(
+            doc_b.clone(),
+            MergeSource::Copy(bundle_path),
+            MergeOptions::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(store_b.read_head().unwrap().unwrap(), rev_2);
         let sug = find_suggestion(&store_b);
         assert_eq!(sug["anchor"]["rev"], rev_2.as_str());
@@ -13441,7 +13349,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bundle_pull_local_ahead_reanchors_imported_suggestion() {
+    fn test_merge_bundle_local_ahead_reanchors_imported_suggestion() {
         // A suggests on rev 1 and bundles it. B is already on rev 2,
         // which only appends text after the anchor. HEAD does not move on
         // pull, but the imported suggestion must still advance to rev 2.
@@ -13457,7 +13365,14 @@ mod tests {
         cmd_commit(doc_a.clone(), Some("rev 1"), true).unwrap();
 
         let bundle_path = dir_a.join("shared.verso");
-        cmd_bundle_push(doc_a.clone(), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            doc_a.clone(),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
@@ -13471,9 +13386,22 @@ mod tests {
 
         cmd_suggest_create(doc_a.clone(), 3, "New line.", true).unwrap();
         let _ = fs::remove_file(&bundle_path);
-        cmd_bundle_push(doc_a, bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            doc_a,
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
 
-        cmd_bundle_pull(doc_b.clone(), bundle_path, MergeOptions::default(), true).unwrap();
+        cmd_merge(
+            doc_b.clone(),
+            MergeSource::Copy(bundle_path),
+            MergeOptions::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(store_b.read_head().unwrap().unwrap(), rev_2);
         let sug = find_suggestion(&store_b);
         assert_eq!(sug["anchor"]["rev"], rev_2.as_str());
@@ -13499,15 +13427,22 @@ mod tests {
         // Create and share doc
         init_in_dir(&dir_a);
         let bundle_path = dir_a.join("shared.verso");
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
 
         // Pull the same bundle again — should be a no-op
-        cmd_bundle_pull(
+        cmd_merge(
             dir_b.join("document.md"),
-            bundle_path.clone(),
+            MergeSource::Copy(bundle_path.clone()),
             MergeOptions::default(),
             true,
         )
@@ -13540,7 +13475,14 @@ mod tests {
         cmd_commit(dir_a.join("document.md"), Some("base"), true).unwrap();
 
         let bundle_path = dir_a.join("shared.verso");
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
@@ -13560,12 +13502,19 @@ mod tests {
 
         // Push A's changes
         let _ = fs::remove_file(&bundle_path);
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
 
         // Pull into B — should auto-merge cleanly
-        cmd_bundle_pull(
+        cmd_merge(
             dir_b.join("document.md"),
-            bundle_path,
+            MergeSource::Copy(bundle_path),
             MergeOptions::default(),
             true,
         )
@@ -13580,9 +13529,6 @@ mod tests {
 
     #[test]
     fn test_pull_diverged_merge_carries_asset_list() {
-        // `cmd_bundle_pull` is the merge site most likely to be
-        // missed, since it builds its own `Revision` inline rather than
-        // going through `cmd_merge`.
         let dir_a = tmp_dir();
         let dir_b = tmp_dir();
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
@@ -13594,7 +13540,14 @@ mod tests {
         cmd_commit(dir_a.join("document.md"), Some("base"), true).unwrap();
 
         let bundle_path = dir_a.join("shared.verso");
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
@@ -13616,12 +13569,19 @@ mod tests {
             .unwrap();
         cmd_commit(dir_b.join("document.md"), Some("B adds asset"), true).unwrap();
 
-        // Push A and pull into B — triggers cmd_bundle_pull's own merge path.
+        // Pack A and merge it into B.
         let _ = fs::remove_file(&bundle_path);
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
-        cmd_bundle_pull(
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
+        cmd_merge(
             dir_b.join("document.md"),
-            bundle_path,
+            MergeSource::Copy(bundle_path),
             MergeOptions::default(),
             true,
         )
@@ -13634,7 +13594,7 @@ mod tests {
         assert_eq!(
             paths,
             vec!["assets/a.png", "assets/b.png"],
-            "cmd_bundle_pull's merge revision must not drop assets from either side"
+            "the merge revision must not drop assets from either side"
         );
 
         fs::remove_dir_all(&dir_a).unwrap();
@@ -13651,7 +13611,14 @@ mod tests {
         // Create and share doc
         init_in_dir(&dir_a);
         let bundle_path = dir_a.join("shared.verso");
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
@@ -13670,10 +13637,17 @@ mod tests {
 
         // Push A and pull into B
         let _ = fs::remove_file(&bundle_path);
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
-        cmd_bundle_pull(
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
+        cmd_merge(
             dir_b.join("document.md"),
-            bundle_path,
+            MergeSource::Copy(bundle_path),
             MergeOptions::default(),
             true,
         )
@@ -13699,7 +13673,14 @@ mod tests {
         // Create and share doc
         init_in_dir(&dir_a);
         let bundle_path = dir_a.join("shared.verso");
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
         let dest_bundle = dir_b.join("document.verso");
         fs::copy(&bundle_path, &dest_bundle).unwrap();
         cmd_unpack(dest_bundle, false, true).unwrap();
@@ -13717,10 +13698,17 @@ mod tests {
 
         // Push A and pull into B
         let _ = fs::remove_file(&bundle_path);
-        cmd_bundle_push(dir_a.join("document.md"), bundle_path.clone(), true).unwrap();
-        cmd_bundle_pull(
+        cmd_pack(
+            dir_a.join("document.md"),
+            Some(bundle_path.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
+        cmd_merge(
             dir_b.join("document.md"),
-            bundle_path,
+            MergeSource::Copy(bundle_path),
             MergeOptions::default(),
             true,
         )
@@ -13744,14 +13732,17 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
         init_in_dir(&dir);
 
-        let result = cmd_bundle_pull(
+        let result = cmd_merge(
             dir.join("document.md"),
-            PathBuf::from("/nonexistent/bundle.verso"),
+            MergeSource::Copy(PathBuf::from("/nonexistent/bundle.verso")),
             MergeOptions::default(),
             true,
         );
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("bundle not found"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no bundle or directory"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -107,7 +107,7 @@ verso commit -m "First draft"
 
 verso canonicalizes the content (normalizes whitespace, line endings, Unicode NFC) and stores a new immutable revision. If nothing changed, it tells you.
 
-When the current directory contains exactly one verso document, per-document commands (`commit`, `status`, `read`, `log`, `diff`, `show`, `merge`, `comment`, `suggest`, `gc`, `pack`, `remote`) infer the file automatically — pass the `.md` path explicitly when you have more than one document in the same directory. `share`, `push`, `pull`, `validate`, `bundle-push`, `bundle-pull` and `migrate` always take the `.md` path.
+When the current directory contains exactly one verso document, per-document commands (`commit`, `status`, `read`, `log`, `diff`, `show`, `merge`, `comment`, `suggest`, `gc`, `pack`, `remote`) infer the file automatically — pass the `.md` path explicitly when you have more than one document in the same directory. `share`, `push`, `pull`, `validate` and `migrate` always take the `.md` path.
 
 ### Read a document
 
@@ -130,14 +130,15 @@ Revision IDs are SHA256 hex strings. You can abbreviate them to 8+ characters in
 
 ### Merge
 
-If two lines of editing diverge from a common ancestor, merge them by pointing at the other repo:
+If two lines of editing diverge from a common ancestor, merge them by pointing at the other copy, either the directory that holds it or a `.verso` bundle:
 
 ```sh
 cd my-copy
-verso merge ../their-copy
+verso merge --from ../their-copy
+verso merge --from their-copy.verso
 ```
 
-This copies missing revisions from the other copy and merges its latest one (HEAD) into yours. It does not bring over the other copy's comments and suggestions: use `verso bundle-pull` or a server for those. You can also merge by revision ID if both revisions are already in the local store:
+This brings in the other copy's revisions, comments, suggestions, contributors and assets, and merges its latest revision (HEAD) into yours. If you were only behind, it fast-forwards instead of writing a merge revision, and if you already have everything, your text stays as it is. You can also merge by revision ID if both revisions are already in the local store:
 
 ```sh
 verso merge <rev_id>
@@ -145,7 +146,7 @@ verso merge <rev_id>
 
 Merges never stop for you to resolve conflict markers, so review the result. Most overlapping edits are auto-resolved (keep-both, whitespace, sub-line, superset). The rare case where both sides edit the exact same words differently is resolved by last-writer-wins: the revision with the later timestamp wins. If both sides changed, to different text, and either has more than 2,000 changed lines (added plus removed), the later revision wins for the whole document instead. The losing text is always recoverable from the revision history via `verso show`.
 
-`verso merge` and `verso bundle-pull` refuse to merge two histories that share no common ancestor, since the result would interleave or drop text. Pass `--allow-unrelated` if you really mean to combine two separate documents. If either is longer than 2,000 lines, the merge keeps only the later one.
+`verso merge` refuses to merge two histories that share no common ancestor, since the result would interleave or drop text. Pass `--allow-unrelated` if you really mean to combine two separate documents. If either is longer than 2,000 lines, the merge keeps only the later one.
 
 ### Share and sync
 
@@ -280,9 +281,8 @@ Shows the current revision, whether the working copy has uncommitted changes, an
 
 | Command | What it does |
 |---------|--------------|
-| `verso pack [FILE]` | Write the document, its history, comments and suggestions to a portable `<stem>.verso` bundle |
+| `verso pack [FILE] [--output <PATH>]` | Write the document, its history, comments and suggestions to a portable bundle: `<stem>.verso`, or the path you give. Merge one that comes back with `verso merge --from` |
 | `verso unpack <BUNDLE>` | Recreate the document and its store next to a `.verso` bundle |
-| `verso bundle-push <FILE> <OUTPUT>` / `verso bundle-pull <FILE> <BUNDLE>` | Exchange revisions through bundle files instead of a server |
 | `verso validate <FILE> [--strict] [--json]` | Check the store's structure, config, objects, HEAD, assets and comments, and warn about referenced assets missing from disk and `#fragment` links to missing headings. `--strict` fails on warnings; `--json` prints findings for CI |
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |
 | `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge` |

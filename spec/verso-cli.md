@@ -179,15 +179,33 @@ Pull revisions from remote (default: `origin`). `<target>` is `<stem>.md` or a d
 
 A successful pull refreshes the document's local index entry whenever the remote can be read (always, for a URL pull). A pull by URL also records the remote. If the index already locates a local copy, the remote is chosen as in `verso push` URL mode. A first-time download instead initializes a new store and writes `origin` unconditionally; that store and remote remain if the pull then fails.
 
-## `verso merge <rev_id> [--no-auto-resolve] [--allow-unrelated]`
+## `verso merge [<stem>.md] <rev_id> [--no-auto-resolve] [--allow-unrelated]`
+## `verso merge [<stem>.md] --from <bundle-or-dir> [--no-auto-resolve] [--allow-unrelated]`
 
-Merge a revision into HEAD. Find LCA, perform 3-way merge with auto-resolution (spec §8.3) unless `--no-auto-resolve` is given. All merges produce clean output — overlapping edits that cannot be auto-resolved use Last-Writer-Wins (spec §8.3.5), and so does the whole document when both sides differ from the base and from each other and either side's changes exceed the edit distance cap (spec §8.2.1).
+Combine a revision into HEAD: `<rev_id>`, or with `--from`, the HEAD of another copy of the document. `<stem>.md` is optional when the current directory holds exactly one verso document. Giving both `<rev_id>` and `--from`, or neither, is a usage error (exit 2). A positional argument is only ever the `.md` file or a revision ID: anything else, such as a directory, is a usage error too, whether or not it exists.
 
-If HEAD and `<rev_id>` share no common ancestor, fail without changing anything unless `--allow-unrelated` is given (spec §9.3.1).
+**`--from`** takes a `.verso` bundle, or a directory that holds the other copy. Both give the same result for the same document. In a directory with several documents, the one with the same stem is used; if there is none, fail. Everything the other copy has is imported before HEAD moves: revisions, asset blobs the local store lacks (spec §23.5), contributors, comments and suggestions. The other copy's `config.toml`, including its remotes, is not. If an asset blob in the other copy doesn't match its hash, fail without changing anything.
+
+What happens to HEAD depends on how the two revisions are related:
+
+- **Already merged** (the other revision is HEAD or an ancestor of it): HEAD and the working copy stay as they are. Comments and suggestions are re-anchored to HEAD.
+- **Behind** (HEAD is an ancestor of the other revision): fast-forward. HEAD, the working copy and asset files move to the other revision, and no merge revision is written.
+- **Diverged**: write a merge revision, as described below.
+
+If HEAD would move and the working copy has uncommitted changes, fail without changing anything. A working copy that is missing counts as unchanged.
+
+For a merge revision, find LCA, perform 3-way merge with auto-resolution (spec §8.3) unless `--no-auto-resolve` is given. All merges produce clean output — overlapping edits that cannot be auto-resolved use Last-Writer-Wins (spec §8.3.5), and so does the whole document when both sides differ from the base and from each other and either side's changes exceed the edit distance cap (spec §8.2.1).
+
+If the two revisions share no common ancestor, fail without changing anything unless `--allow-unrelated` is given (spec §9.3.1).
 
 The CLI MUST support `--no-auto-resolve`, which disables auto-resolution for that merge as spec §8.3.6 describes. Without the flag, the document's `[merge] auto_resolve` setting applies.
 
 Create merge revision using sentinel contributor `verso-merge` and message `auto-merge` (spec §12.1), update HEAD and working copy. If conflicts were auto-resolved, report the count (e.g., `Merged cleanly (2 conflicts auto-resolved, 1 overlapping edit(s) resolved last-writer-wins)`). If the edit distance cap applied, say that one side's whole document was kept instead of reporting an overlapping edit. If last-writer-wins discarded text, name the losing revision and the `verso show` command that prints it.
+
+**Output:**
+- Already merged: `No revision changes (comments may still have been updated).`
+- Behind: `Fast-forward: <old> -> <new>`
+- Diverged: `Merged <other> into <head>`, then `New revision: <rev_id>`
 
 ## `verso comment [<stem>.md] list [--all]`
 
@@ -229,11 +247,11 @@ Remove a remote. `<stem>.md` is optional, as for `verso remote add`.
 
 List remotes, one per line: the name, a tab, and the URL. If the remote has a `doc_id`, the URL is followed by ` (doc: <first 8 characters of doc_id>)`. `<stem>.md` is optional, as for `verso remote add`.
 
-## `verso pack <stem>.md [--force] [--assets <all|recent:N|head>]`
+## `verso pack [<stem>.md] [--output <path>] [--force] [--assets <all|recent:N|head>]`
 
-Pack the document into a portable `<stem>.verso` bundle in the same directory (see spec §22.5 and Section 14.1). Aborts if the working copy has uncommitted changes unless `--force` is given. `--assets` narrows which asset blobs are included (default `all`; see spec §23.6).
+Pack the document into a portable `<stem>.verso` bundle in the same directory, or into the file `<path>` with `--output` (see spec §22.5 and Section 14.1). Aborts if the working copy has uncommitted changes unless `--force` is given. `--assets` narrows which asset blobs are included (default `all`; see spec §23.6).
 
-**Output:** `Packed <N> revisions into <stem>.verso`
+**Output:** `Packed <N> revisions into <path of the bundle>`
 
 ## `verso unpack <stem>.verso [--force]`
 
@@ -547,11 +565,17 @@ No copy/paste between systems required. Comments and suggestions travel with the
 1. Compare the working copy against the HEAD content blob. If they differ, warn: _"uncommitted changes — commit first or use --force"_ and abort unless `--force` is given.
 2. Determine the asset transfer scope from `--assets <mode>` (default `all`). The modes are the transfer scopes of spec §23.5, applied to the local blob cache rather than to a receiver: `all` (default) includes every locally cached blob, `recent:<N>` includes blobs referenced by the N revisions nearest HEAD (with the same lexicographic-`rev_id` tiebreak defined in spec §23.5), and `head` includes only blobs referenced by the head revision (spec §23.6).
 
+With `--output <path>`, the bundle is written to `<path>` instead, with any extension. As with the default path, an existing file there is replaced atomically, but `verso pack` MUST refuse a `<path>` that is the document's own working copy.
+
 `verso pack` is non-destructive: it does not remove the store or working copy.
 
 ## 14.2 `verso unpack`
 
 `verso unpack <stem>.verso` restores the document as spec §22.6 describes. If `.verso.<stem>/` already exists, `verso unpack` MUST abort unless `--force` is given, in which case the existing store is replaced entirely. If `<stem>.md` already exists and differs from the HEAD blob, `verso unpack` warns but does not overwrite it. This applies even under `--force`; `--force` replaces the store only, not the working copy.
+
+## 14.3 Merging a Bundle
+
+`verso merge [<stem>.md] --from <path>.verso` merges a bundle into an existing document (Section 4), for example one that a collaborator sends back. The bundle is validated as in spec §22.6 step 1 and read into a temporary directory; nothing is unpacked next to it.
 
 # 15. Asset Handling
 
