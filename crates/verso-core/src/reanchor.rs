@@ -1932,7 +1932,9 @@ impl<'a> AnchoredText<'a> {
     /// paragraph has the same context as the paragraph. That includes an anchor made on
     /// a file with nothing uncommitted, if its offsets differed from the committed ones
     /// by other than a byte order mark or CRLF at every line ending, such as by spaces
-    /// at the ends of lines or CRLF at only some, and the text has moved since. But a
+    /// at the ends of lines or CRLF at only some, and the text has moved since. Or if it
+    /// had CRLF or a byte order mark and no longer does: to take such offsets anyway
+    /// would take more copies for the original. But a
     /// copy that began where the original was committed can't be told from it.
     /// Not refused: if its context isn't committed either, the only text in the
     /// document with that context is taken, wherever it is.

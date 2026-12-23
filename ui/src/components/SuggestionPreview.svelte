@@ -27,7 +27,7 @@
   const preview = $derived(
     // While an old revision is shown, `$doc.content` is that revision, not the text
     // Accept applies to, so there is no resulting paragraph to show.
-    suggestionPreview($doc?.content ?? null, suggestion.anchor, suggestion.replacement, linkBase($currentDocId, $doc), pending && $selectedRevision === null, $doc?.head ?? null),
+    suggestionPreview($doc?.content ?? null, suggestion.anchor, suggestion.replacement, linkBase($currentDocId, $doc), pending && $selectedRevision === null),
   );
   const deleteLabel = $derived(preview.whole ? 'Delete this passage' : 'Delete');
 

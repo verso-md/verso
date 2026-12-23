@@ -8804,7 +8804,7 @@ mod tests {
         assert_eq!(changed(0..8, "- [x] a\n"), [3..4, 3..4]);
         assert_eq!(changed(0..8, ""), [0..8, 0..8]);
         assert_eq!(changed(0..16, "- [ ] a\n"), [8..16, 0..8]);
-        assert_eq!(changed(6..7, "a b"), [7..7, 6..6]);
+        assert_eq!(changed(6..7, "a b"), [7..7, 7..7]);
         assert!(changed(0..8, "- [ ] a\n").is_empty());
     }
 
@@ -8858,13 +8858,11 @@ mod tests {
         assert_eq!(store.read_working_copy().unwrap(), head);
         for record in store.read_comments().unwrap() {
             let start = if record["id"] == "first" { 8 } else { 15 };
-            if record["id"] == gone {
-                assert_eq!(record["anchor_state"], "stale", "{record}");
-                assert_eq!(record["anchor"]["start"], start);
-            } else if gone == "second" {
-                assert_eq!(record["anchor_state"], "attached", "{record}");
-                assert_eq!(record["anchor"]["start"], start);
-            }
+            // Only the first paragraph can be left where it was.
+            let is_kept = record["id"] == "first" && gone == "second";
+            let state = if is_kept { "attached" } else { "stale" };
+            assert_eq!(record["anchor_state"], state, "{record}");
+            assert_eq!(record["anchor"]["start"], start);
             assert_eq!(record["anchor"]["rev"], rev.as_str());
         }
         fs::remove_dir_all(&root).unwrap();

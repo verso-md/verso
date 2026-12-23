@@ -91,7 +91,7 @@ function edgeRun(longer: string, shorter: string): string | null {
 }
 
 /** What locating an anchor needs. Without `start`, the first match is taken. */
-type Locatable = Pick<Anchor, 'exact' | 'prefix' | 'suffix'> & { start?: number; rev?: string };
+type Locatable = Pick<Anchor, 'exact' | 'prefix' | 'suffix'> & { start?: number };
 
 /**
  * The anchored span in `content`, as UTF-16 offsets. Mirrors the server's
@@ -124,12 +124,12 @@ function fitting(content: string, { exact, prefix, suffix }: Locatable): number[
  * places, and the text occurs more than once: a preview of the wrong copy is worse
  * than none.
  *
- * If they are for neither and the text occurs once, that is the span, unless the
- * anchor is for `head`, the revision that the file is for: then it may have been made
- * on an uncommitted copy that is gone. Otherwise, a commit since moved the text, such as
- * accepting another suggestion, and the page still has the old offsets.
+ * If they are for neither and the text occurs once, that is the span, though the
+ * server refuses it if the suggestion was made on an uncommitted copy that is gone.
+ * Without the committed text, that looks the same as an edit above the anchor, which
+ * the server follows.
  */
-export function certainSpan(content: string, anchor: Locatable, head: string | null = null): { start: number; end: number } | null {
+export function certainSpan(content: string, anchor: Locatable): { start: number; end: number } | null {
   if (!anchor.exact) return null;
   const canonical = canonicalText(content);
   const composed = {
@@ -150,7 +150,6 @@ export function certainSpan(content: string, anchor: Locatable, head: string | n
     return mapped;
   }
   if (committed) return committed;
-  if (head !== null && anchor.rev === head) return null;
   const all = fitting(canonical, composed);
   return all.length === 1 ? spanAt(all[0]) : null;
 }
@@ -540,19 +539,17 @@ export function suggestionPreview(
   replacement: string,
   base: LinkBase = '',
   withResult = true,
-  /** The revision that `content` is for, if known. See `certainSpan`. */
-  head: string | null = null,
 ): SuggestionPreview {
   // Memoized per document text, so re-rendering the review panel (a status change,
   // a suggestion arriving over WS) doesn't redo every card's diff. One document at a
   // time: every caller today previews against `$doc.content`; callers alternating
   // between documents would clear it on each switch.
   if (memo.content !== content) memo = { content, previews: new Map() };
-  const key = JSON.stringify([anchor.start, anchor.exact, anchor.prefix, anchor.suffix, replacement, base, withResult, head !== null && anchor.rev === head]);
+  const key = JSON.stringify([anchor.start, anchor.exact, anchor.prefix, anchor.suffix, replacement, base, withResult]);
   let preview = memo.previews.get(key);
   if (!preview) {
     if (memo.previews.size >= MEMO_MAX) memo.previews.clear();
-    preview = buildPreview(content, anchor, replacement, base, withResult, head);
+    preview = buildPreview(content, anchor, replacement, base, withResult);
     memo.previews.set(key, preview);
   }
   return preview;
@@ -567,12 +564,11 @@ function buildPreview(
   replacement: string,
   base: LinkBase,
   withResult: boolean,
-  head: string | null,
 ): SuggestionPreview {
   const { kind, removed, added, whole } = classifySuggestion(anchor.exact, replacement);
   // What accepting changes is the canonical text of the file.
   const content = file === null ? null : canonicalText(file);
-  const at = file === null ? null : certainSpan(file, anchor, head);
+  const at = file === null ? null : certainSpan(file, anchor);
   // Reference links resolve against the document's definitions: the current text
   // against the document as it is, the suggested text against the document as it
   // will be, in case the suggestion edits a definition (Markdown uses the first
