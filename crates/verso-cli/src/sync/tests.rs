@@ -461,6 +461,11 @@ fn push(store: &Store, input: &Value) -> Result<String> {
         let is_valid =
             c.id.len() == 16 && c.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         anyhow::ensure!(is_valid, "invalid contributor ID {:?}", c.id);
+        let agent = c.agent.as_deref();
+        anyhow::ensure!(
+            agent.is_none_or(cli::is_valid_agent),
+            "invalid agent {agent:?}"
+        );
         if !known.contains(&c) {
             store.append_contributor(&c)?;
         }
@@ -1420,6 +1425,30 @@ async fn a_reserved_contributor_is_not_pushed() {
     assert!(sync_document(&a, "origin", None).await.unwrap().pushed);
     let known = remote.store().read_contributors().unwrap();
     assert!(known.iter().all(|c| c.id != "anonymous"));
+}
+
+/// A malformed `agent` is left out of what is sent, as the server may refuse
+/// the push for it, and doesn't count as something to push.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_agent_is_not_pushed() {
+    let bob = Contributor {
+        agent: Some(" claude".to_string()),
+        ..contributor("Bob")
+    };
+    // Only here: the record is pushed without it.
+    let (_tmp, a, remote) = setup().await;
+    a.append_contributor(&bob).unwrap();
+    assert!(sync_document(&a, "origin", None).await.unwrap().pushed);
+    let known = remote.store().read_contributors().unwrap();
+    assert!(known.contains(&contributor("Bob")), "{known:?}");
+    assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+
+    // From a server that stored one: there is nothing to push back.
+    let (_tmp, a, remote) = setup().await;
+    remote.store().append_contributor(&bob).unwrap();
+    for _ in 0..2 {
+        assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+    }
 }
 
 /// An `agent` only one side has reaches the other, whichever side that is,

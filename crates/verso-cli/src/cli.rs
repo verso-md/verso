@@ -5492,13 +5492,22 @@ fn collect_revision_ids(store: &Store, head: &str) -> Result<Vec<String>> {
 
 use base64::Engine as _;
 
+/// Whether `agent` may be in a contributor record. One that may not counts as
+/// absent (protocol §4.5).
+pub(crate) fn is_valid_agent(agent: &str) -> bool {
+    objects::validate_agent_name(agent).is_ok()
+}
+
 /// The contributor records to send to a server: all but those for reserved
-/// identities (spec §5.5). None should be in the store, but a merged copy or
-/// a lenient server can bring one, and a server rejects the whole request for
-/// it (protocol §4.5).
+/// identities (spec §5.5), and without any malformed `agent` (spec §5.1.2).
+/// Neither should be in the store, but a merged copy or a lenient server can
+/// bring one, and a server may reject the whole request for it (protocol §4.5).
 pub(crate) fn contributors_to_send(store: &Store) -> Result<Vec<Contributor>> {
     let mut contributors = store.read_contributors()?;
     contributors.retain(|c| !is_reserved_contributor(&c.id));
+    for c in &mut contributors {
+        c.agent = c.agent.take().filter(|a| is_valid_agent(a));
+    }
     Ok(contributors)
 }
 
@@ -17909,6 +17918,14 @@ mod tests {
             agent: Some("claude".to_string()),
         })
         .unwrap();
+        // Sent without its malformed agent.
+        src.append_contributor(&Contributor {
+            id: verso_core::objects::compute_contributor_id("bob@test.com"),
+            name: "Bob".to_string(),
+            email: "bob@test.com".to_string(),
+            agent: Some(" claude".to_string()),
+        })
+        .unwrap();
         // Not sent: servers reject a record for a reserved identity.
         src.append_contributor(&Contributor {
             id: "anonymous".to_string(),
@@ -17957,6 +17974,8 @@ mod tests {
             }
             let contributors = input["contributors"].as_array().unwrap();
             assert!(contributors.iter().all(|c| c["id"] != "anonymous"));
+            let bob = contributors.iter().find(|c| c["name"] == "Bob").unwrap();
+            assert!(bob.get("agent").is_none(), "{bob}");
         }
         fs::remove_dir_all(&dir).unwrap();
     }

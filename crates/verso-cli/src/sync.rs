@@ -791,7 +791,7 @@ fn contributors_differ(store: &Store, pulled: &Value) -> Result<bool> {
             r["id"] == c.id.as_str()
                 && r["name"] == c.name.as_str()
                 && r["email"] == c.email.as_str()
-                && r["agent"].as_str() == c.agent.as_deref()
+                && r["agent"].as_str().filter(|a| cli::is_valid_agent(a)) == c.agent.as_deref()
         })
     };
     Ok(!cli::contributors_to_send(store)?.iter().all(known))

@@ -472,11 +472,11 @@ A server MUST merge the `contributors` of a `push` or `createDocument` into the 
 1. **New ID:** add the record.
 2. **Known ID:** the incoming record replaces the stored one, except that if the incoming record has no `agent` and the stored one does, the result keeps the stored `agent`.
 
-An `agent` that is `null` or breaks the rules of spec §5.1.2 counts as absent, and the server MUST NOT store it. Spec §5.1.4 lets an implementation keep either record; in sync, the incoming one wins.
+Clients MUST NOT send a record whose `agent` is `null` or a string that breaks the rules of spec §5.1.2. A server MAY reject a request with such a record. If it accepts the record, it MUST treat the `agent` as absent and MUST NOT store it. Spec §5.1.4 lets an implementation keep either record; in sync, the incoming one wins.
 
 - Contributor records have no timestamp: the last record the server receives wins. The server MUST NOT merge `name` and `email` separately.
 - A stored record that the request does not include is unchanged. Clients cannot delete one.
-- The server MUST reject a request with a record whose `id`, `name` or `email` is missing or not a string, or whose `agent` is neither a string nor `null`. The CLI fails every pull that returns such a record.
+- The server MUST reject a request with a record whose `id`, `name` or `email` is missing or not a string, or whose `agent` is present and neither a string nor `null`. The CLI fails every pull that returns such a record.
 - The server MUST reject a request with a record whose `id` is not 16 lowercase hex characters (spec §5.1.1). That includes the reserved identities (spec §5.5), which are never registered. Clients MUST NOT send a record for a reserved identity.
 - The server MUST NOT reject a record because its `id`, if it has that form, differs from the one computed from its `email` and `agent` (spec §5.1.1). An existing ID is used as stored.
 - When the server rejects a request, it MUST NOT store any of its contributor records.
