@@ -1941,19 +1941,18 @@ fn canonical_lines(text: &str, places: &[Range<usize>]) -> Vec<EditedLines> {
         }
     }
     let line_of = |byte: usize| starts.partition_point(|&start| start <= byte) - 1;
-    // Blank lines at the end are removed.
-    let number_of = |line: usize| numbers[line].min(last_number);
     places
         .iter()
         .map(|place| {
-            let start_line = number_of(line_of(place.start));
+            // `last_number`, as blank lines at the end are removed.
+            let start_line = numbers[line_of(place.start)].min(last_number);
             // A removed line has the number of the one after it, which isn't
             // part of a replacement that ends there.
             let last = line_of(place.start.max(place.end.saturating_sub(1)));
-            let end_line = number_of(last) - usize::from(removed[last] && !place.is_empty());
+            let end_line = numbers[last] - usize::from(removed[last] && !place.is_empty());
             EditedLines {
                 start_line,
-                end_line: end_line.max(start_line),
+                end_line: end_line.min(last_number).max(start_line),
             }
         })
         .collect()
@@ -4458,6 +4457,12 @@ mod tests {
                 json!([edit("X", "A\n\n\n\n")]),
                 "A\n\n\ny\n",
                 vec![(1, 3)],
+            ),
+            (
+                "a\n\nX\n",
+                json!([edit("X", "A\nB\n\n\n\n\n")]),
+                "a\n\nA\nB\n",
+                vec![(3, 4)],
             ),
             // Canonicalization removes blank lines before the last edit.
             (
