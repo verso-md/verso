@@ -829,8 +829,9 @@ impl Store {
     /// empty `comments.jsonl`, and a HEAD pointing to `null`.
     /// Creates `<stem>.md` as an empty file if it does not already exist.
     ///
-    /// The store appears complete, in one step. If this fails, it leaves none
-    /// behind, and any that another process created meanwhile is untouched.
+    /// The store appears complete, in one step, and never in place of one that
+    /// another process created meanwhile. If this fails, it leaves none behind.
+    /// The new store isn't locked: others can use it before this returns.
     pub fn init(dir: &Path, stem: &str) -> Result<Store> {
         Self::init_with(dir, stem, || {})
     }

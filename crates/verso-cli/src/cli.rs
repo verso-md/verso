@@ -1676,7 +1676,17 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
     let result = (|| -> Result<(String, bool)> {
         let store = Store::init(dir, stem)?;
         is_created = true;
+        #[cfg(test)]
+        tests::before_new_locks(&store);
         let _guard = store.lock()?;
+        // Until it was locked, `unpack --force` could replace it.
+        if store.read_head()?.is_some() {
+            is_created = false;
+            bail!(
+                "{} was just changed by another command",
+                verso_dir.display()
+            );
+        }
         let content = store.read_working_copy()?;
         let canonical = canon::canonicalize(&content);
         let content_hash = canon::content_hash(&canonical);
@@ -4240,7 +4250,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         _lock_until_restored = staged_lock
             .moved_to(&verso_dir_path.join("lock"))
             .inspect_err(|_| {
-                // Otherwise `replaced` does it.
+                // Otherwise `replaced` does it. It is still the one just moved
+                // there: other commands wait for its lock before replacing it.
                 if replaced.is_none() {
                     let _ = fs::remove_dir_all(&verso_dir_path);
                 }
@@ -11351,6 +11362,39 @@ mod tests {
         assert_eq!(count(), before, "nothing new is left behind");
     }
 
+    std::thread_local! {
+        /// A bundle that is unpacked over the store a `new` on this thread has
+        /// just created, before that is locked.
+        static UNPACK_OVER_NEW: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_new_locks(store: &Store) {
+        if let Some(bundle) = UNPACK_OVER_NEW.take() {
+            assert_eq!(bundle.parent().unwrap(), store.root);
+            cmd_unpack(bundle, true, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_new_does_not_write_to_a_store_unpacked_over_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        init_in_dir(dir.path());
+        let file = dir.path().join("document.md");
+        let store = Store::open_for_file(&file).unwrap();
+        store.overwrite_working_copy("# Unpacked\n").unwrap();
+        cmd_commit(file.clone(), Some("edit"), true).unwrap();
+        let head = store.read_head().unwrap();
+        cmd_pack(file.clone(), None, false, AssetsMode::All, true).unwrap();
+        fs::remove_dir_all(store.verso_dir()).unwrap();
+
+        UNPACK_OVER_NEW.set(Some(dir.path().join("document.verso")));
+        let error = cmd_new(file.clone(), true).unwrap_err().to_string();
+        assert!(error.contains("changed by another command"), "{error}");
+        assert_eq!(store.read_head().unwrap(), head);
+        assert!(file.exists());
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     pub(super) enum UnpackStep {
         /// The new store is complete, but not in place.
@@ -11369,7 +11413,9 @@ mod tests {
 
     pub(super) fn at_unpack_step(step: UnpackStep) {
         ON_UNPACK_STEP.with_borrow(|on_step| {
-            on_step.as_ref().map(|on_step| on_step(step));
+            if let Some(on_step) = on_step {
+                on_step(step);
+            }
         });
     }
 
