@@ -13,22 +13,25 @@
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::index;
 use crate::time::now_iso8601;
 use verso_core::annotations::to_storage_json;
-use verso_core::blocks::{self, Block};
+use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
+use verso_core::edit::moved_span;
 use verso_core::objects::{
     self, compute_agent_contributor_id, compute_contributor_id, compute_suggestion_id, Anchor,
     Comment, Contributor, Revision, Suggestion,
 };
-use verso_core::reanchor;
+use verso_core::reanchor::{self, UnsureAnchor};
 use verso_core::store::{Store, WorkingCopyChanged};
 
 // ---------------------------------------------------------------------------
@@ -87,8 +90,35 @@ pub(crate) struct Error {
     /// Notices from before the failure. Still to be shown: what they report
     /// has happened.
     pub(crate) notices: Vec<Notice>,
+    /// Where a comment or suggestion could go instead, if its target wasn't
+    /// found or is ambiguous. The message lists these too.
+    #[allow(dead_code)]
+    pub(crate) candidates: Vec<Candidate>,
     /// The message and its causes.
     pub(crate) cause: anyhow::Error,
+}
+
+/// A place in the text of `HEAD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Candidate {
+    /// The token of the block it is in or, if it spans several, starts in.
+    /// `None` outside of any block, such as in a link reference definition.
+    pub(crate) token: Option<String>,
+    /// The line it starts on (1-based).
+    pub(crate) line: usize,
+    /// The text of the block. For one of several matches of a quote, the match
+    /// in brackets, with some of the line around it.
+    pub(crate) text: String,
+}
+
+impl Candidate {
+    fn block(block: &Block, content: &str) -> Self {
+        Candidate {
+            token: Some(block.token.clone()),
+            line: block.start_line,
+            text: block.text(content).to_string(),
+        }
+    }
 }
 
 /// The failures a caller may want to handle differently.
@@ -129,12 +159,32 @@ pub(crate) enum ErrorKind {
 struct Failure {
     kind: ErrorKind,
     message: String,
+    candidates: Vec<Candidate>,
 }
 
 impl Failure {
     fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         let message = message.into();
-        Failure { kind, message }
+        let candidates = Vec::new();
+        Failure {
+            kind,
+            message,
+            candidates,
+        }
+    }
+
+    /// A failure to find one block, listing `candidates` after `message`.
+    fn with_blocks(kind: ErrorKind, mut message: String, candidates: Vec<Candidate>) -> Self {
+        for Candidate { token, line, text } in &candidates {
+            let token = token.as_deref().unwrap_or_default();
+            let text = escape_for_display(text, 100);
+            message.push_str(&format!("\n  [{token}] line {line}: {text}"));
+        }
+        Failure {
+            kind,
+            message,
+            candidates,
+        }
     }
 }
 
@@ -165,9 +215,13 @@ fn run<T>(op: impl FnOnce(&mut Vec<Notice>) -> Result<T>) -> OpResult<T> {
                 None if is_timeout(&cause) => ErrorKind::Busy,
                 None => ErrorKind::Other,
             };
+            let candidates = cause
+                .downcast_ref::<Failure>()
+                .map_or_else(Vec::new, |failure| failure.candidates.clone());
             Err(Error {
                 kind,
                 notices,
+                candidates,
                 cause,
             })
         }
@@ -239,6 +293,7 @@ pub(crate) fn open(file: &Path) -> std::result::Result<Store, Error> {
     Store::open_for_file(file).map_err(|cause| Error {
         kind: ErrorKind::NotADocument,
         notices: Vec::new(),
+        candidates: Vec::new(),
         cause,
     })
 }
@@ -773,20 +828,6 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
             fail!(InvalidInput, "a reply can't be anchored to text");
         }
 
-        let (contributor_id, contributor_name, contributor_email) = match new.author {
-            Some(author) => {
-                let (name, email) = parse_author_string(author)?;
-                let agent = agent.name()?;
-                let cid = match agent.as_deref() {
-                    Some(agent) => compute_agent_contributor_id(&email, agent),
-                    None => compute_contributor_id(&email),
-                };
-                register_contributor(store, &cid, &name, &email, agent)?;
-                (cid, name, email)
-            }
-            None => ensure_contributor(store, agent, notices)?,
-        };
-
         let created_at = match new.timestamp {
             Some(ts) => {
                 // Validate and normalize to millisecond-precision UTC
@@ -801,11 +842,8 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
             None => now_iso8601(),
         };
 
-        let anchor = match new.target {
-            Some(AnchorTarget::Line(l)) => Some(build_anchor(store, l)?),
-            Some(AnchorTarget::Quote { text, occurrence }) => {
-                Some(build_quote_anchor(store, &text, occurrence)?)
-            }
+        let anchor = match &new.target {
+            Some(target) => Some(comment_anchor(store, target)?),
             None => None,
         };
 
@@ -822,6 +860,21 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
             (Some(parent_id), Some(thread))
         } else {
             (None, None)
+        };
+
+        // Only now, as this can write to the store.
+        let (contributor_id, contributor_name, contributor_email) = match new.author {
+            Some(author) => {
+                let (name, email) = parse_author_string(author)?;
+                let agent = agent.name()?;
+                let cid = match agent.as_deref() {
+                    Some(agent) => compute_agent_contributor_id(&email, agent),
+                    None => compute_contributor_id(&email),
+                };
+                register_contributor(store, &cid, &name, &email, agent)?;
+                (cid, name, email)
+            }
+            None => ensure_contributor(store, agent, notices)?,
         };
 
         let id = objects::compute_comment_id(
@@ -912,112 +965,19 @@ pub(crate) fn resolve_comment(
     })
 }
 
-/// Suggest replacing line `line` (1-based) of `HEAD`'s text with `replacement`,
-/// or deleting it if that is empty.
+/// Suggest replacing `target` in `HEAD`'s text with `replacement`, or deleting
+/// it if that is empty.
 pub(crate) fn create_suggestion(
     store: &Store,
-    line: usize,
+    target: &AnchorTarget,
     replacement: &str,
     agent: Agent,
 ) -> OpResult<SuggestionInfo> {
     run_write(store, |notices, changed| {
-        if line == 0 {
-            fail!(InvalidInput, "line number must be 1 or greater");
-        }
-
-        let head = store
-            .read_head()?
-            .context("no HEAD revision (run `verso new`)")?;
-        let head_rev = store.read_revision(&head)?;
-        let content = String::from_utf8(store.read_object(&head_rev.content_hash)?)?;
-
-        let lines: Vec<&str> = content.lines().collect();
-        if line > lines.len() {
-            fail!(
-                InvalidInput,
-                "line {} is out of range (document has {} lines)",
-                line,
-                lines.len()
-            );
-        }
-
-        let target_line = lines[line - 1];
-
-        // A blank line would give a zero-length anchor (exact = "", end == start),
-        // which spec §4.2 forbids: the browser has nothing to mark and `verso
-        // serve` can't locate it to accept.
-        if target_line.is_empty() {
-            fail!(
-                InvalidInput,
-                "line {} is blank; suggest a change to a neighboring line instead",
-                line
-            );
-        }
-
-        // A fence line renders as nothing: the browser has no text to mark, and
-        // deleting or rewriting it changes where the code block ends.
-        if fence_delimiter_lines(&content).contains(&(line - 1)) {
-            fail!(InvalidInput,
-                "line {} is a code fence delimiter; suggest changes to the code inside the block instead",
-                line
-            );
-        }
+        let anchor = suggestion_anchor(store, target)?;
 
         // NFC-normalize replacement text per spec Section 3.7
         let replacement_nfc: String = replacement.nfc().collect();
-
-        // Compute USV offsets for each line
-        let mut line_starts: Vec<usize> = Vec::with_capacity(lines.len());
-        let mut offset = 0usize;
-        for l in &lines {
-            line_starts.push(offset);
-            offset += l.chars().count() + 1; // +1 for newline
-        }
-
-        let start = line_starts[line - 1];
-        let end = start + target_line.chars().count();
-
-        // Build prefix and suffix (up to 64 USVs) constrained to the same block.
-        // Block boundaries are approximated by blank lines per spec Section 13.2.
-        let all_chars: Vec<char> = content.chars().collect();
-
-        // Find block start: position after the nearest preceding blank line
-        let mut block_start = 0usize;
-        for i in 0..(line - 1) {
-            if lines[i].trim().is_empty() {
-                if i + 1 < line_starts.len() {
-                    block_start = line_starts[i + 1];
-                } else {
-                    block_start = offset;
-                }
-            }
-        }
-
-        // Find block end: position at the first following blank line
-        let mut block_end = all_chars.len();
-        for i in line..lines.len() {
-            if lines[i].trim().is_empty() {
-                block_end = line_starts[i];
-                break;
-            }
-        }
-
-        // Build prefix (up to 64 USVs before start, within block)
-        let prefix_start = start.saturating_sub(64).max(block_start);
-        let prefix: String = all_chars[prefix_start..start].iter().collect();
-
-        // Build suffix (up to 64 USVs after end, within block)
-        let suffix_end = (end + 64).min(all_chars.len()).min(block_end);
-        let suffix: String = all_chars[end..suffix_end].iter().collect();
-
-        let anchor = Anchor {
-            rev: head,
-            start,
-            end,
-            exact: target_line.to_string(),
-            prefix,
-            suffix,
-        };
 
         let (contributor_id, contributor_name, contributor_email) =
             ensure_contributor(store, agent, notices)?;
@@ -1047,6 +1007,13 @@ pub(crate) fn create_suggestion(
         *changed = true;
         Ok(suggestion_info(store, &obj))
     })
+}
+
+/// The text of `HEAD`.
+pub(crate) fn head_text(store: &Store) -> Result<String> {
+    let head = store.read_head()?.context("no HEAD revision")?;
+    let hash = store.read_revision(&head)?.content_hash;
+    Ok(String::from_utf8(store.read_object(&hash)?)?)
 }
 
 fn suggestion_info(store: &Store, obj: &serde_json::Value) -> SuggestionInfo {
@@ -1128,60 +1095,79 @@ pub(crate) fn apply_suggestion(
             .get("replacement")
             .and_then(|v| v.as_str())
             .context("suggestion missing replacement field")?;
-        let exact = anchor.get("exact").and_then(|v| v.as_str()).unwrap_or("");
+        let field = |name: &str| {
+            let value = anchor.get(name).and_then(|v| v.as_str());
+            value.unwrap_or("").to_string()
+        };
+        let offset = |name: &str| anchor.get(name).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let exact = field("exact");
 
         let working = store.read_working_copy()?;
         let mut content = working.clone();
 
         // Find and apply the replacement
         if !exact.is_empty() {
-            let exact_matches: Vec<_> = content.match_indices(exact).collect();
-            let found_range = match exact_matches.len() {
-                1 => {
-                    let (pos, _) = exact_matches[0];
-                    Some(pos..pos + exact.len())
-                }
-                0 => {
-                    // Fall back to whitespace-insensitive matching: the anchor may
-                    // have been authored against rendered (unwrapped) text while
-                    // the working copy hard-wraps the same phrase across lines.
-                    let ws_matches = reanchor::find_ws_insensitive_matches(&content, exact);
-                    match ws_matches.len() {
-                        0 => None,
-                        1 => Some(ws_matches[0].clone()),
-                        n => fail!(Ambiguous,
-                            "cannot apply suggestion {}: anchored text \"{}\" is ambiguous ({} occurrences)",
-                            id, exact, n
-                        ),
-                    }
-                }
-                n => {
-                    fail!(Ambiguous,
-                    "cannot apply suggestion {}: anchored text \"{}\" is ambiguous ({} occurrences)",
-                    id, exact, n
-                )
-                }
+            let typed = Anchor {
+                rev: field("rev"),
+                start: offset("start"),
+                end: offset("end"),
+                exact: exact.clone(),
+                prefix: field("prefix"),
+                suffix: field("suffix"),
             };
-
-            match found_range {
-                None => {
-                    fail!(NoMatch,
+            let canonical = canon::canonicalize(&working);
+            let committed = head_text(store)?;
+            let found =
+                reanchor::locate_anchored_text(&canonical, &working, Some(&committed), &typed);
+            let range = match found {
+                Ok(Some(range)) => range,
+                Ok(None) => fail!(
+                    NoMatch,
                     "cannot apply suggestion {}: anchored text \"{}\" not found in working copy",
                     id,
                     exact
-                )
+                ),
+                Err(UnsureAnchor::Repeated) => fail!(
+                    Ambiguous,
+                    "cannot apply suggestion {}: anchored text \"{}\" is ambiguous (more than one occurrence){}",
+                    id,
+                    exact,
+                    if canonical == committed {
+                        ""
+                    } else {
+                        ", and the working copy has uncommitted changes; commit first, \
+                         and check which one the suggestion is on"
+                    }
+                ),
+                Err(UnsureAnchor::Edited) if canonical == committed => fail!(
+                    StaleAnchor,
+                    "cannot apply suggestion {}: its anchored text \"{}\" is now part of other text; \
+                     reject it and suggest again",
+                    id,
+                    exact
+                ),
+                Err(UnsureAnchor::Edited) => fail!(
+                    StaleAnchor,
+                    "cannot apply suggestion {}: uncommitted changes affect its anchored text \"{}\", \
+                     and the match in the working copy may be other text; undo them, \
+                     or reject it and suggest again",
+                    id,
+                    exact
+                ),
+            };
+            // Keep the rest of the file as it is, such as its line endings, unless
+            // canonicalization changed the text itself.
+            let range = match moved_span(&canonical, &working, range.clone()) {
+                Some(range) => range,
+                None => {
+                    content = canonical;
+                    range
                 }
-                Some(range) => {
-                    // A deletion that empties its line removes the line too.
-                    let (start, end) = verso_core::edit::accept_span(
-                        &content,
-                        range.start,
-                        range.end,
-                        replacement,
-                    );
-                    content.replace_range(start..end, replacement);
-                }
-            }
+            };
+            // A deletion that empties its line removes the line too.
+            let (start, end) =
+                verso_core::edit::accept_span(&content, range.start, range.end, replacement);
+            content.replace_range(start..end, replacement);
         } else {
             // Empty exact: use prefix/suffix to locate the insertion point
             let prefix = anchor.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
@@ -2107,13 +2093,16 @@ pub(crate) fn reanchor(
     Ok(())
 }
 
-/// Where `verso comment add` anchors a comment.
+/// What a comment or suggestion is about.
+#[derive(Debug, Clone)]
 pub(crate) enum AnchorTarget {
     /// A whole line (1-based), from `--line`.
     Line(usize),
-    /// The span exactly matching `text`, from `--quote`. `occurrence`
-    /// (1-based, from `--occurrence`) picks one when the text occurs more
-    /// than once; without it the text must be unique.
+    /// The block with this token, from `--anchor`. See [`blocks::resolve`].
+    Token(String),
+    /// The span matching `text`, from `--quote`. `occurrence` (1-based, from
+    /// `--occurrence`) picks one when the text occurs more than once; without
+    /// it the text must be unique.
     Quote {
         text: String,
         occurrence: Option<usize>,
@@ -2213,33 +2202,125 @@ fn anchor_for_span(rev: String, content: &str, start: usize, end: usize) -> Resu
     })
 }
 
-pub(crate) fn build_anchor(store: &Store, line: usize) -> Result<Anchor> {
+/// The anchor of a new comment, which needs a clean working copy.
+pub(crate) fn comment_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
     let (head, content) = read_clean_head(store)?;
-    let lines: Vec<&str> = content.lines().collect();
+    resolve_target(head, &content, target)
+}
 
-    if line == 0 || line > lines.len() {
+/// The anchor of a new suggestion. The working copy may have changes, which
+/// are ignored.
+fn suggestion_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
+    let head = store
+        .read_head()?
+        .context("no HEAD revision (run `verso new`)")?;
+    let head_rev = store.read_revision(&head)?;
+    let content = String::from_utf8(store.read_object(&head_rev.content_hash)?)?;
+
+    let anchor = match resolve_target(head, &content, target) {
+        Ok(anchor) => anchor,
+        Err(e) => {
+            if let AnchorTarget::Token(token) = target {
+                // `verso read` gives the tokens of the working copy.
+                // Without a readable one, the first error still holds.
+                let working = store.read_working_copy().unwrap_or_default();
+                let working = canon::canonicalize(&working);
+                if let Ok(block) = blocks::resolve(&working, token) {
+                    let message = format!(
+                        "the token {token} is for uncommitted text, and suggestions are made \
+                         on HEAD; commit first"
+                    );
+                    return Err(not_found(
+                        ErrorKind::DirtyWorkingCopy,
+                        message,
+                        &content,
+                        block.text(&working),
+                    ));
+                }
+            }
+            return Err(e);
+        }
+    };
+
+    // A fence line renders as nothing: the browser has no text to mark, and
+    // deleting or rewriting it changes where the code block ends.
+    let before = content.chars().take(anchor.start);
+    let first = before.filter(|c| *c == '\n').count();
+    let last = first + anchor.exact.matches('\n').count();
+    let fences = fence_delimiter_lines(&content);
+    if let Some(line) = fences.iter().find(|line| (first..=last).contains(line)) {
+        fail!(
+            InvalidInput,
+            "line {} is a code fence delimiter; suggest changes to the code inside the block instead",
+            line + 1
+        );
+    }
+    Ok(anchor)
+}
+
+/// The anchor for `target` in `content`, the text of revision `rev`. An error
+/// unless `target` names exactly one place: nothing is ever guessed.
+fn resolve_target(rev: String, content: &str, target: &AnchorTarget) -> Result<Anchor> {
+    let bytes = match target {
+        AnchorTarget::Line(line) => line_span(content, *line)?,
+        AnchorTarget::Token(token) => token_span(content, token)?,
+        AnchorTarget::Quote { text, occurrence } => quote_span(content, text, *occurrence)?,
+    };
+    let start = content[..bytes.start].chars().count();
+    let end = start + content[bytes].chars().count();
+    anchor_for_span(rev, content, start, end)
+}
+
+fn line_span(content: &str, line: usize) -> Result<Range<usize>> {
+    if line == 0 {
+        fail!(InvalidInput, "line number must be 1 or greater");
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let Some(text) = lines.get(line - 1) else {
         fail!(
             InvalidInput,
             "line {} is out of range (document has {} lines)",
             line,
             lines.len()
         );
-    }
-
-    let idx = line - 1;
-    let target_line = lines[idx];
-
-    if target_line.is_empty() {
+    };
+    // It would give a zero-length anchor (exact = "", end == start), which spec
+    // §4.2 forbids: the browser has nothing to mark and `verso serve` can't
+    // locate it to accept a suggestion.
+    if text.trim().is_empty() {
         fail!(
             InvalidInput,
-            "line {} is empty; anchor requires non-empty text",
+            "line {} is blank; use a neighboring line with text instead",
             line
         );
     }
+    let start = lines[..line - 1].iter().map(|l| l.len() + 1).sum();
+    Ok(start..start + text.len())
+}
 
-    let start: usize = lines[..idx].iter().map(|l| l.chars().count() + 1).sum();
-    let end = start + target_line.chars().count();
-    anchor_for_span(head, &content, start, end)
+fn token_span(content: &str, token: &str) -> Result<Range<usize>> {
+    let error = match blocks::resolve(content, token) {
+        Ok(block) => return Ok(block.bytes),
+        Err(error) => error,
+    };
+    let retry = "run `verso read --anchors` for current tokens";
+    Err(match error {
+        TokenError::NoSuchBlock { .. } => {
+            Failure::new(ErrorKind::NoMatch, format!("{error} in HEAD; {retry}"))
+        }
+        TokenError::CountChanged { .. } => {
+            let hash = token.split('.').next().unwrap_or_default();
+            let identical = blocks::split(content)
+                .into_iter()
+                .filter(|block| canon::content_hash(block.text(content)).starts_with(hash))
+                .take(MAX_MATCHES)
+                .map(|block| Candidate::block(&block, content))
+                .collect();
+            let message = format!("{error} in HEAD; {retry}:");
+            Failure::with_blocks(ErrorKind::Ambiguous, message, identical)
+        }
+    }
+    .into())
 }
 
 /// Normalize quoted text the way `canon::canonicalize` normalizes content
@@ -2312,13 +2393,13 @@ fn escape_for_display(s: &str, max: usize) -> String {
     out
 }
 
-/// One line describing a match at byte offset `at` of `content`: its 1-based
-/// line number and up to 24 USVs of same-line context on either side.
-fn describe_quote_match(content: &str, at: usize, quote: &str) -> String {
+/// The match of a quote at `bytes` of `content`, in brackets, with up to 24 USVs
+/// of same-line context on either side.
+fn describe_quote_match(content: &str, bytes: Range<usize>) -> String {
     const CONTEXT: usize = 24;
-    let line_no = content[..at].matches('\n').count() + 1;
+    let at = bytes.start;
     let line_start = content[..at].rfind('\n').map_or(0, |i| i + 1);
-    let match_end = at + quote.len();
+    let match_end = bytes.end;
     let line_end = content[match_end..]
         .find('\n')
         .map_or(content.len(), |i| match_end + i);
@@ -2338,10 +2419,9 @@ fn describe_quote_match(content: &str, at: usize, quote: &str) -> String {
         .escape_debug()
         .collect();
 
-    let exact = escape_for_display(quote, 60);
+    let exact = escape_for_display(&content[bytes], 60);
     format!(
-        "line {}: {}{}[{}]{}{}",
-        line_no,
+        "{}{}[{}]{}{}",
         if before_cut > 0 { "…" } else { "" },
         before_text,
         exact,
@@ -2366,33 +2446,21 @@ fn validate_quote(quote: &str, occurrence: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// Build an anchor for the span of HEAD content exactly matching `quote`
-/// (after canonicalization). `occurrence` (1-based) picks one match when the
-/// quote occurs more than once; without it, the quote must be unique.
-pub(crate) fn build_quote_anchor(
-    store: &Store,
-    quote: &str,
-    occurrence: Option<usize>,
-) -> Result<Anchor> {
-    let raw_quote = canonicalize_quote_with(quote, false);
-    let quote = canonicalize_quote(quote);
-    // When the quote has no leading U+FEFF both forms are identical, so
-    // validate up front (before touching the store). Otherwise validation
-    // waits until the effective quote is chosen below.
-    let has_bom = raw_quote != quote;
-    if !has_bom {
-        validate_quote(&quote, occurrence)?;
-    }
+/// The most matches of an ambiguous target to list.
+const MAX_MATCHES: usize = 20;
 
-    let (head, content) = read_clean_head(store)?;
-
+/// The span of `content` matching `quote` after canonicalization or, if there
+/// is none, differing from it only in whitespace. `occurrence` (1-based) picks
+/// one match when there are several; without it, the match must be unique.
+fn quote_span(content: &str, quote: &str, occurrence: Option<usize>) -> Result<Range<usize>> {
     // Leading U+FEFF in a quote is a copied document BOM (§3.1 strips it),
     // unless HEAD really contains it as interior content: prefer the exact
     // text and fall back to the BOM-stripped quote only when it is absent.
-    let quote = if raw_quote != quote && content.contains(&raw_quote) {
+    let raw_quote = canonicalize_quote_with(quote, false);
+    let quote = if content.contains(&raw_quote) {
         raw_quote
     } else {
-        quote
+        canonicalize_quote(quote)
     };
     validate_quote(&quote, occurrence)?;
 
@@ -2402,18 +2470,38 @@ pub(crate) fn build_quote_anchor(
     let mut from = 0;
     while let Some(pos) = content[from..].find(&quote) {
         let at = from + pos;
-        matches.push(at);
+        matches.push(at..at + quote.len());
         from = at + content[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    let mut how = "";
+    if matches.is_empty() {
+        how = ", ignoring differences in whitespace";
+        matches = reanchor::find_ws_insensitive_matches(content, &quote);
+        for bytes in &mut matches {
+            // A space at the edge of the quote can match line breaks, which
+            // aren't part of what was meant. Other spaces are.
+            let text = &content[bytes.clone()];
+            let (from_text, to_text) = (text.trim_start(), text.trim_end());
+            if text[..text.len() - from_text.len()].contains('\n') {
+                bytes.start = bytes.end - from_text.len();
+            }
+            if text[to_text.len()..].contains('\n') {
+                bytes.end -= text.len() - to_text.len();
+            }
+        }
     }
 
     let shown = display_quote(&quote);
-    let byte_start = match (matches.as_slice(), occurrence) {
-        ([], _) => fail!(NoMatch, "quoted text {} not found in HEAD", shown),
-        ([only], None) => *only,
-        (_, Some(n)) if n <= matches.len() => matches[n - 1],
+    match (matches.as_slice(), occurrence) {
+        ([], _) => {
+            let message = format!("quoted text {shown} not found in HEAD");
+            Err(not_found(ErrorKind::NoMatch, message, content, &quote))
+        }
+        ([only], None) => Ok(only.clone()),
+        (_, Some(n)) if n <= matches.len() => Ok(matches[n - 1].clone()),
         (_, Some(n)) => fail!(
             InvalidInput,
-            "--occurrence {} is out of range: quoted text {} matches {} {} in HEAD",
+            "--occurrence {} is out of range: quoted text {} matches {} {} in HEAD{}",
             n,
             shown,
             matches.len(),
@@ -2421,42 +2509,177 @@ pub(crate) fn build_quote_anchor(
                 "place"
             } else {
                 "places"
-            }
+            },
+            how
         ),
         (_, None) => {
-            const MAX_LISTED: usize = 20;
-            let mut candidates: Vec<String> = matches
+            let blocks = blocks::split(content);
+            let candidates: Vec<Candidate> = matches
                 .iter()
-                .take(MAX_LISTED)
-                .enumerate()
-                .map(|(i, &at)| {
-                    format!(
-                        "  {}. {}",
-                        i + 1,
-                        describe_quote_match(&content, at, &quote)
-                    )
+                .take(MAX_MATCHES)
+                .map(|bytes| Candidate {
+                    token: blocks
+                        .iter()
+                        .find(|block| block.bytes.contains(&bytes.start))
+                        .map(|block| block.token.clone()),
+                    line: content[..bytes.start].matches('\n').count() + 1,
+                    text: describe_quote_match(content, bytes.clone()),
                 })
                 .collect();
-            if matches.len() > MAX_LISTED {
-                candidates.push(format!(
-                    "  … and {} more (use a longer quote to narrow it down)",
-                    matches.len() - MAX_LISTED
-                ));
-            }
-            fail!(
-                Ambiguous,
-                "quoted text {} matches {} places in HEAD; pass --occurrence N to pick one, \
-                 or use a longer quote:\n{}",
+            let mut message = format!(
+                "quoted text {} matches {} places in HEAD{}; pass --occurrence N to pick one, \
+                 or use a longer quote:",
                 shown,
                 matches.len(),
-                candidates.join("\n")
-            )
+                how
+            );
+            for (i, Candidate { line, text, .. }) in candidates.iter().enumerate() {
+                message.push_str(&format!("\n  {}. line {line}: {text}", i + 1));
+            }
+            if matches.len() > MAX_MATCHES {
+                message.push_str(&format!(
+                    "\n  … and {} more (use a longer quote to narrow it down)",
+                    matches.len() - MAX_MATCHES
+                ));
+            }
+            Err(Failure {
+                kind: ErrorKind::Ambiguous,
+                message,
+                candidates,
+            }
+            .into())
         }
+    }
+}
+
+/// The error `message`, with the blocks of `content` closest to `text`.
+fn not_found(kind: ErrorKind, mut message: String, content: &str, text: &str) -> anyhow::Error {
+    let closest = closest_blocks(content, text);
+    if !closest.is_empty() {
+        message.push_str("; the closest text is:");
+    }
+    Failure::with_blocks(kind, message, closest).into()
+}
+
+/// Up to 5 blocks of `content` that `text`, which isn't in it, may be about,
+/// closest first. They are only for an error to show, never to anchor to.
+fn closest_blocks(content: &str, text: &str) -> Vec<Candidate> {
+    const MAX_CLOSEST: usize = 5;
+    // How much of `text` to compare, in characters. That takes time proportional
+    // to it and to the length of `content`, so it is less for a long document.
+    const MAX_COMPARED: usize = 600;
+    const MIN_COMPARED: usize = 60;
+    const MAX_STEPS: usize = 100_000_000;
+    const MAX_PIECE: usize = 200;
+    // How much of `text` to look at in the first place.
+    const MAX_TEXT: usize = 20_000;
+    let text = match text.char_indices().nth(MAX_TEXT) {
+        Some((end, _)) => &text[..end],
+        None => text,
     };
 
-    let start = content[..byte_start].chars().count();
-    let end = start + quote.chars().count();
-    anchor_for_span(head, &content, start, end)
+    let blocks = blocks::split(content);
+    let folded: Vec<Vec<char>> = blocks
+        .iter()
+        .map(|block| fold_for_search(block.text(content)).chars().collect())
+        .collect();
+
+    // Compare block by block, as `text` may span several. Those that are there
+    // unchanged aren't the reason that it wasn't found, unless all are.
+    let mut pieces: Vec<String> = blocks::split(text)
+        .iter()
+        .map(|piece| reanchor::normalize_ws(piece.text(text)))
+        .collect();
+    let present: Vec<String> = blocks
+        .iter()
+        .map(|block| reanchor::normalize_ws(block.text(content)))
+        .collect();
+    let whole: HashSet<&str> = present.iter().map(String::as_str).collect();
+    // Without line breaks of their own, no piece matches across two blocks.
+    let present_text = present.join("\n");
+    // Searching for parts of blocks takes time for each. The first and the last
+    // piece may be parts, and seldom any other, so a few searches will do.
+    let mut searches = 50;
+    let changed: Vec<String> = pieces
+        .iter()
+        .filter(|piece| {
+            if whole.contains(piece.as_str()) {
+                return false;
+            }
+            searches -= i32::from(searches > 0);
+            searches == 0 || !present_text.contains(piece.as_str())
+        })
+        .cloned()
+        .collect();
+    if !changed.is_empty() {
+        pieces = changed;
+    }
+    if pieces.is_empty() {
+        pieces.push(text.trim().to_string());
+    }
+
+    let mut scores = vec![0.0_f64; blocks.len()];
+    let mut left = (MAX_STEPS / content.len().max(1)).clamp(MIN_COMPARED, MAX_COMPARED);
+    for piece in pieces {
+        let piece: Vec<char> = fold_for_search(&piece)
+            .chars()
+            .take(MAX_PIECE.min(left))
+            .collect();
+        left -= piece.len();
+        if piece.is_empty() {
+            break;
+        }
+        for (block, score) in folded.iter().zip(&mut scores) {
+            *score = score.max(closeness(&piece, block));
+        }
+    }
+
+    let mut ranked: Vec<(&Block, f64)> = blocks
+        .iter()
+        .zip(scores)
+        .filter(|(_, score)| *score > 0.0)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked
+        .into_iter()
+        .take(MAX_CLOSEST)
+        .map(|(block, _)| Candidate::block(block, content))
+        .collect()
+}
+
+/// How much of `piece` is in `block`, allowing for edits: 1 if all of it is, and
+/// 0 if they aren't alike. When `block` is the shorter one, it is looked for in
+/// `piece` instead.
+fn closeness(piece: &[char], block: &[char]) -> f64 {
+    let (short, long) = if piece.len() <= block.len() {
+        (piece, block)
+    } else {
+        (block, piece)
+    };
+    let kept = (short.len() - edits_to_find(short, long)) as f64;
+    let score = kept / piece.len() as f64;
+    if kept < 0.6 * short.len() as f64 || score < 0.25 {
+        return 0.0;
+    }
+    score
+}
+
+/// The fewest characters to insert, delete or replace in `needle` for it to
+/// occur in `text`.
+fn edits_to_find(needle: &[char], text: &[char]) -> usize {
+    // For each start of `needle`, the edits for it to end where we are in `text`.
+    let mut edits: Vec<usize> = (0..=needle.len()).collect();
+    let mut fewest = needle.len();
+    for c in text {
+        let mut diagonal = 0;
+        for (i, n) in needle.iter().enumerate() {
+            let replaced = diagonal + usize::from(n != c);
+            diagonal = edits[i + 1];
+            edits[i + 1] = replaced.min(diagonal + 1).min(edits[i] + 1);
+        }
+        fewest = fewest.min(edits[needle.len()]);
+    }
+    fewest
 }
 
 /// Indices (0-based, as from `str::lines`) of the lines that open or close
@@ -2921,7 +3144,10 @@ mod tests {
         assert_fails(comment(&store, reply), no_match);
 
         // The text is in HEAD but no longer in the working copy.
-        let id = create_suggestion(&store, 1, "ONE", AGENT).unwrap().value.id;
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+            .unwrap()
+            .value
+            .id;
         fs::write(store.working_copy_path(), "two\n").unwrap();
         assert_fails(apply_suggestion(&store, &id, false, AGENT), no_match);
     }
@@ -2931,8 +3157,14 @@ mod tests {
         let (_dir, store) = doc("one\n\none\n");
         let ambiguous = ErrorKind::Ambiguous;
         assert_fails(comment(&store, quoting("one")), ambiguous);
-        let id = create_suggestion(&store, 1, "ONE", AGENT).unwrap().value.id;
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+            .unwrap()
+            .value
+            .id;
+        // The anchor's position is of no use once the text has changed.
+        fs::write(store.working_copy_path(), "one\n\none\n\ntwo\n").unwrap();
         assert_fails(apply_suggestion(&store, &id, false, AGENT), ambiguous);
+        fs::write(store.working_copy_path(), "one\n\none\n").unwrap();
 
         comment(&store, on_line(1)).unwrap();
         comment(&store, on_line(3)).unwrap();
@@ -2956,7 +3188,10 @@ mod tests {
         resolve_comment(&store, &id, AGENT).unwrap();
         assert_fails(resolve_comment(&store, &id, AGENT), ErrorKind::NotActive);
 
-        let id = create_suggestion(&store, 1, "ONE", AGENT).unwrap().value.id;
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+            .unwrap()
+            .value
+            .id;
         let rejected = reject_suggestion(&store, &id, Some(" no "), AGENT).unwrap();
         assert_eq!(rejected.value.status, "rejected");
         assert_eq!(rejected.value.rejection_reason.as_deref(), Some("no"));
@@ -2970,7 +3205,7 @@ mod tests {
     fn suggestions_with_detached_anchors_are_not_applied() {
         let text = "The quick brown fox jumps over the lazy dog.";
         let (_dir, store) = doc(&format!("{text}\n\nzzz\n"));
-        let id = create_suggestion(&store, 1, "New.", AGENT)
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "New.", AGENT)
             .unwrap()
             .value
             .id;
@@ -2990,10 +3225,368 @@ mod tests {
         assert_fails(apply_suggestion(&store, &id, false, AGENT), orphaned);
     }
 
+    fn quote(text: &str, occurrence: Option<usize>) -> AnchorTarget {
+        let text = text.to_string();
+        AnchorTarget::Quote { text, occurrence }
+    }
+
+    /// The target of the `n`th block (0-based) of the working copy.
+    fn token(store: &Store, n: usize) -> AnchorTarget {
+        let blocks = read_with(store, ReadOptions::default()).blocks;
+        AnchorTarget::Token(blocks[n].token.clone())
+    }
+
+    fn suggest(store: &Store, target: &AnchorTarget, text: &str) -> OpResult<SuggestionInfo> {
+        create_suggestion(store, target, text, AGENT)
+    }
+
+    /// `result` failed, having written nothing. Returns the message and the
+    /// lines and texts of the candidates.
+    #[track_caller]
+    fn assert_no_target<T: fmt::Debug>(
+        store: &Store,
+        result: OpResult<T>,
+        kind: ErrorKind,
+    ) -> (String, Vec<(usize, String)>) {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, kind, "{:#}", error.cause);
+        assert_eq!(
+            store.read_comments().unwrap(),
+            Vec::<serde_json::Value>::new()
+        );
+        let blocks = read_with(store, ReadOptions::default()).blocks;
+        for candidate in &error.candidates {
+            let block = blocks
+                .iter()
+                .find(|b| Some(&b.token) == candidate.token.as_ref());
+            if let Some(block) = block {
+                assert!((block.start_line..=block.end_line).contains(&candidate.line));
+            }
+        }
+        let places = error.candidates.into_iter().map(|c| (c.line, c.text));
+        (format!("{:#}", error.cause), places.collect())
+    }
+
+    #[test]
+    fn suggestions_by_token_or_quote_apply_where_they_were_made() {
+        const TEXT: &str = "# T\n\nSame.\n\n- é one\n  two\n\nSame.\n\n```\na\n\nb\n```\n\nSame.\n";
+        let (_dir, scratch) = doc(TEXT);
+        let cases = [
+            // Identical blocks, which have no context to tell them apart.
+            (token(&scratch, 1), "Same.\n\n- é", "X\n\n- é"),
+            (token(&scratch, 3), "two\n\nSame.", "two\n\nX"),
+            (token(&scratch, 5), "```\n\nSame.", "```\n\nX"),
+            (quote("Same.", Some(2)), "two\n\nSame.", "two\n\nX"),
+            // Several lines: a list item, a code block, and two paragraphs.
+            (token(&scratch, 2), "é one\n  two", "X"),
+            (token(&scratch, 4), "a\n\nb", "X"),
+            (quote("two\n\nSame", None), "two\n\nSame", "X"),
+            // Wrapped differently.
+            (quote("one two", None), "one\n  two", "X"),
+            (quote(" one\ntwo Same. ", None), " one\n  two\n\nSame.", "X"),
+            (AnchorTarget::Line(8), "two\n\nSame.", "two\n\nX"),
+        ];
+        for (target, from, to) in cases {
+            let (_dir, store) = doc(TEXT);
+            let made = suggest(&store, &target, "X").unwrap().value;
+            let anchor: Anchor = serde_json::from_value(made.anchor.clone().unwrap()).unwrap();
+            assert!(reanchor::anchor_holds_exact(TEXT, &anchor), "{target:?}");
+            assert!(from.contains(&anchor.exact), "{target:?}: {anchor:?}");
+            apply_suggestion(&store, &made.id, true, AGENT).unwrap();
+            let expected = TEXT.replacen(from, to, 1);
+            assert_eq!(store.read_working_copy().unwrap(), expected, "{target:?}");
+        }
+    }
+
+    fn store_text(store: &Store) -> String {
+        store.read_working_copy().unwrap()
+    }
+
+    #[test]
+    fn spaces_at_the_ends_of_a_quote_are_kept() {
+        let (_dir, store) = doc("one\ntwo three.\n");
+        for (text, exact) in [
+            ("one two ", "one\ntwo "),
+            ("one two  three", "one\ntwo three"),
+            // The line break isn't, on either side.
+            (" two\nthree", "two three"),
+            ("one ", "one"),
+        ] {
+            let made = suggest(&store, &quote(text, None), "new ").unwrap().value;
+            assert_eq!(made.original(), exact, "{text:?}");
+        }
+        let id = list_suggestions(&store, false).unwrap().value[0].id.clone();
+        apply_suggestion(&store, &id, false, AGENT).unwrap();
+        assert_eq!(store_text(&store), "new three.\n");
+    }
+
+    #[test]
+    fn a_comment_that_fails_registers_nobody() {
+        let (_dir, store) = doc("One.\n");
+        let files = || {
+            let read = |name| fs::read(store.verso_dir().join(name)).ok();
+            (read("contributors.jsonl"), read("config.toml"))
+        };
+        let before = files();
+        let target = |target| NewComment {
+            target: Some(target),
+            author: Some("Bob <bob@example.com>"),
+            ..on_line(1)
+        };
+        assert_fails(
+            comment(&store, target(quote("Two", None))),
+            ErrorKind::NoMatch,
+        );
+        let unknown = AnchorTarget::Token("deadbeef".into());
+        assert_fails(comment(&store, target(unknown)), ErrorKind::NoMatch);
+        let reply = NewComment {
+            target: None,
+            reply_to: Some("0123456789abcdef"),
+            ..target(quote("One", None))
+        };
+        comment(&store, reply).unwrap_err();
+        assert_eq!(files(), before);
+        comment(&store, target(quote("One", None))).unwrap();
+        assert_ne!(files(), before);
+    }
+
+    #[test]
+    fn applying_never_picks_another_copy() {
+        // Matches can overlap.
+        let (_dir, store) = doc("a a a\n");
+        let made = suggest(&store, &quote("a a", Some(2)), "X").unwrap().value;
+        apply_suggestion(&store, &made.id, false, AGENT).unwrap();
+        assert_eq!(store.read_working_copy().unwrap(), "a X\n");
+
+        let (_dir, store) = doc("Same.\n\nMid.\n\nSame.\n");
+        let made = suggest(&store, &quote("Same.", Some(2)), "X")
+            .unwrap()
+            .value;
+        // The one it is for may be gone, or have moved.
+        for text in ["Same.\n\nMid.\n", "New.\n\nSame.\n\nMid.\n\nSame.\n"] {
+            fs::write(store.working_copy_path(), text).unwrap();
+            let result = apply_suggestion(&store, &made.id, false, AGENT);
+            let message = assert_fails(result, ErrorKind::Ambiguous);
+            assert!(message.contains("commit first"), "{message}");
+            assert_eq!(store.read_working_copy().unwrap(), text);
+        }
+        // What is left may only differ in whitespace.
+        let (_dir, wrapped) = doc("one two\n\nMid.\n\none\ntwo\n");
+        let first = suggest(&wrapped, &quote("one two", None), "X").unwrap();
+        fs::write(wrapped.working_copy_path(), "Mid.\n\none\ntwo\n").unwrap();
+        let result = apply_suggestion(&wrapped, &first.value.id, false, AGENT);
+        assert_fails(result, ErrorKind::Ambiguous);
+        // Not even if it looks just the same now.
+        fs::write(wrapped.working_copy_path(), "Mid.\n\none two\n").unwrap();
+        let result = apply_suggestion(&wrapped, &first.value.id, false, AGENT);
+        assert_fails(result, ErrorKind::Ambiguous);
+
+        // Other line endings aren't an edit, also for text on several lines.
+        let (_dir, lines) = doc("One\ntwo.\n\nOne two.\n");
+        let first = suggest(&lines, &token(&lines, 0), "X").unwrap().value;
+        fs::write(lines.working_copy_path(), "One\r\ntwo.\r\n\r\nOne two.\r\n").unwrap();
+        apply_suggestion(&lines, &first.id, false, AGENT).unwrap();
+        let after = store_text(&lines);
+        assert_eq!(after, "X\r\n\r\nOne two.\r\n");
+
+        // The same text, though not the same bytes.
+        fs::write(store.working_copy_path(), "Same.\r\n\r\nMid.\r\n\r\nSame.").unwrap();
+        apply_suggestion(&store, &made.id, false, AGENT).unwrap();
+        assert_eq!(
+            store.read_working_copy().unwrap(),
+            "Same.\r\n\r\nMid.\r\n\r\nX"
+        );
+    }
+
+    #[test]
+    fn applying_after_edits_needs_the_text_it_was_made_for() {
+        let apply = |target: &str, edited: &str| {
+            let (_dir, store) = doc("Total: 10 units.\n\nCost: 20 dollars\nper unit.\n");
+            let made = suggest(&store, &quote(target, None), "X").unwrap().value;
+            fs::write(store.working_copy_path(), edited).unwrap();
+            let result = apply_suggestion(&store, &made.id, false, AGENT);
+            (result, store.read_working_copy().unwrap())
+        };
+        // The text is now elsewhere, exactly or but for whitespace.
+        for (target, edited) in [
+            ("20", "Total: 20 units.\n\nCost: 30 dollars\nper unit.\n"),
+            ("dollars\nper", "Total: 10 dollars per unit.\n\nCost: 20.\n"),
+            ("20", "Total: 20 dollars\nper unit.\n"),
+        ] {
+            let (result, after) = apply(target, edited);
+            let message = assert_fails(result, ErrorKind::StaleAnchor);
+            // Committing would attach the suggestion to that other text.
+            assert!(!message.contains("commit first"), "{message}");
+            assert!(!message.contains("commit and try again"), "{message}");
+            assert!(message.contains("undo them"), "{message}");
+            assert_eq!(after, edited);
+        }
+        // It was kept, with edits around it.
+        for (target, edited, expected) in [
+            (
+                "20",
+                "New.\n\nTotal: 15 units.\n\nPrice: 20 dollars\nper unit.\n",
+                "New.\n\nTotal: 15 units.\n\nPrice: X dollars\nper unit.\n",
+            ),
+            (
+                "dollars\nper",
+                "Total: 10 units.\n\nPrice: 20 dollars per unit.\n",
+                "Total: 10 units.\n\nPrice: 20 X unit.\n",
+            ),
+        ] {
+            let (result, after) = apply(target, edited);
+            result.unwrap();
+            assert_eq!(after, expected);
+        }
+    }
+
+    #[test]
+    fn a_token_is_looked_up_without_a_working_copy() {
+        let (_dir, store) = doc("One.\n");
+        let one = token(&store, 0);
+        fs::remove_file(store.working_copy_path()).unwrap();
+        let unknown = AnchorTarget::Token("deadbeef".into());
+        let message = assert_fails(suggest(&store, &unknown, "x"), ErrorKind::NoMatch);
+        assert!(message.contains("no block has the token"), "{message}");
+        suggest(&store, &one, "x").unwrap();
+    }
+
+    #[test]
+    fn comments_and_suggestions_have_the_same_targets() {
+        let (_dir, store) = doc("One\ntwo three.\n\nFour.\n");
+        for target in [
+            AnchorTarget::Line(2),
+            token(&store, 0),
+            quote("two", None),
+            quote("One two", None),
+        ] {
+            let suggested = suggest(&store, &target, "x").unwrap().value.anchor;
+            let new = NewComment {
+                target: Some(target),
+                ..on_line(1)
+            };
+            assert_eq!(comment(&store, new).unwrap().value.anchor, suggested);
+        }
+    }
+
+    #[test]
+    fn a_quote_that_is_not_there_lists_the_closest_blocks() {
+        const LONG: &str = "Revenue grew 40% last year, mostly from\nnew customers in the north.";
+        let (_dir, store) = doc(&format!("# Report\n\n{LONG}\n\n- Costs fell.\n- Zebras.\n"));
+        let revenue = || (3, LONG.to_string());
+        let costs = || (6, "Costs fell.".to_string());
+        for (text, closest) in [
+            ("Revenue grew 45% last year", vec![revenue()]),
+            ("mostly from old customers", vec![revenue()]),
+            ("REVENUE GREW", vec![revenue()]),
+            // Only the part that differs.
+            ("# Report\n\nRevenue grew 45% last year", vec![revenue()]),
+            // Each part is there, but not next to each other.
+            ("- Costs fell.\n- Revenue grew", vec![revenue(), costs()]),
+            // Longer than the block.
+            ("Costs fell. A lot, too.", vec![costs()]),
+            ("Something else entirely", vec![]),
+            ("***", vec![]),
+        ] {
+            let new = quoting(text);
+            let result = comment(&store, new);
+            let (message, mut places) = assert_no_target(&store, result, ErrorKind::NoMatch);
+            places.sort();
+            assert_eq!(places, closest, "{text}");
+            assert_eq!(
+                message.contains("the closest text is:\n  ["),
+                !closest.is_empty()
+            );
+            let result = suggest(&store, &quote(text, Some(1)), "x");
+            assert_no_target(&store, result, ErrorKind::NoMatch);
+        }
+        // The closest first, and at most 5.
+        let lines: Vec<String> = (0..9).map(|n| format!("- The item called {n}")).collect();
+        let (_dir, store) = doc(&format!("{}\n- The item called ten\n", lines.join("\n")));
+        let result = comment(&store, quoting("item called tan"));
+        let (_, places) = assert_no_target(&store, result, ErrorKind::NoMatch);
+        assert_eq!(places.len(), 5);
+        assert_eq!(places[0].0, 10);
+    }
+
+    #[test]
+    fn a_quote_in_several_places_lists_them() {
+        let (_dir, store) = doc("a b c\n\na\nb\n\n[a]: b\n[x a\nb]: c\n");
+        // An exact match is preferred to those that differ in whitespace.
+        suggest(&store, &quote("a b", None), "x").unwrap();
+
+        let (_dir, store) = doc("One a\nb. A a  b.\n");
+        let result = suggest(&store, &quote("a b", None), "x");
+        let (message, places) = assert_no_target(&store, result, ErrorKind::Ambiguous);
+        assert!(
+            message.contains("matches 2 places in HEAD, ignoring"),
+            "{message}"
+        );
+        assert!(message.contains("\n  2. line 2: b. A [a  b]."), "{message}");
+        assert_eq!(places[0], (1, "One [a\\nb]. A a  b.".to_string()));
+        let second = suggest(&store, &quote("a b", Some(2)), "x").unwrap().value;
+        assert_eq!(second.original(), "a  b");
+        let result = suggest(&store, &quote("a b", Some(3)), "x");
+        assert_fails(result, ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn an_outdated_token_writes_nothing() {
+        let (_dir, store) = doc("One.\n\nSame.\n\nSame.\n");
+        let (one, same) = (token(&store, 0), token(&store, 2));
+        commit_text(&store, "One!\n\nSame.\n\nSame.\n\nSame.\n");
+        for (target, kind, lines) in [
+            (&one, ErrorKind::NoMatch, vec![]),
+            (&same, ErrorKind::Ambiguous, vec![3, 5, 7]),
+            (&AnchorTarget::Token("x".into()), ErrorKind::NoMatch, vec![]),
+        ] {
+            let new = NewComment {
+                target: Some(target.clone()),
+                ..on_line(1)
+            };
+            let (_, places) = assert_no_target(&store, comment(&store, new), kind);
+            assert_eq!(places.iter().map(|p| p.0).collect::<Vec<_>>(), lines);
+            let result = suggest(&store, target, "x");
+            let (message, _) = assert_no_target(&store, result, kind);
+            assert!(message.contains("verso read --anchors"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_token_from_uncommitted_text_is_not_for_suggestions() {
+        let (_dir, store) = doc("The first draft.\n\nTwo.\n");
+        fs::write(store.working_copy_path(), "The final draft.\n\nTwo.\n").unwrap();
+        let result = suggest(&store, &token(&store, 0), "x");
+        let (message, places) = assert_no_target(&store, result, ErrorKind::DirtyWorkingCopy);
+        assert!(message.contains("commit first"), "{message}");
+        assert_eq!(places, [(1, "The first draft.".to_string())]);
+        // An unchanged block can still have one.
+        suggest(&store, &token(&store, 1), "2.").unwrap();
+    }
+
+    #[test]
+    fn suggestions_cannot_include_code_fences() {
+        let (_dir, store) = doc("One.\n\n```sh\nrun\n```\n\nTwo.\n");
+        for text in [
+            "sh",
+            "One.\n\n```sh\nrun",
+            "run\n```\n\nTwo",
+            "One. ```sh run ``` Two.",
+        ] {
+            let result = suggest(&store, &quote(text, None), "x");
+            let (message, _) = assert_no_target(&store, result, ErrorKind::InvalidInput);
+            assert!(message.contains("code fence"), "{text}: {message}");
+        }
+        suggest(&store, &quote("run", None), "x").unwrap();
+    }
+
     #[test]
     fn a_suggestion_for_another_revision_is_stale() {
         let (_dir, store) = doc("one\n");
-        let id = create_suggestion(&store, 1, "ONE", AGENT).unwrap().value.id;
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+            .unwrap()
+            .value
+            .id;
         let mut stored = store.read_comments().unwrap().remove(0);
         stored["anchor"]["rev"] = json!("a".repeat(64));
         store.append_comment(&stored.to_string()).unwrap();
@@ -3004,7 +3597,10 @@ mod tests {
     #[test]
     fn an_edit_made_meanwhile_is_reported() {
         let (_dir, store) = doc("one\n");
-        let id = create_suggestion(&store, 1, "ONE", AGENT).unwrap().value.id;
+        let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+            .unwrap()
+            .value
+            .id;
         let edit = outside_edit::before_next_write("one\n\ntwo\n");
         let changed = ErrorKind::WorkingCopyChanged;
         assert_fails(apply_suggestion(&store, &id, false, AGENT), changed);
@@ -3023,7 +3619,7 @@ mod tests {
         let invalid = ErrorKind::InvalidInput;
         // Out of range, blank, and a code fence.
         for line in [0, 9, 2, 3] {
-            let result = create_suggestion(&store, line, "x", AGENT);
+            let result = create_suggestion(&store, &AnchorTarget::Line(line), "x", AGENT);
             assert_fails(result, invalid);
         }
         for line in [0, 9, 2] {
@@ -3136,7 +3732,9 @@ mod tests {
         let comments = list_comments(&store, true).unwrap().value;
         assert_eq!(comments[1].stored_anchor_state, AnchorState::Stale);
 
-        let suggested = create_suggestion(&store, 3, "TWO", AGENT).unwrap().value;
+        let suggested = create_suggestion(&store, &AnchorTarget::Line(3), "TWO", AGENT)
+            .unwrap()
+            .value;
         assert_eq!(suggested.anchor_state, Some(AnchorState::Attached));
         let applied = apply_suggestion(&store, &suggested.id, true, AGENT).unwrap();
         assert_eq!(applied.value.suggestion.anchor_state, None);
@@ -3146,7 +3744,7 @@ mod tests {
     fn applying_a_suggestion_reports_everything_it_did() {
         let (_dir, store) = doc("one\n\ntwo\n");
         let suggest = |line, text| {
-            let created = create_suggestion(&store, line, text, AGENT);
+            let created = create_suggestion(&store, &AnchorTarget::Line(line), text, AGENT);
             created.unwrap().value.id
         };
         let id = suggest(1, "ONE");
@@ -3216,7 +3814,7 @@ mod tests {
             last_seen(&store) != before
         };
         let suggest = || {
-            let created = create_suggestion(&store, 1, "x", AGENT).unwrap();
+            let created = create_suggestion(&store, &AnchorTarget::Line(1), "x", AGENT).unwrap();
             created.value.id
         };
         assert!(recorded(&|| drop(comment(&store, on_line(1)).unwrap())));
@@ -3247,7 +3845,10 @@ mod tests {
         // One that fails after changing the file or HEAD is recorded too.
         for and_commit in [false, true] {
             let (_dir, store) = doc("one\n");
-            let id = create_suggestion(&store, 1, "ONE", AGENT).unwrap().value.id;
+            let id = create_suggestion(&store, &AnchorTarget::Line(1), "ONE", AGENT)
+                .unwrap()
+                .value
+                .id;
             let before = last_seen(&store);
             std::thread::sleep(std::time::Duration::from_millis(5));
             let _edit = outside_edit::before_each_write(|store| {

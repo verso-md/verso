@@ -13,7 +13,8 @@ use crate::objects::{Contributor, Revision};
 // Advisory file locking
 // ---------------------------------------------------------------------------
 
-/// Default lock wait timeout in seconds.
+/// Default lock wait timeout in seconds. verso-cli's tests have a copy, which
+/// must not be longer: `FULL_LOCK_WAIT`.
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 30;
 /// Maximum lock wait timeout in seconds (bounds `VERSO_LOCK_TIMEOUT`).
@@ -2246,6 +2247,13 @@ mod tests {
             );
         });
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// verso-cli's tests take anything faster than their copy of the default,
+    /// `FULL_LOCK_WAIT`, as proof that a held lock wasn't waited for.
+    #[test]
+    fn test_default_lock_timeout_is_not_below_the_copy_in_verso_cli() {
+        const { assert!(DEFAULT_LOCK_TIMEOUT_SECS >= 30) };
     }
 
     #[test]

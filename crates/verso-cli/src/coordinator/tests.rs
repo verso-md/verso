@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::consent;
+use crate::serve::ARRIVES;
 use crate::sync::tests::{
     clone, comment, commit, contributor, register, serve_remote, Remote, BASE,
 };
@@ -14,10 +15,12 @@ const TIMING: Timing = Timing {
 };
 /// Longer than several polls.
 const A_WHILE: Duration = Duration::from_millis(1200);
+/// When nothing has happened for this long, no more is expected.
+const QUIET: Duration = Duration::from_secs(3);
 
 /// A document in the index, whose remote has the same revision.
 struct Shared {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     store: Store,
     remote: Remote,
     id: String,
@@ -33,11 +36,16 @@ impl Shared {
         let remote = serve_remote(server, &[&store]).await;
         let id = register(&store);
         Shared {
-            _tmp: tmp,
+            tmp,
             store,
             remote,
             id,
         }
+    }
+
+    /// A registry that sees only this test's documents.
+    fn registry(&self) -> Arc<DocRegistry> {
+        DocRegistry::daemon_under(self.tmp.path())
     }
 
     fn set_auto_push(&self, on: bool) {
@@ -71,8 +79,8 @@ impl Shared {
     }
 }
 
-fn start(max_active: usize, timing: Timing) -> Arc<Coordinator> {
-    let registry = DocRegistry::daemon();
+fn start(doc: &Shared, max_active: usize, timing: Timing) -> Arc<Coordinator> {
+    let registry = doc.registry();
     let catalog = Catalog::new(registry.clone());
     catalog.set_max_active(max_active);
     let coordinator = Arc::new(Coordinator::new(catalog.clone(), registry, timing));
@@ -82,17 +90,34 @@ fn start(max_active: usize, timing: Timing) -> Arc<Coordinator> {
 }
 
 async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + ARRIVES;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
+/// Wait until `count` has stayed the same for [`QUIET`], and return it. Fails
+/// if it never does, as when each change leads to another. Doesn't notice
+/// tries that are further and further apart, as after failures.
+async fn settled<T: PartialEq + std::fmt::Debug>(what: &str, mut count: impl FnMut() -> T) -> T {
+    let deadline = Instant::now() + ARRIVES;
+    let mut last = count();
+    loop {
+        tokio::time::sleep(QUIET).await;
+        let now = count();
+        if now == last {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "{what} never settled: {now:?}");
+        last = now;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_active_document_syncs_both_ways_by_itself() {
     let doc = Shared::new().await;
-    let _coordinator = start(50, TIMING);
+    let _coordinator = start(&doc, 50, TIMING);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
 
     let head = doc.commit(&BASE.replace("Third", "3rd"));
@@ -101,10 +126,7 @@ async fn an_active_document_syncs_both_ways_by_itself() {
     wait_for("the comment", || doc.has_comment("c1")).await;
 
     // Neither side's news of a sync starts another.
-    tokio::time::sleep(A_WHILE).await;
-    let before = (doc.remote.pulls(), doc.remote.pushes());
-    tokio::time::sleep(A_WHILE).await;
-    assert_eq!((doc.remote.pulls(), doc.remote.pushes()), before);
+    settled("syncing", || (doc.remote.pulls(), doc.remote.pushes())).await;
     assert_eq!(doc.remote.pushes(), 1);
 }
 
@@ -112,7 +134,7 @@ async fn an_active_document_syncs_both_ways_by_itself() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_summary_says_whether_the_remote_is_the_same() {
     let doc = Shared::new().await;
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     let has = |what: &str| {
         let summary = coordinator.catalog.summary(&doc.id);
         format!("{summary:?}").contains(what)
@@ -167,7 +189,7 @@ async fn a_summary_says_whether_the_remote_is_the_same() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_cold_document_no_longer_matches_its_remote() {
     let doc = Shared::new().await;
-    let coordinator = start(0, TIMING);
+    let coordinator = start(&doc, 0, TIMING);
     let matches = || {
         coordinator.catalog.refresh().unwrap();
         let summary = coordinator.catalog.summary(&doc.id);
@@ -198,7 +220,7 @@ async fn a_write_that_no_command_records_is_noticed() {
         poll: Duration::from_secs(600),
         ..TIMING
     };
-    let coordinator = start(50, slow);
+    let coordinator = start(&doc, 50, slow);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
     wait_for("the check", || {
         doc.remote.checks() > 0 && coordinator.followed_count() == 1
@@ -213,7 +235,7 @@ async fn a_write_that_no_command_records_is_noticed() {
 async fn a_remote_without_sockets_is_polled() {
     let mut doc = Shared::new().await;
     doc.remote = doc.remote.without_sockets();
-    let _coordinator = start(50, TIMING);
+    let _coordinator = start(&doc, 50, TIMING);
     wait_for("a poll", || doc.remote.checks() > 2).await;
     assert_eq!(doc.remote.pulls(), 0, "nothing differs");
     doc.comment_on_remote("c1");
@@ -227,7 +249,7 @@ async fn a_sweep_finds_remote_comments_on_cold_documents() {
         sweep: Duration::from_millis(500),
         ..TIMING
     };
-    let coordinator = start(0, sweeping);
+    let coordinator = start(&doc, 0, sweeping);
     wait_for("a sweep", || doc.remote.checks() > 0).await;
     doc.comment_on_remote("c1");
     wait_for("the comment", || {
@@ -248,7 +270,7 @@ async fn an_excluded_document_never_syncs() {
         sweep: Duration::from_millis(200),
         ..TIMING
     };
-    let coordinator = start(50, sweeping);
+    let coordinator = start(&doc, 50, sweeping);
     let head = doc.commit(&BASE.replace("Third", "3rd"));
     doc.comment_on_remote("c1");
     wait_for("the index", || {
@@ -276,7 +298,7 @@ async fn an_excluded_document_never_syncs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_archived_document_stops_syncing_until_it_is_back() {
     let doc = Shared::new().await;
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
     index::set_archived(&doc.id, true).unwrap();
     wait_for("the socket to close", || {
@@ -321,7 +343,7 @@ async fn a_running_sync_stops_once_the_document_is_archived_or_forgotten() {
 async fn auto_push_off_keeps_commits_local_but_brings_in_the_remotes() {
     let doc = Shared::new().await;
     doc.set_auto_push(false);
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
     let head = doc.commit(&BASE.replace("Third", "3rd"));
     wait_for("the sync", || {
@@ -336,11 +358,14 @@ async fn auto_push_off_keeps_commits_local_but_brings_in_the_remotes() {
 
     // The two sides differ for good, which isn't pulled over and over, once
     // it is known what the remote had at the last sync.
-    doc.remote.announce();
-    tokio::time::sleep(A_WHILE).await;
-    let before = doc.remote.pulls();
-    doc.remote.announce();
-    tokio::time::sleep(A_WHILE).await;
+    let mut before = 0;
+    for _ in 0..2 {
+        before = doc.remote.pulls();
+        let checks = doc.remote.checks();
+        doc.remote.announce();
+        wait_for("a check", || doc.remote.checks() > checks).await;
+        settled("pulling", || doc.remote.pulls()).await;
+    }
     assert_eq!(doc.remote.pulls(), before);
     assert_eq!(doc.remote.pushes(), 0);
 
@@ -352,7 +377,7 @@ async fn auto_push_off_keeps_commits_local_but_brings_in_the_remotes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_file_is_let_go_and_picked_up_again() {
     let doc = Shared::new().await;
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
     let text = std::fs::read_to_string(doc.store.working_copy_path()).unwrap();
     std::fs::remove_file(doc.store.working_copy_path()).unwrap();
@@ -361,12 +386,9 @@ async fn a_missing_file_is_let_go_and_picked_up_again() {
     })
     .await;
     doc.comment_on_remote("c1");
-    let asked = || (doc.remote.checks(), doc.remote.pulls());
-    tokio::time::sleep(A_WHILE).await;
-    let before = asked();
-    tokio::time::sleep(A_WHILE).await;
-    assert_eq!(asked(), before);
-    assert!(coordinator.failures.lock().unwrap().is_empty());
+    settled("asking", || (doc.remote.checks(), doc.remote.pulls())).await;
+    let has_failures = || !coordinator.failures.lock().unwrap().is_empty();
+    wait_for("failures to be dropped", || !has_failures()).await;
 
     std::fs::write(doc.store.working_copy_path(), text).unwrap();
     register(&doc.store);
@@ -377,7 +399,7 @@ async fn a_missing_file_is_let_go_and_picked_up_again() {
 async fn a_failing_sync_is_tried_again_less_and_less_often() {
     let doc = Shared::new().await;
     doc.remote.refuse_pushes(Some("the disk is full"));
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
     let head = doc.commit(&BASE.replace("Third", "3rd"));
     wait_for("three tries", || doc.remote.pushes() >= 3).await;
@@ -400,7 +422,8 @@ async fn a_failing_sync_is_tried_again_less_and_less_often() {
         format!("{summary:?}").contains("sync_error: None")
     })
     .await;
-    assert!(coordinator.failures.lock().unwrap().is_empty());
+    let has_failures = || !coordinator.failures.lock().unwrap().is_empty();
+    wait_for("the failure to be dropped", || !has_failures()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -411,7 +434,7 @@ async fn an_unreachable_remote_is_reported_and_caught_up_with() {
     config.remotes.get_mut("origin").unwrap().url = "http://127.0.0.1:1".into();
     doc.store.write_config(&config).unwrap();
     consent::decide(&[("http://127.0.0.1:1", &doc.origin().1)], true).unwrap();
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the error", || {
         let summary = coordinator.catalog.summary(&doc.id);
         format!("{summary:?}").contains("failed to reach server")
@@ -427,7 +450,7 @@ async fn an_unreachable_remote_is_reported_and_caught_up_with() {
 #[tokio::test(flavor = "multi_thread")]
 async fn changes_held_back_by_edits_are_merged_after_a_commit() {
     let doc = Shared::new().await;
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
     let edited = BASE.replace("Third", "3rd");
     std::fs::write(doc.store.working_copy_path(), &edited).unwrap();
@@ -445,10 +468,11 @@ async fn changes_held_back_by_edits_are_merged_after_a_commit() {
         format!("{summary:?}").contains("commit them to merge")
     })
     .await;
-    tokio::time::sleep(A_WHILE).await;
+    // There is nothing to try again for. Two more are fine, for the edit and
+    // the news that may still have been on their way.
     let before = doc.remote.pulls();
-    tokio::time::sleep(A_WHILE).await;
-    assert_eq!(doc.remote.pulls(), before, "nothing to try again for");
+    let pulls = settled("pulling", || doc.remote.pulls()).await;
+    assert!(pulls <= before + 2, "{} more pulls", pulls - before);
 
     doc.commit(&edited);
     wait_for("the merge", || doc.is_current()).await;
@@ -461,17 +485,20 @@ async fn an_unreadable_document_is_not_read_over_and_over() {
     let doc = Shared::new().await;
     let log = doc.store.verso_dir().join("comments.jsonl");
     std::fs::write(&log, "not JSON\n").unwrap();
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the document", || coordinator.followed_count() == 1).await;
-    tokio::time::sleep(A_WHILE).await;
     // On macOS, each change to what is watched is one of these.
     let mut events = coordinator.registry.watcher().subscribe();
-    tokio::time::sleep(A_WHILE).await;
     let mut rescans = 0;
-    while let Ok(event) = events.try_recv() {
-        rescans += usize::from(event.need_rescan());
-    }
-    assert_eq!(rescans, 0);
+    let rescans = settled("watching", || {
+        while let Ok(event) = events.try_recv() {
+            rescans += usize::from(event.need_rescan());
+        }
+        rescans
+    })
+    .await;
+    // The first look at the document may still have been going on.
+    assert!(rescans <= 2, "{rescans} rescans");
 
     std::fs::write(&log, "").unwrap();
     let head = doc.commit(&BASE.replace("Third", "3rd"));
@@ -484,7 +511,7 @@ async fn a_document_locked_at_first_is_followed_once_it_can_be_read() {
     let doc = Shared::new().await;
     let lock = std::fs::File::create(doc.store.lock_path()).unwrap();
     lock.lock().unwrap();
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the document", || coordinator.followed_count() == 1).await;
     assert_eq!(doc.remote.sockets(), 0);
     drop(lock);
@@ -529,16 +556,15 @@ async fn sweeps_do_not_retry_a_failing_sync_early() {
         sweep: Duration::from_millis(100),
         ..TIMING
     };
-    let coordinator = start(50, sweeping);
+    let coordinator = start(&doc, 50, sweeping);
     wait_for("the socket", || doc.remote.sockets() > 0).await;
     doc.commit(&BASE.replace("Third", "3rd"));
     wait_for("a try", || doc.remote.pushes() > 0).await;
-    tokio::time::sleep(A_WHILE).await;
-    let (tries, checks) = (doc.remote.pushes(), doc.remote.checks());
+    let tries = settled("trying", || doc.remote.pushes()).await;
+    let checks = doc.remote.checks();
     // One more is fine: the first may not have known the remote's state.
     assert!(tries <= 2, "{tries} tries");
-    tokio::time::sleep(A_WHILE).await;
-    assert!(doc.remote.checks() > checks, "it was swept");
+    wait_for("more sweeps", || doc.remote.checks() > checks + 3).await;
     assert_eq!(doc.remote.pushes(), tries);
 
     // A change on either side, or the user, doesn't have to wait.
@@ -584,7 +610,7 @@ async fn nothing_is_uploaded_until_the_user_allows_it() {
     let theirs = commit(&server, &contributor("Bob"), &BASE.replace("First", "1st"));
     // The second time as after a restart.
     for _ in 0..2 {
-        let coordinator = start(50, TIMING);
+        let coordinator = start(&doc, 50, TIMING);
         wait_for("the sync", || {
             coordinator.last(&doc.id).is_some_and(|l| l.report.held)
         })
@@ -606,7 +632,7 @@ async fn nothing_is_uploaded_until_the_user_allows_it() {
         doc.store.overwrite_working_copy(&merged).unwrap();
         doc.commit(&merged);
     }
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the sync", || coordinator.last(&doc.id).is_some()).await;
     doc.decide(false);
     wait_for("the answer", || coordinator.catalog.held().is_empty()).await;
@@ -625,7 +651,7 @@ async fn a_cold_document_is_uploaded_soon_after_it_is_allowed() {
     let doc = Shared::new().await;
     doc.undecide();
     let head = doc.commit(&BASE.replace("Third", "3rd"));
-    let coordinator = start(0, TIMING);
+    let coordinator = start(&doc, 0, TIMING);
     wait_for("the sync", || {
         coordinator.last(&doc.id).is_some_and(|l| l.report.held)
     })
@@ -639,7 +665,7 @@ async fn a_cold_document_is_uploaded_soon_after_it_is_allowed() {
 async fn an_up_to_date_document_waits_for_the_user_too() {
     let doc = Shared::new().await;
     doc.undecide();
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the check", || doc.remote.checks() > 0).await;
     let last = coordinator.sync_now(&doc.id).await.unwrap();
     assert!(!last.report.held, "nothing to upload yet");
@@ -658,7 +684,7 @@ async fn an_up_to_date_document_waits_for_the_user_too() {
     })
     .await;
     // As after a restart.
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the sync", || {
         coordinator.last(&doc.id).is_some_and(|l| l.report.held)
     })
@@ -678,7 +704,7 @@ async fn a_remote_never_used_from_this_machine_is_not_contacted() {
     let (url, id) = doc.origin();
     consent::forget(&url, &id);
     let head = doc.commit(&BASE.replace("Third", "3rd"));
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the index", || !coordinator.catalog.held().is_empty()).await;
     coordinator.sync_all();
     let error = coordinator.sync_now(&doc.id).await.unwrap_err();
@@ -721,7 +747,7 @@ async fn a_push_by_hand_is_no_answer() {
     let doc = Shared::new().await;
     doc.undecide();
     doc.commit(&BASE.replace("Third", "3rd"));
-    let coordinator = start(50, TIMING);
+    let coordinator = start(&doc, 50, TIMING);
     wait_for("the sync", || {
         coordinator.last(&doc.id).is_some_and(|l| l.report.held)
     })
@@ -741,7 +767,7 @@ async fn a_push_by_hand_is_no_answer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_starts_even_if_the_catalog_could_not_load_at_first() {
     let doc = Shared::new().await;
-    let registry = DocRegistry::daemon();
+    let registry = doc.registry();
     let catalog = Catalog::new(registry.clone());
     let coordinator = Arc::new(Coordinator::new(catalog, registry, TIMING));
     coordinator.start();
@@ -755,7 +781,7 @@ async fn a_cold_document_whose_server_is_gone_waits_between_tries() {
     config.remotes.get_mut("origin").unwrap().url = "http://127.0.0.1:1".into();
     doc.store.write_config(&config).unwrap();
     consent::set_up("http://127.0.0.1:1", &doc.origin().1).unwrap();
-    let registry = DocRegistry::daemon();
+    let registry = doc.registry();
     let catalog = Catalog::new(registry.clone());
     catalog.set_max_active(0);
     let slow = Timing {

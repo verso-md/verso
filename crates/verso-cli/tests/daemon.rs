@@ -235,12 +235,31 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// How long to wait for something that must happen. Only a failure waits this
+/// long, so it allows for a heavily loaded machine.
+const ARRIVES: Duration = Duration::from_secs(60);
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + ARRIVES;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Delete `dir`, again if a running daemon creates a file in it meanwhile, such
+/// as a lock.
+fn remove_dir_all(dir: &Path) {
+    wait_for(
+        "the directory to be deleted",
+        || match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
+            result => {
+                result.unwrap();
+                true
+            }
+        },
+    );
 }
 
 #[test]
@@ -1005,9 +1024,7 @@ impl Events {
 
     fn subscribe_raw(port: u16, auth: &str, query: &str) -> Self {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        stream.set_read_timeout(Some(ARRIVES)).unwrap();
         let token = auth.trim().strip_prefix("Authorization: ").unwrap();
         let request = tungstenite::http::Request::builder()
             .uri(format!("ws://127.0.0.1:{port}/graphql"))
@@ -1989,7 +2006,7 @@ fn an_unpacked_documents_remote_is_not_synced_with_until_allowed() {
     std::fs::copy(dir.join("a/plan.verso"), &theirs).unwrap();
     unpack(&["--force"]);
     assert!(is_excluded());
-    std::fs::remove_dir_all(there.join("b/.verso.plan")).unwrap();
+    remove_dir_all(&there.join("b/.verso.plan"));
     std::fs::remove_file(&unpacked).unwrap();
     unpack(&[]);
     assert!(is_excluded(), "by the index");
@@ -2368,7 +2385,7 @@ fn an_exclusion_belongs_to_the_document_not_to_its_path() {
             copy_dir(&dir.join("a"), &dir.join("b"));
             let copy = dir.join("b/plan.md");
             env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
-            std::fs::remove_dir_all(dir.join("a")).unwrap();
+            remove_dir_all(&dir.join("a"));
             std::fs::rename(dir.join("b"), dir.join("a")).unwrap();
         }),
         ("copied back", "a", |env, dir, _| {
@@ -2414,7 +2431,7 @@ fn only_the_excluded_copy_is_excluded() {
     copy_dir(&dir.join("a"), &dir.join("b"));
     let copy = dir.join("b/plan.md");
     env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
-    std::fs::remove_dir_all(dir.join("b")).unwrap();
+    remove_dir_all(&dir.join("b"));
     env.ok(&["daemon", "start"]);
     wait_for("the push", || pushes() > 0);
 }

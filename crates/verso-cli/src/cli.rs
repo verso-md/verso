@@ -818,13 +818,16 @@ enum CommentAction {
         /// Comment text
         body: String,
         /// Line number to attach the comment to (1-based)
-        #[arg(short, long, conflicts_with_all = ["reply_to", "quote"])]
+        #[arg(short, long, conflicts_with_all = ["reply_to", "quote", "anchor"])]
         line: Option<usize>,
+        /// Anchor the comment to the block with this token, as printed by
+        /// `verso read --anchors`
+        #[arg(long, value_name = "TOKEN", conflicts_with_all = ["reply_to", "quote"])]
+        anchor: Option<String>,
         /// Anchor the comment to the span of the committed (HEAD) content that
-        /// exactly matches TEXT. TEXT must occur exactly once unless --occurrence
-        /// picks a match; it may span paragraphs. TEXT is normalized like document
-        /// content first (line endings, whitespace before line breaks, NFC), but
-        /// is otherwise matched exactly.
+        /// matches TEXT. TEXT must occur exactly once unless --occurrence picks a
+        /// match; it may span paragraphs. If TEXT doesn't occur, a span that
+        /// differs from it only in whitespace, such as line wrapping, matches.
         #[arg(
             short,
             long,
@@ -835,7 +838,7 @@ enum CommentAction {
         quote: Option<String>,
         /// With --quote, anchor to the Nth match (1-based) when TEXT occurs more
         /// than once in HEAD
-        #[arg(long, value_name = "N", requires = "quote", conflicts_with_all = ["line", "reply_to"])]
+        #[arg(long, value_name = "N", requires = "quote", conflicts_with_all = ["line", "anchor", "reply_to"])]
         occurrence: Option<usize>,
         /// Override comment author (format: "Name <email>")
         #[arg(long)]
@@ -844,8 +847,8 @@ enum CommentAction {
         #[arg(long)]
         timestamp: Option<String>,
         /// Reply to an existing comment (comment ID or unique prefix). Replies MUST
-        /// have a null anchor (spec §15.3), so --line and --quote are not allowed
-        /// with --reply-to.
+        /// have a null anchor (spec §15.3), so --line, --anchor and --quote are not
+        /// allowed with --reply-to.
         #[arg(long)]
         reply_to: Option<String>,
     },
@@ -864,16 +867,34 @@ enum CommentAction {
 
 #[derive(Subcommand)]
 enum SuggestAction {
-    /// Suggest a replacement for a line
-    #[command(name = "create", alias = "new")]
+    /// Suggest a replacement for a line, a block or quoted text
+    #[command(
+        name = "create",
+        alias = "new",
+        group(clap::ArgGroup::new("target").required(true).args(["line", "anchor", "quote"]))
+    )]
     Create {
         /// Line number to suggest a replacement for (1-based)
         #[arg(short, long)]
-        line: usize,
+        line: Option<usize>,
+        /// Suggest a replacement for the block with this token, as printed by
+        /// `verso read --anchors`
+        #[arg(long, value_name = "TOKEN")]
+        anchor: Option<String>,
+        /// Suggest a replacement for the span of the committed (HEAD) content that
+        /// matches TEXT. TEXT must occur exactly once unless --occurrence picks a
+        /// match; it may span lines. If TEXT doesn't occur, a span that differs
+        /// from it only in whitespace, such as line wrapping, matches.
+        #[arg(short, long, value_name = "TEXT", allow_hyphen_values = true)]
+        quote: Option<String>,
+        /// With --quote, use the Nth match (1-based) when TEXT occurs more than
+        /// once in HEAD
+        #[arg(long, value_name = "N", requires = "quote", conflicts_with_all = ["line", "anchor"])]
+        occurrence: Option<usize>,
         /// Replacement text (omit when using --delete)
         #[arg(required_unless_present = "delete")]
         replacement: Option<String>,
-        /// Suggest deleting the anchored line (mutually exclusive with replacement)
+        /// Suggest deleting the anchored text (mutually exclusive with replacement)
         #[arg(long, conflicts_with = "replacement")]
         delete: bool,
     },
@@ -1059,17 +1080,14 @@ pub async fn run(cli: Cli) -> Result<()> {
                 CommentAction::Add {
                     body,
                     line,
+                    anchor,
                     quote,
                     occurrence,
                     author,
                     timestamp,
                     reply_to,
                 } => {
-                    let target = match (line, quote) {
-                        (Some(l), _) => Some(AnchorTarget::Line(l)),
-                        (None, Some(text)) => Some(AnchorTarget::Quote { text, occurrence }),
-                        (None, None) => None,
-                    };
+                    let target = anchor_target(line, anchor, quote, occurrence);
                     cmd_comment_add(file, &body, target, author, timestamp, reply_to, cli.quiet)?;
                 }
                 CommentAction::List { all } => return cmd_comment_list(file, all),
@@ -1290,6 +1308,18 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The target given by `--line`, `--anchor` or `--quote`. Clap allows only one.
+fn anchor_target(
+    line: Option<usize>,
+    anchor: Option<String>,
+    quote: Option<String>,
+    occurrence: Option<usize>,
+) -> Option<AnchorTarget> {
+    line.map(AnchorTarget::Line)
+        .or(anchor.map(AnchorTarget::Token))
+        .or(quote.map(|text| AnchorTarget::Quote { text, occurrence }))
 }
 
 fn abbreviate(rev_id: &str) -> &str {
@@ -2729,9 +2759,15 @@ fn cmd_suggest(file: PathBuf, action: SuggestAction, quiet: bool) -> Result<()> 
     match action {
         SuggestAction::Create {
             line,
+            anchor,
+            quote,
+            occurrence,
             replacement,
             delete,
         } => {
+            let target = anchor_target(line, anchor, quote, occurrence)
+                // unreachable: clap requires one of them
+                .context("provide --line, --anchor or --quote")?;
             let replacement_str = match (replacement, delete) {
                 (Some(r), false) => r,
                 (None, true) => String::new(),
@@ -2740,7 +2776,7 @@ fn cmd_suggest(file: PathBuf, action: SuggestAction, quiet: bool) -> Result<()> 
                 // unreachable: clap enforces conflicts_with = "replacement"
                 (Some(_), true) => bail!("--delete and replacement text are mutually exclusive"),
             };
-            cmd_suggest_create(file, line, &replacement_str, quiet)
+            cmd_suggest_create(file, &target, &replacement_str, quiet)
         }
         SuggestAction::List { all } => cmd_suggest_list(file, all),
         SuggestAction::Apply {
@@ -2754,13 +2790,21 @@ fn cmd_suggest(file: PathBuf, action: SuggestAction, quiet: bool) -> Result<()> 
     }
 }
 
-fn cmd_suggest_create(file: PathBuf, line: usize, replacement: &str, quiet: bool) -> Result<()> {
+fn cmd_suggest_create(
+    file: PathBuf,
+    target: &AnchorTarget,
+    replacement: &str,
+    quiet: bool,
+) -> Result<()> {
     let store = open_document(&file)?;
-    let created = ops::create_suggestion(&store, line, replacement, current_agent());
+    let created = ops::create_suggestion(&store, target, replacement, current_agent());
     let suggestion = finish(created, quiet)?;
     if !quiet {
         println!("Created suggestion {}", suggestion.id);
-        println!("  Line {}: \"{}\"", line, suggestion.original());
+        match target {
+            AnchorTarget::Line(line) => println!("  Line {line}: \"{}\"", suggestion.original()),
+            _ => println!("  Original: \"{}\"", suggestion.original()),
+        }
         print_replacement(&suggestion);
     }
     Ok(())
@@ -2768,7 +2812,7 @@ fn cmd_suggest_create(file: PathBuf, line: usize, replacement: &str, quiet: bool
 
 fn print_replacement(suggestion: &ops::SuggestionInfo) {
     if suggestion.replacement.is_empty() {
-        println!("  Delete line");
+        println!("  Delete this text");
     } else {
         println!("  Replacement: \"{}\"", suggestion.replacement);
     }
@@ -8114,7 +8158,7 @@ fn cmd_recent() -> Result<()> {
 mod tests {
     use super::*;
     use crate::ops::{
-        asset_status, build_anchor, build_quote_anchor, canonicalize_quote, fence_delimiter_lines,
+        asset_status, canonicalize_quote, comment_anchor, fence_delimiter_lines,
         format_contributor_display_with_fallback, is_working_copy_changed, outside_edit,
         resolve_suggestion_id,
     };
@@ -10619,6 +10663,22 @@ mod tests {
         store
     }
 
+    fn build_anchor(store: &Store, line: usize) -> Result<Anchor> {
+        comment_anchor(store, &AnchorTarget::Line(line))
+    }
+
+    fn build_quote_anchor(store: &Store, quote: &str, n: Option<usize>) -> Result<Anchor> {
+        let target = AnchorTarget::Quote {
+            text: quote.to_string(),
+            occurrence: n,
+        };
+        comment_anchor(store, &target)
+    }
+
+    fn suggest_line(file: PathBuf, line: usize, replacement: &str, quiet: bool) -> Result<()> {
+        cmd_suggest_create(file, &AnchorTarget::Line(line), replacement, quiet)
+    }
+
     fn add_quote_comment(dir: &Path, quote: &str) -> Result<()> {
         cmd_comment_add(
             dir.join("document.md"),
@@ -11069,7 +11129,7 @@ mod tests {
             true,
         );
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("empty"));
+        assert!(result.unwrap_err().to_string().contains("blank"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -12323,7 +12383,7 @@ mod tests {
     #[test]
     fn test_suggest_create_and_list() {
         let dir = setup_doc("# Title\n\nFirst line.\nSecond line.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "Better first line.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "Better first line.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let sug = find_suggestion(&store);
@@ -12335,9 +12395,45 @@ mod tests {
     }
 
     #[test]
+    fn test_anchor_target_arguments() {
+        let parses = |command: &str, args: &[&str]| {
+            let base = ["verso", command, "doc.md"];
+            Cli::try_parse_from(base.iter().chain(args)).is_ok()
+        };
+        for target in [
+            &["--line", "1"][..],
+            &["--anchor", "3f9a12cd.2of3"],
+            &["--quote", "- x"],
+            &["-q", "x", "--occurrence", "2"],
+        ] {
+            let with = |start: &[&'static str], end: &[&'static str]| [start, target, end].concat();
+            assert!(
+                parses("suggest", &with(&["create"], &["new"])),
+                "{target:?}"
+            );
+            assert!(parses("suggest", &with(&["create"], &["--delete"])));
+            assert!(parses("comment", &with(&["add", "hm"], &[])), "{target:?}");
+            assert!(!parses(
+                "comment",
+                &with(&["add", "hm"], &["--reply-to", "abc"])
+            ));
+            for other in [["--line", "2"], ["--anchor", "3f9a12cd"], ["--quote", "y"]] {
+                assert!(!parses("suggest", &with(&["create", "new"], &other)));
+                assert!(!parses("comment", &with(&["add", "hm"], &other)));
+            }
+        }
+        assert!(!parses("suggest", &["create", "new"]));
+        for target in [["--line", "1"], ["--anchor", "3f9a12cd"]] {
+            let with = |start: &[&'static str]| [start, &target, &["--occurrence", "1"]].concat();
+            assert!(!parses("suggest", &with(&["create", "new"])));
+            assert!(!parses("comment", &with(&["add", "hm"])));
+        }
+    }
+
+    #[test]
     fn test_suggest_create_line_out_of_range() {
         let dir = setup_doc("# Title\n\nOne line.\n");
-        let result = cmd_suggest_create(dir.join("document.md"), 100, "nope", true);
+        let result = suggest_line(dir.join("document.md"), 100, "nope", true);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("out of range"));
         fs::remove_dir_all(&dir).unwrap();
@@ -12348,11 +12444,11 @@ mod tests {
         let dir = setup_doc("# Title\n\n```rust\nfn main() {}\n```\n");
         let doc = dir.join("document.md");
         for line in [3, 5] {
-            let err = cmd_suggest_create(doc.clone(), line, "", true).unwrap_err();
+            let err = suggest_line(doc.clone(), line, "", true).unwrap_err();
             assert!(err.to_string().contains("code fence"), "line {line}: {err}");
         }
         // A line inside the block is fine.
-        cmd_suggest_create(doc.clone(), 4, "fn main() { run() }", true).unwrap();
+        suggest_line(doc.clone(), 4, "fn main() { run() }", true).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -12461,7 +12557,7 @@ mod tests {
     #[test]
     fn test_suggest_create_line_zero() {
         let dir = setup_doc("# Title\n");
-        let result = cmd_suggest_create(dir.join("document.md"), 0, "nope", true);
+        let result = suggest_line(dir.join("document.md"), 0, "nope", true);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("1 or greater"));
         fs::remove_dir_all(&dir).unwrap();
@@ -12470,7 +12566,7 @@ mod tests {
     #[test]
     fn test_suggest_apply() {
         let dir = setup_doc("# Title\n\nOld text here.\nKeep this.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New text here.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New text here.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -12486,7 +12582,7 @@ mod tests {
     }
 
     /// Append a pending suggestion with an arbitrary anchor directly to the
-    /// store, bypassing `cmd_suggest_create`'s whole-line anchoring so tests
+    /// store, bypassing `suggest create --line`'s whole-line anchoring so tests
     /// can exercise phrase-level anchors (e.g. anchors authored in the web UI).
     fn create_suggestion_with_anchor(store: &Store, exact: &str, replacement: &str) -> String {
         let head = store.read_head().unwrap().unwrap();
@@ -12642,7 +12738,7 @@ mod tests {
     #[test]
     fn test_suggest_apply_with_commit() {
         let dir = setup_doc("# Title\n\nOld text.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New text.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New text.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let head_before = store.read_head().unwrap().unwrap();
@@ -12659,7 +12755,7 @@ mod tests {
     #[test]
     fn test_suggest_reject() {
         let dir = setup_doc("# Title\n\nSome line.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "Replacement.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "Replacement.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -12681,7 +12777,7 @@ mod tests {
     #[test]
     fn test_suggest_reject_with_reason_records_the_current_author() {
         let dir = setup_doc("# Title\n\nSome line.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "Replacement.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "Replacement.", true).unwrap();
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let bob = set_author(&store, "Bob", "bob@example.com");
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -12706,7 +12802,7 @@ mod tests {
         for commit in [false, true] {
             let dir = setup_doc("# Title\n\nSome line.\n");
             for text in ["One.", "Two."] {
-                cmd_suggest_create(dir.join("document.md"), 3, text, true).unwrap();
+                suggest_line(dir.join("document.md"), 3, text, true).unwrap();
             }
             let store = Store::open_for_file(&dir.join("document.md")).unwrap();
             let bob = set_author(&store, "Bob", "bob@example.com");
@@ -12766,7 +12862,7 @@ mod tests {
     #[test]
     fn test_suggest_apply_already_accepted() {
         let dir = setup_doc("# Title\n\nLine.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -12782,7 +12878,7 @@ mod tests {
     #[test]
     fn test_suggest_reject_already_rejected() {
         let dir = setup_doc("# Title\n\nLine.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -12798,7 +12894,7 @@ mod tests {
     #[test]
     fn test_suggest_id_prefix_resolution() {
         let dir = setup_doc("# Title\n\nLine.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let full_id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -12819,14 +12915,28 @@ mod tests {
     #[test]
     fn test_suggest_apply_ambiguous_text() {
         let dir = setup_doc("# Title\n\nSame line.\nSame line.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "Different.", true).unwrap();
+        suggest_line(dir.join("document.md"), 4, "Different.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
 
+        // After an edit, it isn't known which line is which.
+        store
+            .overwrite_working_copy("# Title\n\nNew.\nSame line.\nSame line.\n")
+            .unwrap();
         let result = cmd_suggest_apply(dir.join("document.md"), &id, false, true);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("ambiguous"));
+
+        // Without one, the anchor's position says.
+        store
+            .overwrite_working_copy("# Title\n\nSame line.\nSame line.\n")
+            .unwrap();
+        cmd_suggest_apply(dir.join("document.md"), &id, false, true).unwrap();
+        assert_eq!(
+            store.read_working_copy().unwrap(),
+            "# Title\n\nSame line.\nDifferent.\n"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -12834,7 +12944,7 @@ mod tests {
     #[test]
     fn test_suggest_apply_with_commit_sets_applied_in_rev() {
         let dir = setup_doc("# Title\n\nOld text.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New text.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New text.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -12851,7 +12961,7 @@ mod tests {
     #[test]
     fn test_suggest_apply_orphaned_anchor() {
         let dir = setup_doc("# Title\n\nOld line.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New line.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New line.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         store
@@ -12871,7 +12981,7 @@ mod tests {
     #[test]
     fn test_suggest_apply_after_commit_leaving_anchor_unchanged() {
         let dir = setup_doc("# Title\n\nOld line.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New line.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New line.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         store
@@ -12901,7 +13011,7 @@ mod tests {
         let line = "try leaving a comment or a suggestion of your own.";
         let dir = setup_doc(&format!("# Title\n\nOpen this, and\n{line}\n"));
         let doc = dir.join("document.md");
-        cmd_suggest_create(
+        suggest_line(
             doc.clone(),
             4,
             "try leaving a short comment of your own.",
@@ -12947,7 +13057,7 @@ mod tests {
     fn test_suggest_apply_ignores_stale_offsets_in_overlap_check() {
         let dir = setup_doc("# Title\n\nAlpha line.\nBeta line.\n");
         let doc = dir.join("document.md");
-        cmd_suggest_create(doc.clone(), 4, "Beta row.", true).unwrap();
+        suggest_line(doc.clone(), 4, "Beta row.", true).unwrap();
         let store = Store::open_for_file(&doc).unwrap();
         let stale_id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
 
@@ -12958,7 +13068,7 @@ mod tests {
         cmd_commit(doc.clone(), Some("edit"), true).unwrap();
         assert_ne!(find_suggestion(&store)["anchor_state"], "attached");
 
-        cmd_suggest_create(doc.clone(), 5, "Alpha row.", true).unwrap();
+        suggest_line(doc.clone(), 5, "Alpha row.", true).unwrap();
         let alpha_id = find_suggestion_by_id(&store, &stale_id)["id"]
             .as_str()
             .unwrap()
@@ -12980,7 +13090,7 @@ mod tests {
     fn test_suggest_apply_refuses_stale_anchor() {
         let dir = setup_doc("# Title\n\nOld line.\n");
         let doc = dir.join("document.md");
-        cmd_suggest_create(doc.clone(), 3, "New line.", true).unwrap();
+        suggest_line(doc.clone(), 3, "New line.", true).unwrap();
         let store = Store::open_for_file(&doc).unwrap();
         let mut sug = find_suggestion(&store);
         sug["anchor_state"] = serde_json::json!("stale");
@@ -13062,7 +13172,7 @@ mod tests {
     #[test]
     fn test_suggest_reject_updates_last_modified() {
         let dir = setup_doc("# Title\n\nLine.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -13082,7 +13192,7 @@ mod tests {
         // suggestion would delete the line or replace it.
         let dir = setup_doc("# Title\n\nBlank line above is line 2.\n");
         for replacement in ["", "Inserted."] {
-            let err = cmd_suggest_create(dir.join("document.md"), 2, replacement, true)
+            let err = suggest_line(dir.join("document.md"), 2, replacement, true)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("line 2 is blank"), "{err}");
@@ -13099,7 +13209,7 @@ mod tests {
     #[test]
     fn test_suggest_create_delete() {
         let dir = setup_doc("# Title\n\nLine to delete.\nKeep this.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let sug = find_suggestion(&store);
@@ -13113,7 +13223,7 @@ mod tests {
     #[test]
     fn test_suggest_apply_deletion() {
         let dir = setup_doc("# Title\n\nLine to delete.\nKeep this.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -13133,7 +13243,7 @@ mod tests {
         // A file with no trailing newline: deleting the last line should leave
         // only the preceding content unchanged (no newline to consume).
         let dir = setup_doc("# Title\n\nLast line");
-        cmd_suggest_create(dir.join("document.md"), 3, "", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -13212,8 +13322,8 @@ mod tests {
     fn test_suggest_apply_marks_overlapping_not_applicable() {
         let dir = setup_doc("# Title\n\nTarget line here.\nOther line.\n");
 
-        cmd_suggest_create(dir.join("document.md"), 3, "First replacement.", true).unwrap();
-        cmd_suggest_create(dir.join("document.md"), 3, "Second replacement.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "First replacement.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "Second replacement.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let first_id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -13229,8 +13339,8 @@ mod tests {
     #[test]
     fn test_suggest_list_filters_pending_by_default() {
         let dir = setup_doc("# Title\n\nLine A.\nLine B.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New A.", true).unwrap();
-        cmd_suggest_create(dir.join("document.md"), 4, "New B.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New A.", true).unwrap();
+        suggest_line(dir.join("document.md"), 4, "New B.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let first_id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -13250,7 +13360,7 @@ mod tests {
     #[test]
     fn test_suggest_apply_updates_last_modified() {
         let dir = setup_doc("# Title\n\nOld.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "New.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "New.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
@@ -13404,7 +13514,7 @@ mod tests {
         let doc = dir.join("document.md");
         let store = Store::open_for_file(&doc).unwrap();
         let head = store.read_head().unwrap();
-        cmd_suggest_create(doc.clone(), 1, "ONE", true).unwrap();
+        suggest_line(doc.clone(), 1, "ONE", true).unwrap();
         let id = find_suggestion(&store)["id"].as_str().unwrap().to_string();
 
         let outside = "one\n\ntwo\n\noutside\n";
@@ -13608,7 +13718,7 @@ mod tests {
         cmd_unpack(dest_bundle, false, true).unwrap();
 
         let store_b = Store::open_for_file(&doc_b).unwrap();
-        cmd_suggest_create(doc_b.clone(), 3, "New line.", true).unwrap();
+        suggest_line(doc_b.clone(), 3, "New line.", true).unwrap();
 
         store_a
             .overwrite_working_copy("# Title\n\nOld line.\nExtra.\n")
@@ -13683,7 +13793,7 @@ mod tests {
         cmd_commit(doc_b.clone(), Some("rev 2"), true).unwrap();
         let rev_2 = store_b.read_head().unwrap().unwrap();
 
-        cmd_suggest_create(doc_a.clone(), 3, "New line.", true).unwrap();
+        suggest_line(doc_a.clone(), 3, "New line.", true).unwrap();
         let _ = fs::remove_file(&bundle_path);
         cmd_pack(
             doc_a,
@@ -14108,7 +14218,7 @@ mod tests {
     #[test]
     fn test_classify_new_suggestion() {
         let dir = setup_doc("# Title\n\nFirst line.\nSecond line.\n");
-        cmd_suggest_create(dir.join("document.md"), 3, "Better first line.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "Better first line.", true).unwrap();
 
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let all_objs = store.read_comments().unwrap();
@@ -14126,7 +14236,7 @@ mod tests {
     fn test_classify_applied_suggestion() {
         let dir = setup_doc("# Title\n\nFirst line.\nSecond line.\n");
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
-        cmd_suggest_create(dir.join("document.md"), 3, "Better first line.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "Better first line.", true).unwrap();
         let sug = find_suggestion(&store);
         let sug_id = sug["id"].as_str().unwrap().to_string();
         cmd_suggest_apply(dir.join("document.md"), &sug_id, true, true).unwrap();
@@ -14143,7 +14253,7 @@ mod tests {
     fn test_classify_rejected_suggestion() {
         let dir = setup_doc("# Title\n\nFirst line.\nSecond line.\n");
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
-        cmd_suggest_create(dir.join("document.md"), 3, "Better first line.", true).unwrap();
+        suggest_line(dir.join("document.md"), 3, "Better first line.", true).unwrap();
         let sug = find_suggestion(&store);
         let sug_id = sug["id"].as_str().unwrap().to_string();
         cmd_suggest_reject(dir.join("document.md"), &sug_id, None, true).unwrap();
@@ -18197,7 +18307,7 @@ mod tests {
         let dir = setup_doc("# Title\n\nA line.\n");
         let doc = dir.join("document.md");
         cmd_comment_add(doc.clone(), "Hm", None, None, None, None, true).unwrap();
-        cmd_suggest_create(doc.clone(), 3, "Another line.", true).unwrap();
+        cmd_suggest_create(doc.clone(), &AnchorTarget::Line(3), "Another line.", true).unwrap();
         let (src, revs) = three_asset_revs(&dir);
         src.write_head(&revs[2]).unwrap();
         src.append_contributor(&Contributor {

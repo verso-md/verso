@@ -225,7 +225,7 @@ fn line_diff_exceeds_cap(base: &str, modified: &str) -> bool {
 /// The greedy forward search from Myers' paper, stopped after `max` steps:
 /// O((N+M)·`max`) time, O(`max`) space beyond the inputs. The answer depends
 /// only on the exact edit distance, not on which minimal script a diff picks.
-fn edit_distance_exceeds<T: PartialEq>(a: &[T], b: &[T], max: usize) -> bool {
+pub(crate) fn edit_distance_exceeds<T: PartialEq>(a: &[T], b: &[T], max: usize) -> bool {
     // Trimming a common prefix and suffix doesn't change the distance.
     let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[prefix..], &b[prefix..]);

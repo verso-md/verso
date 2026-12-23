@@ -1,3 +1,4 @@
+use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::cell::OnceCell;
@@ -102,6 +103,8 @@ fn bounded_levenshtein(
         let lo = i.saturating_sub(max_dist);
         let hi = std::cmp::min(m, i + max_dist);
 
+        #[cfg(test)]
+        tests::LEVENSHTEIN_CELLS.with(|c| c.set(c.get() + width as u64));
         curr.iter_mut().for_each(|v| *v = INF);
         let mut row_min = INF;
         if lo == 0 {
@@ -902,6 +905,15 @@ fn push_block_separator(
 /// sources, both when re-anchoring comments/suggestions and when applying a
 /// suggestion's replacement text.
 pub fn find_ws_insensitive_matches(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    ws_insensitive_matches(haystack, needle, usize::MAX)
+}
+
+/// The first `limit` of [`find_ws_insensitive_matches`].
+fn ws_insensitive_matches(
+    haystack: &str,
+    needle: &str,
+    limit: usize,
+) -> Vec<std::ops::Range<usize>> {
     let normalized_needle = normalize_ws(needle);
     if normalized_needle.trim().is_empty() {
         return Vec::new();
@@ -909,7 +921,7 @@ pub fn find_ws_insensitive_matches(haystack: &str, needle: &str) -> Vec<std::ops
     let (normalized_haystack, map) = normalize_ws_with_map(haystack);
     // Overlapping occurrences count: `"a a"` occurs twice in `"a\na\na"`, and
     // callers use the count to decide whether a match is unique.
-    find_all_overlapping(&normalized_haystack, &normalized_needle, usize::MAX)
+    find_all_overlapping(&normalized_haystack, &normalized_needle, limit)
         .into_iter()
         .map(|pos| {
             let start = map_ws_offset(&map, pos);
@@ -1513,6 +1525,8 @@ pub fn reanchor_all_comments(
 }
 
 /// Find the text span of `anchor.exact` in `content`, using prefix/suffix for disambiguation.
+/// If several matches have that context, the one nearest `anchor.start` is taken (the earlier
+/// one in a tie), which is the anchored one when `content` is what the anchor was made for.
 ///
 /// Returns `(start, end)` **byte** offsets into `content`, or `None` if not found. Note that
 /// `Anchor.start`/`Anchor.end` are USV offsets; these byte offsets are suitable for slicing
@@ -1520,30 +1534,501 @@ pub fn reanchor_all_comments(
 /// values (no split codepoints), the returned offsets always fall on valid UTF-8 codepoint
 /// boundaries, so `&content[start..end]` is safe.
 pub fn find_anchor_in_content(content: &str, anchor: &Anchor) -> Option<(usize, usize)> {
-    let exact = &anchor.exact;
-    if exact.is_empty() {
-        return None;
+    // Usually it is where the anchor says, and there is no need to look further.
+    if let Some(at) = anchored_span(content, anchor) {
+        return Some((at.start, at.end));
     }
-    let prefix = &anchor.prefix;
-    let suffix = &anchor.suffix;
+    context_matches(content, anchor)
+        .min_by_key(|&(_, usv_start)| usv_start.abs_diff(anchor.start))
+        .map(|(start, _)| (start, start + anchor.exact.len()))
+}
 
-    for (abs_start, matched) in content.match_indices(exact.as_str()) {
-        let abs_end = abs_start + matched.len();
+/// [`AnchoredText::locate`], for a single anchor.
+pub fn locate_anchored_text(
+    text: &str,
+    raw: &str,
+    committed: Option<&str>,
+    anchor: &Anchor,
+) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
+    AnchoredText::new(text, raw, committed).locate(anchor)
+}
 
-        let prefix_ok = prefix.is_empty() || content[..abs_start].ends_with(prefix.as_str());
-        let suffix_ok = suffix.is_empty() || content[abs_end..].starts_with(suffix.as_str());
+/// A document to find the text of anchors in. The versions of its text are
+/// compared at most once, which can be slow.
+pub struct AnchoredText<'a> {
+    text: &'a str,
+    raw: &'a str,
+    committed: Option<&'a str>,
+    from_raw: OnceCell<LineEdits<'a>>,
+    from_committed: OnceCell<LineEdits<'a>>,
+}
 
-        if prefix_ok && suffix_ok {
-            return Some((abs_start, abs_end));
+impl<'a> AnchoredText<'a> {
+    /// `committed` is the text of the anchors' revision, if there is one, and
+    /// `text` is that or an edited version of it, canonicalized. `raw` is `text`
+    /// as it is in the file. An anchor's offsets may be for `raw` instead of
+    /// `committed`, as the editor makes anchors on the working copy but names
+    /// `HEAD`. Pass an empty `raw` if they can't be.
+    pub fn new(text: &'a str, raw: &'a str, committed: Option<&'a str>) -> Self {
+        AnchoredText {
+            text,
+            raw,
+            committed,
+            from_raw: OnceCell::new(),
+            from_committed: OnceCell::new(),
         }
     }
 
-    None
+    /// The byte range of the anchored text in the document, to replace it, or
+    /// `None` if there is no such text. An error if it isn't certain that it is
+    /// the text the anchor was made for: that is never guessed.
+    ///
+    /// If the document was edited, the anchored text must be unique, ignoring
+    /// whitespace, before and after, and the edits must have kept it
+    /// ([`moved_span`](crate::edit::moved_span)). If the anchor was made on
+    /// uncommitted text, its context must be unique instead.
+    pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
+        let AnchoredText {
+            text,
+            raw,
+            committed,
+            ..
+        } = *self;
+        if anchor.exact.is_empty() {
+            return Ok(None);
+        }
+        // Which text the offsets fit, going by the context too: the file may have
+        // changed since the anchor was made on it.
+        // An anchor that ended its block, but wouldn't there, wasn't made on that text.
+        let has_context = !anchor.prefix.is_empty() || !anchor.suffix.is_empty();
+        let in_committed = committed.and_then(|committed| {
+            anchored_span(committed, anchor).filter(|at| {
+                if has_context {
+                    keeps_block_edges(committed, at, anchor)
+                } else {
+                    !cuts_word(committed, at)
+                }
+            })
+        });
+        let in_raw = match anchored_span(raw, anchor) {
+            Some(at) if raw != text => {
+                let edits = self.from_raw.get_or_init(|| LineEdits::new(raw, text));
+                Some(edits.moved_span(at).ok_or(UnsureAnchor::Edited)?)
+            }
+            at => at,
+        };
+
+        let edited = committed != Some(text);
+        // An anchor without context on one side ended there with its block. If there is
+        // text now, such as another digit, it isn't what was anchored. Old anchors may
+        // lack context altogether.
+        let checked = |at: std::ops::Range<usize>| {
+            let fits = if has_context || (edited && committed.is_some()) {
+                keeps_block_edges(text, &at, anchor)
+            } else {
+                !cuts_word(text, &at)
+            };
+            if fits {
+                Ok(Some(at))
+            } else {
+                Err(UnsureAnchor::Edited)
+            }
+        };
+        let (at, mut committed_at) = match (in_committed, in_raw) {
+            (Some(at), None) if !edited => return checked(at),
+            (Some(at), Some(other)) if !edited => {
+                return if at == other {
+                    checked(at)
+                } else {
+                    Err(UnsureAnchor::Repeated)
+                };
+            }
+            (None, Some(at)) if !edited => return checked(at),
+            (None, at @ Some(_)) => (at, None),
+            (Some(committed_at), at) => (at, Some(committed_at)),
+            (None, None) => (None, None),
+        };
+
+        let mut fitting = context_matches(text, anchor);
+        let only_fitting = match (fitting.next(), fitting.next()) {
+            (Some((start, _)), None) => Some(start..start + anchor.exact.len()),
+            _ => None,
+        };
+        if committed_at.is_none() && has_context {
+            // Offsets that fit the file say that it was made on that, not on what was
+            // committed.
+            let before = committed.filter(|_| edited && at.is_none()).unwrap_or("");
+            let mut fitting =
+                context_matches(before, anchor).map(|(start, _)| start..start + anchor.exact.len());
+            match (fitting.next(), fitting.next()) {
+                (Some(at), None) if keeps_block_edges(before, &at, anchor) => {
+                    committed_at = Some(at);
+                }
+                // Its offsets fit neither text, and it may have been any of these.
+                (Some(_), Some(_)) => return Err(UnsureAnchor::Repeated),
+                // It was made on uncommitted text, so what was committed says nothing.
+                _ => {
+                    if let Some(at) = only_fitting {
+                        return checked(at);
+                    }
+                }
+            }
+        }
+
+        let matches = matches_up_to_two(text, &anchor.exact);
+        let at = match (at, matches.as_slice()) {
+            (_, []) => return Ok(None),
+            (Some(at), [_]) => at,
+            (None, [only]) => {
+                // Without offsets, only its context says that this is where it was.
+                // An edited document may have had others like it.
+                let was_committed =
+                    committed.is_none_or(|text| !matches_up_to_two(text, &anchor.exact).is_empty());
+                if committed_at.is_none()
+                    && (!has_context_at(text, only, anchor) || !(has_context || was_committed))
+                {
+                    return Err(UnsureAnchor::Edited);
+                }
+                only.clone()
+            }
+            (_, _) => return Err(UnsureAnchor::Repeated),
+        };
+        if let (true, Some(committed)) = (edited, committed) {
+            let was = match matches_up_to_two(committed, &anchor.exact).as_slice() {
+                [] => return checked(at),
+                [only] => committed_at.clone().unwrap_or_else(|| only.clone()),
+                _ => return Err(UnsureAnchor::Repeated),
+            };
+            let edits = self
+                .from_committed
+                .get_or_init(|| LineEdits::new(committed, text));
+            if edits.moved_span(was) != Some(at.clone()) {
+                return Err(UnsureAnchor::Edited);
+            }
+        }
+        if committed_at.is_none() {
+            return checked(at);
+        }
+        Ok(Some(at))
+    }
+}
+
+/// Why [`locate_anchored_text`] can't tell where the anchored text is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UnsureAnchor {
+    #[error("the anchored text is ambiguous: it occurs more than once")]
+    Repeated,
+    #[error("the document was edited, and text like the anchored text may be other text")]
+    Edited,
+}
+
+/// The byte range at the anchor's offsets, if its text is there, with its prefix
+/// and suffix around it.
+fn anchored_span(content: &str, anchor: &Anchor) -> Option<std::ops::Range<usize>> {
+    let (start, end) = usv_range_to_bytes(content, anchor.start, anchor.end)?;
+    let fits = !anchor.exact.is_empty()
+        && content[start..end] == anchor.exact
+        && content[..start].ends_with(&anchor.prefix)
+        && content[end..].starts_with(&anchor.suffix);
+    fits.then_some(start..end)
+}
+
+/// Whether `at` begins its block if the anchor did, and ends it likewise.
+///
+/// The browser and [`crate::anchor::build_anchor`] don't agree on every block: a
+/// list item with a nested list, or a footnote. So the end of a line, and the
+/// start of one after its markers, count as edges too.
+fn keeps_block_edges(content: &str, at: &std::ops::Range<usize>, anchor: &Anchor) -> bool {
+    let line_before = content[..at.start].rsplit('\n').next().unwrap_or("");
+    let line_after = content[at.end..].split('\n').next().unwrap_or("");
+    // In `-5` or `#tag` there is no marker, but `>a` is a quote.
+    let marked = line_before.is_empty() || line_before.ends_with([' ', '\t', '>']);
+    let starts = !anchor.prefix.is_empty()
+        || (marked && line_before.split_whitespace().all(is_block_marker));
+    let ends = !anchor.suffix.is_empty() || line_after.trim().is_empty();
+    if starts && ends {
+        return true;
+    }
+    let start = content[..at.start].chars().count();
+    let end = start + content[at.clone()].chars().count();
+    let now = crate::anchor::build_anchor(content, &anchor.rev, start, end);
+    (starts || now.prefix.trim().is_empty()) && (ends || now.suffix.trim().is_empty())
+}
+
+/// Whether `word` is what a block can start with before its text: the marker of a
+/// quote, heading, list item, task, table cell or footnote.
+fn is_block_marker(word: &str) -> bool {
+    let number = word.strip_suffix(['.', ')']).unwrap_or("");
+    matches!(word, "-" | "*" | "+" | "|" | "[" | "]" | "[x]" | "[X]")
+        || word.chars().all(|c| c == '>')
+        || (word.len() <= 6 && word.chars().all(|c| c == '#'))
+        || (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+        || (word.starts_with("[^") && word.ends_with("]:"))
+}
+
+/// Whether `at` begins or ends within a word.
+fn cuts_word(content: &str, at: &std::ops::Range<usize>) -> bool {
+    cuts_word_before(content, at.start) || cuts_word_before(content, at.end)
+}
+
+fn cuts_word_before(content: &str, at: usize) -> bool {
+    // In scripts written without spaces, any character can begin a word.
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && is_spaced(c));
+    is_word(content[..at].chars().next_back()) && is_word(content[at..].chars().next())
+}
+
+/// Whether the anchor's prefix and suffix are around `at`, ignoring differences in
+/// whitespace.
+fn has_context_at(content: &str, at: &std::ops::Range<usize>, anchor: &Anchor) -> bool {
+    let before = normalize_ws(&content[..at.start]);
+    let after = normalize_ws(&content[at.end..]);
+    before.ends_with(&normalize_ws(&anchor.prefix))
+        && after.starts_with(&normalize_ws(&anchor.suffix))
+}
+
+/// The first two places where `text` occurs, ignoring differences in whitespace
+/// unless it is nothing else.
+fn matches_up_to_two(content: &str, text: &str) -> Vec<std::ops::Range<usize>> {
+    if text.trim().is_empty() {
+        return occurrences(content, text)
+            .take(2)
+            .map(|(at, _)| at..at + text.len())
+            .collect();
+    }
+    ws_insensitive_matches(content, text, 2)
+}
+
+/// The `(byte, USV)` offsets of each match of `anchor.exact`, if it isn't empty,
+/// that has the anchor's prefix and suffix around it.
+fn context_matches<'a>(
+    content: &'a str,
+    anchor: &'a Anchor,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let exact = &anchor.exact;
+    occurrences(content, exact).filter(move |&(start, _)| {
+        !exact.is_empty()
+            && content[..start].ends_with(anchor.prefix.as_str())
+            && content[start + exact.len()..].starts_with(anchor.suffix.as_str())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every character of such a script can begin a word, so an old anchor
+    /// without context doesn't cut one.
+    #[test]
+    fn an_anchor_without_context_can_be_inside_a_chinese_sentence() {
+        let text = "成本是二十美元\n";
+        let a = spot(text, "二十", 3, ("", ""));
+        assert_eq!(
+            locate_anchored_text(text, "", Some(text), &a),
+            Ok(Some(9..15))
+        );
+        let text = "The costs.\n";
+        let a = spot(text, "cost", 4, ("", ""));
+        let found = locate_anchored_text(text, "", Some(text), &a);
+        assert_eq!(found, Err(UnsureAnchor::Edited));
+    }
+
+    fn spot(rev_text: &str, exact: &str, start: usize, context: (&str, &str)) -> Anchor {
+        assert!(rev_text.is_empty() || rev_text.contains(exact));
+        make_anchor(
+            "r",
+            start,
+            start + exact.chars().count(),
+            exact,
+            context.0,
+            context.1,
+        )
+    }
+
+    #[test]
+    fn locating_uses_the_text_the_offsets_are_for() {
+        let locate = |raw: &str, head: &str, a: &Anchor| {
+            let text = crate::canon::canonicalize(raw);
+            locate_anchored_text(&text, raw, Some(head), a).map(|at| at.map(|at| at.start))
+        };
+        let head = "é\nb\n\nSame.\n\nSame.\n";
+        let crlf = head.replace('\n', "\r\n");
+        // Offsets for the committed text (5, 12) and for the file (8, 17).
+        for (start, found) in [(5, 6), (12, 13), (8, 6), (17, 13)] {
+            let a = spot(head, "Same.", start, ("", ""));
+            assert_eq!(locate(&crlf, head, &a), Ok(Some(found)), "{start}");
+        }
+        // For neither.
+        let a = spot(head, "Same.", 0, ("", ""));
+        assert_eq!(locate(&crlf, head, &a), Err(UnsureAnchor::Repeated));
+        // For either, but not the same one.
+        let head = "a\na\na\na\na\na\n\nS\n\nS\n".replace('S', "Same.");
+        let crlf = head.replace('\n', "\r\n");
+        let a = spot(&head, "Same.", 20, ("", ""));
+        assert_eq!(locate(&crlf, &head, &a), Err(UnsureAnchor::Repeated));
+        // Several lines selected in the file, and text that isn't committed.
+        let a = spot("", "b\r\nc", 3, ("a\r\n", ""));
+        assert_eq!(locate("a\r\nb\r\nc\r\n", "a\nb\nc\n", &a), Ok(Some(2)));
+        let a = spot("", "new", 2, ("a ", " b"));
+        assert_eq!(locate("a new b\n", "a b\n", &a), Ok(Some(2)));
+    }
+
+    #[test]
+    fn locating_uncommitted_text_needs_more_than_its_offsets() {
+        let locate = |text: &str, head: &str, a: &Anchor| {
+            locate_anchored_text(text, text, Some(head), a).map(|at| at.map(|at| at.start))
+        };
+        // Made on "# T\n\nAnn: done\n\nBob: done\n", and then the lines were swapped.
+        let ann = spot("", "done", 10, ("Ann: ", ""));
+        let swapped = "# T\n\nBob: done\n\nAnn: done\n";
+        assert_eq!(locate(swapped, "# T\n", &ann), Ok(Some(21)));
+        let renamed = "# T\n\nBob: done\n";
+        assert_eq!(locate(renamed, "# T\n", &ann), Err(UnsureAnchor::Edited));
+        // Common words are fine if the context tells them apart.
+        let the = spot("", "the", 11, ("See ", " new one."));
+        let head = "Of the old, the best.\n";
+        assert_eq!(
+            locate(
+                "# T\n\nx\n\nSee the new one. Of the old, the best.\n",
+                head,
+                &the
+            ),
+            Ok(Some(12))
+        );
+        // Made on a line that was then removed again.
+        let head = "Alpha is done.\n\nBeta is open.\n";
+        for start in [9, 40] {
+            let gamma = spot("", "done", start, ("Gamma is ", "."));
+            let found = locate(head, head, &gamma);
+            assert_ne!(found, Ok(Some(9)), "{start}");
+        }
+        // One of several copies, some of which may be gone.
+        let same = spot("", "Same.", 12, ("", ""));
+        let text = "# T\n\nSame.\n\nSame.\n\nEnd.\n";
+        assert_eq!(locate(text, "# T\n", &same), Err(UnsureAnchor::Repeated));
+        let left = "# T\n\nSame.\n\nEnd.\n";
+        assert_eq!(locate(left, "# T\n", &same), Err(UnsureAnchor::Edited));
+    }
+
+    #[test]
+    fn locating_text_at_the_edge_of_its_block_needs_the_edge() {
+        let locate = |raw: &str, head: &str, a: &Anchor| {
+            let text = crate::canon::canonicalize(raw);
+            locate_anchored_text(&text, raw, Some(head), a).map(|at| at.map(|at| at.start))
+        };
+        let edited = Err(UnsureAnchor::Edited);
+        let ten = |start| spot("", "10", start, ("Cost: $", ""));
+        // Uncommitted, and then changed, moved, or reverted.
+        assert_eq!(
+            locate("# T\n\nCost: $10\n", "# T\n", &ten(12)),
+            Ok(Some(12))
+        );
+        assert_eq!(locate("# T\n\nCost: $100\n", "# T\n", &ten(12)), edited);
+        assert_eq!(
+            locate("# T\n\nx\n\nCost: $100\n", "# T\n", &ten(12)),
+            edited
+        );
+        assert_eq!(locate("Cost: $100\n", "Cost: $100\n", &ten(7)), edited);
+        // Committed, with offsets in a file with other line endings.
+        let head = "# T\n\nCost: $10\n";
+        assert_eq!(
+            locate("# T\r\n\r\nCost: $10\r\n", head, &ten(14)),
+            Ok(Some(12))
+        );
+        assert_eq!(locate("# T\r\n\r\nCost: $100\r\n", head, &ten(14)), edited);
+        // A whole block.
+        let fox = spot("", "Fox", 5, ("", ""));
+        assert_eq!(locate("# T\n\nFox\n", "# T\n", &fox), Ok(Some(5)));
+        assert_eq!(locate("# T\n\nFoxes ran.\n", "# T\n", &fox), edited);
+        // It fits within a committed word, but wasn't made on that.
+        let head = "# T\n\nCost: $100\n";
+        assert_eq!(locate(&format!("{head}\nMore.\n"), head, &ten(12)), edited);
+        let head = "# T\n\nFoxes ran.\n";
+        assert_eq!(locate(&format!("{head}\nMore.\n"), head, &fox), edited);
+        assert_eq!(locate(head, head, &fox), edited);
+        assert_eq!(
+            locate("-5\n", "-5\n", &spot("", "5", 1, ("", "\n"))),
+            edited
+        );
+    }
+
+    /// Offsets made on a file that has changed since fit neither text.
+    #[test]
+    fn locating_with_lost_offsets_needs_one_place_in_the_committed_text() {
+        let locate = |text: &str, head: &str, a: &Anchor| {
+            locate_anchored_text(text, text, Some(head), a).map(|at| at.map(|at| at.start))
+        };
+        // The second one, made on a file with CRLF line endings, and then deleted.
+        let ten = spot("", "10", 25, ("Cost: $", ""));
+        let two = "A\n\nCost: $10\n\nCost: $10\n";
+        let repeated = Err(UnsureAnchor::Repeated);
+        assert_eq!(locate("A\n\nCost: $10\n", two, &ten), repeated);
+        // But not if they fit the file: it was made there, after the other was deleted.
+        let ten_now = spot("", "10", 11, ("Cost: $", ""));
+        let two_plans = "A\n\nCost: $10\n\nBe\n\nCost: $10\n";
+        let left = "Be\n\nCost: $10\n";
+        assert_eq!(locate(left, two_plans, &ten_now), Ok(Some(11)));
+        // Or after its paragraph moved.
+        let head = "Intro one.\n\nCost: $10\n\nTail two.\n";
+        let moved = "Cost: $10\n\nIntro one.\n\nTail two.\n";
+        let ten_first = spot("", "10", 7, ("Cost: $", ""));
+        assert_eq!(locate(moved, head, &ten_first), Ok(Some(7)));
+        // There was only one.
+        let one = "A\n\nCost: $10\n";
+        let edited = format!("New.\n\n{one}");
+        assert_eq!(locate(&edited, one, &ten), Ok(Some(16)));
+    }
+
+    #[test]
+    fn locating_accepts_the_edges_the_browser_sees() {
+        // The browser ends a list item before a nested list, and knows footnotes.
+        for (text, exact, context) in [
+            ("- a\n- b item\n  - nested\n", "item", ("b ", "")),
+            ("[^1]: Footnote text.\n", "Footnote", ("", " text.")),
+            ("- [ ] Do it.\n", "Do", ("", " it.")),
+            ("> 1. Do it.\n", "Do", ("", " it.")),
+            ("## Do it.\n", "Do", ("", " it.")),
+        ] {
+            let start = text.find(exact).unwrap();
+            let a = spot(text, exact, start, context);
+            let edited = format!("{text}\nMore.\n");
+            for now in [text, edited.as_str()] {
+                let found = locate_anchored_text(now, now, Some(text), &a);
+                assert_eq!(found, Ok(Some(start..start + exact.len())), "{now}");
+            }
+        }
+    }
+
+    #[test]
+    fn locating_after_edits_counts_every_copy() {
+        let locate = |text: &str, head: &str, a: &Anchor| {
+            assert!(anchor_holds_exact(head, a));
+            locate_anchored_text(text, text, Some(head), a)
+        };
+        let repeated = Err(UnsureAnchor::Repeated);
+        // With other context, or differing in whitespace.
+        let head = "A Same.\n\nB Same.\n";
+        let a = spot(head, "Same.", 2, ("A ", ""));
+        assert_eq!(locate("A Same.\n", head, &a), repeated);
+        let head = "one two\n\nMid.\n\none\ntwo\n";
+        let a = spot(head, "one two", 0, ("", ""));
+        assert_eq!(locate("Mid.\n\none two\n", head, &a), repeated);
+        // A copy was added.
+        let head = "Same.\n\nB\n";
+        let a = spot(head, "Same.", 0, ("", ""));
+        assert_eq!(locate("Same.\n\nSame.\n\nB\n", head, &a), repeated);
+        assert_eq!(locate("B\n", head, &a), Ok(None));
+    }
+
+    #[test]
+    fn finding_text_at_its_position_needs_no_search() {
+        // Every one of 500,000 positions matches, at 500,000 characters each.
+        let content = "-".repeat(1_000_000);
+        let a = spot(&content, &content[..500_000], 400_000, ("", ""));
+        let found = Some((400_000, 900_000));
+        assert_eq!(find_anchor_in_content(&content, &a), found);
+        let located = locate_anchored_text(&content, &content, Some(&content), &a);
+        assert_eq!(located, Ok(Some(400_000..900_000)));
+    }
 
     thread_local! {
         // Counts calls to `markdown_plaintext_ws_map`, so tests can assert
@@ -1560,6 +2045,11 @@ mod tests {
         // assert it without timing the search. Isolated as above.
         pub(super) static LAST_STEP4_SCAN: std::cell::Cell<Option<Step4Scan>> =
             const { std::cell::Cell::new(None) };
+
+        // The cells `bounded_levenshtein` has filled on this thread, so tests
+        // can bound its work without timing it. Isolated as above.
+        pub(super) static LEVENSHTEIN_CELLS: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(0) };
     }
 
     fn make_anchor(
@@ -3113,12 +3603,11 @@ mod tests {
     // -- Performance regression: long anchors must not fall into cubic fuzzy search --
 
     #[test]
-    fn test_step4_fuzzy_search_long_anchor_is_fast() {
+    fn test_step4_fuzzy_search_long_anchor_does_little_work() {
         // Regression test: a long `exact` anchor whose surrounding content
         // shifted just enough to miss step 1/2/3 previously took tens of seconds in
-        // step4_fuzzy_search. The bound below is generous (well above the ~10ms this
-        // takes locally) to absorb CI runner variance in debug builds while still
-        // catching a regression back to the old cubic behavior.
+        // step4_fuzzy_search. Checks the scan that ran and the work it did, not
+        // the time it took, which depends on the machine's load.
         let paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ";
         let paragraph_len = paragraph.chars().count();
         let repeats = 16_000_usize.div_ceil(paragraph_len);
@@ -3142,14 +3631,14 @@ mod tests {
             "",
         );
 
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
+        LEVENSHTEIN_CELLS.with(|c| c.set(0));
         let result = reanchor(&anchor, &doc, "rev2");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 5.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), Some(Step4Scan::Banded));
+        // About 140,000. Scoring every candidate in full takes over 100 billion.
+        let cells = LEVENSHTEIN_CELLS.with(|c| c.get());
+        assert!(cells < 1_000_000, "step 4 filled {cells} cells");
         assert_ne!(result.state, AnchorState::Orphaned);
     }
 
@@ -3188,20 +3677,14 @@ mod tests {
         // step 1 (exact position match) also misses.
         let new_content = format!("---\ntitle: Title\n---\n\n{hard_wrapped_source}\n");
 
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
         let result = reanchor(&anchor, &new_content, "rev2");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 1.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), None, "reached step 4");
         assert_eq!(result.state, AnchorState::Attached);
         // Step 2b leaves `exact` as the anchor's original rendered text
         // (spec 14.2b); step 4 would instead rewrite `exact` to the
-        // best-matching source span. Asserting this pins the test to step 2b
-        // specifically, since step 4 could otherwise also
-        // satisfy the runtime/resolved-text assertions above.
+        // best-matching source span.
         assert_eq!(result.anchor.exact, rendered_exact);
         let resolved_start = result.anchor.start;
         let resolved_end = result.anchor.end;
@@ -3222,7 +3705,7 @@ mod tests {
         // since the source retains `**`/`*` markers the rendered text never
         // had, so this anchor kept falling through to the slow step 4 fuzzy
         // search (the real ~31s hang) even with step 2b in place. This must
-        // resolve via step 2 (not step 4) in well under 1s.
+        // resolve via step 2 (not step 4).
         let line_src = "consectetur **adipiscing** elit sed do *eiusmod* tempor incididunt ut";
         let line_rendered = "consectetur adipiscing elit sed do eiusmod tempor incididunt ut";
         let num_lines = 10; // well over the 600-char threshold and the fuzzy window budget
@@ -3250,14 +3733,10 @@ mod tests {
         // step 1 (exact position match) also misses.
         let new_content = format!("---\ntitle: Title\n---\n\n{hard_wrapped_source}\n");
 
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
         let result = reanchor(&anchor, &new_content, "rev2");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 1.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), None, "reached step 4");
         assert_eq!(result.state, AnchorState::Attached);
         // Step 2c leaves `exact` as the anchor's original rendered text,
         // consistent with step 2b (spec 14.2b); step 4 would instead rewrite
@@ -3498,14 +3977,10 @@ mod tests {
         // anchored paragraph. Step 1 (exact position) and step 2 (byte-exact)
         // still can't match this anchor, so it must go through step 2b again.
         let content_rev3 = format!("{content_rev2}\n## Appendix\n\nmore text here\n");
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
         let result_rev3 = reanchor(&result_rev2.anchor, &content_rev3, "rev3");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 1.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), None, "reached step 4");
         assert_eq!(result_rev3.state, AnchorState::Attached);
         assert_eq!(result_rev3.anchor.exact, rendered_exact);
         let resolved: String = content_rev3

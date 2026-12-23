@@ -241,10 +241,11 @@ Comment IDs can be abbreviated to any unique prefix.
 
 ### Suggestions
 
-Suggest a replacement for a specific line:
+Suggest a replacement for a line, or for an exact piece of text:
 
 ```sh
 verso suggest create -l 1 "# A Better Title"
+verso suggest create --quote "First paragraph." "Opening paragraph."
 ```
 
 List pending suggestions (`--all` includes accepted and rejected ones):

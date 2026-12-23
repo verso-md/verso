@@ -1,9 +1,9 @@
 # anchors: where a comment or suggestion attaches
 
 Anchors point into the committed (HEAD) text, not your unsaved edits.
-`comment add --quote` and `--line` refuse to run while the working copy has
-uncommitted changes, so commit first. `suggest create` reads HEAD and
-ignores the working copy.
+`comment add` with `--anchor`, `--quote` or `--line` refuses to run while the
+working copy has uncommitted changes, so commit first. `suggest create` reads
+HEAD and ignores the working copy.
 
 ## Finding the text
 
@@ -22,31 +22,58 @@ verso read doc.md --json
   paragraph, list item, code block, table row, HTML block and front matter.
   A token names a block by its text: it stays the same while other blocks
   change, and is gone once its own block is edited. `[3f9a12cd.2of3]` is the
-  second of three identical blocks. `comment` and `suggest` don't take tokens
-  yet.
+  second of three identical blocks. Pass it to `--anchor`, without the
+  brackets.
 
-## --quote or --line
+## --quote, --anchor or --line
+
+`comment add` and `suggest create` take the same targets:
 
 ```
 verso comment doc.md add "Needs a source" --quote "grew 40% last year"
+verso comment doc.md add "Split this up?" --anchor 3f9a12cd
 verso comment doc.md add "Which one?" --quote "the service" --occurrence 2
 verso comment doc.md add "Rewrite this paragraph" --line 12
 verso comment doc.md add "General note on the draft"
 ```
 
-- `--quote TEXT` anchors to the exact span matching TEXT. It may span
-  paragraphs. When TEXT occurs more than once, the error lists the matches;
+- `--quote TEXT` anchors to the span matching TEXT. It may span paragraphs.
+  Copy TEXT from the Markdown source; only whitespace, such as line breaks,
+  may differ. That includes paragraph breaks: `beta gamma` can match the end of
+  one paragraph and the start of the next, and a suggestion made that way joins
+  them. When TEXT occurs more than once, the error lists the matches;
   pick one with `--occurrence N` (1-based). Prefer `--quote`: it pins the
-  words you mean, not a whole line.
+  words you mean.
+- `--anchor TOKEN` anchors to all of the block with that token.
 - `--line N` anchors to all of line N (1-based, must not be blank).
-- Neither: a document-level comment with no anchor.
+- None of them: a document-level comment with no anchor. A suggestion needs
+  one.
 
-Suggestions anchor by line only:
+A suggestion replaces exactly the text it is anchored to:
 
 ```
+verso suggest doc.md create --quote "grew 40%" "grew 38%"
+verso suggest doc.md create --anchor 3f9a12cd "New text for the whole block"
 verso suggest doc.md create --line 12 "Replacement text for line 12"
 verso suggest doc.md create --line 13 --delete
 ```
+
+A block's text has no list marker, task checkbox or code fence, so leave them
+out of the replacement too. `verso read --json` shows it. To delete a list
+item with its marker, use `--line`. A suggestion can't include a code fence
+line. Put `--` before a replacement that starts with a dash:
+
+```
+verso suggest doc.md create --line 14 -- "- New item"
+```
+
+## When nothing matches
+
+Nothing is written, and verso doesn't guess. If TEXT isn't there, the error
+lists up to 5 blocks that come close, each with its token, line and text: check
+the wording, then retry with the right quote or with `--anchor`. If a token
+isn't there, its block has changed since, or identical blocks were added or
+removed: read the document again for current tokens.
 
 ## Anchor states
 
