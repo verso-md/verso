@@ -559,8 +559,10 @@ fn a_client_that_does_not_read_stderr_blocks_nothing() {
     let mut command = env.command(&["mcp", "--author", "Bot <bot@example.com>"]);
     command.env("VERSO_HOME", env.tmp.path().join(&long));
     let mut client = env.serve_command(command);
-    for _ in 0..50 {
-        client.ok("comment", json!({ "path": "doc.md", "text": "Hi" }));
+    for i in 0..50 {
+        // Each different: the same text twice in a millisecond is the same comment ID.
+        let text = format!("Hi {i}");
+        client.ok("comment", json!({ "path": "doc.md", "text": text }));
     }
     let stderr = client.close();
     assert!(stderr.matches(&long).count() > 10, "{} bytes", stderr.len());
