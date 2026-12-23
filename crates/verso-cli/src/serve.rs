@@ -3156,7 +3156,8 @@ async fn accept_suggestion_as(
                      and check which one the suggestion is on"
                 }
                 UnsureAnchor::Edited => {
-                    "; undo the changes to it, or reject the suggestion and make it again"
+                    "; undo the changes to it, or reject the suggestion and make it again. \
+                     If it was made on uncommitted text that is gone, only the latter helps"
                 }
             };
             let found = target
@@ -8717,8 +8718,10 @@ mod tests {
             ("10", 37, "The cost is ", "."),
             ("The cost is 10.", 25, "", ""),
         ] {
-            let (code, after, _) = accept_on_disk(head, head, &[spot]).await;
-            assert_eq!((code, &*after), (StatusCode::CONFLICT, head));
+            for on_disk in [head.to_string(), format!("{head}\nMore.\n")] {
+                let (code, after, _) = accept_on_disk(head, &on_disk, &[spot]).await;
+                assert_eq!((code, after), (StatusCode::CONFLICT, on_disk));
+            }
         }
     }
 

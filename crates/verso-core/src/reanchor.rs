@@ -1928,8 +1928,8 @@ impl<'a> AnchoredText<'a> {
     /// whitespace, before and after, and the edits must have kept it
     /// ([`moved_span`](crate::edit::moved_span)). If the anchor was made on
     /// uncommitted text, its context must be unique instead. If that text is gone,
-    /// and the document is as committed, it is never certain: a copy of a paragraph
-    /// has the same context as the paragraph.
+    /// text like it that was committed is never certain to be it: a copy of a
+    /// paragraph has the same context as the paragraph.
     pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
         let AnchoredText {
             text,
@@ -2029,11 +2029,17 @@ impl<'a> AnchoredText<'a> {
         let at = match (at, matches.as_slice()) {
             (_, []) => return Ok(None),
             (Some(at), [_]) => at,
-            // Old anchors have rendered text, which can be there with other whitespace.
-            (None, [only]) if !edited && text[..only.start].chars().count() != anchor.start => {
-                return Err(UnsureAnchor::Edited)
-            }
             (None, [only]) => {
+                // If it is committed elsewhere than at its offsets, the anchor was made
+                // on uncommitted text that is gone, maybe a copy of this. Only the start
+                // counts, as old anchors can differ from the text in whitespace.
+                if let Some(committed) = committed {
+                    if let [was] = matches_up_to_two(committed, &anchor.exact).as_slice() {
+                        if committed[..was.start].chars().count() != anchor.start {
+                            return Err(UnsureAnchor::Edited);
+                        }
+                    }
+                }
                 // Without offsets, only its context says that this is where it was.
                 // An edited document may have had others like it.
                 let was_committed =
@@ -2404,10 +2410,10 @@ mod tests {
         let moved = "Cost: $10\n\nIntro one.\n\nTail two.\n";
         let ten_first = spot("", "10", 7, ("Cost: $", ""));
         assert_eq!(locate(moved, head, &ten_first), Ok(Some(7)));
-        // There was only one.
+        // There was only one, which it may have been a copy of.
         let one = "A\n\nCost: $10\n";
         let edited = format!("New.\n\n{one}");
-        assert_eq!(locate(&edited, one, &ten), Ok(Some(16)));
+        assert_eq!(locate(&edited, one, &ten), Err(UnsureAnchor::Edited));
     }
 
     #[test]
@@ -2499,7 +2505,13 @@ mod tests {
             let locate = |text: &str| {
                 locate_anchored_text(text, text, Some(head), &a).map(|at| at.map(|at| at.start))
             };
-            assert_eq!(locate(head), Err(UnsureAnchor::Edited), "{exact}");
+            // Also with other uncommitted edits.
+            let after = format!("{head}\nMore.\n");
+            let before = format!("New.\n\n{head}");
+            let beside = head.replace("Intro.", "Intro!");
+            for text in [head, &after, &before, &beside] {
+                assert_eq!(locate(text), Err(UnsureAnchor::Edited), "{exact} {text}");
+            }
             // On the original.
             let start = head.find(exact).unwrap();
             let original = spot(head, exact, start, context);

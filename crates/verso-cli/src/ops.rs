@@ -1152,7 +1152,8 @@ pub(crate) fn apply_suggestion(
                     StaleAnchor,
                     "cannot apply suggestion {}: uncommitted changes affect its anchored text \"{}\", \
                      and the match in the working copy may be other text; undo them, \
-                     or reject it and suggest again",
+                     or reject it and suggest again. If it was made on uncommitted text \
+                     that is gone, only the latter helps",
                     id,
                     exact
                 ),
