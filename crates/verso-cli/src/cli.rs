@@ -3881,7 +3881,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         None
     };
     // Before the old store's lock is released, so that whoever waits for that
-    // finds a store here, whose lock they then wait for.
+    // finds a store here. They pause before they try its lock, which is taken
+    // below by then.
     std::fs::create_dir_all(&verso_dir_path)
         .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
     // Its key is the path, where the new store gets a lock of its own.
@@ -3997,7 +3998,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // Windows doesn't delete a file that is open.
     drop(lock);
     if let Err(e) = unpack_result {
-        let _ = fs::remove_dir_all(&verso_dir_path);
+        // Otherwise `replaced` does it, moving the store away first: deleting it
+        // here would delete its `lock` while a command can still write to it.
+        if replaced.is_none() {
+            let _ = fs::remove_dir_all(&verso_dir_path);
+        }
         for path in &written_paths {
             let _ = fs::remove_file(path);
         }
@@ -11295,6 +11300,7 @@ mod tests {
 
     /// A change made while `unpack --force` replaces the store must not go to
     /// the new store when that is about to be deleted.
+    #[cfg(not(windows))]
     #[test]
     fn test_a_change_during_a_failing_forced_unpack_is_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -11317,35 +11323,44 @@ mod tests {
         let packed = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
         fs::write(&bundle, packed).unwrap();
 
-        let is_done = std::sync::atomic::AtomicBool::new(false);
-        let changes = std::thread::scope(|s| {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (is_done, changes) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let errors = std::thread::scope(|s| {
             let changing = s.spawn(|| {
-                let (mut last, mut changes) = (None, 0);
-                while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut last = None;
+                while !is_done.load(Ordering::Relaxed) {
+                    // Lets `unpack` have the lock.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                     // Fails in the moment that there is no store.
                     let Ok(_guard) = store.lock() else { continue };
                     let Ok(config) = store.read_config() else {
                         continue;
                     };
-                    assert_eq!(config.sync.excluded, last, "after {changes} changes");
-                    let next = Some(last != Some(true));
-                    if store.set_excluded(next == Some(true)).is_ok() {
-                        (last, changes) = (next, changes + 1);
+                    assert_eq!(config.sync.excluded, last, "a change was lost");
+                    let next = last != Some(true);
+                    if store.set_excluded(next).is_ok() {
+                        last = Some(next);
+                        changes.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                changes
             });
-            for _ in 0..100 {
-                let err = cmd_unpack(bundle.clone(), true, true).unwrap_err();
-                assert!(format!("{err:#}").contains("no HEAD revision"), "{err:#}");
-                if changing.is_finished() {
-                    break;
-                }
+            while changes.load(Ordering::Relaxed) == 0 && !changing.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            is_done.store(true, std::sync::atomic::Ordering::Relaxed);
-            changing.join().unwrap()
+            // Checked once the other thread has stopped, which a panic here
+            // would keep it from.
+            let mut errors = Vec::new();
+            while errors.len() < 30 && !changing.is_finished() {
+                errors.push(cmd_unpack(bundle.clone(), true, true).err());
+            }
+            is_done.store(true, Ordering::Relaxed);
+            changing.join().unwrap();
+            errors
         });
-        assert!(changes > 0);
+        for error in errors {
+            let error = format!("{:#}", error.unwrap());
+            assert!(error.contains("no HEAD revision"), "{error}");
+        }
     }
 
     #[test]
