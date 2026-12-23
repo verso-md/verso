@@ -1768,11 +1768,18 @@ pub(crate) fn apply_edits(
         let write = || replace_working_copy(store, Some(&working), &text).map(|()| true);
         let message = options.message;
         let commit = commit_text(store, &text, write, message, agent, notices, changed);
-        if commit.is_err() && store.read_head().is_ok_and(|now| now == Some(head)) {
+        let commit = commit.or_else(|e| {
+            if !store.read_head().is_ok_and(|now| now == Some(head)) {
+                return Err(e);
+            }
             // Take the edits back out of the file, if they got there.
-            let _ = store.replace_working_copy(Some(&text), &working);
-        }
-        let commit = commit?;
+            match store.replace_working_copy(Some(&text), &working) {
+                Err(undo) if !is_working_copy_changed(&undo) => {
+                    Err(e.context("the edits may still be in the file, uncommitted"))
+                }
+                _ => Err(e),
+            }
+        })?;
         Ok(AppliedEdits {
             committed: commit.committed,
             rev_id: commit.rev_id,
@@ -2912,14 +2919,20 @@ fn line_span(content: &str, line: usize) -> Result<Range<usize>> {
 
 fn token_span(search: &Search, token: &str) -> Result<Range<usize>> {
     let content = search.content;
-    // A block's present token names just that block. Only one from before other
-    // blocks changed needs `resolve`, which splits the text again.
+    // `resolve` splits the text again, so only use it for a token that isn't a
+    // block's present one, but may be from before other blocks changed.
     if let Some(block) = search.blocks().iter().find(|block| block.token == token) {
         return Ok(block.bytes.clone());
     }
-    let error = match blocks::resolve(content, token) {
-        Ok(block) => return Ok(block.bytes),
-        Err(error) => error,
+    let hash = token.split('.').next().unwrap_or_default();
+    let error = if search.hashes().iter().any(|h| h.starts_with(hash)) {
+        match blocks::resolve(content, token) {
+            Ok(block) => return Ok(block.bytes),
+            Err(error) => error,
+        }
+    } else {
+        let token = token.to_string();
+        TokenError::NoSuchBlock { token }
     };
     let retry = "run `verso read --anchors` for current tokens";
     Err(match error {
@@ -2927,13 +2940,13 @@ fn token_span(search: &Search, token: &str) -> Result<Range<usize>> {
             Failure::new(ErrorKind::NoMatch, format!("{error} in HEAD; {retry}"))
         }
         TokenError::CountChanged { .. } => {
-            let hash = token.split('.').next().unwrap_or_default();
             let identical = search
                 .blocks()
                 .iter()
-                .filter(|block| canon::content_hash(block.text(content)).starts_with(hash))
+                .zip(search.hashes())
+                .filter(|(_, h)| h.starts_with(hash))
                 .take(MAX_MATCHES)
-                .map(|block| Candidate::block(block, content))
+                .map(|(block, _)| Candidate::block(block, content))
                 .collect();
             let message = format!("{error} in HEAD; {retry}:");
             Failure::with_blocks(ErrorKind::Ambiguous, message, identical)
@@ -3055,6 +3068,8 @@ struct Search<'a> {
     content: &'a str,
     /// The blocks of `content`, once they are needed.
     blocks: OnceCell<Vec<Block>>,
+    /// The hash of each block's text, which tokens start with.
+    hashes: OnceCell<Vec<String>>,
     /// How messages name the argument that picks an occurrence.
     occurrence_arg: &'a str,
     /// How much more work [`closest_blocks`] may do, in steps. It bounds how
@@ -3067,6 +3082,7 @@ impl<'a> Search<'a> {
         Search {
             content,
             blocks: OnceCell::new(),
+            hashes: OnceCell::new(),
             occurrence_arg: "--occurrence",
             steps: Cell::new(300_000_000),
         }
@@ -3074,6 +3090,13 @@ impl<'a> Search<'a> {
 
     fn blocks(&self) -> &[Block] {
         self.blocks.get_or_init(|| blocks::split(self.content))
+    }
+
+    fn hashes(&self) -> &[String] {
+        self.hashes.get_or_init(|| {
+            let hash = |block: &Block| canon::content_hash(block.text(self.content));
+            self.blocks().iter().map(hash).collect()
+        })
     }
 }
 
