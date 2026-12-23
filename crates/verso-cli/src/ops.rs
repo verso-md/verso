@@ -4,9 +4,6 @@
 //! lets callers without a terminal use them, such as an MCP server, whose
 //! stdout carries its protocol.
 //!
-//! The exception is in verso-core: re-anchoring still warns about a malformed
-//! anchor on stderr.
-//!
 //! Open a document with [`open`]. Each operation (a function returning
 //! [`OpResult`]) takes the store lock itself; callers of the other functions
 //! that write must hold it.
@@ -71,6 +68,8 @@ pub(crate) enum NoticeKind {
     Asset,
     /// Anchors became stale or orphaned.
     Anchor,
+    /// The anchor of a comment or suggestion is malformed.
+    MalformedAnchor,
     /// The text read has uncommitted changes.
     Uncommitted,
 }
@@ -379,12 +378,15 @@ pub(crate) fn open(file: &Path) -> std::result::Result<Store, Error> {
 /// revision, that must be `HEAD`, and its full ID is returned too: `HEAD` can move
 /// before an operation takes the lock, so one that commits has to check it again.
 pub(crate) fn open_shared(url: &str) -> OpResult<(Store, Option<String>)> {
-    run(|_| {
+    run(|notices| {
         let (server, doc_id, _) = crate::cli::parse_verso_url(url)
             .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("{e:#}")))?;
         let revision = url_revision(url)?;
-        let known = index::find_local_copy(&server, &doc_id)
-            .context("could not read the document index")?;
+        let mut warnings = Vec::new();
+        let known = index::find_local_copy(&server, &doc_id, &mut warnings);
+        let warnings = warnings.into_iter();
+        notices.extend(warnings.map(|w| Notice::new(NoticeKind::Index, w)));
+        let known = known.context("could not read the document index")?;
         let Some(entry) = known else {
             fail!(
                 NotADocument,
@@ -901,8 +903,17 @@ pub(crate) enum LogEntry {
     Unreadable { rev_id: String, error: String },
 }
 
-/// `HEAD` and its ancestors, breadth first, at most `limit` of them.
-pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Vec<LogEntry>> {
+/// Part of the history of a document.
+#[derive(Debug, Serialize)]
+pub(crate) struct Log {
+    pub(crate) entries: Vec<LogEntry>,
+    /// How many more revisions there are.
+    pub(crate) remaining: usize,
+}
+
+/// `HEAD` and its ancestors, breadth first, at most `limit` of them. All are read,
+/// to count them, but no more than that are kept.
+pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Log> {
     run(|notices| {
         let _guard = store.read_lock()?;
         let head = store.read_head()?.context("no HEAD revision")?;
@@ -911,6 +922,7 @@ pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Vec<LogEntry>
         let mut queue = std::collections::VecDeque::new();
         let mut visited = std::collections::HashSet::new();
         let mut entries: Vec<LogEntry> = Vec::new();
+        let limit = limit.unwrap_or(usize::MAX);
 
         queue.push_back(head);
         while let Some(rev_id) = queue.pop_front() {
@@ -924,6 +936,9 @@ pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Vec<LogEntry>
                             queue.push_back(parent.clone());
                         }
                     }
+                    if entries.len() >= limit {
+                        continue;
+                    }
                     let author =
                         contributor_display(&contributors, &revision.contributor, None, None);
                     entries.push(LogEntry::Readable { revision, author });
@@ -932,6 +947,9 @@ pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Vec<LogEntry>
                     let message =
                         format!("{e:#}\n  (ancestor history beyond this revision is not shown)");
                     notices.push(Notice::new(NoticeKind::History, message));
+                    if entries.len() >= limit {
+                        continue;
+                    }
                     entries.push(LogEntry::Unreadable {
                         rev_id,
                         error: format!("{}", e),
@@ -940,8 +958,8 @@ pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Vec<LogEntry>
             }
         }
 
-        entries.truncate(limit.unwrap_or(usize::MAX));
-        Ok(entries)
+        let remaining = visited.len() - entries.len();
+        Ok(Log { entries, remaining })
     })
 }
 
@@ -1953,8 +1971,7 @@ pub(crate) fn apply_edits<'a>(
         let text = canon::canonicalize(&edited);
         let lines = canonical_lines(&edited, &places);
 
-        // An asset that was changed or added would be committed too. Checked as
-        // late as possible, as the commit reads them again.
+        // An asset that was changed or added would be committed too.
         let head_assets = store.read_revision(&head)?.assets;
         check_assets_committed(store, &content, &head_assets)?;
 
@@ -2025,19 +2042,22 @@ fn check_assets_committed(
 ) -> Result<()> {
     let (assets, _) = collect_commit_assets(store, content, head_assets)?;
     if !assets.iter().map(|asset| &asset.entry).eq(head_assets) {
-        fail!(
-            DirtyWorkingCopy,
-            "assets have uncommitted changes (see `verso status`); commit or undo them first"
-        );
+        return Err(uncommitted_assets());
     }
     Ok(())
+}
+
+fn uncommitted_assets() -> anyhow::Error {
+    let message = "assets have uncommitted changes (see `verso status`); commit or undo them first";
+    Failure::new(ErrorKind::DirtyWorkingCopy, message).into()
 }
 
 /// Commit `text`, made by editing `working`, the text read from the working copy.
 /// If that fails, `working` is put back. Within [`run_write`].
 ///
 /// Unlike a commit of what is in the file, this fails if another program
-/// changes it meanwhile: the edits weren't made to that text.
+/// changes it meanwhile: the edits weren't made to that text. It also fails if
+/// an asset that the text already referred to isn't as in `HEAD`.
 fn commit_edited(
     store: &Store,
     working: &str,
@@ -2048,12 +2068,37 @@ fn commit_edited(
     changed: &mut bool,
 ) -> Result<Commit> {
     let head = store.read_head()?;
+    let head_assets = match &head {
+        Some(head) => store.read_revision(head)?.assets,
+        None => Vec::new(),
+    };
+    // The very files that are committed, as they may have changed since the
+    // caller checked them. Only the ones that the edits add references to are new.
+    let assets = collect_commit_assets(store, text, &head_assets)?;
+    let dirs = tracked_asset_dirs(store, &head_assets)?;
+    let referenced = objects::scan_asset_references(&canon::canonicalize(working), &dirs);
+    let is_committed = |asset: &PendingAsset| {
+        !referenced.contains(&asset.entry.path) || head_assets.contains(&asset.entry)
+    };
+    if !assets.0.iter().all(is_committed) {
+        return Err(uncommitted_assets());
+    }
+
     let wrote = Cell::new(false);
     let write = || {
         wrote.set(replace_working_copy_if_different(store, working, text)?);
         Ok(true)
     };
-    let commit = commit_text(store, text, write, message, by, notices, changed);
+    let commit = commit_text(store, text, assets, write, message, by, notices, changed);
+    if commit.as_ref().is_ok_and(|commit| !commit.committed) {
+        // Nothing was written, so nothing has checked this yet.
+        #[cfg(test)]
+        outside_edit::run(store);
+        let path = store.working_copy_path();
+        if fs::read(&path).ok().as_deref() != Some(working.as_bytes()) {
+            return Err(WorkingCopyChanged { path }.into());
+        }
+    }
     commit.map_err(|e| {
         if !wrote.get() || !store.read_head().is_ok_and(|now| now == head) {
             return e;
@@ -2267,15 +2312,24 @@ fn commit_locked(
     let content = store.read_working_copy()?;
     let canonical = canon::canonicalize(&content);
     let write = || canonicalize_working_copy(store, &content, &canonical);
-    commit_text(store, &canonical, write, message, by, notices, changed)
+    let head = store
+        .read_head()?
+        .context("no HEAD revision (run `verso new`)")?;
+    let assets = collect_commit_assets(store, &canonical, &store.read_revision(&head)?.assets)?;
+    commit_text(
+        store, &canonical, assets, write, message, by, notices, changed,
+    )
 }
 
-/// Commit `canonical`, within [`run_write`]. `write` puts it in the working
+/// Commit `canonical`, within [`run_write`], with the assets and warnings that
+/// [`collect_commit_assets`] returned for it. `write` puts it in the working
 /// copy, before anything is stored. It returns false if it left the file alone because
 /// another program changed it; if it fails, HEAD stays where it is.
+#[allow(clippy::too_many_arguments)]
 fn commit_text(
     store: &Store,
     canonical: &str,
+    (pending_assets, asset_warnings): (Vec<PendingAsset>, Vec<String>),
     write: impl FnOnce() -> Result<bool>,
     message: Option<&str>,
     by: By,
@@ -2289,8 +2343,6 @@ fn commit_text(
         .context("no HEAD revision (run `verso new`)")?;
     let head_rev = store.read_revision(&head)?;
 
-    let (pending_assets, asset_warnings) =
-        collect_commit_assets(store, canonical, &head_rev.assets)?;
     let assets: Vec<objects::AssetEntry> = pending_assets.iter().map(|p| p.entry.clone()).collect();
     notices.extend(
         asset_warnings
@@ -2991,7 +3043,27 @@ pub(crate) fn reanchor(
     rev_id: &str,
     notices: &mut Vec<Notice>,
 ) -> Result<()> {
-    let comments = store.read_comments()?;
+    let mut comments = store.read_comments()?;
+    // `reanchor_all_comments` skips these too, but reports them on stderr, where
+    // that can block while the store is locked.
+    comments.retain(|obj| {
+        let open = obj["type"] == "comment" && obj["status"] == "active"
+            || obj["type"] == "suggestion" && obj["status"] == "pending";
+        let Some(anchor) = obj.get("anchor").filter(|a| open && !a.is_null()) else {
+            return true;
+        };
+        let Err(e) = Anchor::deserialize(anchor) else {
+            return true;
+        };
+        let field = |name: &str| obj[name].as_str().unwrap_or("?");
+        let message = format!(
+            "skipping malformed anchor on {} ({}): {e}",
+            field("type"),
+            field("id")
+        );
+        notices.push(Notice::new(NoticeKind::MalformedAnchor, message));
+        false
+    });
     let updates = reanchor::reanchor_all_comments(&comments, content, rev_id);
 
     let mut stale_count = 0;
@@ -5045,6 +5117,70 @@ pub(crate) mod tests {
         assert_fails(refused, ErrorKind::InvalidInput);
     }
 
+    /// They can change after `edit` and `accept` found them unchanged.
+    #[test]
+    fn the_assets_committed_are_the_ones_checked() {
+        let (dir, store) = doc("a\n");
+        let write = |name: &str, data: &str| {
+            fs::create_dir_all(dir.path().join("assets")).unwrap();
+            fs::write(dir.path().join("assets").join(name), data).unwrap();
+        };
+        write("x.png", "1");
+        write("new.png", "1");
+        let working = "a\n\n![](assets/x.png)\n\n![](assets/later.png)\n";
+        commit_text(&store, working);
+        let before = state(&store);
+        let commit = |text: &str| {
+            let by = AGENT.into();
+            commit_edited(&store, working, text, None, by, &mut Vec::new(), &mut false)
+        };
+        let refused = |text: &str| {
+            let e = commit(text).unwrap_err();
+            let failure = e.downcast_ref::<Failure>().unwrap();
+            assert_eq!(failure.kind, ErrorKind::DirtyWorkingCopy);
+            assert_eq!(state(&store), before);
+        };
+        let edited = working.replace("a\n\n", "b\n\n![](assets/new.png)\n\n");
+
+        write("x.png", "2");
+        refused(&edited);
+        // Also if the text stays the same.
+        refused(working);
+        write("x.png", "1");
+        // It was missing when the text was committed.
+        write("later.png", "1");
+        refused(&edited);
+        fs::remove_file(dir.path().join("assets/later.png")).unwrap();
+
+        // The edit itself adds this one.
+        let rev = commit(&edited).unwrap().rev_id;
+        let assets = store.read_revision(&rev).unwrap().assets;
+        let paths: Vec<_> = assets.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(paths, ["assets/new.png", "assets/x.png"]);
+    }
+
+    #[test]
+    fn a_malformed_anchor_is_a_notice() {
+        let (_dir, store) = doc("one\n\ntwo\n");
+        let made = comment(&store, on_line(3)).unwrap().value;
+        let mut bad = store.read_comments().unwrap().remove(0);
+        bad["id"] = json!("5a5a5a5a5a5a5a5a");
+        bad["anchor"] = json!({ "rev": 1 });
+        store.append_comment(&bad.to_string()).unwrap();
+        bad["id"] = json!("6b6b6b6b6b6b6b6b");
+        bad["status"] = json!("resolved");
+        store.append_comment(&bad.to_string()).unwrap();
+
+        let outcome = commit_text(&store, "1\n\ntwo\n");
+        assert_eq!(outcome.notices.len(), 1, "{:?}", outcome.notices);
+        let notice = &outcome.notices[0];
+        assert_eq!(notice.kind, NoticeKind::MalformedAnchor);
+        assert!(notice.message.contains("comment (5a5a5a5a5a5a5a5a)"));
+        let comments = store.read_comments().unwrap();
+        let moved = comments.iter().find(|c| c["id"] == json!(made.id)).unwrap();
+        assert_eq!(moved["anchor"]["rev"], json!(outcome.value.rev_id));
+    }
+
     #[test]
     fn a_batch_does_not_commit_changed_assets() {
         let (dir, store) = doc("a\n");
@@ -5606,6 +5742,14 @@ pub(crate) mod tests {
     fn accepting_a_suggestion_that_changes_nothing_is_recorded_in_the_index() {
         let (_dir, store) = doc("one\n");
         let made = create_suggestion(&store, &AnchorTarget::Line(1), "one", None, AGENT).unwrap();
+        {
+            let _guard = outside_edit::before_next_write("mine\n");
+            let refused = accept_suggestion(&store, &made.value.id, None, AGENT);
+            assert_fails(refused, ErrorKind::WorkingCopyChanged);
+        }
+        assert_eq!(list_suggestions(&store, false).unwrap().value.len(), 1);
+        fs::write(store.working_copy_path(), "one\n").unwrap();
+
         let before = last_seen(&store);
         std::thread::sleep(std::time::Duration::from_millis(5));
         let accepted = accept_suggestion(&store, &made.value.id, None, AGENT).unwrap();
@@ -5648,12 +5792,14 @@ pub(crate) mod tests {
         let log = |limit| log(&store, limit).unwrap();
         let outcome = log(None);
         assert_eq!(outcome.notices[0].kind, NoticeKind::History);
-        let entries = serde_json::to_value(&outcome.value).unwrap();
+        assert_eq!(outcome.value.remaining, 0);
+        let entries = serde_json::to_value(&outcome.value.entries).unwrap();
         assert_eq!(entries[0]["revision"]["rev_id"], json!(head));
         assert_eq!(entries[0]["author"], "Ann <ann@example.com>");
         assert_eq!(entries[1]["state"], "unreadable");
         assert_eq!(entries[1]["rev_id"], json!(root));
-        assert_eq!(log(Some(1)).value.len(), 1);
+        let first = log(Some(1)).value;
+        assert_eq!((first.entries.len(), first.remaining), (1, 1));
     }
 
     #[test]
@@ -5751,34 +5897,42 @@ pub(crate) mod tests {
     #[test]
     fn an_index_without_write_ahead_logging_is_a_notice() {
         const CHILD: &str = "VERSO_TEST_INDEX_WITHOUT_WAL";
-        if std::env::var_os(CHILD).is_none() {
-            let name = "ops::tests::an_index_without_write_ahead_logging_is_a_notice";
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "{out:?}"
-            );
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!stderr.contains("rollback journal"), "{stderr}");
+        let Some(child) = std::env::var_os(CHILD) else {
+            // The first use of the index gives the notice.
+            for first in ["write", "share URL"] {
+                let name = "ops::tests::an_index_without_write_ahead_logging_is_a_notice";
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CHILD, first)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "{out:?}"
+                );
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(!stderr.contains("rollback journal"), "{stderr}");
+            }
             return;
-        }
+        };
         let (_dir, store) = doc("one\n");
         // SQLite doesn't follow a symlink to its shared memory file.
         let shm = crate::home::verso_home_dir().unwrap().join("state.db-shm");
         std::os::unix::fs::symlink("nowhere", shm).unwrap();
-        let notices = comment(&store, on_line(1)).unwrap().notices;
+        let notices = if child == "write" {
+            comment(&store, on_line(1)).unwrap().notices
+        } else {
+            let unknown = open_shared("https://verso.example/d/unknown");
+            unknown.unwrap_err().notices
+        };
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].kind, NoticeKind::Index);
         assert!(
             notices[0].message.contains("rollback journal"),
             "{notices:?}"
         );
-        // The index was updated all the same, and works from now on.
+        // The index is updated all the same, and works from now on.
         assert!(last_seen(&store).is_some());
         assert_eq!(comment(&store, on_line(1)).unwrap().notices, []);
     }

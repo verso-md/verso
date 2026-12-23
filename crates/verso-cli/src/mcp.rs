@@ -166,8 +166,10 @@ struct ToolDef {
 enum Effect {
     /// Nothing.
     Reads,
-    /// The document's comments and suggestions, but not its text.
-    Reviews,
+    /// It adds a comment or suggestion.
+    Adds,
+    /// The state of a comment or suggestion, which no tool can change back.
+    Decides,
     /// The document's text.
     Edits,
 }
@@ -214,7 +216,7 @@ const TOOLS: &[ToolDef] = &[
             text doesn't change. Comments stay on this machine until someone runs `verso push`, \
             unless the verso daemon is syncing the document, which shares them with everyone who \
             has access to it.",
-        effect: Effect::Reviews,
+        effect: Effect::Adds,
         schema: schema::<CommentArgs>,
         call: |server, args| server.comment(parse(args)?),
     },
@@ -230,7 +232,7 @@ const TOOLS: &[ToolDef] = &[
             doesn't change. Suggestions stay on this \
             machine until someone runs `verso push`, unless the verso daemon is syncing the \
             document, which shares them with everyone who has access to it.",
-        effect: Effect::Reviews,
+        effect: Effect::Adds,
         schema: schema::<SuggestArgs>,
         call: |server, args| server.suggest(parse(args)?),
     },
@@ -287,7 +289,7 @@ const TOOLS: &[ToolDef] = &[
             rejected it, and can't be undone. The document's text doesn't change. This stays on \
             this machine until someone runs `verso push`, unless the verso daemon is syncing the \
             document, which shares it with everyone who has access to it.",
-        effect: Effect::Reviews,
+        effect: Effect::Decides,
         schema: schema::<RejectArgs>,
         call: |server, args| server.reject(parse(args)?),
     },
@@ -298,7 +300,7 @@ const TOOLS: &[ToolDef] = &[
             what it asks for is done. The ID of a reply is refused. The document's text doesn't change. This stays on this \
             machine until someone runs `verso push`, unless the verso daemon is syncing the \
             document, which shares it with everyone who has access to it.",
-        effect: Effect::Reviews,
+        effect: Effect::Decides,
         schema: schema::<ResolveArgs>,
         call: |server, args| server.resolve(parse(args)?),
     },
@@ -318,7 +320,7 @@ impl ToolDef {
     fn describe(&self) -> Tool {
         let annotations = ToolAnnotations::with_title(self.title)
             .read_only(self.effect == Effect::Reads)
-            .destructive(self.effect == Effect::Edits)
+            .destructive(matches!(self.effect, Effect::Decides | Effect::Edits))
             .open_world(false);
         Tool::new(self.name, self.description, (self.schema)())
             .with_title(self.title)
@@ -774,15 +776,9 @@ impl Server {
             return Err(invalid("`limit` must be at least 1"));
         }
         let store = self.open(&args.path)?;
-        // It reads them all anyway.
-        let entries = self.finish(ops::log(&store, None))?;
-        let remaining = entries.len().saturating_sub(limit);
-        let revisions: Vec<RevisionView> = entries
-            .into_iter()
-            .take(limit)
-            .map(RevisionView::new)
-            .collect();
-        reply(&json!({ "revisions": revisions, "remaining_revisions": remaining }))
+        let log = self.finish(ops::log(&store, Some(limit)))?;
+        let revisions: Vec<RevisionView> = log.entries.into_iter().map(RevisionView::new).collect();
+        reply(&json!({ "revisions": revisions, "remaining_revisions": log.remaining }))
     }
 }
 

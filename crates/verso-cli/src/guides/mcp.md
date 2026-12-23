@@ -31,9 +31,10 @@ directory the server was started in. It can also be the document's share URL, if
 there is a copy on this machine; nothing is downloaded. If the URL names a
 revision (`?rev=<id>`), that has to be HEAD.
 
-Only `edit` and `accept` change the document's text. They are marked as
-destructive, and the tools that change nothing as read-only, so that the app can
-ask before it runs them.
+Only `edit` and `accept` change the document's text. These two, `reject` and
+`resolve` are marked as destructive, as they do more than add something, and the
+tools that change nothing as read-only, so that the app can ask before it runs
+them.
 
 ## Reviewing a document
 

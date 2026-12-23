@@ -2252,7 +2252,7 @@ fn format_asset_diff_block(changes: &[AssetChange]) -> String {
 
 fn cmd_log(file: PathBuf, limit: Option<usize>, oneline: bool) -> Result<()> {
     let store = open_document(&file)?;
-    for entry in finish(ops::log(&store, limit), false)? {
+    for entry in finish(ops::log(&store, limit), false)?.entries {
         match entry {
             LogEntry::Readable {
                 revision: rev,
@@ -6998,7 +6998,10 @@ async fn cmd_pull_from_url(url: &str, scope: &AssetsMode, quiet: bool) -> Result
     let (server_url, doc_id, url_slug) = parse_verso_url(url)?;
 
     // Check index for an existing local copy of this document.
-    let known = index::find_local_copy(&server_url, &doc_id).unwrap_or_else(|e| {
+    let found = crate::state::print_warnings(|warnings| {
+        index::find_local_copy(&server_url, &doc_id, warnings)
+    });
+    let known = found.unwrap_or_else(|e| {
         eprintln!("warning: could not read the document index: {e:#}");
         None
     });

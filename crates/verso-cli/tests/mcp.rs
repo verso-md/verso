@@ -254,9 +254,14 @@ fn lists_and_calls_every_tool() {
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         let edits = ["edit", "accept"].contains(&name);
-        let writes = edits || ["comment", "suggest", "reject", "resolve"].contains(&name);
+        let decides = ["reject", "resolve"].contains(&name);
+        let writes = edits || decides || ["comment", "suggest"].contains(&name);
         assert_eq!(tool["annotations"]["readOnlyHint"], !writes, "{tool}");
-        assert_eq!(tool["annotations"]["destructiveHint"], edits, "{tool}");
+        assert_eq!(
+            tool["annotations"]["destructiveHint"],
+            decides || edits,
+            "{tool}"
+        );
         let description = tool["description"].as_str().unwrap();
         assert_eq!(description.contains("verso push"), writes, "{tool}");
         assert_eq!(description.contains("auto_push = false"), edits, "{tool}");
