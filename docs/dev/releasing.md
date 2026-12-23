@@ -115,7 +115,7 @@ It fails, and says what to do, if something needs a decision:
   crate, and for a new npm package that is one large file: the script can't tell
   that a crate is a port, and only asks about some of those files.
 - **The UI has a new font or image.** If it isn't verso's own, add its notice.
-- **The UI has a web worker, or a stylesheet with an `@import` of a package.**
+- **The UI has a web worker, or a stylesheet that imports a package.**
   Vite's license report leaves out the packages in those. Import the stylesheet in
   a script instead. For a worker, the script has to be changed first.
 - **Rust's standard library has a new part.** A new Rust release can cause this

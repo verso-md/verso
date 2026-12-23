@@ -322,6 +322,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  anstyle-parse 1.0.0
+--------------------------------------------------------------------------------
+
+It is a fork of the crate vte of the Alacritty project, Copyright (c) 2016 Joe
+Wilm, used here under the Apache License 2.0. The text of that license is
+elsewhere in this file.
+
+  https://github.com/alacritty/vte
+
+--------------------------------------------------------------------------------
 MIT
 
   anyhow 1.0.104 (MIT OR Apache-2.0)
@@ -3378,6 +3390,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  hyper-rustls 0.27.10
+--------------------------------------------------------------------------------
+
+Its file src/stream.rs is copied from the crate hyper-tls, Copyright (c) 2017 Sean
+McArthur, used here under the Apache License 2.0. The text of that license is
+elsewhere in this file.
+
+  https://github.com/hyperium/hyper-tls
+
+--------------------------------------------------------------------------------
 MIT
 
   hyper-rustls 0.27.10 (Apache-2.0 OR ISC OR MIT)
@@ -4204,10 +4228,10 @@ Code from elsewhere in
   minimal-lexical 0.2.1
 --------------------------------------------------------------------------------
 
-Its files src/lemire.rs and src/number.rs are adapted from the crate fast-float,
-a port of the C++ library fast_float, Copyright 2021 The fast_float authors. Both
-are used here under the Apache License 2.0. The text of that license is elsewhere
-in this file.
+Its files src/lemire.rs, src/number.rs and src/table_lemire.rs are adapted from the
+crate fast-float, Copyright 2021 Ivan Smirnov, a port of the C++ library
+fast_float, Copyright 2021 The fast_float authors. Both are used here under the
+Apache License 2.0. The text of that license is elsewhere in this file.
 
   https://github.com/aldanor/fast-float-rust
   https://github.com/fastfloat/fast_float
@@ -7157,11 +7181,14 @@ Code from elsewhere in
 --------------------------------------------------------------------------------
 
 Its patience algorithm is based on that of Pijul, by Pierre-Étienne Meunier, who
-published it as the crate diffs. It is used here under the Apache License 2.0. The
-text of that license is elsewhere in this file.
+published it as the crate diffs. Its Myers algorithm is based on the
+implementation by Brandon Williams, the author of the crate diffy. Both crates are
+offered under the Apache License 2.0, among others. The text of that license is
+elsewhere in this file.
 
   https://pijul.org/
   https://crates.io/crates/diffs
+  https://github.com/bmwill/diffy
 
 --------------------------------------------------------------------------------
 Apache-2.0

@@ -49,23 +49,29 @@ const NO_TEXT_USE_APACHE = ['htmlescape', 'objc2-core-foundation', 'objc2-core-s
 // Left out, for the reason given:
 //   fastdivide   a port of libdivide, whose zlib license asks for nothing in
 //                binaries
+//   getrandom    `rdrand.rs` is adapted from GPL-2.0 code of Linux, but is only for
+//                other targets
 //   libc         `_IOC` is adapted from GPL-2.0 code of Linux, but only calculates
 //                constants, and no crate in the binary calls it
 //   lz4_flex     a complete rewrite of the crate it was based on
 //   rustls-platform-verifier
 //                its code from Chromium is for Windows and Android
+//   security-framework
+//                its code based on libcurl is for TLS streams, which aren't used
 //   spin, tower-http
-//                the code based on folly and accept-encoding is in features that
-//                are off
+//                the code based on folly, accept-encoding and dial9 is in features
+//                that are off
 //   code from Rust's standard library, or from a crate that is in the binary too:
 //                the notices have those already
 const PORTS = {
+  'anstyle-parse@1.0.0': ['anstyle-parse.txt'],
   'bitpacking@0.9.3': ['bitpacking.txt'],
   // Its code from Android's is only for Android.
   'chrono@0.4.45': ['chrono.txt'],
   'clap_builder@4.6.7': ['clap_builder.txt'],
   'fastrand@2.5.0': ['fastrand.txt'],
   'hashbrown@0.17.1': ['hashbrown.txt'],
+  'hyper-rustls@0.27.10': ['hyper-rustls.txt'],
   'minimal-lexical@0.2.1': ['minimal-lexical.txt'],
   'open@5.4.5': ['open.txt'],
   'rand@0.9.5': ['rand.txt'],
@@ -261,8 +267,10 @@ const NOT_BUNDLES = new Set(['svelte']);
 const OWN_ASSETS = new Set(['public/favicon.svg', 'src/assets/verso-mark.svg']);
 const ASSET = /\.(svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|mp3|mp4|wasm)$/i;
 
-// `@import "…"` and `@import url(…)` in a stylesheet. JSDoc has another `@import`.
-const CSS_IMPORT = /@import\s+(?:url\(\s*["']?|["'])([^"')\s]+)/g;
+// How a stylesheet names another: `@import "…"`, `@import url(…)`, and in CSS
+// modules, `composes: … from "…"` and `@value … from "…"`.
+const CSS_IMPORT =
+  /@import\s+(?:url\(\s*["']?|["'])([^"')\s]+)|(?:\bcomposes\s*:|@value\s)[^;}]*?\bfrom\s+["']([^"']+)/g;
 
 // ---
 
@@ -644,6 +652,14 @@ function licenseText(dir) {
   return file && fs.readFileSync(path.join(dir, file), 'utf8');
 }
 
+/** The stylesheets that a stylesheet, or the `<style>` of a component, names. */
+function stylesheetImports(file) {
+  const source = fs.readFileSync(file, 'utf8');
+  const blocks = [...source.matchAll(/<style[^>]*>([^]*?)<\/style>/g)].map((m) => m[1]);
+  const styles = /\.(svelte|html)$/.test(file) ? blocks : [source];
+  return styles.flatMap((css) => [...css.replace(/\/\*[^]*?\*\//g, '').matchAll(CSS_IMPORT)].map((m) => m[1] ?? m[2]));
+}
+
 async function npmPackages() {
   // Vite reports the packages it bundles, with their license texts.
   const { build } = await import(pathToFileURL(path.join(UI, 'node_modules/vite/dist/node/index.js')));
@@ -651,7 +667,8 @@ async function npmPackages() {
     root: UI,
     configFile: path.join(UI, 'vite.config.ts'),
     logLevel: 'error',
-    build: { write: false, sourcemap: false, license: { fileName: 'licenses.json' } },
+    // Without inlining, each file that isn't a script or stylesheet is in the output.
+    build: { write: false, sourcemap: false, assetsInlineLimit: 0, license: { fileName: 'licenses.json' } },
   });
   const output = [result].flat().flatMap((r) => r.output);
   const assets = [...filesIn(path.join(UI, 'public')).map((f) => `public/${f}`)];
@@ -677,14 +694,20 @@ async function npmPackages() {
 
   const modules = [...new Set(output.flatMap((o) => o.moduleIds ?? []))].map((id) => id.replace(/[?#].*$/, ''));
   // Nor does it have the packages that a stylesheet imports.
-  const styles = filesIn(path.join(UI, 'src')).filter((f) => /\.(css|scss|sass|less|svelte|html)$/.test(f));
-  const fromPackages = modules.filter((id) => packageDir(id) && /\.(css|scss|sass|less)$/.test(id));
-  for (const file of [path.join(UI, 'index.html'), ...styles.map((f) => path.join(UI, 'src', f)), ...fromPackages]) {
-    for (const [, from] of fs.readFileSync(file, 'utf8').matchAll(CSS_IMPORT)) {
-      if (/^(https?:)?\/\//.test(from) || (/^[./]/.test(from) && !from.includes('node_modules'))) continue;
+  const styles = filesIn(UI).filter((f) => /^index\.html$|^src\/.*\.(css|scss|sass|less|svelte|html)$/.test(f));
+  const sheets = new Set(styles.map((f) => path.join(UI, f)));
+  for (const id of modules) if (packageDir(id) && /\.(css|scss|sass|less)$/.test(id)) sheets.add(id);
+  for (const file of sheets) {
+    for (const from of stylesheetImports(file)) {
+      if (/^(https?:)?\/\//.test(from)) continue;
+      const target = from.startsWith('/') ? path.join(UI, from) : path.resolve(path.dirname(file), from);
+      if (/^[./]/.test(from) && packageDir(target) === packageDir(file)) {
+        if (fs.existsSync(target)) sheets.add(target);
+        continue;
+      }
       problem(
-        `${path.relative(UI, file)} has \`@import\` of ${from}. If that is a package, import it in a script instead, as ` +
-          `Vite's report leaves it out here. If it is verso's own file, start its path with \`./\`.`,
+        `${path.relative(UI, file)} imports ${from}. If that is a package, import it in a script instead, as Vite's ` +
+          `report leaves it out here. If it is verso's own file, start its path with \`./\`.`,
       );
     }
   }
