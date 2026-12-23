@@ -2333,6 +2333,27 @@
       }
     },
     {
+      "id": "table/row-that-other-text-has-too",
+      "section": "14.8",
+      "description": "nothing that is stored shows that it is a table, and other text has some of its context, but nothing there is similar enough",
+      "anchor": {
+        "rev": "rev1",
+        "start": 119,
+        "end": 122,
+        "exact": "Dan",
+        "prefix": "b | No |\n| Export | Cat | Yes |\n| Share | Eve | No |\n| Import | ",
+        "suffix": " | Yes |"
+      },
+      "content": "New.\n\n| Task                     | Who          | Done         |\n| ------------------------ | ------------ | ------------ |\n| Search                   | Bob          | No           |\n| Export                   | Cat          | Yes          |\n| Share                    | Eve          | No           |\n| Import                   | Dan          | Yes          |\n\nStill to test: Dan | Yes |\n",
+      "expected": {
+        "state": "STALE",
+        "start": 330,
+        "end": 333,
+        "prefix": "   | Eve          | No           |\n| Import                   | ",
+        "suffix": "          | Yes          |\n\nStill to test: Dan | Yes |\n"
+      }
+    },
+    {
       "id": "table/cut-in-a-quote-marker-after-a-number",
       "section": "14.8",
       "description": "the stored suffix ends in the `>` after `10`, so `100` is not the same",

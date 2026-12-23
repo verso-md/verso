@@ -1475,6 +1475,25 @@ fn text_with_pipes_when_a_table_has_the_same_row() {
     }
 }
 
+/// The price of that: if other text has some of a row, an anchor in the table isn't sure of its
+/// cell any more when the widths change, unless the row of dashes is stored.
+#[test]
+fn row_of_a_table_when_other_text_has_some_of_it() {
+    let table = |w: usize, rows: &[&str]| {
+        let row = |a: &str, b: &str, c: &str| format!("| {a:w$} | {b} | {c:w$} |\n");
+        let head = row("Task", "Who", "Done") + &row("---", "---", "---");
+        head + &rows.iter().map(|a| row(a, "Bob", "No")).collect::<String>()
+            + &row("Import", "[[Dan]]", "Yes")
+    };
+    for (rows, state) in [
+        (&["Search", "Export", "Share"][..], "stale"),
+        (&[], "attached"),
+    ] {
+        let doc = |w| table(w, rows) + "\nStill to test: Dan | Yes |\n";
+        check_marked(&doc(0), &format!("New.\n\n{}", doc(24)), state);
+    }
+}
+
 /// The same if what is stored begins with a thematic break, which isn't a row of dashes.
 #[test]
 fn text_with_pipes_after_a_thematic_break() {

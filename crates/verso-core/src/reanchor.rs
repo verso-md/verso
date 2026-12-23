@@ -804,7 +804,7 @@ pub fn reanchor(anchor: &Anchor, new_content: &str, new_rev: &str) -> ReanchorRe
 
 /// [`reanchor`], for one of several anchors that are re-anchored to the same text.
 fn reanchor_to(anchor: &Anchor, new: &NewText, new_rev: &str) -> ReanchorResult {
-    let (new_content, new_chars) = (new.text, &new.chars[..]);
+    let new_chars = &new.chars[..];
     let doc_len = new_chars.len();
     let exact_chars: Vec<char> = anchor.exact.chars().collect();
     let exact_len = exact_chars.len();
@@ -859,16 +859,43 @@ fn reanchor_to(anchor: &Anchor, new: &NewText, new_rev: &str) -> ReanchorResult 
     }
 
     // Step 1b: Table Search (Section 14.8)
+    let mut in_table = None;
     if let Some(stored) = &context.in_table {
         let is_cut = |start, end| context.is_cut(new_chars, start, end);
         let found = new.tables().find(stored, anchor.start, new_chars, is_cut);
-        // What is stored may be other text with a `|`, and that is still there.
-        let is_other_text =
-            || !stored.has_row_of_dashes && context.is_outside_tables(new, &anchor.exact);
-        if let Some((at, is_unsure)) = found.filter(|_| !is_other_text()) {
-            return place_as(at.start, at.end, is_unsure);
+        if let Some((at, is_unsure)) = found {
+            // What is stored may be other text with a `|`, and that is still there.
+            if stored.has_row_of_dashes || !context.is_outside_tables(new, &anchor.exact) {
+                return place_as(at.start, at.end, is_unsure);
+            }
+            in_table = Some(at);
         }
     }
+
+    let result = search_text(anchor, &context, new, new_rev, in_place.is_some());
+    match in_table {
+        Some(at) if result.state == AnchorState::Orphaned => place_as(at.start, at.end, true),
+        _ => result,
+    }
+}
+
+/// Steps 2 to 4, which look for the anchored text wherever it is. `is_in_place` is whether it
+/// is also at its old offsets.
+fn search_text(
+    anchor: &Anchor,
+    context: &StoredContext,
+    new: &NewText,
+    new_rev: &str,
+    is_in_place: bool,
+) -> ReanchorResult {
+    let (new_content, new_chars) = (new.text, &new.chars[..]);
+    let exact_chars: Vec<char> = anchor.exact.chars().collect();
+    let exact_len = exact_chars.len();
+    let place = |start: usize, end: usize| {
+        let is_doubtful = context.fit(new, start, end).is_doubtful();
+        let exact = anchor.exact.clone();
+        placed(new_chars, new_rev, (start, end), exact, is_doubtful)
+    };
 
     // Step 2: Exact Text Search (Section 14.2)
     let occurrences = find_all_exact(new_content, &anchor.exact);
@@ -877,14 +904,7 @@ fn reanchor_to(anchor: &Anchor, new: &NewText, new_rev: &str) -> ReanchorResult 
         1 => return place(occurrences[0], occurrences[0] + exact_len),
         n if n > 1 => {
             // Step 3: Context-Scored Exact Matches (Section 14.3)
-            return step3_context_scored(
-                anchor,
-                &context,
-                new,
-                new_rev,
-                &occurrences,
-                in_place.is_some(),
-            );
+            return step3_context_scored(anchor, context, new, new_rev, &occurrences, is_in_place);
         }
         _ => {
             // Step 2b: Whitespace-Normalized Text Search (Section 14.2b).
