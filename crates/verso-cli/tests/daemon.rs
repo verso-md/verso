@@ -2445,24 +2445,30 @@ fn a_bundle_without_a_config_replaces_nothing() {
     let bundle = Path::new(&file).with_extension("verso");
 
     let whole = zstd::decode_all(std::fs::File::open(&bundle).unwrap()).unwrap();
-    let mut without = tar::Builder::new(Vec::new());
-    let mut left_out = 0;
-    for entry in tar::Archive::new(&whole[..]).entries().unwrap() {
-        let mut entry = entry.unwrap();
-        let path = entry.path().unwrap().into_owned();
-        if path.ends_with("config.toml") {
-            left_out += 1;
-            continue;
+    // The second would leave the store without a config where case matters.
+    for renamed in [None, Some("CONFIG.TOML")] {
+        let mut changed = tar::Builder::new(Vec::new());
+        let mut configs = 0;
+        for entry in tar::Archive::new(&whole[..]).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let mut path = entry.path().unwrap().into_owned();
+            if path.ends_with("config.toml") {
+                configs += 1;
+                match renamed {
+                    Some(name) => path = name.into(),
+                    None => continue,
+                }
+            }
+            let mut header = entry.header().clone();
+            changed.append_data(&mut header, path, &mut entry).unwrap();
         }
-        let mut header = entry.header().clone();
-        without.append_data(&mut header, path, &mut entry).unwrap();
-    }
-    assert_eq!(left_out, 1);
-    let packed = zstd::encode_all(&without.into_inner().unwrap()[..], 3).unwrap();
-    std::fs::write(&bundle, packed).unwrap();
+        assert_eq!(configs, 1);
+        let packed = zstd::encode_all(&changed.into_inner().unwrap()[..], 3).unwrap();
+        std::fs::write(&bundle, packed).unwrap();
 
-    let err = env.fails(&["unpack", "--force", bundle.to_str().unwrap()]);
-    assert!(err.contains("it has no config.toml"), "{err}");
+        let err = env.fails(&["unpack", "--force", bundle.to_str().unwrap()]);
+        assert!(err.contains("it has no config.toml"), "{renamed:?}: {err}");
+    }
     let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
     let text = std::fs::read_to_string(config).unwrap();
     assert!(text.contains("excluded = true"), "{text}");

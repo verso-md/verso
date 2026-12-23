@@ -14,7 +14,8 @@
 //!   Active, report theirs through [`crate::serve::Changes`].
 //! - Anything else (`verso serve`, `git checkout`, edits to a `.md`) is found
 //!   by comparing the files' times and sizes, on each `documents` query and
-//!   every [`SWEEP_INTERVAL`] while someone is subscribed.
+//!   every [`SWEEP_INTERVAL`] while someone is subscribed. The configs are
+//!   read again each time, as they say what may be synced.
 
 use anyhow::{Context, Result};
 use async_graphql::{Enum, SimpleObject, Union, ID};
@@ -251,9 +252,6 @@ impl DaemonEvent {
 /// Modification times and sizes of the files [`Details`] come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stamp([Option<(SystemTime, u64)>; 5]);
-
-/// The index of `config.toml` in a [`Stamp`].
-const CONFIG: usize = 4;
 
 impl Stamp {
     /// `HEAD`'s.
@@ -624,11 +622,17 @@ struct Remote {
     configured: Option<Option<SyncTarget>>,
     /// Whether that config says that the document is excluded from syncing.
     excluded: Option<bool>,
-    /// The config file's state when it was read.
-    stamp: Option<(SystemTime, u64)>,
 }
 
 impl Remote {
+    /// Read what the config of the document in `store` says now. Not only when
+    /// the file's time or size changed: an edit can keep both.
+    fn read_config(&mut self, store: &Store) {
+        let config = read_config_now(store);
+        self.configured = config.as_ref().map(SyncTarget::of);
+        self.excluded = config.and_then(|c| c.sync.excluded);
+    }
+
     fn url(&self) -> Option<&str> {
         match &self.configured {
             Some(target) => target.as_ref().map(|t| t.url.as_str()),
@@ -1107,23 +1111,7 @@ impl Catalog {
             let Ok(store) = Store::open_for_file(Path::new(&doc.path)) else {
                 continue;
             };
-            let stamp = doc.stamp.as_ref().and_then(|s| s.0[CONFIG]);
-            let known = {
-                let records = self.records.lock().unwrap();
-                let record = records.get(&doc.id);
-                // A failed read is tried again: it may be readable by now
-                // without having changed.
-                record
-                    .filter(|r| r.path == doc.path && stamp.is_some() && r.remote.stamp == stamp)
-                    .filter(|r| r.remote.configured.is_some())
-                    .map(|r| (r.remote.configured.clone(), r.remote.excluded))
-            };
-            (doc.remote.configured, doc.remote.excluded) = known.unwrap_or_else(|| {
-                let config = read_config_now(&store);
-                let excluded = config.as_ref().and_then(|c| c.sync.excluded);
-                (config.as_ref().map(SyncTarget::of), excluded)
-            });
-            doc.remote.stamp = stamp;
+            doc.remote.read_config(&store);
             // Rather than what the index says, which is about the path.
             doc.excluded = doc.remote.excluded.unwrap_or(doc.excluded);
             if let Some(target) = doc.remote.target() {
@@ -1421,18 +1409,21 @@ impl Catalog {
         }
     }
 
-    /// Whether the config of one of the documents `ids` was changed since the
-    /// last refresh read it, such as by hand.
+    /// Whether the config of one of the documents `ids` says something else
+    /// than when the last refresh read it, such as after an edit by hand.
     fn is_config_changed(&self, ids: &HashSet<String>) -> bool {
         let known: Vec<_> = {
             let records = self.records.lock().unwrap();
             let known = ids.iter().filter_map(|id| records.get(id));
-            known.map(|r| (r.path.clone(), r.remote.stamp)).collect()
+            known.map(|r| (r.path.clone(), r.remote.clone())).collect()
         };
-        // Not the stamp in the record, which stays old while the store is busy.
         known.iter().any(|(path, then)| {
-            let store = Store::open_for_file(Path::new(path));
-            store.is_ok_and(|s| Stamp::of(&s).0[CONFIG] != *then)
+            let Ok(store) = Store::open_for_file(Path::new(path)) else {
+                return false;
+            };
+            let mut now = then.clone();
+            now.read_config(&store);
+            now != *then
         })
     }
 
@@ -1960,6 +1951,36 @@ mod tests {
         let added = events.try_recv().unwrap().document.unwrap();
         assert!(added.is_active());
         assert_eq!(docs.get("doc").unresolved_comment_count, Some(0));
+    }
+
+    /// Some tools keep a file's time, and an edit can keep its size.
+    #[test]
+    fn test_a_config_edit_that_keeps_time_and_size_is_noticed() {
+        let docs = Docs::new();
+        let entries = [docs.entry("doc", 1, true)];
+        let store = docs.store("doc");
+        store.set_excluded(false).unwrap();
+        docs.load(&entries);
+        assert!(docs.get("doc").is_active());
+        let ids = HashSet::from(["doc".to_string()]);
+        assert!(!docs.catalog.is_config_changed(&ids));
+
+        let path = store.verso_dir().join("config.toml");
+        let stamp = Stamp::of(&store);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let config = std::fs::read_to_string(&path).unwrap();
+        let edited = config.replace("excluded = false", "excluded = true ");
+        assert_ne!(edited, config);
+        std::fs::write(&path, edited).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        assert_eq!(Stamp::of(&store), stamp);
+
+        assert!(docs.catalog.is_config_changed(&ids));
+        docs.load(&entries);
+        assert_eq!(docs.get("doc").state, DocumentLifecycleState::Excluded);
+        assert!(docs.catalog.syncable().is_empty());
+        assert!(!docs.catalog.is_config_changed(&ids));
     }
 
     #[tokio::test(flavor = "multi_thread")]
