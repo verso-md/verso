@@ -2980,16 +2980,17 @@ async fn accept_suggestion_as(
                 Some(_) => Some(crate::ops::head_text(store)?),
                 None => None,
             };
-            let locate = |anchor: &Anchor| {
-                verso_core::reanchor::locate_anchored_text(
-                    &text,
-                    &content,
-                    head_text.as_deref(),
-                    anchor,
-                )
+            let document =
+                verso_core::reanchor::AnchoredText::new(&text, &content, head_text.as_deref());
+            let is_dirty = head_text.as_ref().is_some_and(|head| *head != text);
+            let hint = if is_dirty {
+                "; commit the changes to the file first"
+            } else {
+                ""
             };
-            let found = locate(&typed_anchor)
-                .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}")))?
+            let found = document
+                .locate(&typed_anchor)
+                .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}{hint}")))?
                 .ok_or_else(|| anyhow::anyhow!("could not locate anchor text in document"))?;
             // A deletion that empties its line removes the line too, as `verso suggest
             // apply` does. The overlap pass below uses this widened span.
@@ -3127,7 +3128,7 @@ async fn accept_suggestion_as(
                     // Locate the other suggestion's text in the pre-edit content using
                     // byte positions so the overlap test is in a consistent coordinate space.
                     // One that can't be located for certain stays pending.
-                    if let Ok(Some(at)) = locate(oa) {
+                    if let Ok(Some(at)) = document.locate(oa) {
                         if at.start < found_end && at.end > found_start {
                             let mut na = other.clone();
                             na["status"] = serde_json::json!("not_applicable");

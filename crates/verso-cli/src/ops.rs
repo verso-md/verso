@@ -1138,11 +1138,18 @@ pub(crate) fn apply_suggestion(
                         ", and the working copy has uncommitted changes; commit first"
                     }
                 ),
+                Err(UnsureAnchor::Edited) if canonical == committed => fail!(
+                    StaleAnchor,
+                    "cannot apply suggestion {}: its anchored text \"{}\" is now part of other text; \
+                     reject it and suggest again",
+                    id,
+                    exact
+                ),
                 Err(UnsureAnchor::Edited) => fail!(
                     StaleAnchor,
                     "cannot apply suggestion {}: uncommitted changes affect its anchored text \"{}\", \
-                     and the match in the working copy may be other text; undo them, \
-                     or commit, reject it and suggest again",
+                     and the match in the working copy may be other text; commit and try again, \
+                     or undo them",
                     id,
                     exact
                 ),

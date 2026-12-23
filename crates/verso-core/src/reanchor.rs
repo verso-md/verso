@@ -1,4 +1,4 @@
-use crate::edit::{moved_span, occurrences, usv_range_to_bytes};
+use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::cell::OnceCell;
@@ -1541,121 +1541,160 @@ pub fn find_anchor_in_content(content: &str, anchor: &Anchor) -> Option<(usize, 
         .map(|(start, _)| (start, start + anchor.exact.len()))
 }
 
-/// The byte range of the anchored text in the document `text`, to replace it, or
-/// `None` if there is no such text. An error if it isn't certain that it is the
-/// text the anchor was made for: that is never guessed.
-///
-/// `committed` is the text of the anchor's revision, if there is one, and `text` is
-/// that or an edited version of it, canonicalized. `raw` is `text` as it is in the
-/// file. The anchor's offsets may be for `raw` instead of `committed`, as the
-/// editor makes anchors on the working copy but names `HEAD`. Pass an empty `raw`
-/// if they can't be.
-///
-/// If the document was edited, the anchored text must be unique, ignoring
-/// whitespace, before and after, and the edits must have kept it ([`moved_span`]).
-/// If the anchor was made on uncommitted text, its context must be unique instead.
+/// [`AnchoredText::locate`], for a single anchor.
 pub fn locate_anchored_text(
     text: &str,
     raw: &str,
     committed: Option<&str>,
     anchor: &Anchor,
 ) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
-    if anchor.exact.is_empty() {
-        return Ok(None);
+    AnchoredText::new(text, raw, committed).locate(anchor)
+}
+
+/// A document to find the text of anchors in. The versions of its text are
+/// compared at most once, which can be slow.
+pub struct AnchoredText<'a> {
+    text: &'a str,
+    raw: &'a str,
+    committed: Option<&'a str>,
+    from_raw: OnceCell<LineEdits<'a>>,
+    from_committed: OnceCell<LineEdits<'a>>,
+}
+
+impl<'a> AnchoredText<'a> {
+    /// `committed` is the text of the anchors' revision, if there is one, and
+    /// `text` is that or an edited version of it, canonicalized. `raw` is `text`
+    /// as it is in the file. An anchor's offsets may be for `raw` instead of
+    /// `committed`, as the editor makes anchors on the working copy but names
+    /// `HEAD`. Pass an empty `raw` if they can't be.
+    pub fn new(text: &'a str, raw: &'a str, committed: Option<&'a str>) -> Self {
+        AnchoredText {
+            text,
+            raw,
+            committed,
+            from_raw: OnceCell::new(),
+            from_committed: OnceCell::new(),
+        }
     }
-    // Which text the offsets fit, going by the context too: the file may have
-    // changed since the anchor was made on it.
-    // An anchor that ended its block, but wouldn't there, wasn't made on that text.
-    let has_context = !anchor.prefix.is_empty() || !anchor.suffix.is_empty();
-    let in_committed = committed.and_then(|committed| {
-        anchored_span(committed, anchor).filter(|at| {
-            if has_context {
-                keeps_block_edges(committed, at, anchor)
-            } else {
-                !cuts_word(committed, at)
+
+    /// The byte range of the anchored text in the document, to replace it, or
+    /// `None` if there is no such text. An error if it isn't certain that it is
+    /// the text the anchor was made for: that is never guessed.
+    ///
+    /// If the document was edited, the anchored text must be unique, ignoring
+    /// whitespace, before and after, and the edits must have kept it
+    /// ([`moved_span`](crate::edit::moved_span)). If the anchor was made on
+    /// uncommitted text, its context must be unique instead.
+    pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
+        let AnchoredText {
+            text,
+            raw,
+            committed,
+            ..
+        } = *self;
+        if anchor.exact.is_empty() {
+            return Ok(None);
+        }
+        // Which text the offsets fit, going by the context too: the file may have
+        // changed since the anchor was made on it.
+        // An anchor that ended its block, but wouldn't there, wasn't made on that text.
+        let has_context = !anchor.prefix.is_empty() || !anchor.suffix.is_empty();
+        let in_committed = committed.and_then(|committed| {
+            anchored_span(committed, anchor).filter(|at| {
+                if has_context {
+                    keeps_block_edges(committed, at, anchor)
+                } else {
+                    !cuts_word(committed, at)
+                }
+            })
+        });
+        let in_raw = match anchored_span(raw, anchor) {
+            Some(at) if raw != text => {
+                let edits = self.from_raw.get_or_init(|| LineEdits::new(raw, text));
+                Some(edits.moved_span(at).ok_or(UnsureAnchor::Edited)?)
             }
-        })
-    });
-    let in_raw = match anchored_span(raw, anchor) {
-        Some(at) if raw != text => Some(moved_span(raw, text, at).ok_or(UnsureAnchor::Edited)?),
-        at => at,
-    };
-
-    let edited = committed != Some(text);
-    // An anchor without context on one side ended there with its block. If there is
-    // text now, such as another digit, it isn't what was anchored. Old anchors may
-    // lack context altogether.
-    let checked = |at: std::ops::Range<usize>| {
-        let fits = if has_context || (edited && committed.is_some()) {
-            keeps_block_edges(text, &at, anchor)
-        } else {
-            !cuts_word(text, &at)
+            at => at,
         };
-        if fits {
-            Ok(Some(at))
-        } else {
-            Err(UnsureAnchor::Edited)
-        }
-    };
-    let (at, committed_at) = match (in_committed, in_raw) {
-        (Some(at), None) if !edited => return checked(at),
-        (Some(at), Some(other)) if !edited => {
-            return if at == other {
-                checked(at)
+
+        let edited = committed != Some(text);
+        // An anchor without context on one side ended there with its block. If there is
+        // text now, such as another digit, it isn't what was anchored. Old anchors may
+        // lack context altogether.
+        let checked = |at: std::ops::Range<usize>| {
+            let fits = if has_context || (edited && committed.is_some()) {
+                keeps_block_edges(text, &at, anchor)
             } else {
-                Err(UnsureAnchor::Repeated)
+                !cuts_word(text, &at)
             };
-        }
-        (None, Some(at)) if !edited => return checked(at),
-        (None, at @ Some(_)) => (at, None),
-        (Some(committed_at), at) => (at, Some(committed_at)),
-        (None, None) => (None, None),
-    };
+            if fits {
+                Ok(Some(at))
+            } else {
+                Err(UnsureAnchor::Edited)
+            }
+        };
+        let (at, committed_at) = match (in_committed, in_raw) {
+            (Some(at), None) if !edited => return checked(at),
+            (Some(at), Some(other)) if !edited => {
+                return if at == other {
+                    checked(at)
+                } else {
+                    Err(UnsureAnchor::Repeated)
+                };
+            }
+            (None, Some(at)) if !edited => return checked(at),
+            (None, at @ Some(_)) => (at, None),
+            (Some(committed_at), at) => (at, Some(committed_at)),
+            (None, None) => (None, None),
+        };
 
-    let mut fitting = context_matches(text, anchor);
-    let only_fitting = match (fitting.next(), fitting.next()) {
-        (Some((start, _)), None) => Some(start..start + anchor.exact.len()),
-        _ => None,
-    };
-    if committed_at.is_none() && has_context {
-        // It was made on uncommitted text, so what was committed says nothing.
-        if let Some(at) = only_fitting {
-            return checked(at);
+        let mut fitting = context_matches(text, anchor);
+        let only_fitting = match (fitting.next(), fitting.next()) {
+            (Some((start, _)), None) => Some(start..start + anchor.exact.len()),
+            _ => None,
+        };
+        if committed_at.is_none() && has_context {
+            // It was made on uncommitted text, so what was committed says nothing.
+            if let Some(at) = only_fitting {
+                return checked(at);
+            }
         }
-    }
 
-    let matches = matches_up_to_two(text, &anchor.exact);
-    let at = match (at, matches.as_slice()) {
-        (_, []) => return Ok(None),
-        (Some(at), [_]) => at,
-        (None, [only]) => {
-            // Without offsets, only its context says that this is where it was.
-            // An edited document may have had others like it.
-            let was_committed =
-                committed.is_none_or(|text| !matches_up_to_two(text, &anchor.exact).is_empty());
-            if committed_at.is_none()
-                && (!has_context_at(text, only, anchor) || !(has_context || was_committed))
-            {
+        let matches = matches_up_to_two(text, &anchor.exact);
+        let at = match (at, matches.as_slice()) {
+            (_, []) => return Ok(None),
+            (Some(at), [_]) => at,
+            (None, [only]) => {
+                // Without offsets, only its context says that this is where it was.
+                // An edited document may have had others like it.
+                let was_committed =
+                    committed.is_none_or(|text| !matches_up_to_two(text, &anchor.exact).is_empty());
+                if committed_at.is_none()
+                    && (!has_context_at(text, only, anchor) || !(has_context || was_committed))
+                {
+                    return Err(UnsureAnchor::Edited);
+                }
+                only.clone()
+            }
+            (_, _) => return Err(UnsureAnchor::Repeated),
+        };
+        if let (true, Some(committed)) = (edited, committed) {
+            let was = match matches_up_to_two(committed, &anchor.exact).as_slice() {
+                [] => return checked(at),
+                [only] => committed_at.clone().unwrap_or_else(|| only.clone()),
+                _ => return Err(UnsureAnchor::Repeated),
+            };
+            let edits = self
+                .from_committed
+                .get_or_init(|| LineEdits::new(committed, text));
+            if edits.moved_span(was) != Some(at.clone()) {
                 return Err(UnsureAnchor::Edited);
             }
-            only.clone()
         }
-        (_, _) => return Err(UnsureAnchor::Repeated),
-    };
-    if let (true, Some(committed)) = (edited, committed) {
-        let was = match matches_up_to_two(committed, &anchor.exact).as_slice() {
-            [] => return checked(at),
-            [only] => committed_at.clone().unwrap_or_else(|| only.clone()),
-            _ => return Err(UnsureAnchor::Repeated),
-        };
-        if moved_span(committed, text, was) != Some(at.clone()) {
-            return Err(UnsureAnchor::Edited);
+        if committed_at.is_none() {
+            return checked(at);
         }
+        Ok(Some(at))
     }
-    if committed_at.is_none() {
-        return checked(at);
-    }
-    Ok(Some(at))
 }
 
 /// Why [`locate_anchored_text`] can't tell where the anchored text is.
@@ -1717,7 +1756,8 @@ fn cuts_word(content: &str, at: &std::ops::Range<usize>) -> bool {
 }
 
 fn cuts_word_before(content: &str, at: usize) -> bool {
-    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    // In scripts written without spaces, any character can begin a word.
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && is_spaced(c));
     is_word(content[..at].chars().next_back()) && is_word(content[at..].chars().next())
 }
 
@@ -1759,6 +1799,22 @@ fn context_matches<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every character of such a script can begin a word, so an old anchor
+    /// without context doesn't cut one.
+    #[test]
+    fn an_anchor_without_context_can_be_inside_a_chinese_sentence() {
+        let text = "成本是二十美元\n";
+        let a = spot(text, "二十", 3, ("", ""));
+        assert_eq!(
+            locate_anchored_text(text, "", Some(text), &a),
+            Ok(Some(9..15))
+        );
+        let text = "The costs.\n";
+        let a = spot(text, "cost", 4, ("", ""));
+        let found = locate_anchored_text(text, "", Some(text), &a);
+        assert_eq!(found, Err(UnsureAnchor::Edited));
+    }
 
     fn spot(rev_text: &str, exact: &str, start: usize, context: (&str, &str)) -> Anchor {
         assert!(rev_text.is_empty() || rev_text.contains(exact));

@@ -465,160 +465,205 @@ pub fn accept_span(content: &str, start: usize, end: usize, replacement: &str) -
 /// Also `None` for text that moved past other text, and for large documents that
 /// were mostly rewritten, as comparing those takes long.
 pub fn moved_span(old: &str, new: &str, span: Range<usize>) -> Option<Range<usize>> {
-    let (old_lines, old_starts) = lines_with_starts(old);
-    let (new_lines, new_starts) = lines_with_starts(new);
-    let line_of = |at: usize| old_starts.partition_point(|&start| start <= at) - 1;
-    let (first, last) = (line_of(span.start), line_of(span.end - 1));
+    LineEdits::new(old, new).moved_span(span)
+}
 
-    // Comparing takes time proportional to the length and to the changes.
-    const MAX_LINE_STEPS: usize = 100_000_000;
-    let mut counts: HashMap<&str, isize> = HashMap::new();
-    for line in &old_lines {
-        *counts.entry(line).or_default() += 1;
+/// How the lines of `old` were edited into those of `new`, for finding several
+/// spans with [`moved_span`]: comparing the texts is the slow part.
+pub(crate) struct LineEdits<'a> {
+    old: &'a str,
+    new: &'a str,
+    old_lines: Vec<&'a str>,
+    old_starts: Vec<usize>,
+    new_starts: Vec<usize>,
+    /// `None` if comparing them takes too long.
+    ops: Option<Vec<DiffOp>>,
+}
+
+impl<'a> LineEdits<'a> {
+    pub(crate) fn new(old: &'a str, new: &'a str) -> Self {
+        const MAX_STEPS: usize = 200_000_000;
+        let (old_lines, old_starts) = lines_with_starts(old);
+        let (new_lines, new_starts) = lines_with_starts(new);
+        let ops = bounded_diff(&old_lines, &new_lines, MAX_STEPS);
+        LineEdits {
+            old,
+            new,
+            old_lines,
+            old_starts,
+            new_starts,
+            ops,
+        }
     }
-    for line in &new_lines {
-        *counts.entry(line).or_default() -= 1;
-    }
-    let changes: usize = counts.values().map(|n| n.unsigned_abs()).sum();
-    if changes.saturating_mul(old_lines.len() + new_lines.len()) > MAX_LINE_STEPS {
-        return None;
-    }
-    let ops = capture_diff_slices(Algorithm::Myers, &old_lines, &new_lines);
-    // Where each operation starts in `new`. A deletion can give it wrong.
-    let new_at: Vec<usize> = ops
-        .iter()
-        .scan(0, |at, op| {
-            let start = *at;
-            *at += op.new_range().len();
-            Some(start)
-        })
-        .collect();
-    // Insertions aren't in any line, and can be out of order.
-    let touches = |op: &DiffOp| {
-        let lines = op.old_range();
-        !lines.is_empty() && lines.start <= last && lines.end > first
-    };
-    let i = ops.iter().position(touches)?;
-    let j = ops.iter().rposition(touches)?;
-    let (from, to) = (&ops[i], &ops[j]);
-    if i == j && from.tag() == DiffTag::Equal {
-        let shifted = |line: usize, at: usize| {
-            let line_now = new_at[i] + (line - from.old_range().start);
-            let mut into = at - old_starts[line];
-            if old[old_starts[line]..old_starts[line + 1]]
-                != new[new_starts[line_now]..new_starts[line_now + 1]]
-            {
-                // They differ in the whitespace at their ends.
-                into = into.min(old_lines[line].len());
-            }
-            new_starts[line_now] + into
+
+    pub(crate) fn moved_span(&self, span: Range<usize>) -> Option<Range<usize>> {
+        let LineEdits {
+            old,
+            new,
+            old_lines,
+            old_starts,
+            new_starts,
+            ops,
+        } = self;
+        let ops = ops.as_ref()?;
+        let line_of = |at: usize| old_starts.partition_point(|&start| start <= at) - 1;
+        let (first, last) = (line_of(span.start), line_of(span.end - 1));
+        // Where each operation starts in `new`. A deletion can give it wrong.
+        let new_at: Vec<usize> = ops
+            .iter()
+            .scan(0, |at, op| {
+                let start = *at;
+                *at += op.new_range().len();
+                Some(start)
+            })
+            .collect();
+        // Insertions aren't in any line, and can be out of order.
+        let touches = |op: &DiffOp| {
+            let lines = op.old_range();
+            !lines.is_empty() && lines.start <= last && lines.end > first
         };
-        return Some(shifted(first, span.start)..shifted(last, span.end));
-    }
+        let i = ops.iter().position(touches)?;
+        let j = ops.iter().rposition(touches)?;
+        let (from, to) = (&ops[i], &ops[j]);
+        if i == j && from.tag() == DiffTag::Equal {
+            let shifted = |line: usize, at: usize| {
+                let line_now = new_at[i] + (line - from.old_range().start);
+                let mut into = at - old_starts[line];
+                if old[old_starts[line]..old_starts[line + 1]]
+                    != new[new_starts[line_now]..new_starts[line_now + 1]]
+                {
+                    // They differ in the whitespace at their ends.
+                    into = into.min(old_lines[line].len());
+                }
+                new_starts[line_now] + into
+            };
+            return Some(shifted(first, span.start)..shifted(last, span.end));
+        }
 
-    // Look closer at the lines that changed.
-    let old_from = old_starts[from.old_range().start];
-    let new_from = new_starts[new_at[i]];
-    let old_tokens = tokens(&old[old_from..old_starts[to.old_range().end]]);
-    let new_tokens = tokens(&new[new_from..new_starts[new_at[j] + to.new_range().len()]]);
-    const MAX_TOKENS: usize = 20_000;
-    if old_tokens.len().max(new_tokens.len()) > MAX_TOKENS {
-        return None;
-    }
-    let mut kept = vec![None; old_tokens.len()];
-    let key = |tokens: &[Token<'_>]| -> Vec<String> {
-        let key = |t: &Token| if t.is_space() { " " } else { t.text }.to_string();
-        tokens.iter().map(key).collect()
-    };
-    for op in capture_diff_slices(Algorithm::Myers, &key(&old_tokens), &key(&new_tokens)) {
-        if op.tag() == DiffTag::Equal {
-            for (o, n) in op.old_range().zip(op.new_range()) {
-                kept[o] = Some(n);
+        // Look closer at the lines that changed.
+        let old_from = old_starts[from.old_range().start];
+        let new_from = new_starts[new_at[i]];
+        let old_tokens = tokens(&old[old_from..old_starts[to.old_range().end]]);
+        let new_tokens = tokens(&new[new_from..new_starts[new_at[j] + to.new_range().len()]]);
+        const MAX_TOKEN_STEPS: usize = 20_000_000;
+        let mut kept = vec![None; old_tokens.len()];
+        let key = |tokens: &[Token<'_>]| -> Vec<String> {
+            let key = |t: &Token| if t.is_space() { " " } else { t.text }.to_string();
+            tokens.iter().map(key).collect()
+        };
+        for op in bounded_diff(&key(&old_tokens), &key(&new_tokens), MAX_TOKEN_STEPS)? {
+            if op.tag() == DiffTag::Equal {
+                for (o, n) in op.old_range().zip(op.new_range()) {
+                    kept[o] = Some(n);
+                }
             }
         }
-    }
 
-    let (start, end) = (span.start - old_from, span.end - old_from);
-    let token_of = |at: usize| old_tokens.partition_point(|t| t.start <= at) - 1;
-    let (a, b) = (token_of(start), token_of(end - 1));
-    let c = kept[a]?;
-    let d = c + (b - a);
-    if (a..=b).any(|i| kept[i] != Some(c + (i - a))) {
-        return None;
-    }
-
-    let mut origin = vec![None; new_tokens.len()];
-    for (o, n) in kept.iter().enumerate() {
-        if let Some(n) = *n {
-            origin[n] = Some(o);
+        let (start, end) = (span.start - old_from, span.end - old_from);
+        let token_of = |at: usize| old_tokens.partition_point(|t| t.start <= at) - 1;
+        let (a, b) = (token_of(start), token_of(end - 1));
+        let c = kept[a]?;
+        let d = c + (b - a);
+        if (a..=b).any(|i| kept[i] != Some(c + (i - a))) {
+            return None;
         }
-    }
-    let removed_between = |from: usize, to: usize| {
-        (from + 1..to).any(|i| old_tokens[i].is_word() && kept[i].is_none())
-    };
 
-    // The nearest words in the paragraph, in each version.
-    let before = nearest_word(&old_tokens, (0..a).rev());
-    let after = nearest_word(&old_tokens, b + 1..old_tokens.len());
-    let new_before = nearest_word(&new_tokens, (0..c).rev());
-    let new_after = nearest_word(&new_tokens, d + 1..new_tokens.len());
+        let mut origin = vec![None; new_tokens.len()];
+        for (o, n) in kept.iter().enumerate() {
+            if let Some(n) = *n {
+                origin[n] = Some(o);
+            }
+        }
+        let removed_between = |from: usize, to: usize| {
+            (from + 1..to).any(|i| old_tokens[i].is_word() && kept[i].is_none())
+        };
 
-    let mut same_sides = 0;
-    let mut kept_words = 0;
-    for (old_word, new_word) in [(before, new_before), (after, new_after)] {
-        let from = new_word.and_then(|n| origin[n]);
-        if from == old_word && from.is_some() == new_word.is_some() {
-            same_sides += 1;
-            kept_words += usize::from(old_word.is_some());
-        } else if let Some(o) = from {
-            if removed_between(o.min(b), o.max(a)) {
+        // The nearest words in the paragraph, in each version.
+        let before = nearest_word(&old_tokens, (0..a).rev());
+        let after = nearest_word(&old_tokens, b + 1..old_tokens.len());
+        let new_before = nearest_word(&new_tokens, (0..c).rev());
+        let new_after = nearest_word(&new_tokens, d + 1..new_tokens.len());
+
+        let mut same_sides = 0;
+        let mut kept_words = 0;
+        for (old_word, new_word) in [(before, new_before), (after, new_after)] {
+            let from = new_word.and_then(|n| origin[n]);
+            if from == old_word && from.is_some() == new_word.is_some() {
+                same_sides += 1;
+                kept_words += usize::from(old_word.is_some());
+            } else if let Some(o) = from {
+                if removed_between(o.min(b), o.max(a)) {
+                    return None;
+                }
+            }
+        }
+        // A word that is new on the line, but was on another one that changed, may have
+        // come from there with the text. If so, that isn't the text that was here. It
+        // is fine if only line breaks changed between the two.
+        let elsewhere: HashSet<&str> = ops
+            .iter()
+            .filter(|op| op.tag() != DiffTag::Equal)
+            .flat_map(|op| op.old_range())
+            .filter(|line| !(first..=last).contains(line))
+            .flat_map(|line| tokens(old_lines[line]))
+            .filter(Token::is_word)
+            .map(|token| token.text)
+            .collect();
+        let here: HashSet<&str> = old_lines[first..=last]
+            .iter()
+            .flat_map(|line| tokens(line))
+            .map(|token| token.text)
+            .collect();
+        let line_before = (0..c).rev().take_while(|n| !new_tokens[*n].breaks_line());
+        let line_after = (d + 1..new_tokens.len()).take_while(|n| !new_tokens[*n].breaks_line());
+        for n in line_before.chain(line_after) {
+            let text = new_tokens[n].text;
+            let rewrapped = origin[n].is_some_and(|o| !removed_between(o.min(b), o.max(a)));
+            if !rewrapped && !here.contains(text) && elsewhere.contains(text) {
                 return None;
             }
         }
-    }
-    // A word that is new on the line, but was on another one that changed, may have
-    // come from there with the text. If so, that isn't the text that was here. It
-    // is fine if only line breaks changed between the two.
-    let elsewhere: HashSet<&str> = ops
-        .iter()
-        .filter(|op| op.tag() != DiffTag::Equal)
-        .flat_map(|op| op.old_range())
-        .filter(|line| !(first..=last).contains(line))
-        .flat_map(|line| tokens(old_lines[line]))
-        .filter(Token::is_word)
-        .map(|token| token.text)
-        .collect();
-    let here: HashSet<&str> = old_lines[first..=last]
-        .iter()
-        .flat_map(|line| tokens(line))
-        .map(|token| token.text)
-        .collect();
-    let line_before = (0..c).rev().take_while(|n| !new_tokens[*n].breaks_line());
-    let line_after = (d + 1..new_tokens.len()).take_while(|n| !new_tokens[*n].breaks_line());
-    for n in line_before.chain(line_after) {
-        let text = new_tokens[n].text;
-        let rewrapped = origin[n].is_some_and(|o| !removed_between(o.min(b), o.max(a)));
-        if !rewrapped && !here.contains(text) && elsewhere.contains(text) {
+        let words = old_tokens[a..=b].iter().filter(|t| t.is_word()).count();
+        if kept_words == 0 && same_sides < 2 && words < 4 {
             return None;
         }
+
+        // An offset within a token only means the same if the token is the same,
+        // which one of whitespace may not be.
+        let offset = |o: usize, n: usize, at: usize| {
+            let (o, n) = (&old_tokens[o], &new_tokens[n]);
+            let into = at - o.start;
+            if into == 0 || o.text == n.text {
+                Some(new_from + n.start + into)
+            } else {
+                (into == o.text.len()).then_some(new_from + n.start + n.text.len())
+            }
+        };
+        Some(offset(a, c, start)?..offset(b, d, end)?)
     }
-    let words = old_tokens[a..=b].iter().filter(|t| t.is_word()).count();
-    if kept_words == 0 && same_sides < 2 && words < 4 {
+}
+
+/// The difference between two lists, or `None` if finding it takes more than
+/// about `max_steps`. That is their length times the number of changes, where
+/// moving an item counts as two.
+fn bounded_diff<T: Eq + std::hash::Hash>(
+    old: &[T],
+    new: &[T],
+    max_steps: usize,
+) -> Option<Vec<DiffOp>> {
+    // Numbers are faster to compare.
+    let mut numbers: HashMap<&T, usize> = HashMap::new();
+    let mut number = |item| {
+        let next = numbers.len();
+        *numbers.entry(item).or_insert(next)
+    };
+    let old: Vec<usize> = old.iter().map(&mut number).collect();
+    let new: Vec<usize> = new.iter().map(&mut number).collect();
+    let max_changes = max_steps / (old.len() + new.len()).max(1);
+    if crate::merge::edit_distance_exceeds(&old, &new, max_changes) {
         return None;
     }
-
-    // An offset within a token only means the same if the token is the same,
-    // which one of whitespace may not be.
-    let offset = |o: usize, n: usize, at: usize| {
-        let (o, n) = (&old_tokens[o], &new_tokens[n]);
-        let into = at - o.start;
-        if into == 0 || o.text == n.text {
-            Some(new_from + n.start + into)
-        } else {
-            (into == o.text.len()).then_some(new_from + n.start + n.text.len())
-        }
-    };
-    Some(offset(a, c, start)?..offset(b, d, end)?)
+    Some(capture_diff_slices(Algorithm::Myers, &old, &new))
 }
 
 /// The lines of `text` without whitespace at their ends, and the byte offset of
@@ -658,9 +703,13 @@ impl Token<'_> {
     }
 }
 
+/// Whether `c` is of a script that has spaces between words: it is before the
+/// CJK blocks.
+pub(crate) fn is_spaced(c: char) -> bool {
+    c < '\u{2E80}'
+}
+
 fn tokens(text: &str) -> Vec<Token<'_>> {
-    // Where the CJK blocks start.
-    let spaced = |c: char| c < '\u{2E80}';
     let mut out: Vec<Token> = Vec::new();
     for (at, c) in text.char_indices() {
         let end = at + c.len_utf8();
@@ -668,8 +717,8 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
             Some(last)
                 if (last.is_word()
                     && c.is_alphanumeric()
-                    && spaced(c)
-                    && last.text.starts_with(spaced))
+                    && is_spaced(c)
+                    && last.text.starts_with(is_spaced))
                     || (last.is_space() && c.is_whitespace()) =>
             {
                 last.text = &text[last.start..end];
@@ -699,6 +748,22 @@ fn nearest_word(tokens: &[Token], order: impl Iterator<Item = usize>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Moved lines are as much work to compare as changed ones.
+    #[test]
+    fn moved_span_gives_up_on_a_large_document_that_was_reordered() {
+        let paragraphs: Vec<String> = (0..12_000).map(|i| format!("Line {i}.\n\n")).collect();
+        let old = paragraphs.concat();
+        let first = 0.."Line 0.".len();
+        let reversed: String = paragraphs.iter().rev().map(String::as_str).collect();
+        assert_eq!(moved_span(&old, &reversed, first.clone()), None);
+        let (a, b) = paragraphs.split_at(6_000);
+        let swapped = [b, a].concat().concat();
+        assert_eq!(moved_span(&old, &swapped, first.clone()), None);
+
+        let edited = format!("New.\n\n{}", old.replace("Line 50", "Row 50"));
+        assert_eq!(moved_span(&old, &edited, first), Some(6..13));
+    }
 
     #[test]
     fn moved_span_follows_text_through_edits() {

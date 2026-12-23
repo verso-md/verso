@@ -55,5 +55,11 @@ verso suggest doc.md reject 9c41e07d --reason "Too informal"
   text.
 - `anchor revision ... does not match current HEAD` on apply: the suggestion
   targets a different revision. Reject it and suggest again against HEAD.
+- `is ambiguous ... commit first` on apply: the text occurs more than once,
+  and with uncommitted changes the suggestion's position can't tell which one
+  is meant. Commit, then apply.
+- `uncommitted changes affect its anchored text` on apply: they may have
+  changed or moved it. Commit and try again. If it still fails, reject the
+  suggestion and suggest again.
 - `already resolved` / `not pending`: someone acted on it first. Run
   `verso pull doc.md` to see the current state.
