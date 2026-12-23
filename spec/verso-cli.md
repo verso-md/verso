@@ -153,11 +153,11 @@ Before uploading, implementations SHOULD print the resolved server and the rule 
 
 Servers chosen by rules 1–3 are explicit choices and MUST NOT prompt. `--quiet` MUST NOT skip the confirmation. A declined or failed confirmation MUST exit with a non-zero status, MUST upload nothing, and MUST NOT write or change remote configuration.
 
-After the document is created, implementations MUST record the server URL and returned `doc_id` in the remote (spec §6.3). If the remote already existed without a `doc_id`, its `url` is replaced by the server the document was created on.
+After the document is created, implementations MUST record the server URL and returned `doc_id` in the remote (spec §6.3). If the returned `doc_id` is not valid (protocol §3.1), they MUST instead fail without writing the remote, and the error SHOULD say that the document was created and that sharing again would create another. If the remote already existed without a `doc_id`, its `url` is replaced by the server the document was created on.
 
 ## `verso push <stem>.md [<remote>]`
 
-Push local revisions to remote (default: `origin`). `<remote>` is a remote name or a document share URL (`…/d/<doc_id>[/<slug>]`). Query server head, send missing objects. Push has no `--assets` option: the push wire format carries no transfer scope, and a pushing client MUST include every asset blob its new revisions introduce, except blobs it knows the server holds (protocol §3.2, §5.2, §5.5).
+Push local revisions to remote (default: `origin`). `<remote>` is a remote name or a document share URL (`…/d/<doc_id>[/<slug>]`, protocol §3.5). Query server head, send missing objects. Push has no `--assets` option: the push wire format carries no transfer scope, and a pushing client MUST include every asset blob its new revisions introduce, except blobs it knows the server holds (protocol §3.2, §5.2, §5.5).
 
 **Remote mode** (`<remote>` is a name, or omitted): the output is the document's share URL on its own line. The reference CLI does not print a revision count.
 
@@ -213,9 +213,9 @@ Mark a comment thread as resolved.
 
 Add a remote to the `[remotes]` section of `.verso.<stem>/config.toml`. Name must match `[a-zA-Z0-9_-]+`. Value is the server base URL (SHOULD be HTTPS; see spec §6.3).
 
-Options: `--doc-id <id>` records the document ID on the server as the remote's `doc_id`, attaching the remote to a document that already exists there.
+Options: `--doc-id <id>` records the document ID on the server as the remote's `doc_id`, attaching the remote to a document that already exists there. Implementations MUST reject an ID that is not valid (protocol §3.1).
 
-`<url>` MAY instead be a document URL of the form `<base>/d/<id>` or `<base>/d/<id>/<slug>` (the link `verso share` prints), where `<base>` is the server base URL and may itself have a path; the document part is at the end of the URL. When both readings fit (`<base>/d/d/<id>`), the slugless form, ending at the last `/d/<id>`, wins. A URL that fits neither form is a server base URL. Implementations MUST then record `<base>` as the remote's `url` and `<id>` as its `doc_id`; the slug is ignored. If `--doc-id` is also given and differs from `<id>`, the command MUST fail without writing the remote.
+`<url>` MAY instead be a document URL of the form `<base>/d/<id>` or `<base>/d/<id>/<slug>` (the link `verso share` prints, protocol §3.5), where `<base>` is the server base URL and may itself have a path; the document part is at the end of the URL. When both readings fit (`<base>/d/d/<id>`), the slugless form, ending at the last `/d/<id>`, wins. A URL that fits neither form is a server base URL. Implementations MUST then record `<base>` as the remote's `url` and `<id>` as its `doc_id`; the slug is ignored. If `<id>` is not a valid ID (protocol §3.1), the command MUST fail without writing the remote, rather than take the URL as a server base URL. If `--doc-id` is also given and differs from `<id>`, the command MUST fail without writing the remote.
 
 A remote added without a `doc_id` has no document to push to or pull from yet. `verso push` and `verso pull` on such a remote MUST fail with an error that names the remote. The push error SHOULD give the `verso share` command (with `--remote=<name>` for a remote other than `origin`; the `=` form keeps a name starting with `-` from being read as a flag) that creates the document. The pull error SHOULD first explain how to attach the remote to an existing document (re-add it with its document URL or `--doc-id`), and mention `verso share` only for a document that isn't on the server yet.
 

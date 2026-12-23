@@ -179,6 +179,34 @@ fn is_verso_url(s: &str) -> bool {
 /// returned as-is; callers must pass it through `sanitize_slug` before
 /// using it as a filename or path component.
 fn parse_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
+    let parts = split_verso_url(url)?;
+    validate_doc_id(&parts.1)?;
+    Ok(parts)
+}
+
+/// Reject a document ID that no server may assign (protocol §3.1). IDs go
+/// into share links and file names as they are.
+fn validate_doc_id(doc_id: &str) -> Result<()> {
+    let valid = !doc_id.is_empty()
+        && doc_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if !valid {
+        bail!(
+            "invalid document ID {:?}: IDs may only contain ASCII letters, digits, `_` and `-`",
+            doc_id
+        );
+    }
+    // `…/d/d/<name>` reads as the document `<name>` on the server `…/d`.
+    if doc_id == "d" {
+        bail!("invalid document ID \"d\": links to it would be ambiguous");
+    }
+    Ok(())
+}
+
+/// `parse_verso_url` without the check of the document ID, for
+/// telling a link with a bad ID from a URL that isn't a document link.
+fn split_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https", r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -5659,6 +5687,12 @@ async fn cmd_share_inner(
         .get("id")
         .and_then(|v| v.as_str())
         .context("missing id in response")?;
+    validate_doc_id(doc_id).with_context(|| {
+        format!(
+            "{server_url} created the document, but with an ID that can't be used; \
+             running `verso share` again would create another copy there"
+        )
+    })?;
 
     // Save remote config
     write_remote(
@@ -6963,10 +6997,11 @@ fn cmd_remote_add(
 /// A document URL (`…/d/<id>` or `…/d/<id>/<slug>`) yields the server base
 /// URL and `<id>`; any other URL is kept whole with `doc_id` from `--doc-id`
 /// (empty when absent). Fails when `--doc-id` names a different document
-/// than the URL does.
+/// than the URL does, or when the ID is not a valid one.
 fn split_remote_url(url: &str, doc_id: Option<&str>) -> Result<(String, String)> {
-    match parse_verso_url(url) {
+    match split_verso_url(url) {
         Ok((base, url_doc_id, _slug)) => {
+            validate_doc_id(&url_doc_id)?;
             if let Some(flag) = doc_id {
                 if flag != url_doc_id {
                     bail!(
@@ -6983,7 +7018,12 @@ fn split_remote_url(url: &str, doc_id: Option<&str>) -> Result<(String, String)>
         // remote with no doc_id. Other URLs that merely contain `/d/`
         // (`https://host/apps/d/team/api`) are kept as server bases.
         Err(e) if url.ends_with("/d/") || url.contains("/d//") => Err(e),
-        Err(_) => Ok((url.to_string(), doc_id.unwrap_or_default().to_string())),
+        Err(_) => {
+            if let Some(id) = doc_id {
+                validate_doc_id(id)?;
+            }
+            Ok((url.to_string(), doc_id.unwrap_or_default().to_string()))
+        }
     }
 }
 
@@ -14687,6 +14727,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_verso_url_checks_doc_id_characters() {
+        let (_, doc_id, _) = parse_verso_url("https://host/d/aZ09_-/doc").unwrap();
+        assert_eq!(doc_id, "aZ09_-");
+        for bad in ["a.b", "..", "a%2Fb", "a b", "a~b", "a:b", "\u{e9}t\u{e9}"] {
+            for url in [
+                format!("https://host/d/{bad}"),
+                format!("https://host/d/{bad}/doc"),
+            ] {
+                let err = parse_verso_url(&url).unwrap_err().to_string();
+                assert!(err.contains("invalid document ID"), "{}: {}", url, err);
+            }
+        }
+    }
+
+    #[test]
     fn test_parse_verso_url_rejects_non_url() {
         assert!(parse_verso_url("ftp://vso.pub/d/abc123/doc").is_err());
         assert!(parse_verso_url("not-a-url").is_err());
@@ -14919,6 +14974,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("document link"), "{}", err);
+        let store = Store::open_for_file(&file).unwrap();
+        assert!(store.read_config().unwrap().remotes.is_empty());
+    }
+
+    #[test]
+    fn test_remote_add_rejects_invalid_doc_id() {
+        let dir = setup_doc("# Hi\n");
+        let file = dir.join("document.md");
+        for (url, flag) in [
+            // Not kept as a server base URL either.
+            ("https://host/d/a.b", None),
+            ("https://host/d/a.b/doc", None),
+            ("https://host/d/a.b", Some("a.b")),
+            ("https://host", Some("a/b")),
+            ("https://host/d/d", None),
+            ("https://host", Some("d")),
+            // Not the same as leaving the flag out.
+            ("https://host", Some("")),
+        ] {
+            let err = cmd_remote_add(file.clone(), "origin", url, flag, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid document ID"), "{}: {}", url, err);
+        }
         let store = Store::open_for_file(&file).unwrap();
         assert!(store.read_config().unwrap().remotes.is_empty());
     }

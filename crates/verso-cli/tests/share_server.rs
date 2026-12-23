@@ -98,6 +98,11 @@ struct MockServer {
 
 impl MockServer {
     fn start() -> Self {
+        Self::with_doc_id("mockdoc12345")
+    }
+
+    /// A server that gives `doc_id` to the documents it creates.
+    fn with_doc_id(doc_id: &'static str) -> Self {
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = hits.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -114,7 +119,7 @@ impl MockServer {
                         async move {
                             counter.fetch_add(1, Ordering::SeqCst);
                             axum::Json(serde_json::json!({
-                                "data": { "createDocument": { "id": "mockdoc12345", "head": "x" } }
+                                "data": { "createDocument": { "id": doc_id, "head": "x" } }
                             }))
                         }
                     }),
@@ -504,6 +509,46 @@ fn positional_share_url_is_normalized_and_non_http_rejected() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn share_rejects_an_invalid_doc_id_from_the_server() {
+    for bad in ["a.b", "abcdefg\u{e9}", "d", ""] {
+        let env = Env::new();
+        let server = MockServer::with_doc_id(bad);
+        let out = env.run(&["share", "doc.md", "--server", &server.url]);
+        assert!(!out.status.success(), "{:?}", bad);
+        let err = stderr(&out);
+        assert!(err.contains("invalid document ID"), "{}", err);
+        assert!(err.contains("created the document"), "{}", err);
+        assert!(err.contains("would create another copy"), "{}", err);
+        assert!(!env.remote_configured(), "{:?}", bad);
+    }
+}
+
+#[test]
+fn share_takes_only_the_server_from_a_link() {
+    // The link's path, and so its document ID, isn't used (protocol §3.5).
+    let env = Env::new();
+    let server = MockServer::start();
+    let link = format!("{}/base/d/a.b/doc", server.url);
+    env.run_ok(&["share", "doc.md", &link]);
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn push_and_pull_reject_a_link_with_an_invalid_doc_id() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let link = format!("{}/d/a.b/doc", server.url);
+    for args in [&["push", "doc.md", &link][..], &["pull", &link][..]] {
+        let out = env.run(args);
+        assert!(!out.status.success(), "{:?}", args);
+        let err = stderr(&out);
+        assert!(err.contains("invalid document ID"), "{}", err);
+    }
+    assert_eq!(server.hits(), 0);
+    assert!(!env.remote_configured());
 }
 
 #[test]

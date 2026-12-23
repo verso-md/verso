@@ -12,7 +12,6 @@ This draft is enough to build a server for the `verso` CLI only together with th
 - **Change notifications.** The daemon opens a WebSocket at `{url}/d/{doc_id}/api/ws` for each recently used document. It takes any text message to mean that the document may have changed, and ignores the content. It reconnects after 100 seconds without any message, so a server should send pings more often than that. The endpoint is optional and not otherwise specified: without it, the daemon asks for changes about once a minute.
 - **Contributors.** The rules for merging contributor records on a server are not specified. The CLI expects the incoming record to replace a stored one with the same ID, except that a stored `agent` is kept when the incoming record has none.
 - **Rejected pushes.** The CLI recognizes a push that is not a fast-forward by an error message that starts with `not a fast-forward: `. An error code will replace this.
-- **Share links.** The CLI prints and accepts links of the form `{url}/d/{doc_id}`, optionally followed by `/` and the document's name. Serving a page there is optional.
 - **Sign-in.** Section 6 is not implemented. The CLI sends no `Authorization` header, so a server for it has to accept requests without one.
 - **Comment IDs.** Whether a server should recompute the IDs of comments and suggestions is not specified. Re-anchoring changes an anchor but not the ID made from the original, so an ID can't always be recomputed.
 
@@ -88,7 +87,7 @@ Remote endpoints are configured in the `[remotes]` section of `.verso.<stem>/con
 origin = { url = "https://example.com", doc_id = "DOC_ID" }
 ```
 
-The `url` field is the base server URL. The `doc_id` field is the server-assigned document identifier; it MAY be absent until after `verso share` or equivalent initial sync. A `doc_id` MUST match `[A-Za-z0-9_-]+`, because clients put it in URLs and file names. It SHOULD be long and random: clients look up local copies by `doc_id` alone, so IDs from different servers must not collide, and where the link is the only access control it must not be guessable. The GraphQL endpoint is `{url}/graphql`.
+The `url` field is the base server URL. The `doc_id` field is the server-assigned document identifier; it MAY be absent until after `verso share` or equivalent initial sync. A `doc_id` MUST match `[A-Za-z0-9_-]+` (ASCII letters, digits, `_` and `-`), because clients put it in URLs, as a single path segment, and in file names. It MUST NOT be `d`, which would make document links ambiguous (Section 3.5). It SHOULD be long and random: clients look up local copies by `doc_id` alone, so IDs from different servers must not collide, and where the link is the only access control it must not be guessable. The GraphQL endpoint is `{url}/graphql`.
 
 ## 3.2 GraphQL Schema
 
@@ -225,7 +224,7 @@ mutation CreateDocument($input: CreateDocumentInput!) {
 }
 ```
 
-The `initialHead` MUST reference a revision present in the provided `objects` array. Objects carry no separate ID: the server computes each `rev_id` from the text storage format, and `initialHead` MUST match one of them. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference, except any the client knows the server holds; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if it neither receives nor holds a required blob, or if one fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID and returns it.
+The `initialHead` MUST reference a revision present in the provided `objects` array. Objects carry no separate ID: the server computes each `rev_id` from the text storage format, and `initialHead` MUST match one of them. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference, except any the client knows the server holds; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if it neither receives nor holds a required blob, or if one fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID, which MUST be valid (Section 3.1), and returns it. A client MUST reject an invalid one.
 
 Comments, suggestions, and contributors in the input are validated as for `push`: the server MUST apply the same comment and suggestion validation, including the contributor-registration rules (spec §4.2 and §4.3).
 
@@ -364,6 +363,27 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 6. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
 
 The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`. The daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
+
+## 3.5 Document Links
+
+A document's link (its share link) is made from the remote's `url`, without a slash at the end, and its `doc_id`:
+
+```
+{url}/d/{doc_id}
+{url}/d/{doc_id}/{name}
+```
+
+`{name}` only makes the link readable. The CLI puts the document's file name there, without `.md` and percent-encoded as a single path segment. Clients build these links themselves; no response contains one.
+
+**Servers.**
+
+- A server that has web pages for documents SHOULD answer `GET {url}/d/{doc_id}` with the document's page or a redirect to it. A server whose pages are elsewhere needs only this redirect for the links clients print to work.
+- It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document.
+- It MAY serve the document's assets at longer paths under `{url}/d/{doc_id}/`, such as `{url}/d/{doc_id}/assets/diagram.png` (Section 5.6). These can't be confused with `{name}`, because an asset's path starts with its directory.
+- Where its pages offer a link to copy, that link SHOULD have one of the two forms above, because clients can't read a `doc_id` from any other.
+- A server without web pages for documents still conforms to this protocol. Documents sync as usual, but the links that clients print for them don't open.
+
+**Clients.** A client that accepts a link to say which document it means, as `verso push`, `verso pull` and `verso remote add` do, reads `url` and `doc_id` from the end of its path, as the CLI Reference describes under `verso remote add`. It MUST reject a link whose `doc_id` is not valid (Section 3.1), and MUST NOT decode or repair it. It sends its requests to `{url}/graphql` and doesn't need to fetch the link itself. These rules don't apply where a link only names a server, as in `verso share <stem>.md <url>`, which ignores the link's path (CLI Reference, Section 9).
 
 ---
 
