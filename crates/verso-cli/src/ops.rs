@@ -1650,15 +1650,15 @@ fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSourc
         }
     }
 
-    // Try git config fallback
-    if let (Ok(name_out), Ok(email_out)) = (
+    // Try git config fallback. In the document's directory, as its repository
+    // may have an identity of its own: an MCP server is started anywhere.
+    let git_config = |key: &str| {
         std::process::Command::new("git")
-            .args(["config", "--get", "user.name"])
-            .output(),
-        std::process::Command::new("git")
-            .args(["config", "--get", "user.email"])
-            .output(),
-    ) {
+            .args(["config", "--get", key])
+            .current_dir(&store.root)
+            .output()
+    };
+    if let (Ok(name_out), Ok(email_out)) = (git_config("user.name"), git_config("user.email")) {
         let name = String::from_utf8_lossy(&name_out.stdout).trim().to_string();
         let email = String::from_utf8_lossy(&email_out.stdout)
             .trim()

@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -30,12 +30,7 @@ impl Env {
         .unwrap();
         env.write(TEXT);
         env.cli(&["new", "doc.md"]);
-        // `new` saved the identity. Forget it, for its first use to come later.
-        let config = env.store("config.toml");
-        let mut table: toml::Table =
-            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        table.remove("author").expect("`new` saves the author");
-        std::fs::write(&config, toml::to_string(&table).unwrap()).unwrap();
+        forget_author(&env.store("config.toml"));
         env
     }
 
@@ -89,8 +84,11 @@ impl Env {
 
     /// Start `verso mcp` and do the handshake.
     fn serve(&self, args: &[&str]) -> Client {
-        let mut child = self
-            .command(&[&["mcp"], args].concat())
+        self.serve_command(self.command(&[&["mcp"], args].concat()))
+    }
+
+    fn serve_command(&self, mut command: Command) -> Client {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -123,6 +121,13 @@ impl Env {
         client.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         client
     }
+}
+
+/// Remove the identity that `verso new` saved, for its first use to come later.
+fn forget_author(config: &Path) {
+    let mut table: toml::Table = toml::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    table.remove("author").expect("`new` saves the author");
+    std::fs::write(config, toml::to_string(&table).unwrap()).unwrap();
 }
 
 struct Client {
@@ -462,6 +467,66 @@ fn the_git_identity_notice_goes_to_stderr() {
     let notice = "note: using identity \"Git User <git@example.com>\" from git config";
     assert_eq!(stderr.matches(notice).count(), 1, "{stderr}");
     assert!(env.read("config.toml").contains("git@example.com"));
+}
+
+/// The server may be started anywhere, so not where the document's repository is.
+#[test]
+fn the_git_identity_is_that_of_the_documents_repository() {
+    let env = Env::new();
+    let repo = env.tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Work User"],
+        &["config", "user.email", "work@example.com"],
+    ] {
+        let mut git = Command::new("git");
+        git.args(args).current_dir(&repo);
+        for (name, value) in env.command(&[]).get_envs() {
+            match value {
+                Some(value) => git.env(name, value),
+                None => git.env_remove(name),
+            };
+        }
+        assert!(git.status().unwrap().success(), "git {args:?}");
+    }
+    let doc = repo.join("doc.md");
+    env.cli(&["new", doc.to_str().unwrap()]);
+    let config = repo.join(".verso.doc").join("config.toml");
+    forget_author(&config);
+
+    let mut client = env.serve(&[]);
+    let comment = client.ok("comment", json!({ "path": doc, "text": "Hi" }));
+    assert_eq!(comment["author"], "Work User <work@example.com>");
+    client.close();
+    let config = std::fs::read_to_string(config).unwrap();
+    assert!(config.contains("work@example.com"), "{config}");
+}
+
+#[test]
+fn reading_uncommitted_changes_writes_nothing_to_stderr() {
+    let env = Env::new();
+    env.write("Changed.\n");
+    let mut client = env.serve(&[]);
+    let document = client.ok("read", json!({ "path": "doc.md" }));
+    assert_eq!(document["modified"], true);
+    assert_eq!(client.close(), "");
+}
+
+#[test]
+fn a_client_that_does_not_read_stderr_blocks_nothing() {
+    let env = Env::new();
+    // Too long to be a path, so each call warns that the index can't be updated,
+    // with the path. Together that is more than a pipe holds.
+    let long = "x".repeat(10_000);
+    let mut command = env.command(&["mcp"]);
+    command.env("VERSO_HOME", env.tmp.path().join(&long));
+    let mut client = env.serve_command(command);
+    for _ in 0..50 {
+        client.ok("status", json!({ "path": "doc.md" }));
+    }
+    let stderr = client.close();
+    assert!(stderr.matches(&long).count() > 10, "{} bytes", stderr.len());
 }
 
 #[test]

@@ -440,7 +440,7 @@ No credentials are needed by default. With `--auth`, requests need them as on th
 
 ## `verso mcp [--author "<name> <<email>>"]`
 
-Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read and review documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr.
+Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read and review documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr. The tools MUST keep working if the client doesn't read stderr; notes may then be dropped. There is no note about uncommitted changes, as `read` returns `modified`.
 
 | Tool | Arguments | Result |
 |------|-----------|--------|
@@ -449,7 +449,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `status` | `path` | `head`, `modified` (whether there are uncommitted changes), `open_comments` (unresolved threads) and `pending_suggestions` |
 | `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
 | `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
-| `list_annotations` | `path`, `include_closed?` | `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions |
+| `list_annotations` | `path`, `include_closed?` | `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
 
 - No tool changes the `.md` file or creates a revision.
 - `path` is absolute, or relative to the server's working directory.
@@ -508,7 +508,7 @@ A contributor's name and email are resolved from the following sources, in prece
 1. Command-line options (if applicable)
 2. Environment variables (`VERSO_AUTHOR_NAME`, `VERSO_AUTHOR_EMAIL`)
 3. Global config (`~/.verso/config.toml`, see Section 9)
-4. Git config fallback (`user.name`, `user.email`)
+4. Git config fallback (`user.name`, `user.email`), as it applies in the document's directory, whatever the working directory
 
 Implementations MAY cache the resolved identity in an `[author]` section of the document's `.verso.<stem>/config.toml`. A cached identity takes precedence over sources 2–4, so later changes to the environment or global config do not affect a document that already has one. The cache is local CLI state, not part of the document format (spec Appendix E).
 

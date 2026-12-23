@@ -19,10 +19,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
+use std::time::Duration;
 use verso_core::store::Store;
 
-use crate::ops::{self, AnchorState, AnchorTarget, ErrorKind};
+use crate::ops::{self, AnchorState, AnchorTarget, ErrorKind, Notice, NoticeKind};
 
 /// How many blocks `read` returns, and how much of each, unless asked for more.
 /// Together they keep a long document from filling an agent's context.
@@ -31,6 +33,13 @@ const DEFAULT_MAX_BLOCK_CHARS: usize = 2000;
 
 /// The most characters of a block to show as a candidate in an error.
 const MAX_CANDIDATE_CHARS: usize = 500;
+
+/// How many operations' notices may wait to be written to stderr. More than
+/// that wait only if the client doesn't read it, and are dropped.
+const MAX_WAITING_NOTICES: usize = 100;
+
+/// How long to wait, at the end, for notices to be written.
+const LAST_NOTICES: Duration = Duration::from_secs(5);
 
 const INSTRUCTIONS: &str = "Read and review verso documents: Markdown files with a revision \
 history, comments and suggestions. Call `read` to get a document's blocks, each with a token. Pass \
@@ -56,7 +65,25 @@ pub(crate) async fn run(identity: Identity) -> Result<()> {
         ops::parse_author_string(author)?;
     }
     identity.agent.name()?;
-    let service = match (Server { identity }).serve(rmcp::transport::stdio()).await {
+    // On a thread of its own: a client that doesn't read stderr would otherwise
+    // block the tools, once the pipe is full.
+    let (notices, waiting) = sync_channel::<Vec<Notice>>(MAX_WAITING_NOTICES);
+    let (done, all_written) = tokio::sync::oneshot::channel::<()>();
+    let quiet = identity.quiet;
+    std::thread::spawn(move || {
+        for notices in waiting {
+            crate::cli::show_notices(&notices, quiet);
+        }
+        drop(done);
+    });
+    let result = serve(Server { identity, notices }).await;
+    // The thread is done once nothing has the sending end any more.
+    let _ = tokio::time::timeout(LAST_NOTICES, all_written).await;
+    result
+}
+
+async fn serve(server: Server) -> Result<()> {
+    let service = match server.serve(rmcp::transport::stdio()).await {
         Ok(service) => service,
         // The client left before it said anything.
         Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
@@ -69,6 +96,8 @@ pub(crate) async fn run(identity: Identity) -> Result<()> {
 #[derive(Clone)]
 struct Server {
     identity: Identity,
+    /// To the thread that writes them to stderr.
+    notices: SyncSender<Vec<Notice>>,
 }
 
 impl ServerHandler for Server {
@@ -171,7 +200,9 @@ const TOOLS: &[ToolDef] = &[
             a person to accept or reject. Pass exactly one of `anchor` (a block) and `exact` \
             (some text); just that text is replaced. An empty `replacement` suggests a deletion. \
             A block's text has no list marker, task checkbox or code fence, so leave them out of \
-            the replacement too. The document's text doesn't change. Suggestions stay on this \
+            the replacement too. If `read` gave the block with `cut: true`, `anchor` still \
+            replaces all of it: read the whole block first, or use `exact`. The document's text \
+            doesn't change. Suggestions stay on this \
             machine until someone runs `verso push`, unless the verso daemon is syncing the \
             document, which shares them with everyone who has access to it.",
         writes: true,
@@ -342,9 +373,9 @@ impl Server {
         }))
     }
 
-    /// Show an operation's notices on stderr, and unwrap its result.
+    /// Have an operation's notices written to stderr, and unwrap its result.
     fn finish<T>(&self, result: ops::OpResult<T>) -> std::result::Result<T, ToolError> {
-        let (notices, result) = match result {
+        let (mut notices, result) = match result {
             Ok(outcome) => (outcome.notices, Ok(outcome.value)),
             Err(e) => (
                 e.notices,
@@ -355,7 +386,11 @@ impl Server {
                 }),
             ),
         };
-        crate::cli::show_notices(&notices, self.identity.quiet);
+        // `read` says so in its result, each time.
+        notices.retain(|notice| notice.kind != NoticeKind::Uncommitted);
+        if !notices.is_empty() {
+            let _ = self.notices.try_send(notices);
+        }
         result
     }
 
