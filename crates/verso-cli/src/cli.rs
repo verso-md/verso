@@ -931,8 +931,18 @@ fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     let Some(target) = SyncTarget::at(&file).filter(|_| !quiet) else {
         return Ok(());
     };
+    if index::is_path_excluded(&file).unwrap_or(false) {
+        eprintln!(
+            "note: this document is excluded from background sync\n  hint: to allow it, run `{}`",
+            verso_command(
+                &["daemon", "include"],
+                &[&file.to_string_lossy()],
+                cfg!(windows)
+            )
+        );
+    }
     let consent = consent::of(&target.url, &target.doc_id).unwrap_or_default();
-    if consent == consent::Consent::default() && !index::is_path_excluded(&file).unwrap_or(false) {
+    if consent == consent::Consent::default() {
         eprintln!(
             "note: the bundle came with its own remote ({}), so the daemon won't sync this \
              document by itself\n  hint: to allow it, run `{}`",
@@ -3750,10 +3760,45 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
     }
 
-    // The user's own `auto_push = false` outlives the store it was set in.
-    let old_config = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md")))
-        .and_then(|store| store.read_config())
-        .ok();
+    let mut paths = entries_data.iter().map(|(path, _)| path);
+    if !paths.any(|path| is_store_file(path, "config.toml")) {
+        bail!("invalid bundle: it has no config.toml");
+    }
+
+    // The user's own `auto_push = false`, and whether they excluded the document
+    // from background sync, outlive the store they were set in.
+    let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
+    // Locked until it is moved away, so that nothing changes this meanwhile.
+    let old_lock = match old_store.as_ref().map(Store::lock) {
+        Some(Err(e)) if crate::catalog::is_held(&e) => return Err(e),
+        lock => lock.and_then(Result::ok),
+    };
+    let old_config = old_store.as_ref().and_then(|s| s.read_config().ok());
+    let old_setting = old_config.as_ref().map(|c| c.sync.excluded);
+    let was_excluded = match (&old_store, &old_config) {
+        (None, _) => Some(None),
+        (Some(_), None) => None,
+        (Some(store), Some(config)) => match config.sync.excluded {
+            None => (index::is_excluded(store, Some(config)).ok()).map(|x| x.then_some(true)),
+            excluded => Some(excluded),
+        },
+    };
+    let was_excluded = was_excluded.unwrap_or_else(|| {
+        if !quiet {
+            eprintln!(
+                "note: can't tell whether the old document was excluded from background sync, \
+                 so the new one is"
+            );
+        }
+        Some(true)
+    });
+    for (path, data) in &mut entries_data {
+        if is_store_file(path, "config.toml") {
+            if let Some(changed) = set_bundled_exclusion(data, was_excluded)? {
+                *data = changed;
+            }
+        }
+    }
     if let Some(old) = old_config {
         for (path, data) in &mut entries_data {
             if is_store_file(path, "config.toml") {
@@ -3770,11 +3815,23 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // With --force, move the existing store away so that extraction starts
     // from a clean state and no stale files remain from it. It is put back
     // if anything below fails.
+    // Windows can't move a directory with an open file in it.
+    let old_lock = old_lock.filter(|_| !cfg!(windows));
     let replaced = if verso_dir_path.exists() {
         Some(ReplacedStore::move_away(&verso_dir_path)?)
     } else {
         None
     };
+    // Its key is the path, where the new store gets a lock of its own.
+    drop(old_lock);
+    // On Windows, it wasn't locked just before the move.
+    if let Some(replaced) = replaced.as_ref().filter(|_| cfg!(windows)) {
+        let config = fs::read_to_string(replaced.old.join("config.toml")).ok();
+        let config = config.and_then(|c| toml::from_str::<verso_core::store::Config>(&c).ok());
+        if config.map(|c| c.sync.excluded) != old_setting {
+            bail!("the document's settings were just changed; try again");
+        }
+    }
 
     // manifest.json is written unconditionally below, before the store is
     // even opened; remember whether it already existed so a failure further
@@ -3941,6 +3998,32 @@ fn keep_auto_push_off(old: &verso_core::store::Config, new: &[u8]) -> Option<Vec
         .as_table_mut()?
         .insert("auto_push".into(), false.into());
     toml::to_string_pretty(&config).ok().map(String::into_bytes)
+}
+
+/// `config`, the text of a bundle's config, with `[sync] excluded` as the user
+/// had it. Without that, a bundle may exclude the document, but its `false` is
+/// left out: it would override an exclusion in the index. `None` if it can stay
+/// as it is.
+fn set_bundled_exclusion(config: &[u8], was_excluded: Option<bool>) -> Result<Option<Vec<u8>>> {
+    let parse = || -> Result<toml::Table> { Ok(toml::from_str(std::str::from_utf8(config)?)?) };
+    let mut config = match parse() {
+        Err(_) if was_excluded != Some(true) => return Ok(None),
+        config => config.context("the bundle's config.toml can't be read")?,
+    };
+    let sync = config
+        .entry("sync")
+        .or_insert_with(|| toml::Table::new().into());
+    let sync = sync.as_table_mut().context("[sync] is not a table")?;
+    let bundled = sync.get("excluded").and_then(toml::Value::as_bool);
+    let wanted = was_excluded.or(bundled.filter(|excluded| *excluded));
+    if wanted == bundled {
+        return Ok(None);
+    }
+    match wanted {
+        Some(excluded) => sync.insert("excluded".into(), excluded.into()),
+        None => sync.remove("excluded"),
+    };
+    Ok(Some(toml::to_string_pretty(&config)?.into_bytes()))
 }
 
 /// Check that no record in a bundle's `comments.jsonl` has a key that could make

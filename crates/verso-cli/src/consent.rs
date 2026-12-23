@@ -13,6 +13,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
 use std::path::Path;
+use verso_core::store::Store;
 
 use crate::{home, index, state};
 
@@ -160,9 +161,19 @@ pub(crate) fn undecided() -> Result<Vec<(String, crate::sync::SyncTarget)>> {
     };
     let consents = Consents::read(&state::open_to_read(&dir)?)?;
     let mut found = Vec::new();
-    let is_there = |e: &index::IndexEntry| !e.excluded && Path::new(&e.path).exists();
+    let is_there = |e: &index::IndexEntry| Path::new(&e.path).exists();
     for entry in index::read_index()?.into_iter().filter(is_there) {
-        let Some(target) = crate::sync::SyncTarget::at(Path::new(&entry.path)) else {
+        let Ok(store) = Store::open_for_file(Path::new(&entry.path)) else {
+            continue;
+        };
+        // Without waiting for the store's lock, which would hold up all others.
+        let Some(config) = crate::catalog::read_config_now(&store) else {
+            continue;
+        };
+        if config.sync.excluded.unwrap_or(entry.excluded) {
+            continue;
+        }
+        let Some(target) = crate::sync::SyncTarget::of(&config) else {
             continue;
         };
         let consent = consents.get(&target.url, &target.doc_id);

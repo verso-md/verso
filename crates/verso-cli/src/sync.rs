@@ -217,7 +217,11 @@ pub(crate) async fn sync_document_with(
         } = cli::run_blocking_sync(|| {
             // `unpack --force` may have put another store in this one's place.
             let _guard = store.lock()?;
-            ensure_same_remote(&store.read_config()?, remote_name, &remote)?;
+            let config = store.read_config()?;
+            ensure_same_remote(&config, remote_name, &remote)?;
+            if options.local_id.is_some() {
+                ensure_not_excluded(store, &config)?;
+            }
             apply(store, &pulled, options.asset_retry.as_ref())
         })?;
         on_applied(&report);
@@ -285,6 +289,14 @@ fn ensure_same_remote(
     Ok(())
 }
 
+fn ensure_not_excluded(store: &Store, config: &verso_core::store::Config) -> Result<()> {
+    anyhow::ensure!(
+        !crate::index::is_excluded(store, Some(config))?,
+        "the document was excluded from syncing during the sync"
+    );
+    Ok(())
+}
+
 /// Fail if the user has changed their mind since the sync began. Called under
 /// the lock that what is pushed is read under, so a commit made after opting
 /// out is never sent.
@@ -300,11 +312,8 @@ pub(crate) fn ensure_may_push(
         config.auto_push(remote_name),
         "auto_push was turned off during the sync"
     );
-    if let Some(id) = local_id {
-        anyhow::ensure!(
-            !crate::index::is_excluded(id)?,
-            "the document was excluded from syncing during the sync"
-        );
+    if local_id.is_some() {
+        ensure_not_excluded(store, &config)?;
         anyhow::ensure!(
             consent::of(&remote.url, &remote.doc_id)?.may_upload(),
             "uploading was turned off during the sync"

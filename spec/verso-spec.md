@@ -2043,6 +2043,7 @@ origin = { url = "https://example.com", doc_id = "DOC_ID" }
 | `[defaults]` | `message_required` | boolean | `true` | Require commit messages |
 | `[merge]` | `auto_resolve` | boolean | `true` | Enable auto-resolution of merge conflicts (Section 8.3) |
 | `[sync]` | `auto_push` | boolean | `true` | Whether background sync may push (protocol §2.2). `false` keeps revisions, comments and suggestions local until an explicit push. |
+| `[sync]` | `excluded` | boolean | `false` | `true` keeps the local daemon from syncing the document at all (protocol §2.2). A sync, push or pull the user asks for in another way still works. |
 | `[remotes]` | `<name>` | inline table | — | Remote configuration. Each key is a remote name matching `[a-zA-Z0-9_-]+`. Value is an inline table with `url` (string, server base URL; SHOULD be HTTPS, see Section 6.3) and optional `doc_id` (string, server-assigned document ID required for sync operations such as push/pull) and `auto_push` (boolean, overrides `[sync] auto_push` for this remote). The `doc_id` field MAY be omitted until after `verso share` or equivalent initial sync. |
 
 The `[author]` section is NOT part of the document format. Author identity is resolved from environment variables, global config (`~/.verso/config.toml`), or git config, and implementations MAY cache the result here (see CLI §8).

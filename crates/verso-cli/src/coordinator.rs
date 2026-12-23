@@ -733,9 +733,13 @@ impl Coordinator {
         is_background: bool,
     ) -> Result<LastSync> {
         let _turn = self.syncer.turn(id).await;
-        // From the database: the catalog may not know yet.
-        let key = id.to_string();
-        let is_excluded = spawn_blocking(move || index::is_excluded(&key)).await?;
+        // As it is now: the catalog may not know yet. A config that can't be
+        // read makes the sync fail, below.
+        let store = doc.store().clone();
+        let is_excluded = spawn_blocking(move || {
+            index::is_excluded(&store, crate::catalog::read_config_now(&store).as_ref())
+        })
+        .await?;
         anyhow::ensure!(
             !is_excluded,
             "the document is excluded from syncing\n  hint: run `verso daemon include` on it first"

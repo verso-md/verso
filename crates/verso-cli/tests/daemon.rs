@@ -1672,7 +1672,9 @@ fn commits_are_pushed_by_a_running_daemon_unless_that_is_turned_off() {
 
     let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
     let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, format!("{text}\n[sync]\nauto_push = false\n")).unwrap();
+    // Including it left the section there.
+    let text = text.replace("[sync]\n", "[sync]\nauto_push = false\n");
+    std::fs::write(&config, text).unwrap();
     // The last sync that may still push has to be over.
     let out = env.ok(&["daemon", "sync", &file]);
     assert!(out.contains("run `verso push`"), "{out}");
@@ -1737,8 +1739,42 @@ fn an_unpacked_documents_remote_is_not_synced_with_until_allowed() {
     // Nor does it know that the document is excluded.
     other.ok(&["daemon", "exclude", &unpacked]);
     unpack(&["--force"]);
-    let err = other.fails(&["daemon", "sync", &unpacked]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("excluded = true"), "{text}");
+    let is_excluded = || {
+        let out = other.run(&["daemon", "sync", &unpacked]);
+        String::from_utf8(out.stderr).unwrap().contains("excluded")
+    };
+    assert!(is_excluded());
+    // Not even after a move, with a config that can't be read.
+    std::fs::rename(there.join("b"), there.join("c")).unwrap();
+    std::fs::create_dir(there.join("b")).unwrap();
+    let moved = |name: &str| there.join("c").join(name).to_str().unwrap().to_string();
+    std::fs::write(moved(".verso.plan/config.toml"), "<<<<<<<\n").unwrap();
+    let out = other.run(&["unpack", "--force", &moved("plan.verso")]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("daemon include"), "{err}");
+    let err = other.fails(&["daemon", "sync", &moved("plan.md")]);
     assert!(err.contains("excluded"), "{err}");
+    std::fs::remove_dir(there.join("b")).unwrap();
+    std::fs::rename(there.join("c"), there.join("b")).unwrap();
+
+    // What the bundle says doesn't undo what the user chose.
+    env.ok(&["daemon", "include", &file]);
+    env.ok(&["pack", &file]);
+    std::fs::copy(dir.join("a/plan.verso"), &theirs).unwrap();
+    unpack(&["--force"]);
+    assert!(is_excluded());
+    std::fs::remove_dir_all(there.join("b/.verso.plan")).unwrap();
+    std::fs::remove_file(&unpacked).unwrap();
+    unpack(&[]);
+    assert!(is_excluded(), "by the index");
+    other.ok(&["daemon", "include", &unpacked]);
+    env.ok(&["daemon", "exclude", &file]);
+    env.ok(&["pack", &file]);
+    std::fs::copy(dir.join("a/plan.verso"), &theirs).unwrap();
+    unpack(&["--force"]);
+    assert!(!is_excluded());
     let left: Vec<_> = std::fs::read_dir(there.join("b"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -1997,14 +2033,50 @@ fn a_moved_document_stays_excluded_whatever_its_remote_was_then() {
         let moved = dir.join("moved/plan.md");
         std::fs::write(&moved, "# Moved\n").unwrap();
         let moved = moved.to_str().unwrap();
-        let out = env.run(&["commit", "-m", "moved", moved]);
-        let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.contains("excluded from background sync"), "{err}");
+        env.ok(&["commit", "-m", "moved", moved]);
         // Were it not for that, this would upload it.
         env.ok(&["daemon", "allow", moved]);
         wait_a_while();
         assert_eq!(pushes(), 0);
     }
+}
+
+#[test]
+fn a_forced_unpack_needs_no_index() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    env.ok(&["pack", &file]);
+    let bundle = Path::new(&file).with_extension("verso");
+    let args = ["unpack", "--force", bundle.to_str().unwrap()];
+    let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+    let is_excluded = || {
+        let config = std::fs::read_to_string(&config).unwrap();
+        config.contains("excluded = true")
+    };
+
+    let mut homeless = env.command(Path::new(VERSO), &args);
+    for name in ["VERSO_HOME", "HOME", "USERPROFILE"] {
+        homeless.env_remove(name);
+    }
+    let out = homeless.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!is_excluded());
+
+    // It could say that the document is excluded.
+    for name in ["state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(env.home().join(name));
+    }
+    std::fs::write(
+        env.home().join("state.db"),
+        "not a database, but longer\n".repeat(200),
+    )
+    .unwrap();
+    let out = env.run(&args);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("can't tell whether"), "{err}");
+    assert!(is_excluded());
 }
 
 #[test]
@@ -2050,6 +2122,117 @@ fn a_failed_forced_unpack_changes_nothing() {
     std::fs::write(&bundle, good).unwrap();
     env.ok(&["unpack", "--force", bundle_arg]);
     assert_eq!(env.ok(&["daemon", "sync", &file]), "Already up to date.\n");
+}
+
+/// The exclusion is in the document's own config, so it doesn't matter how the
+/// document got where it is, or what the index has for that path.
+#[test]
+fn an_exclusion_belongs_to_the_document_not_to_its_path() {
+    // What happens to a document that is at `a`, and where it ends up.
+    type Steps = fn(&Env, &Path, &str);
+    let cases: [(&str, &str, Steps); 4] = [
+        ("excluded without its remote", "a", |env, dir, url| {
+            std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
+            let moved = dir.join("b/plan.md");
+            let moved = moved.to_str().unwrap();
+            env.ok(&["remote", moved, "remove", "origin"]);
+            env.ok(&["daemon", "exclude", moved]);
+            set_undecided_origin(env, moved, url);
+            std::fs::rename(dir.join("b"), dir.join("a")).unwrap();
+        }),
+        ("a copy in place of the original", "a", |env, dir, _| {
+            copy_dir(&dir.join("a"), &dir.join("b"));
+            let copy = dir.join("b/plan.md");
+            env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
+            std::fs::remove_dir_all(dir.join("a")).unwrap();
+            std::fs::rename(dir.join("b"), dir.join("a")).unwrap();
+        }),
+        ("copied back", "a", |env, dir, _| {
+            std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
+            let moved = dir.join("b/plan.md");
+            env.ok(&["daemon", "exclude", moved.to_str().unwrap()]);
+            copy_dir(&dir.join("b"), &dir.join("a"));
+        }),
+        // One path or two, depending on the file system.
+        ("another case", "A", |env, dir, _| {
+            std::fs::rename(dir.join("a"), dir.join("A")).unwrap();
+            let moved = dir.join("A/plan.md");
+            env.ok(&["daemon", "exclude", moved.to_str().unwrap()]);
+        }),
+    ];
+    for (case, end, steps) in cases {
+        let env = Env::new();
+        let (file, url, pushes) = ahead_of_remote(&env, "a");
+        // Uploads are allowed, so only the exclusion is in the way.
+        set_origin(&env, &file, &url);
+        let dir = env.tmp.path();
+        steps(&env, dir, &url);
+        // No command records that the document is back.
+        env.ok(&["daemon", "start"]);
+        wait_a_while();
+        assert_eq!(pushes(), 0, "{case}");
+        let now = dir.join(end).join("plan.md");
+        let now = now.to_str().unwrap();
+        let err = env.fails(&["daemon", "sync", now]);
+        assert!(err.contains("excluded"), "{case}: {err}");
+        env.ok(&["daemon", "include", now]);
+        wait_for(case, || pushes() > 0);
+    }
+}
+
+/// Excluding a copy, and deleting it, says nothing about the original.
+#[test]
+fn only_the_excluded_copy_is_excluded() {
+    let env = Env::new();
+    let (file, url, pushes) = ahead_of_remote(&env, "a");
+    set_origin(&env, &file, &url);
+    let dir = env.tmp.path();
+    copy_dir(&dir.join("a"), &dir.join("b"));
+    let copy = dir.join("b/plan.md");
+    env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
+    std::fs::remove_dir_all(dir.join("b")).unwrap();
+    env.ok(&["daemon", "start"]);
+    wait_for("the push", || pushes() > 0);
+}
+
+/// A daemon that watches the document notices an edit of the config by hand.
+#[test]
+fn an_exclusion_set_by_hand_is_noticed_at_once() {
+    let env = Env::new();
+    let (file, url, pushes) = ahead_of_remote(&env, "a");
+    set_origin(&env, &file, &url);
+    env.ok(&["daemon", "start"]);
+    wait_for("the push", || pushes() > 0);
+    // Only listens: a query, as `daemon status` makes, looks at the config too.
+    let query = "subscription { daemonEvents { type document { state } } }";
+    let mut events = Events::subscribe(env.port(), &env.bearer(), "daemonEvents", query);
+    // The sync's own changes make the daemon look at everything again.
+    std::thread::sleep(Duration::from_secs(2));
+    let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[sync]\nexcluded = true\n")).unwrap();
+    let edited = Instant::now();
+    events.wait_for("daemonEvents", |e| e["document"]["state"] == "EXCLUDED");
+    // Not by the regular check of all documents.
+    assert!(edited.elapsed() < Duration::from_secs(10));
+}
+
+/// An older verso kept the exclusion only in the index.
+#[test]
+fn an_exclusion_in_the_index_still_counts_until_the_document_is_included() {
+    let env = Env::new();
+    let (file, url, pushes) = ahead_of_remote(&env, "a");
+    set_origin(&env, &file, &url);
+    let db = rusqlite::Connection::open(env.home().join("state.db")).unwrap();
+    db.execute("UPDATE documents SET excluded = 1", ()).unwrap();
+    drop(db);
+    env.ok(&["daemon", "start"]);
+    let err = env.fails(&["daemon", "sync", &file]);
+    assert!(err.contains("excluded"), "{err}");
+    wait_a_while();
+    assert_eq!(pushes(), 0);
+    env.ok(&["daemon", "include", &file]);
+    wait_for("the push", || pushes() > 0);
 }
 
 /// Excluded where it was moved to, a document must not be uploaded again once
@@ -2165,11 +2348,7 @@ fn a_moved_document_stays_excluded() {
     };
 
     let moved = mv("a", "b");
-    let err = commit(&moved, "Private");
-    assert!(
-        err.contains("excluded") && !err.contains("syncing"),
-        "{err}"
-    );
+    assert_eq!(commit(&moved, "Private"), "");
     let err = env.fails(&["daemon", "sync", &moved]);
     assert!(err.contains("excluded"), "{err}");
     // With nothing new to push, as this remote doesn't take that.
@@ -2180,11 +2359,64 @@ fn a_moved_document_stays_excluded() {
 
     // Including it there is what counts at the next move.
     let again = mv("b", "c");
-    assert!(!commit(&again, "Still private").contains("syncing"));
+    assert_eq!(commit(&again, "Still private"), "");
     env.ok(&["daemon", "include", &again]);
     let last = mv("c", "d");
     assert_eq!(commit(&last, "Shared"), "syncing to origin\n");
     wait_for("the push", || {
         pushes.load(std::sync::atomic::Ordering::SeqCst) > before
     });
+}
+
+/// A bundle can need both `include` and `allow` before it syncs.
+#[test]
+fn unpacking_an_excluded_document_with_an_unknown_remote_names_both() {
+    let (env, other) = (Env::new(), Env::new());
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "one", &file]);
+    set_origin(&env, &file, "http://127.0.0.1:9");
+    env.ok(&["daemon", "exclude", &file]);
+    env.ok(&["pack", &file]);
+    let bundle = other.tmp.path().join("plan.verso");
+    std::fs::copy(Path::new(&file).with_extension("verso"), &bundle).unwrap();
+    let out = other.run(&["unpack", bundle.to_str().unwrap()]);
+    assert!(out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("daemon include"), "{err}");
+    assert!(err.contains("daemon allow"), "{err}");
+}
+
+/// The config holds what the user chose, so a bundle without one must not
+/// replace a store that has it.
+#[test]
+fn a_bundle_without_a_config_replaces_nothing() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "one", &file]);
+    env.ok(&["pack", &file]);
+    env.ok(&["daemon", "exclude", &file]);
+    let bundle = Path::new(&file).with_extension("verso");
+
+    let whole = zstd::decode_all(std::fs::File::open(&bundle).unwrap()).unwrap();
+    let mut without = tar::Builder::new(Vec::new());
+    let mut left_out = 0;
+    for entry in tar::Archive::new(&whole[..]).entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().into_owned();
+        if path.ends_with("config.toml") {
+            left_out += 1;
+            continue;
+        }
+        let mut header = entry.header().clone();
+        without.append_data(&mut header, path, &mut entry).unwrap();
+    }
+    assert_eq!(left_out, 1);
+    let packed = zstd::encode_all(&without.into_inner().unwrap()[..], 3).unwrap();
+    std::fs::write(&bundle, packed).unwrap();
+
+    let err = env.fails(&["unpack", "--force", bundle.to_str().unwrap()]);
+    assert!(err.contains("it has no config.toml"), "{err}");
+    let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+    let text = std::fs::read_to_string(config).unwrap();
+    assert!(text.contains("excluded = true"), "{text}");
 }

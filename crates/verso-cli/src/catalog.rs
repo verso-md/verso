@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 use verso_core::canon;
 use verso_core::objects::{Contributor, Revision};
-use verso_core::store::{FileLockGuard, Store};
+use verso_core::store::{Config, FileLockGuard, Store};
 
 use crate::consent::{Consent, Consents};
 use crate::index::IndexEntry;
@@ -622,6 +622,8 @@ struct Remote {
     indexed: Option<String>,
     /// From the document's config. `None` if that can't be read.
     configured: Option<Option<SyncTarget>>,
+    /// Whether that config says that the document is excluded from syncing.
+    excluded: Option<bool>,
     /// The config file's state when it was read.
     stamp: Option<(SystemTime, u64)>,
 }
@@ -639,13 +641,11 @@ impl Remote {
     }
 }
 
-/// The remote in a document's config, if the document is on it. Doesn't take
-/// the store's lock: this is read for every document at startup, and the file
-/// is replaced as a whole.
-fn configured_remote(store: &Store) -> Option<Option<SyncTarget>> {
+/// A document's config, if it can be read. Doesn't take the store's lock: this
+/// is read for every document at startup, and the file is replaced as a whole.
+pub(crate) fn read_config_now(store: &Store) -> Option<Config> {
     let config = std::fs::read_to_string(store.verso_dir().join("config.toml")).ok()?;
-    let config = toml::from_str(&config).ok()?;
-    Some(SyncTarget::of(&config))
+    toml::from_str(&config).ok()
 }
 
 struct Record {
@@ -1111,12 +1111,21 @@ impl Catalog {
             let known = {
                 let records = self.records.lock().unwrap();
                 let record = records.get(&doc.id);
+                // A failed read is tried again: it may be readable by now
+                // without having changed.
                 record
                     .filter(|r| r.path == doc.path && stamp.is_some() && r.remote.stamp == stamp)
-                    .map(|r| r.remote.configured.clone())
+                    .filter(|r| r.remote.configured.is_some())
+                    .map(|r| (r.remote.configured.clone(), r.remote.excluded))
             };
-            doc.remote.configured = known.unwrap_or_else(|| configured_remote(&store));
+            (doc.remote.configured, doc.remote.excluded) = known.unwrap_or_else(|| {
+                let config = read_config_now(&store);
+                let excluded = config.as_ref().and_then(|c| c.sync.excluded);
+                (config.as_ref().map(SyncTarget::of), excluded)
+            });
             doc.remote.stamp = stamp;
+            // Rather than what the index says, which is about the path.
+            doc.excluded = doc.remote.excluded.unwrap_or(doc.excluded);
             if let Some(target) = doc.remote.target() {
                 doc.consent = consents.get(&target.url, &target.doc_id);
             }
@@ -1393,7 +1402,12 @@ impl Catalog {
                     while index_changed.try_recv().is_ok() {}
                     self.refresh_in_background().await;
                 }
-                ids = self.registry.changes().next() => self.read_each(ids).await,
+                ids = self.registry.changes().next() => {
+                    self.read_each(ids.clone()).await;
+                    if self.is_config_changed(&ids) {
+                        self.refresh_in_background().await;
+                    }
+                }
                 _ = retry.tick() => {
                     let locked = self.locked.lock().unwrap().clone();
                     self.read_each(locked).await;
@@ -1405,6 +1419,21 @@ impl Catalog {
                 }
             }
         }
+    }
+
+    /// Whether the config of one of the documents `ids` was changed since the
+    /// last refresh read it, such as by hand.
+    fn is_config_changed(&self, ids: &HashSet<String>) -> bool {
+        let known: Vec<_> = {
+            let records = self.records.lock().unwrap();
+            let known = ids.iter().filter_map(|id| records.get(id));
+            known.map(|r| (r.path.clone(), r.remote.stamp)).collect()
+        };
+        // Not the stamp in the record, which stays old while the store is busy.
+        known.iter().any(|(path, then)| {
+            let store = Store::open_for_file(Path::new(path));
+            store.is_ok_and(|s| Stamp::of(&s).0[CONFIG] != *then)
+        })
     }
 
     async fn read_each(self: &Arc<Self>, ids: HashSet<String>) {

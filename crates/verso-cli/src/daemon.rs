@@ -1130,7 +1130,7 @@ pub fn set_upload(files: Vec<PathBuf>, all: bool, may_upload: bool, quiet: bool)
                 false => println!("{path} is not uploaded to {url} by background sync"),
             }
         }
-        if may_upload && index::is_path_excluded(Path::new(path)).unwrap_or(false) {
+        if may_upload && is_excluded_now(Path::new(path)) {
             eprintln!(
                 "note: {path} is still excluded from background sync\n  \
                  hint: to allow it, run `verso daemon include` on it"
@@ -1138,6 +1138,16 @@ pub fn set_upload(files: Vec<PathBuf>, all: bool, may_upload: bool, quiet: bool)
         }
     }
     Ok(())
+}
+
+/// Whether the document at `path` is excluded from syncing, without waiting
+/// for a store that is in use.
+fn is_excluded_now(path: &Path) -> bool {
+    let Ok(store) = Store::open_for_file(path) else {
+        return false;
+    };
+    let config = crate::catalog::read_config_now(&store);
+    config.is_some_and(|c| index::is_excluded(&store, Some(&c)).unwrap_or(false))
 }
 
 /// The documents `verso open <path>` names: a `.md` file, or every document
@@ -1243,8 +1253,7 @@ pub async fn sync(file: PathBuf, quiet: bool) -> Result<()> {
 /// the change in the index; without one it applies when it starts.
 pub fn set_excluded(file: PathBuf, excluded: bool, quiet: bool) -> Result<()> {
     let store = Store::open_for_file(&file)?;
-    index::exclude(&store.working_copy_path(), &store.stem, excluded)
-        .context("failed to update the document index")?;
+    index::exclude(&store, excluded)?;
     if !quiet {
         let file = file.display();
         match excluded {
