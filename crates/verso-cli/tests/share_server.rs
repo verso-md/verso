@@ -537,6 +537,25 @@ fn share_takes_only_the_server_from_a_link() {
 }
 
 #[test]
+fn share_and_remote_add_refuse_a_link_to_a_revision() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let link = format!("{}/d/abc123/doc?rev=0123456789abcdef", server.url);
+    for args in [
+        &["share", "doc.md", &link][..],
+        &["remote", "doc.md", "add", "origin", &link][..],
+    ] {
+        let out = env.run(args);
+        assert!(!out.status.success(), "{:?}", args);
+        let err = stderr(&out);
+        assert!(err.contains("contains a query string"), "{}", err);
+        assert!(err.contains("drop the `?`"), "{}", err);
+    }
+    assert_eq!(server.hits(), 0);
+    assert!(!env.remote_configured());
+}
+
+#[test]
 fn push_and_pull_reject_a_link_with_an_invalid_doc_id() {
     let env = Env::new();
     let server = MockServer::start();

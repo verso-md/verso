@@ -29,7 +29,9 @@ An app that can run commands can use the `verso` command line instead.
 All but `guide` take the `path` of a `.md` file, absolute or relative to the
 directory the server was started in. It can also be the document's share URL, if
 there is a copy on this machine; nothing is downloaded. If the URL names a
-revision (`?rev=<id>`), that has to be HEAD.
+revision (`?rev=<id>`, with at least the first 8 characters of the ID), that has
+to be HEAD. `read` returns the file's current text even then: `modified: true`
+means that it has uncommitted changes, which aren't in that revision.
 
 Only `edit` and `accept` change the document's text. These two, `reject` and
 `resolve` are marked as destructive, as they do more than add something, and the
@@ -89,12 +91,15 @@ are any, with their tokens.
   changed.
 - `ambiguous`: `exact` occurs more than once. Pass the `occurrence` of the
   candidate you mean, or a longer `exact`. Don't pass its token instead: that is
-  for the whole block.
+  for the whole block. An ID, or the `rev` in a share URL, can be cut too short:
+  give more of it.
 - `edits_failed`: some of the `edits` can't be applied, so none were. The error's
   own `edits` has each of those, with its `index` (from 0), `code`, `message` and
   `candidates`. `overlap` means that two replace some of the same text.
 - `head_moved`: there is a newer revision than `base`, or than the one the share
-  URL names. Read again, without the revision in the URL.
+  URL names. Read again, without the revision in the URL. If the one in the URL
+  isn't in `log`, it may be newer than this copy: the user can run
+  `verso pull doc.md`.
 - `dirty_working_copy`: there are uncommitted changes, so comments can't be
   anchored and nothing can be committed. The user has to run
   `verso commit doc.md`, or undo them.

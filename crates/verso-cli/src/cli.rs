@@ -15823,6 +15823,7 @@ mod tests {
             "https://host/d/",
             "https://host/d//x",
             "https://host/d/abc?ref=share",
+            "https://host/d/abc/doc?rev=0123456789abcdef",
             "https://host/d/abc#top",
         ] {
             assert!(

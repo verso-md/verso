@@ -423,6 +423,12 @@ pub(crate) fn open_shared(url: &str) -> OpResult<(Store, Option<String>)> {
                      leave the revision out of the URL to use HEAD"
                 );
             }
+            if revision != head && has_other_revision(&store, &revision, &head)? {
+                fail!(
+                    Ambiguous,
+                    "the URL's revision {revision} matches more than one: give more of the ID"
+                );
+            }
             named = Some(head);
         }
         #[cfg(test)]
@@ -431,36 +437,69 @@ pub(crate) fn open_shared(url: &str) -> OpResult<(Store, Option<String>)> {
     })
 }
 
-/// The revision that a share URL names, as `rev` or `revision` in its query or
-/// fragment: an ID, or at least 8 characters of one. An error if it names several.
+/// The revision that a share URL names with `?rev=` (protocol §3.5): an ID, or at
+/// least 8 characters of one. An error if it names several, or names one as
+/// `?revision=` or in the fragment. Those forms aren't links to a revision, but
+/// ignoring them would give the caller another revision than the one asked for.
 fn url_revision(url: &str) -> Result<Option<String>> {
     let url = reqwest::Url::parse(url)
         .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("invalid URL: {e}")))?;
-    // To read the fragment like a query. Without a `=`, it is a heading's, such as
-    // `#revision`.
+    // To read the fragment like a query, also one after a heading (`#intro?rev=…`).
     let mut fragment = url.clone();
-    fragment.set_query(url.fragment().filter(|f| f.contains('=')));
-    let mut revisions: Vec<String> = url
+    let as_query = url.fragment().map(|f| f.replace('?', "&"));
+    fragment.set_query(as_query.as_deref());
+    // Without a value it names none: `#revision` is a link to a heading.
+    let elsewhere = url
         .query_pairs()
-        .chain(fragment.query_pairs())
-        .filter(|(name, _)| name == "rev" || name == "revision")
-        .map(|(_, value)| value.to_ascii_lowercase())
-        .collect();
-    revisions.dedup();
-    if revisions.len() > 1 {
-        fail!(InvalidInput, "the URL names more than one revision");
+        .filter(|(name, _)| name == "revision")
+        .chain(
+            fragment
+                .query_pairs()
+                .filter(|(name, _)| name == "rev" || name == "revision"),
+        )
+        .any(|(_, value)| !value.is_empty());
+    if elsewhere {
+        fail!(
+            InvalidInput,
+            "the URL names a revision in a way that isn't supported: \
+             use `?rev=<id>`, before any `#`"
+        );
     }
-    let revision = revisions.pop();
-    if let Some(revision) = &revision {
-        if revision.len() < 8 || !revision.chars().all(|c| c.is_ascii_hexdigit()) {
-            fail!(
-                InvalidInput,
-                "the URL has an invalid revision {revision:?}: \
-                 give an ID, or at least its first 8 characters"
-            );
+    let mut revisions = url.query_pairs().filter(|(name, _)| name == "rev");
+    let Some((_, revision)) = revisions.next() else {
+        return Ok(None);
+    };
+    if revisions.next().is_some() {
+        fail!(InvalidInput, "the URL has more than one `rev`");
+    }
+    let is_hex = revision
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !(8..=64).contains(&revision.len()) || !is_hex {
+        fail!(
+            InvalidInput,
+            "the URL has an invalid revision {revision:?}: \
+             give an ID, or at least its first 8 characters"
+        );
+    }
+    Ok(Some(revision.into_owned()))
+}
+
+/// Whether the store has a revision other than `rev_id` whose ID starts with `prefix`.
+fn has_other_revision(store: &Store, prefix: &str, rev_id: &str) -> Result<bool> {
+    let objects = store.verso_dir().join("objects");
+    let entries = std::fs::read_dir(&objects)
+        .with_context(|| format!("could not read {}", objects.display()))?;
+    for entry in entries {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        // The directory has content blobs too. A revision that can't be read is
+        // skipped like one: the caller then uses `rev_id`, which does match.
+        if name.starts_with(prefix) && name != rev_id && store.read_revision(&name).is_ok() {
+            return Ok(true);
         }
     }
-    Ok(revision)
+    Ok(false)
 }
 
 /// How well an anchor is known to match the text at `HEAD`.

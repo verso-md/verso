@@ -11,6 +11,7 @@ This draft is enough to build a server for the `verso` CLI only together with th
 - **What a server needs.** `createDocument`, `document`, `push` and `pull`. The local daemon also calls `documentSyncStates`. Without it, the daemon syncs only recently used documents in the background, and asks for each of them in full. It recognizes such a server by an error that names `documentSyncStates`, or a response without that field. It asks about up to 100 documents at a time, and does not yet handle a lower limit.
 - **Change notifications.** The daemon opens a WebSocket at `{url}/d/{doc_id}/api/ws` for each recently used document. It takes any text message to mean that the document may have changed, and ignores the content. It reconnects after 100 seconds without any message, so a server should send pings more often than that. The endpoint is optional and not otherwise specified: without it, the daemon asks for changes about once a minute.
 - **Sign-in.** Section 6 is not implemented. The CLI sends no `Authorization` header, so a server for it has to accept requests without one.
+- **Revision links.** The reference implementation's own web pages, and its Markdown and JSON answers, don't read `rev` in a document's address yet (Section 3.5), and give the latest text.
 - **Comment IDs.** Whether a server should recompute the IDs of comments and suggestions is not specified. Re-anchoring changes an anchor but not the ID made from the original, so an ID can't always be recomputed.
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
@@ -382,15 +383,34 @@ A document's link (its share link) is made from the remote's `url`, without a sl
 
 `{name}` only makes the link readable. The CLI puts the document's file name there, without `.md` and percent-encoded as a single path segment. Clients build these links themselves; no response contains one.
 
+Such a link means the document's latest revision: the one that is the server's head when the link is opened. Either form can name one exact revision instead, with `rev` in the query:
+
+```
+{url}/d/{doc_id}?rev=<rev_id>
+{url}/d/{doc_id}/{name}?rev=<rev_id>
+```
+
+"Revision links" below has the rules for these.
+
 **Servers.**
 
 - A server that has web pages for documents SHOULD answer `GET {url}/d/{doc_id}` with the document's page or a redirect to it. A server whose pages are elsewhere needs only this redirect for the links clients print to work.
 - It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document.
 - It MAY serve the document's assets at longer paths under `{url}/d/{doc_id}/`, such as `{url}/d/{doc_id}/assets/diagram.png` (Section 5.6). These can't be confused with `{name}`, because an asset's path starts with its directory.
-- Where its pages offer a link to copy, that link SHOULD have one of the two forms above, because clients can't read a `doc_id` from any other.
+- Where its pages offer a link to copy, that link SHOULD have one of the two forms above, with or without `rev`, because clients can't read a `doc_id` from any other.
 - A server without web pages for documents still conforms to this protocol. Documents sync as usual, but the links that clients print for them don't open.
 
 **Clients.** A client that accepts a link to say which document it means, as `verso push`, `verso pull` and `verso remote add` do, reads `url` and `doc_id` from the end of its path, as the CLI Reference describes under `verso remote add`. It MUST reject a link whose `doc_id` is not valid (Section 3.1), and MUST NOT decode or repair it. It sends its requests to `{url}/graphql` and doesn't need to fetch the link itself. These rules don't apply where a link only names a server, as in `verso share <stem>.md <url>`, which ignores the link's path (CLI Reference, Section 9).
+
+**Revision links.**
+
+- Only the query parameter `rev` names a revision. Nothing in the fragment does, as fragments are for places in the document, such as headings.
+- Software that makes such a link MUST write the full `rev_id`, in lowercase as everywhere. Software that reads one MUST also accept a prefix of at least 8 characters, if it matches exactly one revision of the document. A prefix that matches more than one is an error.
+- If the named revision can't be given, the answer MUST be an error, and MUST NOT be the latest revision, or any other, in its place. This is so if `rev` is invalid (too short, too long, or not lowercase hexadecimal), empty or there more than once, and if the revision is unknown, was never pushed, or is not available for another reason. An error MAY offer a link to the latest revision.
+- These rules hold for every form in which a server answers a document's address: a web page, and Markdown or JSON if it has those. An error in place of Markdown or JSON MUST have an HTTP error status, so that it isn't taken for the document. A redirect to the document's page MUST keep the revision.
+- A link grants no access. A server applies the same rules as for reading that revision in any other way, and MAY refuse.
+- A client that uses a link only to say which document it means, as `verso push` and `verso pull` do, MAY ignore `rev`. A client that opens the document itself through the link MUST NOT ignore it. If it can only work on the latest revision it has, as `verso mcp` does, it MUST fail unless that is the named one.
+- Software that doesn't know `rev` ignores it and shows the latest revision, without saying so. A client that needs the exact revision MUST NOT take an answer for it unless the answer says which revision it is, or the client can check that itself, for example with revisions from `pull`.
 
 ---
 

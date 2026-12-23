@@ -31,6 +31,8 @@ impl Env {
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .current_dir(self.tmp.path())
+            // `verso pull <url>` downloads to `~/verso`.
+            .env("HOME", self.tmp.path())
             .env("VERSO_HOME", self.home())
             .env("VERSO_DAEMON_PORT", "0")
             .env("VERSO_AUTHOR_NAME", "Test")
@@ -2274,6 +2276,39 @@ fn pulling_and_pushing_by_hand_allow_no_uploads() {
     assert_eq!(pushes(), by_hand);
     let status = env.ok(&["daemon", "status"]);
     assert!(status.contains("daemon allow"), "{status}");
+}
+
+/// They use a link only to say which document it is (protocol §3.5).
+#[test]
+fn pull_and_push_ignore_the_revision_in_a_link() {
+    let head = |file: &str| {
+        let store = verso_core::store::Store::open_for_file(Path::new(file)).unwrap();
+        store.read_head().unwrap().unwrap()
+    };
+    let author = Env::new();
+    let file = author.doc("a", "plan");
+    let first = head(&file);
+    author.ok(&["commit", "-m", "write", &file]);
+    let latest = head(&file);
+    assert_ne!(first, latest);
+    let (url, pushes) = store_remote(&file);
+    let link = format!("{url}/d/abcdefghijkl/plan?rev={first}");
+
+    let env = Env::new();
+    let out = env.ok(&["pull", &link]);
+    let copy = out.lines().find_map(|l| l.strip_prefix("Downloaded to "));
+    let copy = copy.unwrap_or_else(|| panic!("{out}"));
+    assert!(Path::new(copy).starts_with(env.tmp.path()), "{out}");
+    assert_eq!(head(copy), latest);
+    // Now that there is a copy, too.
+    assert_eq!(env.ok(&["pull", &link]), "Already up to date.\n");
+
+    env.ok(&["comment", copy, "add", "from here"]);
+    let out = env.ok(&["push", copy, &link]);
+    assert!(out.contains(&latest[..8]), "{out}");
+    assert_eq!(pushes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let remotes = env.ok(&["remote", copy, "list"]);
+    assert_eq!(remotes, format!("origin\t{url} (doc: abcdefgh)\n"));
 }
 
 #[test]
