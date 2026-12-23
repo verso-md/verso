@@ -1376,8 +1376,8 @@ impl<'a> AcceptTarget<'a> {
 
     /// Which of `others` overlap `accepted`, all on revision `rev`, going by their
     /// offsets alone. Those can be for the text of `rev` or, if that is `HEAD`, for
-    /// the file. Only if every text that one fits has both do they overlap for
-    /// certain.
+    /// the file. Only if every text that one fits has both, or has it at the same
+    /// place as one that does, do they overlap for certain.
     fn overlap_by_offsets(&self, rev: &str, accepted: &Anchor, others: &[&Anchor]) -> Vec<bool> {
         let older;
         let texts = match self.head {
@@ -1396,17 +1396,27 @@ impl<'a> AcceptTarget<'a> {
             })
         };
         let accepted_fits: Vec<bool> = texts.iter().map(|t| fits(t, accepted)).collect();
+        // Whether the offset is for the same place in both texts, as when the only
+        // edits are after it. An edit there can be in the context of just one of them.
+        let same_place = |a: &str, b: &str, at: usize| {
+            let byte = |text: &str| usv_range_to_bytes(text, at, at).map(|(start, _)| start);
+            byte(a).zip(byte(b)).is_some_and(|(in_a, in_b)| {
+                a[..in_a] == b[..in_b] || (in_a == in_b && a[in_a..] == b[in_b..])
+            })
+        };
         let overlaps = |other: &&Anchor| {
-            let mut fitting = texts
+            if accepted.start >= other.end || other.start >= accepted.end {
+                return false;
+            }
+            let (both, only_other): (Vec<_>, Vec<_>) = texts
                 .iter()
                 .zip(&accepted_fits)
                 .filter(|(text, _)| fits(text, other))
-                .map(|(_, accepted_fits)| *accepted_fits)
-                .peekable();
-            accepted.start < other.end
-                && other.start < accepted.end
-                && fitting.peek().is_some()
-                && fitting.all(|accepted_fits| accepted_fits)
+                .partition(|(_, accepted_fits)| **accepted_fits);
+            both.first().is_some_and(|(text, _)| {
+                let is_same = |(t, _): &(&&str, &bool)| same_place(text, t, other.start);
+                only_other.iter().all(is_same)
+            })
         };
         others.iter().map(overlaps).collect()
     }
@@ -6044,6 +6054,38 @@ mod tests {
                 let applied = apply_suggestion(&store, "aaaaaaaa", false, AGENT).unwrap();
                 let expected: &[&str] = if overlaps { &["bbbbbbbb"] } else { &[] };
                 assert_eq!(applied.value.not_applicable, expected, "{exact} {other}");
+            }
+        }
+    }
+
+    /// An uncommitted edit can be in the context of only the applied one, and make it
+    /// unclear where the other one is.
+    #[test]
+    fn overlaps_are_found_next_to_an_uncommitted_edit() {
+        let line = "Fix teh big cat, and then make sure that all the other things are done. \
+                    The very old plan stays.\n";
+        let two = format!("{line}\nAlso teh dog.\n");
+        // The longer one's context reaches the word that is edited.
+        for (head, other, overlaps) in [
+            (line, quote("Fix teh", None), true),
+            (&two, quote("teh", Some(1)), true),
+            (&two, quote("teh", Some(2)), false),
+        ] {
+            for by_suggestion in [true, false] {
+                let (_dir, store) = doc(head);
+                let make = |target: &AnchorTarget| suggest(&store, target, "").unwrap().value.id;
+                let id = make(&quote("teh big cat", None));
+                let other = make(&other);
+                if by_suggestion {
+                    let edit = make(&quote("very ", None));
+                    apply_suggestion(&store, &edit, false, AGENT).unwrap();
+                } else {
+                    let edited = head.replace("very", "quite");
+                    store.overwrite_working_copy(&edited).unwrap();
+                }
+                let applied = apply_suggestion(&store, &id, false, AGENT).unwrap().value;
+                let expected = if overlaps { vec![other] } else { vec![] };
+                assert_eq!(applied.not_applicable, expected, "{by_suggestion}");
             }
         }
     }
