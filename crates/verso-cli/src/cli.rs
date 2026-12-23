@@ -4208,7 +4208,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // write to the new store just before that is deleted.
     #[cfg(not(windows))]
     let _lock_until_restored;
-    let replaced = if verso_dir_path.exists() {
+    let replaced = if force && verso_dir_path.exists() {
         Some(ReplacedStore::move_away(&verso_dir_path)?)
     } else {
         None
@@ -11286,6 +11286,8 @@ mod tests {
             ("config.toml", &config),
             ("HEAD", b"null\n"),
             ("is-new", b""),
+            // Left out: it would be in the way of the new store's own.
+            ("lock/ignored", b""),
         ] {
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
@@ -11338,7 +11340,6 @@ mod tests {
             for (path, data) in [
                 ("manifest.json", &manifest[..]),
                 ("config.toml", &config),
-                ("lock/ignored", b""),
                 ("HEAD", b"null\n"),
                 ("HEAD/file", b""),
             ] {
