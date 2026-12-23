@@ -13,7 +13,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
@@ -1631,15 +1631,15 @@ pub(crate) struct BatchEdit {
 }
 
 impl BatchEdit {
-    /// The bytes of `content` to replace. Strict, as for comments: an error
+    /// The bytes of the text to replace. Strict, as for comments: an error
     /// unless the edit names exactly one place.
-    fn span(&self, content: &str, search: &QuoteSearch) -> Result<Range<usize>> {
+    fn span(&self, search: &Search) -> Result<Range<usize>> {
         match (&self.anchor, &self.exact) {
             (Some(_), None) if self.occurrence.is_some() => {
                 fail!(InvalidInput, "`occurrence` can only be used with `exact`")
             }
-            (Some(token), None) => token_span(content, token),
-            (None, Some(exact)) => quote_span(content, exact, self.occurrence, search),
+            (Some(token), None) => token_span(search, token),
+            (None, Some(exact)) => quote_span(search, exact, self.occurrence),
             _ => fail!(InvalidInput, "give either `anchor` or `exact`"),
         }
     }
@@ -1728,7 +1728,14 @@ pub(crate) fn apply_edits(
                 "working copy has uncommitted changes; commit or undo them first"
             );
         }
-        // An asset that was changed or added would be committed too.
+
+        let spans = resolve_edits(&content, edits)?;
+        let (edited, places) = splice_edits(&content, &spans);
+        let text = canon::canonicalize(&edited);
+        let lines = canonical_lines(&edited, &places);
+
+        // An asset that was changed or added would be committed too. Checked as
+        // late as possible, as the commit reads them again.
         let head_assets = store.read_revision(&head)?.assets;
         let (assets, _) = collect_commit_assets(store, &content, &head_assets)?;
         if !assets.iter().map(|asset| &asset.entry).eq(&head_assets) {
@@ -1738,12 +1745,15 @@ pub(crate) fn apply_edits(
             );
         }
 
-        let spans = resolve_edits(&content, edits)?;
-        let (edited, places) = splice_edits(&content, &spans);
-        let text = canon::canonicalize(&edited);
-        let lines = canonical_lines(&edited, &places);
-
         if options.dry_run {
+            if text != content {
+                // What the commit would fail on or warn about.
+                agent.name()?;
+                resolve_author_identity(store)?;
+                let (_, warnings) = collect_commit_assets(store, &text, &head_assets)?;
+                let warnings = warnings.into_iter();
+                notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
+            }
             let label = format!("revision/{}", crate::cli::abbreviate(&head));
             return Ok(AppliedEdits {
                 committed: false,
@@ -1757,7 +1767,12 @@ pub(crate) fn apply_edits(
         // changes it meanwhile: the edits weren't made to that text.
         let write = || replace_working_copy(store, Some(&working), &text).map(|()| true);
         let message = options.message;
-        let commit = commit_text(store, &text, write, message, agent, notices, changed)?;
+        let commit = commit_text(store, &text, write, message, agent, notices, changed);
+        if commit.is_err() && store.read_head().is_ok_and(|now| now == Some(head)) {
+            // Take the edits back out of the file, if they got there.
+            let _ = store.replace_working_copy(Some(&text), &working);
+        }
+        let commit = commit?;
         Ok(AppliedEdits {
             committed: commit.committed,
             rev_id: commit.rev_id,
@@ -1770,14 +1785,11 @@ pub(crate) fn apply_edits(
 /// The span of `content` that each edit replaces, and its replacement. If some
 /// have none, or overlap, the error lists all of those.
 fn resolve_edits(content: &str, edits: &[BatchEdit]) -> Result<Vec<(Range<usize>, String)>> {
-    let search = QuoteSearch {
+    let search = Search {
         occurrence_arg: "`occurrence`",
-        ..Default::default()
+        ..Search::new(content)
     };
-    let spans: Vec<Result<Range<usize>>> = edits
-        .iter()
-        .map(|edit| edit.span(content, &search))
-        .collect();
+    let spans: Vec<Result<Range<usize>>> = edits.iter().map(|edit| edit.span(&search)).collect();
     let mut failed = Vec::new();
     for (index, span) in spans.iter().enumerate() {
         let (kind, message, candidates) = match span {
@@ -1819,7 +1831,8 @@ fn resolve_edits(content: &str, edits: &[BatchEdit]) -> Result<Vec<(Range<usize>
 /// not canonicalized, and where in it each replacement is.
 ///
 /// Deletions that leave a line empty take the line with them, as
-/// [`accept_span`] does for one deletion, also when it takes several.
+/// [`accept_span`] does for one deletion, also when it takes several. At the end
+/// of a line they take the spaces before them.
 fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec<Range<usize>>) {
     let mut order: Vec<usize> = (0..edits.len()).collect();
     order.sort_by_key(|&i| edits[i].0.start);
@@ -1840,7 +1853,12 @@ fn splice_edits(content: &str, edits: &[(Range<usize>, String)]) -> (String, Vec
                 last += 1;
             }
             let (from, to) = (spans[first].start, spans[last].end);
-            let (start, end) = accept_span(content, from, to, "");
+            let (mut start, end) = accept_span(content, from, to, "");
+            if (start, end) == (from, to) && content[to..].starts_with('\n') {
+                // Don't leave spaces at the end of the line: two are a line break.
+                let before = content[..from].trim_end_matches([' ', '\t']).len();
+                start = before.max(first.checked_sub(1).map_or(0, |k| spans[k].end));
+            }
             // Not if another edit is on what is left of the line.
             let free = (first == 0 || spans[first - 1].end <= start)
                 && spans.get(last + 1).is_none_or(|next| end <= next.start);
@@ -2825,9 +2843,8 @@ fn suggestion_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
                     return Err(not_found(
                         ErrorKind::DirtyWorkingCopy,
                         message,
-                        &content,
+                        &Search::new(&content),
                         block.text(&working),
-                        &QuoteSearch::default().steps,
                     ));
                 }
             }
@@ -2856,9 +2873,9 @@ fn suggestion_anchor(store: &Store, target: &AnchorTarget) -> Result<Anchor> {
 fn resolve_target(rev: String, content: &str, target: &AnchorTarget) -> Result<Anchor> {
     let bytes = match target {
         AnchorTarget::Line(line) => line_span(content, *line)?,
-        AnchorTarget::Token(token) => token_span(content, token)?,
+        AnchorTarget::Token(token) => token_span(&Search::new(content), token)?,
         AnchorTarget::Quote { text, occurrence } => {
-            quote_span(content, text, *occurrence, &QuoteSearch::default())?
+            quote_span(&Search::new(content), text, *occurrence)?
         }
     };
     let start = content[..bytes.start].chars().count();
@@ -2893,7 +2910,13 @@ fn line_span(content: &str, line: usize) -> Result<Range<usize>> {
     Ok(start..start + text.len())
 }
 
-fn token_span(content: &str, token: &str) -> Result<Range<usize>> {
+fn token_span(search: &Search, token: &str) -> Result<Range<usize>> {
+    let content = search.content;
+    // A block's present token names just that block. Only one from before other
+    // blocks changed needs `resolve`, which splits the text again.
+    if let Some(block) = search.blocks().iter().find(|block| block.token == token) {
+        return Ok(block.bytes.clone());
+    }
     let error = match blocks::resolve(content, token) {
         Ok(block) => return Ok(block.bytes),
         Err(error) => error,
@@ -2905,11 +2928,12 @@ fn token_span(content: &str, token: &str) -> Result<Range<usize>> {
         }
         TokenError::CountChanged { .. } => {
             let hash = token.split('.').next().unwrap_or_default();
-            let identical = blocks::split(content)
-                .into_iter()
+            let identical = search
+                .blocks()
+                .iter()
                 .filter(|block| canon::content_hash(block.text(content)).starts_with(hash))
                 .take(MAX_MATCHES)
-                .map(|block| Candidate::block(&block, content))
+                .map(|block| Candidate::block(block, content))
                 .collect();
             let message = format!("{error} in HEAD; {retry}:");
             Failure::with_blocks(ErrorKind::Ambiguous, message, identical)
@@ -3025,8 +3049,12 @@ fn describe_quote_match(content: &str, bytes: Range<usize>) -> String {
     )
 }
 
-/// What the quotes of one operation share, for [`quote_span`].
-struct QuoteSearch<'a> {
+/// The text of `HEAD` that the targets of one operation are looked for in, and
+/// what looking for several of them shares.
+struct Search<'a> {
+    content: &'a str,
+    /// The blocks of `content`, once they are needed.
+    blocks: OnceCell<Vec<Block>>,
     /// How messages name the argument that picks an occurrence.
     occurrence_arg: &'a str,
     /// How much more work [`closest_blocks`] may do, in steps. It bounds how
@@ -3034,12 +3062,18 @@ struct QuoteSearch<'a> {
     steps: Cell<usize>,
 }
 
-impl Default for QuoteSearch<'_> {
-    fn default() -> Self {
-        QuoteSearch {
+impl<'a> Search<'a> {
+    fn new(content: &'a str) -> Self {
+        Search {
+            content,
+            blocks: OnceCell::new(),
             occurrence_arg: "--occurrence",
             steps: Cell::new(300_000_000),
         }
+    }
+
+    fn blocks(&self) -> &[Block] {
+        self.blocks.get_or_init(|| blocks::split(self.content))
     }
 }
 
@@ -3062,16 +3096,15 @@ fn validate_quote(quote: &str, occurrence: Option<usize>, occurrence_arg: &str) 
 /// The most matches of an ambiguous target to list.
 const MAX_MATCHES: usize = 20;
 
-/// The span of `content` matching `quote` after canonicalization or, if there
+/// The span of the text matching `quote` after canonicalization or, if there
 /// is none, differing from it only in whitespace. `occurrence` (1-based) picks
 /// one match when there are several; without it, the match must be unique.
-fn quote_span(
-    content: &str,
-    quote: &str,
-    occurrence: Option<usize>,
-    search: &QuoteSearch,
-) -> Result<Range<usize>> {
-    let occurrence_arg = search.occurrence_arg;
+fn quote_span(search: &Search, quote: &str, occurrence: Option<usize>) -> Result<Range<usize>> {
+    let Search {
+        content,
+        occurrence_arg,
+        ..
+    } = *search;
     // Leading U+FEFF in a quote is a copied document BOM (§3.1 strips it),
     // unless HEAD really contains it as interior content: prefer the exact
     // text and fall back to the BOM-stripped quote only when it is absent.
@@ -3115,7 +3148,7 @@ fn quote_span(
         ([], _) => {
             let message = format!("quoted text {shown} not found in HEAD");
             let kind = ErrorKind::NoMatch;
-            Err(not_found(kind, message, content, &quote, &search.steps))
+            Err(not_found(kind, message, search, &quote))
         }
         ([only], None) => Ok(only.clone()),
         (_, Some(n)) if n <= matches.len() => Ok(matches[n - 1].clone()),
@@ -3134,7 +3167,7 @@ fn quote_span(
             how
         ),
         (_, None) => {
-            let blocks = blocks::split(content);
+            let blocks = search.blocks();
             let candidates: Vec<Candidate> = matches
                 .iter()
                 .take(MAX_MATCHES)
@@ -3175,25 +3208,19 @@ fn quote_span(
     }
 }
 
-/// The error `message`, with the blocks of `content` closest to `text`.
-fn not_found(
-    kind: ErrorKind,
-    mut message: String,
-    content: &str,
-    text: &str,
-    steps: &Cell<usize>,
-) -> anyhow::Error {
-    let closest = closest_blocks(content, text, steps);
+/// The error `message`, with the blocks closest to `text`.
+fn not_found(kind: ErrorKind, mut message: String, search: &Search, text: &str) -> anyhow::Error {
+    let closest = closest_blocks(search, text);
     if !closest.is_empty() {
         message.push_str("; the closest text is:");
     }
     Failure::with_blocks(kind, message, closest).into()
 }
 
-/// Up to 5 blocks of `content` that `text`, which isn't in it, may be about,
+/// Up to 5 blocks of the text searched that `text`, which isn't in it, may be about,
 /// closest first. They are only for an error to show, never to anchor to.
-/// Takes the work it does from `steps`, and finds none once that is used up.
-fn closest_blocks(content: &str, text: &str, steps: &Cell<usize>) -> Vec<Candidate> {
+/// Takes the work it does from `search.steps`, and finds none once that is used up.
+fn closest_blocks(search: &Search, text: &str) -> Vec<Candidate> {
     const MAX_CLOSEST: usize = 5;
     // How much of `text` to compare, in characters. That takes time proportional
     // to it and to the length of `content`, so it is less for a long document.
@@ -3203,15 +3230,20 @@ fn closest_blocks(content: &str, text: &str, steps: &Cell<usize>) -> Vec<Candida
     const MAX_PIECE: usize = 200;
     // How much of `text` to look at in the first place.
     const MAX_TEXT: usize = 20_000;
+    // Roughly what preparing the text for comparing takes, per byte.
+    const SETUP_STEPS: usize = 20;
+    let Search { content, steps, .. } = search;
     if steps.get() == 0 {
         return Vec::new();
     }
+    let take = |n: usize| steps.set(steps.get().saturating_sub(n * content.len()));
+    take(SETUP_STEPS);
     let text = match text.char_indices().nth(MAX_TEXT) {
         Some((end, _)) => &text[..end],
         None => text,
     };
 
-    let blocks = blocks::split(content);
+    let blocks = search.blocks();
     let folded: Vec<Vec<char>> = blocks
         .iter()
         .map(|block| fold_for_search(block.text(content)).chars().collect())
@@ -3259,7 +3291,7 @@ fn closest_blocks(content: &str, text: &str, steps: &Cell<usize>) -> Vec<Candida
             .take(MAX_PIECE.min(left))
             .collect();
         left -= piece.len();
-        steps.set(steps.get().saturating_sub(piece.len() * content.len()));
+        take(piece.len());
         if piece.is_empty() {
             break;
         }
@@ -4266,13 +4298,16 @@ mod tests {
 
     #[test]
     fn the_closest_blocks_are_only_looked_for_while_there_are_steps_left() {
-        let steps = Cell::new(15);
+        let search = Search {
+            steps: Cell::new(250),
+            ..Search::new("some text\n")
+        };
         let mut found = Vec::new();
         for _ in 0..3 {
-            found.push(closest_blocks("some text\n", "same", &steps).len());
+            found.push(closest_blocks(&search, "same").len());
         }
-        // Each takes 40 steps, and one that was started is finished.
-        assert_eq!(found, [1, 0, 0]);
+        // Each takes 240 steps, and one that was started is finished.
+        assert_eq!(found, [1, 1, 0]);
     }
 
     #[test]
@@ -4320,6 +4355,19 @@ mod tests {
                 "a\nx\n",
                 vec![(2, 2); 2],
             ),
+            // Not a line break of two spaces, but one that was there stays.
+            (
+                "a b c\nd\n",
+                json!([edit("b", ""), edit("c", "")]),
+                "a\nd\n",
+                vec![(1, 1); 2],
+            ),
+            (
+                "a b  \nd\n",
+                json!([edit(" b", "")]),
+                "a  \nd\n",
+                vec![(1, 1)],
+            ),
             // Canonicalization removes blank lines before the last edit.
             (
                 "a\n\nb\n\né\n",
@@ -4331,6 +4379,51 @@ mod tests {
         for (text, batch, expected, lines) in cases {
             assert_eq!(applied(text, batch), (expected.to_string(), lines));
         }
+    }
+
+    #[test]
+    fn deleting_a_block_keeps_its_marker() {
+        let (_dir, store) = doc("- a\n- b\n");
+        let AnchorTarget::Token(b) = token(&store, 1) else {
+            unreachable!()
+        };
+        apply(&store, json!([{ "anchor": b, "replacement": "" }])).unwrap();
+        assert_eq!(state(&store).0, "- a\n-\n");
+    }
+
+    #[test]
+    fn a_full_batch_reanchors_a_suggestion() {
+        let words: Vec<String> = (0..MAX_EDITS).map(|i| format!("w{i:03}")).collect();
+        let (_dir, store) = doc(&format!("{}\n\nlast\n", words.join("\n\n")));
+        suggest(&store, &quote("last", None), "end").unwrap();
+        let batch = words
+            .iter()
+            .map(|word| json!({ "exact": word, "replacement": "longer" }));
+        let rev = apply(&store, batch.collect()).unwrap().value.rev_id;
+        let suggestion = &state(&store).2[0];
+        assert_eq!(suggestion["anchor"]["rev"], json!(rev));
+        assert_eq!(suggestion["status"], "pending");
+        let id = suggestion["id"].as_str().unwrap();
+        apply_suggestion(&store, id, true, AGENT).unwrap();
+        assert!(state(&store).0.ends_with("longer\n\nend\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_that_cannot_be_committed_is_taken_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, store) = doc("one\n");
+        let before = state(&store);
+        let set_mode = |store: &Store, mode| {
+            fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // From when the file is written, HEAD can't be.
+        let edit = outside_edit::before_each_write(move |store| set_mode(store, 0o500));
+        let result = apply(&store, json!([{ "exact": "one", "replacement": "1" }]));
+        set_mode(&store, 0o700);
+        drop(edit);
+        result.unwrap_err();
+        assert_eq!(state(&store), before);
     }
 
     #[test]
@@ -4349,6 +4442,9 @@ mod tests {
         };
         let dry = apply_edits(&store, &batch, options, AGENT).unwrap().value;
         assert!(!dry.committed);
+        let bad_agent = Agent(Some(OsStr::new("a\nb")));
+        let refused = apply_edits(&store, &batch, options, bad_agent);
+        assert_fails(refused, ErrorKind::InvalidInput);
         assert_eq!(Some(&dry.rev_id), before.1.as_ref());
         assert_eq!(state(&store), before);
 

@@ -70,6 +70,8 @@ verso apply doc.md - --base 3f9a2c1b --json
 ```
 
 - An empty `replacement` deletes the text, and its line if nothing is left.
+  To remove a list item, quote it with its marker, as above: `anchor` leaves
+  the marker there.
 - All edits apply, or none do. The error lists each one that can't as
   `edits[N]`, counting from 0, and why.
 - All targets are found in HEAD before anything changes, and edits can't
