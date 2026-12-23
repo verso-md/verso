@@ -3881,8 +3881,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         None
     };
     // Before the old store's lock is released, so that whoever waits for that
-    // finds a store here. They pause before they try its lock, which is taken
-    // below by then.
+    // finds a store here. They pause before they try its lock, which is normally
+    // taken below by then.
     std::fs::create_dir_all(&verso_dir_path)
         .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
     // Its key is the path, where the new store gets a lock of its own.
@@ -4000,7 +4000,9 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     if let Err(e) = unpack_result {
         // Otherwise `replaced` does it, moving the store away first: deleting it
         // here would delete its `lock` while a command can still write to it.
-        if replaced.is_none() {
+        // Windows can't move it if a command waits for that lock, but can
+        // most likely delete it.
+        if replaced.is_none() || cfg!(windows) {
             let _ = fs::remove_dir_all(&verso_dir_path);
         }
         for path in &written_paths {
