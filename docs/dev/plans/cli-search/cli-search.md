@@ -2,6 +2,8 @@
 
 **Status:** draft, 2026-12-21. **Owner:** Stephen Spalding. **Decisions:** `tantivy` approved (estimated 7% to 12% bump on the 43 MB release binary, to be measured in Phase 1), HTTP embedders in Phase 2 before built-in Model2Vec in Phase 3, and the local document index exposed by `crates/verso-cli/src/index.rs` (`<state_dir>/index.jsonl`) as the sole default document source.
 
+**Update, 2026-12-22:** the document index is now the SQLite database `<state_dir>/state.db`, not `index.jsonl`. Read `index.jsonl` below as that index, through the functions in `crates/verso-cli/src/index.rs`. The default scope leaves out archived documents.
+
 ## Summary
 
 Add `verso search` to `verso-cli` using a disposable local cache in `<state_dir>/search/` (default `~/.verso/search/`): Tantivy for fuzzy full-text search and a flat section-level vector store fused via Reciprocal Rank Fusion. Cost: adding `tantivy` to `verso-cli`, incremental index sync, and embedding provider config.
@@ -46,11 +48,11 @@ verso search <query> [options]
 | `--dir <path>` | Restrict search to verso documents under `<path>` (ad-hoc discovery if not yet in `index.jsonl`). |
 | `--limit <n>` | Maximum number of matching documents to return (default: `10`). |
 | `--mode <hybrid\|lexical\|semantic>` | Retrieval mode. Defaults to `hybrid` when an embedding provider is active, otherwise `lexical`. Passing `--mode semantic` when no provider is configured (including all of Phase 1) exits with code `2`. |
-| `--fuzzy <0\|1\|2>` | Maximum Levenshtein edit distance for unquoted terms of length >= 4 (default: `1`; `0` disables fuzzy matching). Terms shorter than 4 chars always use edit distance `0` to avoid noisy matches on 2- to 3-char words. |
+| `--fuzzy <0\|1\|2>` | Maximum Levenshtein edit distance for unquoted terms of length >= 4 (default: `1`; `0` disables fuzzy matching). Applies only to terms with no exact match in scope. Terms shorter than 4 chars always use edit distance `0` to avoid noisy matches on 2- to 3-char words. |
 | `--comments` | Include `.verso.<stem>/comments.jsonl` text (Phase 3). |
 | `--json` | Emit a JSON array of results to stdout. |
 | `--reindex` | Rebuild the manifest and lexical index in place and embed all pending sections (reusing cached vectors whose `(embedder_key, section_hash)` still match) before querying, or stand alone with no `<query>` to warm the cache. |
-| `--status` | Print index stats (indexed docs, sections, cache size, active embedding provider, stale count) and exit. |
+| `--status` | Print index stats (indexed docs, sections, cache size, active embedding provider, stale count) and exit. Can't be combined with a query, `--reindex` or `--json`. |
 
 **Exit codes (aligned with `spec/verso-cli.md` §5):** `0` on success (including zero matches, matching `verso recent`), `1` on runtime/index errors, `2` on invalid CLI arguments or invalid config, `4` on embedder network/unreachable errors under explicit `--mode semantic`, `5` on embedder authentication errors (`401`/`403`) under explicit `--mode semantic`.
 
@@ -102,7 +104,7 @@ If `<state_dir>/index.jsonl` is missing, unreadable, or contains zero existing d
 
 Only the `.md` working copy is indexed, including uncommitted edits. If a `.verso.<stem>/` store exists without a `<stem>.md` working copy on disk, it is skipped without error (and pruned from the cache if it was previously indexed).
 
-When `--dir <path>` is passed, `verso search` canonicalizes `<path>` with `std::fs::canonicalize()` (so directory aliases like `docs/../docs` match), walks it for `.verso.<stem>/` stores (reusing the workspace discovery rules in `crates/verso-cli/src/serve.rs`, skipping `.git`, `node_modules`, `target`), normalizes each discovered file path via `index::canonicalize_index_path()`, and restricts queries to that document set without adding them to `index.jsonl`. Because `--dir` documents remain cached in `<state_dir>/search/` for fast repeated `--dir` runs, both default and `--dir` queries enforce the active path set inside the query itself (never post-filtering after top-K), so ad-hoc `--dir` documents never leak into or crowd out default search results.
+When `--dir <path>` is passed, `verso search` canonicalizes `<path>` with `std::fs::canonicalize()` (so directory aliases like `docs/../docs` match), walks it for `.verso.<stem>/` stores (reusing the workspace discovery rules in `crates/verso-cli/src/serve.rs`, skipping `.git`, `node_modules`, `target`, but visiting each directory once however many symlinks lead to it), normalizes each discovered file path via `index::canonicalize_index_path()`, and restricts queries to that document set without adding them to `index.jsonl`. Because `--dir` documents remain cached in `<state_dir>/search/` for fast repeated `--dir` runs, both default and `--dir` queries enforce the active path set inside the query itself (never post-filtering after top-K), so ad-hoc `--dir` documents never leak into or crowd out default search results.
 
 **Lazy incremental sync:** On every `verso search`, the CLI reads a lightweight manifest (`<state_dir>/search/v<N>/manifest.json`) mapping normalized `path` to `{ mtime_secs, mtime_nanos, byte_len, content_hash, sections: [section_hash...] }`.
 
@@ -155,7 +157,7 @@ Each document writes one document-header record (`record_kind = "doc"`) holding 
 | Field | Indexed | Stored | Boost | Present on | Notes |
 |---|---|---|---|---|---|
 | `record_kind` | STRING | yes | - | `doc`, `section` | `"doc"` or `"section"` |
-| `path_exact` | STRING | yes | - | `doc`, `section` | Exact normalized path for delete-by-path and scope filtering |
+| `path_exact` | STRING, fast | yes | - | `doc`, `section` | Exact normalized path for delete-by-path and scope filtering |
 | `path_text` | TEXT | no | 1.0 | `doc` | Tokenized path for matching directory/file names |
 | `slug` | TEXT | yes | 2.5 | `doc` | Filename stem |
 | `title` | TEXT | yes | 3.0 | `doc` | Document H1 |
@@ -171,12 +173,18 @@ On document update or removal, all Tantivy records (`doc` and `section`) matchin
 - Use Tantivy's standard lowercasing/alphanumeric tokenizer without stopword removal so short technical terms and phrases remain searchable.
 - Parse quoted segments (`"token refresh"`) as `PhraseQuery` clauses with no fuzzy expansion. A query consisting solely of quoted phrases runs purely as phrase queries.
 - Build a nested `text_query` (`BooleanQuery` of `SHOULD` clauses across `title`, `slug`, `heading`, `body`, and `path_text` with their field boosts, requiring at least one text clause to match), and combine it with the active scope filter in an outer `BooleanQuery` as `MUST(text_query) AND MUST(TermSetQuery(path_exact, active_scope))`. Never place `SHOULD` text clauses as siblings of `MUST(scope)`, because Tantivy drops `minimum_number_should_match` to `0` when any `MUST` sibling is present and a nonsense query would match every in-scope document.
-- **Two-pass exact-then-fuzzy ranking:** Because Tantivy's `FuzzyTermQuery` scores via `ConstScorer` (flat boost, no BM25/IDF), combining exact and fuzzy clauses in one query allows a fuzzy `title` hit (3.0) to outscore an exact `body` hit on a common word. Instead:
-  1. Run the **exact** query first (exact `TermQuery` + `PhraseQuery` clauses, pure BM25 with field boosts).
-  2. When `--fuzzy > 0` and at least one unquoted term has length >= 4, run a second **fuzzy** query (`FuzzyTermQuery` with `distance = fuzzy`, `transposition_cost_one = true`, plus exact clauses for short/quoted terms) and append any documents not already matched in pass 1 strictly behind all exact matches.
-  When `--fuzzy 0` or all unquoted terms are shorter than 4 chars, only pass 1 runs.
+- **Typo tolerance per term:** a term with an exact match in any field of any document in scope is matched exactly. An unquoted term of length >= 4 with none is matched with `FuzzyTermQuery` (`distance = fuzzy`, `transposition_cost_one = true`). With `--fuzzy 0`, or when no term is misspelled (or the misspelled ones resemble nothing), the ranking is plain BM25 with field boosts.
+- **Ranking with a typo:** Tantivy's `FuzzyTermQuery` scores via `ConstScorer` (flat boost, no BM25/IDF), so by score alone a fuzzy `title` hit (3.0) could outrank an exact `body` hit on a common word. Documents are therefore ordered by, in turn:
+  1. how many of the query's terms and phrases they match, exactly or fuzzily, leaving out common words;
+  2. how many of those they match exactly;
+  3. how many they match, common words included;
+  4. the score, in which common words weigh 1%.
+
+  The sections of a document are ordered the same way, where a word can also be common among the sections of that document.
+
+  A *common* word is one matched exactly in more than half of the documents in scope and in more of them than any misspelled term is. So `the daemn` ranks documents with "daemon" above those with only "the", while `zebra daemn` ranks an exact match for a rare "zebra" above a fuzzy one for "daemon". The terms are counted per document, not per record, using `path_exact` as a fast field.
 - **Candidate depth and paging:** Set `K = max(50, limit)`. Page Tantivy hits (`TopDocs::with_limit(batch).and_offset(offset)`) until `K` distinct `path_exact` values are collected or matching records are exhausted, keeping the highest-scoring section per document (and up to 2 runner-up sections in `--json` mode).
-- **Snippet and line-number extraction:** Because Tantivy's `FuzzyTermQuery` does not override `Query::query_terms()`, `SnippetGenerator::create` drops fuzzy-only terms (df = 0) and yields empty snippets for typo queries. Instead, extract snippets directly from the stored newline-aligned `body` by tokenizing with the same lowercasing/alphanumeric rule, locating exact phrase/term matches and fuzzy token matches via `strsim::osa_distance` (already in `crates/verso-cli/Cargo.toml`) for terms of length >= 4, computing the exact 1-based match line (`line_start + newlines_before_match`), selecting a ~160-char window around the highest-density match (preferring exact over fuzzy spans), collapsing newlines/whitespace for display, and highlighting matched spans. When a document matched only on its `doc` record (`title`, `slug`, `path_text`) or `heading` with no match in `body`, emit the first ~160 chars of `body` (unhighlighted) and report `line_start`.
+- **Snippet and line-number extraction:** Because Tantivy's `FuzzyTermQuery` does not override `Query::query_terms()`, `SnippetGenerator::create` drops fuzzy-only terms (df = 0) and yields empty snippets for typo queries. Instead, extract snippets directly from the stored newline-aligned `body` by tokenizing with the same lowercasing/alphanumeric rule, locating exact phrase/term matches, and fuzzy token matches via `strsim::osa_distance` (already in `crates/verso-cli/Cargo.toml`) for misspelled terms, computing the exact 1-based match line (`line_start + newlines_before_match`), selecting a ~160-char window around the highest-density match (preferring exact over fuzzy spans, and both over common words), collapsing newlines/whitespace for display, and highlighting matched spans. When a document matched only on its `doc` record (`title`, `slug`, `path_text`) or `heading` with no match in `body`, emit the first ~160 chars of `body` (unhighlighted) and report `line_start`.
 
 ### Semantic index and hybrid ranking
 
@@ -262,7 +270,7 @@ Deliver immediate zero-config value with no embedding setup required.
   - `mod.rs`: `SearchOptions`, `SearchResult`, `SectionHit`, cache directory resolution (`home::search_dir()` with permanent top-level `search.lock` and versioned `v<N>/` data subdir), `spawn_blocking` entry points.
   - `chunker.rs`: `pulldown-cmark` heading-section splitter using `verso_core::slug::reader_options()` and `verso_core::slug::heading_ids()`, newline-aligned plain text `body`, byte-to-line mapping, `sha256` section hashes.
   - `manifest.rs`: `(path, mtime, byte_len, content_hash, section_hashes)` two-stage diffing and persistence inside `v<N>/`.
-  - `lexical.rs`: Tantivy schema with separate `doc` header and `section` records (`path_exact` + `path_text`, no `section_key`), incremental delete-by-path/add/commit, nested `MUST(text_query) AND MUST(TermSetQuery(path_exact))` query builder, two-pass exact-then-fuzzy ranking, paged `K = max(50, limit)` deduplication, custom typo-aware snippet extractor (`strsim::osa_distance`) with newline-aligned match line computation and title/path-only fallback.
+  - `lexical.rs`: Tantivy schema with separate `doc` header and `section` records (`path_exact` + `path_text`, no `section_key`), incremental delete-by-path/add/commit, nested `MUST(text_query) AND MUST(TermSetQuery(path_exact))` query builder, per-term typo tolerance, paged `K = max(50, limit)` deduplication, custom typo-aware snippet extractor (`strsim::osa_distance`) with newline-aligned match line computation and title/path-only fallback.
 - **CLI wiring and docs:** Add `Command::Search` in `crates/verso-cli/src/cli.rs` with `--dir`, `--limit`, `--mode` (`--mode semantic` exits with code `2` in Phase 1), `--fuzzy`, `--json`, `--reindex`, `--status`, `VERSO_NO_COLOR`/`NO_COLOR` handling, and add a `verso search` entry to `spec/verso-cli.md`.
 - **Verification:**
   - Unit tests for chunker (duplicate heading slugs and raw HTML headings via `heading_ids()`, nested breadcrumbs, YAML/TOML front matter exclusion, code fences, Unicode byte offsets, newline-aligned source line numbers with links/emphasis/fences before a match, oversized section splitting).

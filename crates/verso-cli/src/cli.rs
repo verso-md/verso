@@ -17,6 +17,7 @@ use crate::ops::{
     resolve_asset_file, tracked_asset_dirs, write_commit_asset_blobs, AnchorState, AnchorTarget,
     LogEntry, Notice, NoticeKind,
 };
+use crate::search::{self, command::SearchArgs};
 use crate::serve;
 use crate::sync::SyncTarget;
 use verso_core::annotations::to_storage_json;
@@ -714,6 +715,12 @@ enum Command {
     },
     /// Show recently accessed documents
     Recent,
+    /// Search the text of the documents used on this machine
+    ///
+    /// Finds documents with any of the words, best match first, in their
+    /// title, headings, text or path. Uncommitted edits are searched too. The
+    /// index is kept in ~/.verso/search/ and updated by each search.
+    Search(SearchArgs),
     /// Print workflow notes for a topic (run with no topic to list them)
     Guide {
         /// Topic name; omit to list the topics
@@ -1293,6 +1300,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         },
         Command::Recent => cmd_recent(),
+        Command::Search(args) => search::command::run(args, cli.quiet).await,
         Command::Guide { topic } => crate::guide::run(topic.as_deref()),
         Command::Completions { shell } => {
             let mut command = Cli::command();
@@ -2390,8 +2398,6 @@ fn cmd_read(
     json: bool,
     quiet: bool,
 ) -> Result<()> {
-    use std::io::Write as _;
-
     let store = open_document(&file)?;
     let document = finish(ops::read(&store, options), quiet)?;
     let ops::ReadOptions {
@@ -2408,6 +2414,11 @@ fn cmd_read(
     } else {
         document.working_copy
     };
+    write_stdout(&output)
+}
+
+pub(crate) fn write_stdout(output: &str) -> Result<()> {
+    use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
     match stdout
         .write_all(output.as_bytes())
@@ -2415,7 +2426,7 @@ fn cmd_read(
     {
         // The reader has seen enough, as with `| head`.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        result => result.context("failed to write the document"),
+        result => result.context("failed to write to stdout"),
     }
 }
 

@@ -902,7 +902,7 @@ pub(crate) fn discover_folder(dir: &Path) -> Result<HashMap<String, Arc<Store>>>
 /// Hidden directories and common non-doc directories, which a workspace leaves
 /// out: no documents are looked for in them, and [`serve_file_in_tree`]
 /// doesn't take them, or anything in them, for an assets directory.
-fn is_skipped_dir(name: &str) -> bool {
+pub(crate) fn is_skipped_dir(name: &str) -> bool {
     name.starts_with('.') || name == "node_modules" || name == "target"
 }
 

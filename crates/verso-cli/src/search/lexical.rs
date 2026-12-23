@@ -5,10 +5,12 @@
 //! repeated on the sections: a title match on a long document would then fill
 //! the hit list with that document's sections.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
+use tantivy::columnar::StrColumn;
 use tantivy::directory::error::OpenReadError;
 use tantivy::error::DataCorruption;
 use tantivy::query::{
@@ -16,19 +18,22 @@ use tantivy::query::{
     Occur, PhraseQuery, Query, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, STORED, STRING,
 };
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
 use tantivy::{
-    DocAddress, Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, TantivyError, Term,
+    DocAddress, DocId, Index, IndexWriter, ReloadPolicy, Score, Searcher, SegmentOrdinal,
+    SegmentReader, TantivyDocument, TantivyError, Term,
 };
 
 use super::chunker::{nfc, ChunkedDoc, Section};
-use super::snippet::{self, can_be_fuzzy, ParsedQuery};
+use super::snippet::{self, can_be_fuzzy, coverage, ParsedQuery, TermKind};
 use super::{SearchResult, SectionHit};
 
 const KIND_DOC: &str = "doc";
 const KIND_SECTION: &str = "section";
+
+const PATH_EXACT: &str = "path_exact";
 
 /// Memory for documents not yet written to disk. One indexing thread is
 /// enough: hundreds of documents take well under a second.
@@ -39,6 +44,10 @@ const MIN_CANDIDATES: usize = 50;
 
 /// Records to ask Tantivy for at first. Doubles from page to page.
 const FIRST_PAGE: usize = 256;
+
+/// Weight of a common word in a search with a typo. A typo's match has the same
+/// score wherever it is, which a common word alone could otherwise exceed.
+const COMMON_WORD_BOOST: f32 = 0.01;
 
 /// Sections to return per document: the best one and two more.
 const SECTIONS_PER_DOC: usize = 3;
@@ -77,7 +86,7 @@ fn schema() -> (Schema, Fields) {
     let mut s = Schema::builder();
     let fields = Fields {
         record_kind: s.add_text_field("record_kind", STRING | STORED),
-        path_exact: s.add_text_field("path_exact", STRING | STORED),
+        path_exact: s.add_text_field(PATH_EXACT, STRING | STORED | FAST),
         path_text: s.add_text_field("path_text", words.clone()),
         slug: s.add_text_field("slug", words.clone() | STORED),
         title: s.add_text_field("title", words.clone() | STORED),
@@ -276,8 +285,64 @@ pub struct Snapshot<'a> {
 struct Candidate {
     path: String,
     score: f32,
-    /// Found only by allowing for typos.
-    fuzzy: bool,
+}
+
+/// Documents by path, each with a score.
+type ScoredPaths = HashMap<String, Score>;
+
+/// Collects the best score of each document's records, so that the memory it
+/// takes depends on the number of documents, not of records. For each segment,
+/// returns the scores by the path's number in the column of paths.
+struct BestPerDocument {
+    scoring: bool,
+}
+
+struct SegmentBest {
+    column: Option<StrColumn>,
+    scores: HashMap<u64, Score>,
+}
+
+impl Collector for BestPerDocument {
+    type Fruit = Vec<(StrColumn, HashMap<u64, Score>)>;
+    type Child = SegmentBest;
+
+    fn for_segment(
+        &self,
+        _: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<SegmentBest> {
+        Ok(SegmentBest {
+            column: segment.fast_fields().str(PATH_EXACT)?,
+            scores: HashMap::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.scoring
+    }
+
+    fn merge_fruits(
+        &self,
+        segments: Vec<Option<(StrColumn, HashMap<u64, Score>)>>,
+    ) -> tantivy::Result<Self::Fruit> {
+        Ok(segments.into_iter().flatten().collect())
+    }
+}
+
+impl SegmentCollector for SegmentBest {
+    type Fruit = Option<(StrColumn, HashMap<u64, Score>)>;
+
+    fn collect(&mut self, doc: DocId, score: Score) {
+        let ords = self.column.iter().flat_map(|column| column.term_ords(doc));
+        for ord in ords {
+            let best = self.scores.entry(ord).or_insert(score);
+            *best = best.max(score);
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        Some((self.column?, self.scores))
+    }
 }
 
 impl Snapshot<'_> {
@@ -287,7 +352,7 @@ impl Snapshot<'_> {
 
     /// The `limit` best documents among the paths in `scope`. `fuzzy` is the
     /// edit distance (0 to 2) allowed for unquoted words of four or more
-    /// characters.
+    /// characters that none of these documents contain.
     pub fn search(
         &self,
         query: &str,
@@ -296,53 +361,134 @@ impl Snapshot<'_> {
         fuzzy: u8,
     ) -> tantivy::Result<Vec<SearchResult>> {
         let mut analyzer = analyzer();
-        let query = ParsedQuery::parse(query, &mut analyzer);
+        let mut query = ParsedQuery::parse(query, &mut analyzer);
         if query.is_empty() || scope.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        self.rank(&query, scope, limit.max(MIN_CANDIDATES), fuzzy)?
+        let count = limit.max(MIN_CANDIDATES);
+        let candidates = match self.allow_typos(&mut query, scope, fuzzy)? {
+            None => self.rank(&query, scope, count)?,
+            Some(matches) => self.rank_with_typos(&query, scope, &matches)?,
+        };
+        candidates
             .into_iter()
             .take(limit)
-            .map(|candidate| self.result(candidate, &query, fuzzy, &mut analyzer))
+            .map(|candidate| self.result(candidate, &query, &mut analyzer))
             .collect()
     }
 
-    /// The best `count` documents. Those that match exactly come first,
-    /// ranked by BM25. Fuzzy matches are a separate query because Tantivy
-    /// scores them by field alone: together, a typo's match in a title would
-    /// outrank an exact match in the text.
+    /// Set the kind of each term by what the documents in `scope` contain. If
+    /// there are typos, returns the documents that each of the query's units
+    /// matches.
+    fn allow_typos(
+        &self,
+        query: &mut ParsedQuery,
+        scope: &[String],
+        fuzzy: u8,
+    ) -> tantivy::Result<Option<Vec<ScoredPaths>>> {
+        if fuzzy == 0 {
+            return Ok(None);
+        }
+        query.typo_distance = fuzzy;
+        let units = query.units();
+        for (term, unit) in query.terms.iter_mut().zip(&units) {
+            if can_be_fuzzy(&term.text) {
+                let exact = self.filtered(unit, vec![self.in_scope(scope)]);
+                if self.searcher.search(&exact, &Count)? == 0 {
+                    term.kind = TermKind::Typo;
+                }
+            }
+        }
+        if !query.has_typos() {
+            return Ok(None);
+        }
+
+        let units = query.units();
+        let matches = units
+            .iter()
+            .map(|unit| self.documents(&self.filtered(unit, vec![self.in_scope(scope)]), false))
+            .collect::<tantivy::Result<Vec<ScoredPaths>>>()?;
+        let counts: Vec<usize> = matches.iter().map(ScoredPaths::len).collect();
+        let is_match = |(kind, &count)| kind == TermKind::Typo && count > 0;
+        if !query.unit_kinds().zip(&counts).any(is_match) {
+            // Words nothing resembles don't change how the others rank.
+            query
+                .terms
+                .iter_mut()
+                .for_each(|t| t.kind = TermKind::Exact);
+            return Ok(None);
+        }
+        query.mark_common(&counts, scope.len());
+        Ok(Some(matches))
+    }
+
+    /// The documents with a record that matches, each with the score of its best
+    /// one, or 0 without `scoring`.
+    fn documents(&self, query: &dyn Query, scoring: bool) -> tantivy::Result<ScoredPaths> {
+        let collector = BestPerDocument { scoring };
+        let segments = self
+            .searcher
+            .search_with_statistics_provider(query, &collector, self)?;
+        let mut documents = ScoredPaths::new();
+        for (column, scores) in segments {
+            for (ord, score) in scores {
+                let mut path = String::new();
+                column.ord_to_str(ord, &mut path)?;
+                // Its records can be in several segments.
+                let best = documents.entry(path).or_insert(score);
+                *best = best.max(score);
+            }
+        }
+        Ok(documents)
+    }
+
+    fn in_scope(&self, scope: &[String]) -> Box<dyn Query> {
+        let paths = scope
+            .iter()
+            .map(|path| Term::from_field_text(self.fields.path_exact, path));
+        Box::new(TermSetQuery::new(paths))
+    }
+
+    /// All documents that match, best first: by how much of the query they
+    /// match (see [`coverage`]), then by score, then by path. Tantivy scores a fuzzy match by
+    /// field alone, so by score only, a typo's match in a title would outrank
+    /// an exact match in the text.
+    fn rank_with_typos(
+        &self,
+        query: &ParsedQuery,
+        scope: &[String],
+        matches: &[ScoredPaths],
+    ) -> tantivy::Result<Vec<Candidate>> {
+        let query_in_scope = self.filtered(query, vec![self.in_scope(scope)]);
+        let documents = self.documents(&query_in_scope, true)?;
+        let mut found: Vec<_> = documents
+            .into_iter()
+            .map(|(path, score)| {
+                let units = query.unit_kinds().zip(matches);
+                let matched = units.filter(|(_, paths)| paths.contains_key(&path));
+                let covered = coverage(matched.map(|(kind, _)| kind));
+                (covered, Candidate { path, score })
+            })
+            .collect();
+        found.sort_unstable_by(|(covered_a, a), (covered_b, b)| {
+            let by_score = || b.score.total_cmp(&a.score);
+            let by_coverage = covered_b.cmp(covered_a).then_with(by_score);
+            by_coverage.then_with(|| a.path.cmp(&b.path))
+        });
+        Ok(found.into_iter().map(|(_, candidate)| candidate).collect())
+    }
+
+    /// The best `count` documents by score. Many records can belong to one
+    /// document, so this may take more than one page of them.
     fn rank(
         &self,
         query: &ParsedQuery,
         scope: &[String],
         count: usize,
-        fuzzy: u8,
     ) -> tantivy::Result<Vec<Candidate>> {
+        let query = self.filtered(query, vec![self.in_scope(scope)]);
         let mut found = Vec::new();
         let mut seen = HashSet::new();
-        self.collect(query, 0, scope, count, &mut seen, &mut found)?;
-        if fuzzy > 0 && query.has_fuzzy_terms() {
-            self.collect(query, fuzzy, scope, count, &mut seen, &mut found)?;
-        }
-        Ok(found)
-    }
-
-    /// Add documents that match to `found`, best first, until it has `count`.
-    /// Many records can belong to one document, so this may take more than
-    /// one page of them.
-    fn collect(
-        &self,
-        query: &ParsedQuery,
-        fuzzy: u8,
-        scope: &[String],
-        count: usize,
-        seen: &mut HashSet<String>,
-        found: &mut Vec<Candidate>,
-    ) -> tantivy::Result<()> {
-        let paths = scope
-            .iter()
-            .map(|path| Term::from_field_text(self.fields.path_exact, path));
-        let query = self.filtered(query, fuzzy, vec![Box::new(TermSetQuery::new(paths))]);
         let (mut offset, mut page) = (0, FIRST_PAGE);
         while found.len() < count {
             let top = TopDocs::with_limit(page).and_offset(offset);
@@ -351,11 +497,7 @@ impl Snapshot<'_> {
                 let record: TantivyDocument = self.searcher.doc(address)?;
                 let path = text(&record, self.fields.path_exact);
                 if found.len() < count && seen.insert(path.clone()) {
-                    found.push(Candidate {
-                        path,
-                        score,
-                        fuzzy: fuzzy > 0,
-                    });
+                    found.push(Candidate { path, score });
                 }
             }
             if hits.len() < page {
@@ -364,21 +506,16 @@ impl Snapshot<'_> {
             offset += page;
             page *= 2;
         }
-        Ok(())
+        Ok(found)
     }
 
     /// Records that match `query` and every filter. Only the query scores.
     ///
     /// The query's clauses stay in a query of their own. Next to a filter
     /// they would become optional, and every document in scope would match.
-    fn filtered(
-        &self,
-        query: &ParsedQuery,
-        fuzzy: u8,
-        filters: Vec<Box<dyn Query>>,
-    ) -> BooleanQuery {
+    fn filtered(&self, query: &ParsedQuery, filters: Vec<Box<dyn Query>>) -> BooleanQuery {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> =
-            vec![(Occur::Must, Box::new(self.text_query(query, fuzzy)))];
+            vec![(Occur::Must, Box::new(self.text_query(query)))];
         for filter in filters {
             clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(filter, 0.0))));
         }
@@ -386,7 +523,7 @@ impl Snapshot<'_> {
     }
 
     /// Records with at least one of the query's words or phrases in any field.
-    fn text_query(&self, query: &ParsedQuery, fuzzy: u8) -> BooleanQuery {
+    fn text_query(&self, query: &ParsedQuery) -> BooleanQuery {
         let f = self.fields;
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for (field, boost) in [
@@ -396,15 +533,19 @@ impl Snapshot<'_> {
             (f.body, 1.0),
             (f.path_text, 1.0),
         ] {
-            let mut add = |query: Box<dyn Query>| {
+            let mut add = |query: Box<dyn Query>, weight: f32| {
+                let boost = boost * weight;
                 clauses.push((Occur::Should, Box::new(BoostQuery::new(query, boost))));
             };
             for word in &query.terms {
-                let term = Term::from_field_text(field, word);
-                if fuzzy > 0 && can_be_fuzzy(word) {
-                    add(Box::new(FuzzyTermQuery::new(term, fuzzy, true)));
-                } else {
-                    add(term_query(term));
+                let term = Term::from_field_text(field, &word.text);
+                match word.kind {
+                    TermKind::Exact => add(term_query(term), 1.0),
+                    TermKind::Common => add(term_query(term), COMMON_WORD_BOOST),
+                    TermKind::Typo => {
+                        let query = FuzzyTermQuery::new(term, query.typo_distance, true);
+                        add(Box::new(query), 1.0);
+                    }
                 }
             }
             for phrase in &query.phrases {
@@ -413,9 +554,9 @@ impl Snapshot<'_> {
                     .map(|word| Term::from_field_text(field, word))
                     .collect();
                 if terms.len() == 1 {
-                    add(term_query(terms.remove(0)));
+                    add(term_query(terms.remove(0)), 1.0);
                 } else {
-                    add(Box::new(PhraseQuery::new(terms)));
+                    add(Box::new(PhraseQuery::new(terms)), 1.0);
                 }
             }
         }
@@ -426,7 +567,6 @@ impl Snapshot<'_> {
         &self,
         candidate: Candidate,
         query: &ParsedQuery,
-        fuzzy: u8,
         analyzer: &mut TextAnalyzer,
     ) -> tantivy::Result<SearchResult> {
         let f = self.fields;
@@ -439,14 +579,23 @@ impl Snapshot<'_> {
 
         // Asked for per document rather than kept while ranking: ranking
         // stops once it has enough documents, before their other sections.
-        let ranked_by = if candidate.fuzzy { fuzzy } else { 0 };
-        let matching = self.filtered(query, ranked_by, of_document(KIND_SECTION));
+        let matching = self.filtered(query, of_document(KIND_SECTION));
         let mut sections: Vec<SectionHit> = Vec::new();
         let (mut offset, mut page) = (0, SECTIONS_PER_DOC);
+        let mut query = query.clone();
+        if query.has_typos() {
+            // All of them, to be sorted below.
+            page = self.searcher.search(&matching, &Count)?.max(1);
+        }
         while sections.len() < SECTIONS_PER_DOC {
-            let records = self.records(&matching, page, offset)?;
+            let mut records = self.records(&matching, page, offset)?;
+            if query.has_typos() {
+                let all = BooleanQuery::intersection(of_document(KIND_SECTION));
+                let total = self.searcher.search(&all, &Count)?;
+                records = self.sort_sections(records, total, &mut query, analyzer);
+            }
             for record in &records {
-                let hit = self.section_hit(record, query, ranked_by, analyzer);
+                let hit = self.section_hit(record, &query, analyzer);
                 // A match in the heading of a section that was split up is a
                 // match in each piece.
                 let repeats = |other: &SectionHit| {
@@ -455,6 +604,9 @@ impl Snapshot<'_> {
                 if !hit.highlights.is_empty() || !sections.iter().any(repeats) {
                     sections.push(hit);
                 }
+                if sections.len() == SECTIONS_PER_DOC {
+                    break;
+                }
             }
             if records.len() < page {
                 break;
@@ -462,7 +614,6 @@ impl Snapshot<'_> {
             offset += page;
             page *= 2;
         }
-        sections.truncate(SECTIONS_PER_DOC);
 
         let filters = of_document(KIND_DOC).into_iter().map(|q| (Occur::Must, q));
         let doc = self
@@ -487,22 +638,51 @@ impl Snapshot<'_> {
             title: text(&doc, f.title),
             path: candidate.path,
             score: candidate.score,
-            fuzzy: candidate.fuzzy,
             sections,
         })
+    }
+
+    /// Sort the sections of one document that match a query with a typo like
+    /// documents: by how much of the query they match, then as they were.
+    ///
+    /// A word can also be common in just this document, which has `total`
+    /// sections. `query` then says so, for finding the snippets.
+    fn sort_sections(
+        &self,
+        records: Vec<TantivyDocument>,
+        total: usize,
+        query: &mut ParsedQuery,
+        analyzer: &mut TextAnalyzer,
+    ) -> Vec<TantivyDocument> {
+        let f = self.fields;
+        let mut sections: Vec<_> = records
+            .into_iter()
+            .map(|record| {
+                // Apart, as the index has them: a phrase can't span both.
+                let texts = [text(&record, f.heading), text(&record, f.body)];
+                (snippet::matched_units(&texts, query, analyzer), record)
+            })
+            .collect();
+        let mut counts = vec![0; query.unit_kinds().count()];
+        for unit in sections.iter().flat_map(|(units, _)| units) {
+            counts[*unit] += 1;
+        }
+        query.mark_common(&counts, total);
+        let kinds: Vec<TermKind> = query.unit_kinds().collect();
+        sections.sort_by_key(|(units, _)| Reverse(coverage(units.iter().map(|&u| kinds[u]))));
+        sections.into_iter().map(|(_, record)| record).collect()
     }
 
     fn section_hit(
         &self,
         record: &TantivyDocument,
         query: &ParsedQuery,
-        fuzzy: u8,
         analyzer: &mut TextAnalyzer,
     ) -> SectionHit {
         let f = self.fields;
         let body = text(record, f.body);
         let line_start = number(record, f.line_start);
-        let (line, snippet, highlights) = match snippet::extract(&body, query, fuzzy, analyzer) {
+        let (line, snippet, highlights) = match snippet::extract(&body, query, analyzer) {
             Some(s) => (line_start + s.lines_before, s.text, s.highlights),
             // Only the heading matched.
             None => (line_start, snippet::preview(&body), Vec::new()),

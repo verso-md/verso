@@ -13,6 +13,7 @@
 //! process is doing that, it searches the last committed state instead.
 
 mod chunker;
+pub mod command;
 mod lexical;
 mod manifest;
 mod snippet;
@@ -32,7 +33,7 @@ use manifest::{Change, DocEntry, Manifest};
 
 /// Bump when the Tantivy schema, the manifest or the way documents are split
 /// into sections changes. The index is then built again in a new directory.
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -44,7 +45,7 @@ pub struct SearchOptions {
     /// Maximum number of documents to return.
     pub limit: usize,
     /// Edit distance (0 to 2) allowed for unquoted words of at least four
-    /// characters.
+    /// characters that aren't in any of the documents.
     pub fuzzy: u8,
     /// Index every document again, changed or not.
     pub reindex: bool,
@@ -92,10 +93,9 @@ pub struct SearchResult {
     pub path: String,
     pub slug: String,
     pub title: String,
-    /// Comparable only between results with the same `fuzzy`.
+    /// Comparable only between results of one search, and in one with a typo
+    /// not what decides the order alone.
     pub score: f32,
-    /// Whether the document matched only by allowing for typos.
-    pub fuzzy: bool,
     /// The best matching sections, best first. Never empty.
     pub sections: Vec<SectionHit>,
 }
@@ -125,6 +125,76 @@ pub async fn search(options: SearchOptions) -> Result<SearchOutcome> {
     tokio::task::spawn_blocking(move || search_in(&root, &options))
         .await
         .context("the search task failed")?
+}
+
+/// The paths of all documents in the index.
+fn indexed_documents() -> Result<Vec<String>> {
+    let Some(root) = home::search_dir() else {
+        return Ok(Vec::new());
+    };
+    let manifest = Manifest::load(&root.join(format!("v{SCHEMA_VERSION}")))?;
+    let documents = manifest.unwrap_or_default().documents;
+    Ok(documents.into_keys().collect())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct IndexStatus {
+    /// Documents in the index, those only searched with `--dir` included.
+    pub documents: usize,
+    pub sections: usize,
+    /// Size of everything in the search directory.
+    pub cache_bytes: u64,
+    /// Documents that aren't in the index as they are on disk: changed or
+    /// deleted since, or not indexed yet.
+    pub stale: usize,
+}
+
+/// Describe the index, given the documents a search would cover. Changes
+/// nothing.
+pub async fn status(paths: Vec<PathBuf>) -> Result<IndexStatus> {
+    let root = home::search_dir().context("no home directory (set HOME or VERSO_HOME)")?;
+    tokio::task::spawn_blocking(move || status_in(&root, &paths))
+        .await
+        .context("the search task failed")?
+}
+
+fn status_in(root: &Path, paths: &[PathBuf]) -> Result<IndexStatus> {
+    let data_dir = root.join(format!("v{SCHEMA_VERSION}"));
+    let manifest = Manifest::load(&data_dir)?.unwrap_or_default();
+    // An index that can't be read, or isn't the one the manifest describes,
+    // is built again by the next search.
+    let indexed = LexicalIndex::open(&lexical_dir(&data_dir))
+        .and_then(|index| index.map_or(Ok(None), |index| index.fingerprint()));
+    let trusted = matches!(indexed, Ok(Some(f)) if f == manifest.fingerprint());
+
+    let mut covered: BTreeSet<String> = manifest::normalize_paths(paths).into_iter().collect();
+    covered.extend(manifest.documents.keys().cloned());
+    let is_stale = |path: &&String| {
+        manifest::is_gone(Path::new(path))
+            || match manifest.check(path, !trusted) {
+                Ok(change) => matches!(change, Change::Content { .. }),
+                // Whether it changed can't be known, only whether it is missing.
+                Err(_) => !trusted || !manifest.is_current(path),
+            }
+    };
+    Ok(IndexStatus {
+        documents: manifest.documents.len(),
+        sections: manifest.documents.values().map(|d| d.sections.len()).sum(),
+        cache_bytes: dir_size(root),
+        stale: covered.iter().filter(is_stale).count(),
+    })
+}
+
+/// Total size of the files under `dir`, leaving out what can't be read, such as
+/// files that a running update has just deleted.
+fn dir_size(dir: &Path) -> u64 {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let size = |entry: std::fs::DirEntry| match entry.metadata() {
+        Ok(meta) if meta.is_dir() => dir_size(&entry.path()),
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    };
+    entries.map(size).sum()
 }
 
 fn search_in(root: &Path, options: &SearchOptions) -> Result<SearchOutcome> {

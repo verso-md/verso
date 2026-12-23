@@ -270,6 +270,53 @@ V-01 and V-03 look only at the asset paths a commit of the working copy would tr
 **Output:** One `✓` or `✗` line per check, then warnings (`⚠`), notes (`ℹ`), and a count of errors and warnings.
 **Errors:** Integrity errors → exit 1. Warnings with `--strict` → exit 1.
 
+## `verso search <query> [--dir <path>] [--limit <n>] [--mode <hybrid|lexical|semantic>] [--fuzzy <0|1|2>] [--json] [--reindex]`
+
+Search the working copies of documents, committed or not, and list the documents that match, best first. A document matches if its title, file name, headings, text or path has at least one of the query's words or phrases. Words are runs of letters and digits, compared ignoring case. Text in double quotes is a phrase, whose words must follow each other. Front matter isn't searched.
+
+By default the search covers the documents in the document index (Section 9) that are on disk and not archived. If there are none, or the index can't be read, a hint on stderr says so and nothing is found.
+
+- `--dir <path>` searches the documents under `<path>` instead: every `.verso.<stem>/` store with its `<stem>.md`, in any subdirectory except hidden ones, `node_modules` and `target`. Symlinks to directories are followed, except to one that contains `<path>`, or that is left out itself or is inside such a directory under `<path>`. The documents are not added to the document index, and later searches without `--dir` don't return them.
+- `--limit <n>` returns at most `<n>` documents (default 10, at least 1).
+- `--fuzzy <n>` is the number of typos allowed in a word (default 1; 0 allows none). A typo is a letter added, left out or replaced, or two neighbors swapped. Only a word of at least four characters, outside quotes, that none of the searched documents contain is matched with typos. All other words are matched exactly.
+- `--mode` selects the kind of search. `lexical` matches words. `semantic` needs an embedding provider, which isn't supported yet, so it is a usage error (exit 2). `hybrid` combines both, and without a provider is the same as `lexical`. The default is `hybrid` with a provider and `lexical` without.
+- `--reindex` builds the search index again first. `<query>` may then be omitted.
+- `--json` prints an array instead of text.
+
+**Ranking.** A match in the title counts most, then the file name, headings, and text or path. When a word was matched with typos, documents that match more of the query's words come first, and among those with equally many, ones that match more of them exactly. A word that is in more than half of the searched documents, and in more of them than any misspelled word, only decides between documents that are otherwise equal in this. Sections of a document are ordered in the same way, where a word can also be this common among the sections of that document. So `the daemn` lists documents that contain "daemon" before those that only contain "the".
+
+**Output.** For each document, its rank, title and path, then the headings leading to its best matching section, the line of the match, and an excerpt:
+
+```
+1. Local daemon (docs/local-daemon.md)
+   Architecture > Lifecycle  (line 43)
+   ...starts the shared background daemon if it isn't running...
+```
+
+If only the title, file name, path or a heading matched, the line is where the document or section starts, and the excerpt is the beginning of its text. Matches in the excerpt are highlighted if stdout is a terminal and color isn't disabled (Section 7). Control characters, including those that change the direction of text, are replaced, so a document can't send escape sequences to the terminal. If nothing matches, stdout is empty, stderr says so, and the exit code is 0.
+
+**`--json` output:** an array, empty if nothing matches, with an object for each document:
+
+| Field | Value |
+|-------|-------|
+| `path` | Absolute path of the `.md` file |
+| `slug` | Its file name without `.md` |
+| `title` | The first level-1 heading, or else the slug |
+| `doc_id` | The document's ID on its server according to the document index, or `null` |
+| `score` | A number for comparing results of the same search. The order of the array can differ from it when a word was matched with typos |
+| `match_kind` | `lexical`. `semantic` and `hybrid` are reserved |
+| `sections` | The best matching section, then at most two more |
+
+Each section has `heading` (the headings leading to it, joined with ` > `, without the title; empty for text directly under the title), `heading_slug` (the heading's anchor ID, or `null`), `line_start` and `line_end` (1-based and inclusive, in the file), and `snippet` (the excerpt, on one line).
+
+**The search index.** Each search first updates the index in the state directory's `search/` for files that changed or are gone. It is only a cache: it can be deleted at any time, and a damaged one is built again. On Unix, implementations MUST make the directory accessible only to the user, as it holds the text of the documents. If another process is updating the index, the search uses its last complete state, with a note on stderr; if there is none yet, it finds nothing, and a note says to retry. `--reindex` without a query fails in that case.
+
+**Errors:** The search index can't be read or written, or `<path>` isn't a directory that can be read → exit 1. Invalid option value, or `--mode semantic` → exit 2. A subdirectory or document that can't be read is a warning, and results for the document, or the documents in the subdirectory that were indexed before, are from when they last could be read.
+
+## `verso search --status [--dir <path>]`
+
+Print the number of documents and sections in the search index, its size on disk, the embedding provider (`none`), and the number of stale documents: those that changed or were deleted since they were indexed, and those that the search would cover but aren't indexed yet. A document that can't be read now counts only if it isn't indexed, or wasn't when the index was last built again. Changes nothing. Can't be combined with a query, `--reindex` or `--json` (exit 2).
+
 ## `verso open [<path>] [--no-open]`
 
 Show a document in the browser. All documents share one background server, the local daemon, whatever directories they are in: `verso open` starts it on `127.0.0.1:3773` if it isn't running, registers the document with it, records the document in the document index (Section 9), and opens `/d/<local_id>`. `<path>` is a `.md` file, or a directory, which registers every document directly in it and opens the document list when there are several. Without `<path>`, opens `/`.
@@ -412,7 +459,7 @@ The agent is added to the name and email resolved above, whichever source they c
 
 # 9. Global Configuration
 
-The global user configuration file lives at `config.toml` inside the user's verso state directory (`$VERSO_HOME` when set and non-empty; otherwise `~/.verso/`, where `~` is `$HOME` or `%USERPROFILE%` on Windows when `HOME` is unset). The same directory holds the document index, `state.db` (below), and the local daemon's files: `daemon.lock`, `daemon.json` (PID, port, version), `daemon.token` (readable only by the user), and `daemon.log`. Per-store operations coordinate through an advisory lock file at `.verso.<stem>/lock`, which is local runtime state outside the document format and is not packed into `.verso` bundles.
+The global user configuration file lives at `config.toml` inside the user's verso state directory (`$VERSO_HOME` when set and non-empty; otherwise `~/.verso/`, where `~` is `$HOME` or `%USERPROFILE%` on Windows when `HOME` is unset). The same directory holds the document index, `state.db` (below), and the local daemon's files: `daemon.lock`, `daemon.json` (PID, port, version), `daemon.token` (readable only by the user), and `daemon.log`, and the `search/` directory of `verso search`. Per-store operations coordinate through an advisory lock file at `.verso.<stem>/lock`, which is local runtime state outside the document format and is not packed into `.verso` bundles.
 
 **The document index.** `state.db` is a SQLite database whose `documents` table has a row for each document verso has used on this machine: its `path` (unique), `slug`, `local_id` (the ID in the daemon's `/d/<local_id>` URLs, which stays the same when the document changes), `doc_id` and `remote_url` if it is shared (as a command gave them, or from its config if they aren't those of one of its remotes), `last_seen`, `last_opened` (when the daemon's viewer last opened it), the flag `excluded` (as `verso daemon exclude` last set it; the document's own config comes first), and the flags `pinned` and `archived`, which nothing sets yet. The `remotes` table has the consent to uploads (see `verso daemon`): a row per `url` (without a slash at the end) and `doc_id`, with whether the remote was set up or used on this machine (`is_set_up`), and `may_upload`, which is null until the user decides. Commands that create a document, or change its text, history, comments, suggestions or remotes, record it there once they succeed, which is also how a running daemon learns of the change. Recording a document again keeps its `local_id` and flags, and its `doc_id` and `remote_url` unless the command has new ones. Rows of documents no longer on disk are kept. If the index can't be written, those commands print a warning and still succeed. Commands that only read the index don't create the state directory.
 
