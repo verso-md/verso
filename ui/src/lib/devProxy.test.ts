@@ -84,6 +84,10 @@ it('leaves a document page to the backend for other clients', async () => {
   expect(await (await get(`/d/${ID}`, 'text/markdown')).text()).toBe('backend');
 });
 
+it("passes the daemon's API on to the backend", async () => {
+  expect(await (await get('/graphql')).text()).toBe('backend');
+});
+
 it('answers a document page with the app when the backend stalls', async () => {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => timeout(50));

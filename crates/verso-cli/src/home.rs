@@ -29,6 +29,24 @@ pub fn user_home_dir() -> Option<PathBuf> {
     Some(test_home::dir().join("user-home"))
 }
 
+/// `path` for people to read: starting with `~` if it is in the user's home
+/// directory. `path` must be canonical, as paths in the index are.
+pub fn display_path(path: &str) -> String {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| {
+        let home = user_home_dir()?;
+        Some(std::fs::canonicalize(&home).unwrap_or(home))
+    });
+    abbreviate_home(path, home.as_deref())
+}
+
+fn abbreviate_home(path: &str, home: Option<&Path>) -> String {
+    match home.and_then(|home| Path::new(path).strip_prefix(home).ok()) {
+        Some(rest) => Path::new("~").join(rest).to_string_lossy().into_owned(),
+        None => path.to_string(),
+    }
+}
+
 fn resolve_home_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if let Some(override_dir) = var("VERSO_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(override_dir));
@@ -141,6 +159,18 @@ mod tests {
             Some(PathBuf::from("/u/.verso"))
         );
         assert_eq!(resolve(&[]), None);
+    }
+
+    #[test]
+    fn test_paths_in_the_home_directory_are_abbreviated() {
+        let home = Some(Path::new("/Users/ann"));
+        assert_eq!(abbreviate_home("/Users/ann/a/b.md", home), "~/a/b.md");
+        assert_eq!(
+            abbreviate_home("/Users/anna/b.md", home),
+            "/Users/anna/b.md"
+        );
+        assert_eq!(abbreviate_home("/srv/b.md", home), "/srv/b.md");
+        assert_eq!(abbreviate_home("/srv/b.md", None), "/srv/b.md");
     }
 
     #[test]

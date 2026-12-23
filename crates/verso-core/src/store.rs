@@ -115,6 +115,9 @@ pub fn lock_file(path: &Path) -> Result<FileLockGuard> {
 }
 
 /// Acquire an exclusive advisory lock on `path`, waiting up to `timeout`.
+///
+/// On Unix, the file locked is the one at `path` once this returns, also if its
+/// directory was replaced during the wait.
 pub fn lock_file_with_timeout(path: &Path, timeout: Duration) -> Result<FileLockGuard> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -135,15 +138,14 @@ pub fn lock_file_with_timeout(path: &Path, timeout: Duration) -> Result<FileLock
             });
         }
 
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("failed to open lock file {}", path.display()))?;
-
-        acquire_lock_on_open_file(file, path, timeout)
+        let mut waiting = LockWait::new(path, timeout);
+        loop {
+            let file = open_lock_file(path)
+                .with_context(|| format!("failed to open lock file {}", path.display()))?;
+            if let Some(guard) = acquire_lock_on_open_file(file, path, &mut waiting)? {
+                return Ok(guard);
+            }
+        }
     }
 }
 
@@ -169,43 +171,118 @@ pub fn lock_file_for_read(path: &Path) -> Result<Option<FileLockGuard>> {
             }));
         }
 
-        let timeout = configured_lock_timeout();
-        match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-        {
-            Ok(file) => Ok(Some(acquire_lock_on_open_file(file, path, timeout)?)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                match fs::OpenOptions::new().read(true).open(path) {
-                    Ok(file) => Ok(Some(acquire_lock_on_open_file(file, path, timeout)?)),
-                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e2) => Err(e2)
-                        .with_context(|| format!("failed to open lock file {}", path.display())),
+        let mut waiting = LockWait::new(path, configured_lock_timeout());
+        loop {
+            let opened = match open_lock_file(path) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    match fs::File::open(path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        opened => opened,
+                    }
                 }
-            }
-            Err(e) => {
-                Err(e).with_context(|| format!("failed to open lock file {}", path.display()))
+                opened => opened,
+            };
+            let file =
+                opened.with_context(|| format!("failed to open lock file {}", path.display()))?;
+            if let Some(guard) = acquire_lock_on_open_file(file, path, &mut waiting)? {
+                return Ok(Some(guard));
             }
         }
     }
 }
 
+/// Open the lock file at `path` for writing, creating it if there is none.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+/// The wait for one lock, over all the files opened for it.
+#[cfg(not(target_arch = "wasm32"))]
+struct LockWait<'a> {
+    path: &'a Path,
+    timeout: Duration,
+    /// `None` for a timeout too long to represent.
+    deadline: Option<std::time::Instant>,
+    backoff: Duration,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> LockWait<'a> {
+    fn new(path: &'a Path, timeout: Duration) -> Self {
+        LockWait {
+            path,
+            timeout,
+            deadline: std::time::Instant::now().checked_add(timeout),
+            backoff: Duration::from_millis(5),
+        }
+    }
+
+    /// Sleep until the next try. Fails once the time is up.
+    fn sleep(&mut self) -> Result<()> {
+        #[cfg(test)]
+        tests::report_lock_wait();
+        let mut pause = self.backoff;
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let io_err = std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out waiting for lock {} after {}s",
+                        self.path.display(),
+                        self.timeout.as_secs()
+                    ),
+                );
+                return Err(anyhow::Error::new(io_err));
+            }
+            pause = pause.min(remaining);
+        }
+        std::thread::sleep(pause);
+        self.backoff = (self.backoff * 2).min(Duration::from_millis(50));
+        Ok(())
+    }
+}
+
+/// Whether `file` is still the one at `path`. A store can be moved away, and
+/// another put in its place, while a process waits for its lock.
+#[cfg(unix)]
+fn is_file_at(file: &fs::File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let ours = file.metadata()?;
+    match fs::metadata(path) {
+        Ok(now) => Ok((now.dev(), now.ino()) == (ours.dev(), ours.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Windows doesn't move a directory with an open file in it.
+#[cfg(not(any(unix, target_arch = "wasm32")))]
+fn is_file_at(_file: &fs::File, _path: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// Lock `file`, just opened at `path`. `None` if it is no longer the file at
+/// `path`, which then has to be opened again.
 #[cfg(not(target_arch = "wasm32"))]
 fn acquire_lock_on_open_file(
     file: fs::File,
     path: &Path,
-    timeout: Duration,
-) -> Result<FileLockGuard> {
+    waiting: &mut LockWait,
+) -> Result<Option<FileLockGuard>> {
     use std::fs::TryLockError;
-    use std::time::Instant;
 
     // Resolved only now that the file is open, so its directory exists. The
     // callers' own key may not be, if another process was just replacing the
@@ -213,48 +290,33 @@ fn acquire_lock_on_open_file(
     // for this thread's own lock.
     let key = canonical_lock_key(path);
     if reenter(&key) {
-        return Ok(FileLockGuard {
+        return Ok(Some(FileLockGuard {
             key,
             _not_send: PhantomData,
-        });
+        }));
     }
-
-    let deadline = Instant::now().checked_add(timeout);
-    let mut backoff = Duration::from_millis(5);
-    let max_backoff = Duration::from_millis(50);
 
     loop {
         match file.try_lock() {
             Ok(()) => {
+                let is_current = is_file_at(&file, path)
+                    .with_context(|| format!("failed to check lock file {}", path.display()))?;
+                if !is_current {
+                    // Not at once: whoever replaced it may be about to lock
+                    // the new one.
+                    drop(file);
+                    waiting.sleep()?;
+                    return Ok(None);
+                }
                 LOCK_DEPTH.with(|depths| {
                     depths.borrow_mut().insert(key.clone(), (1, file));
                 });
-                return Ok(FileLockGuard {
+                return Ok(Some(FileLockGuard {
                     key,
                     _not_send: PhantomData,
-                });
+                }));
             }
-            Err(TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if let Some(dl) = deadline {
-                    if now >= dl {
-                        let io_err = std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!(
-                                "timed out waiting for lock {} after {}s",
-                                path.display(),
-                                timeout.as_secs()
-                            ),
-                        );
-                        return Err(anyhow::Error::new(io_err));
-                    }
-                    let remaining = dl.saturating_duration_since(now);
-                    std::thread::sleep(backoff.min(remaining));
-                } else {
-                    std::thread::sleep(backoff);
-                }
-                backoff = (backoff * 2).min(max_backoff);
-            }
+            Err(TryLockError::WouldBlock) => waiting.sleep()?,
             Err(TryLockError::Error(e)) => {
                 return Err(e).with_context(|| format!("failed to lock {}", path.display()));
             }
@@ -2107,6 +2169,82 @@ mod tests {
         .unwrap();
 
         assert_eq!(store.read_head().unwrap().as_deref(), Some("rev2"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    std::thread_local! {
+        /// Told each time this thread is about to sleep while it waits for a
+        /// lock, so with the lock file open or just found to be replaced.
+        static ON_LOCK_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn report_lock_wait() {
+        ON_LOCK_WAIT.with_borrow(|waits| {
+            // Fails once the test has heard enough.
+            waits.as_ref().map(|waits| waits.send(()));
+        });
+    }
+
+    /// As `unpack --force` does while another process waits for the lock.
+    #[cfg(unix)]
+    #[test]
+    fn test_waiting_for_a_lock_ends_with_that_of_the_store_now_at_the_path() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "document").unwrap();
+        let away = dir.join("away");
+        type Lock = fn(&Store) -> Result<Option<FileLockGuard>>;
+        let locks: [Lock; 2] = [|s| s.lock().map(Some), Store::read_lock];
+        for lock in locks {
+            let new = Store::init(&dir.join("new"), "document").unwrap();
+            // With a lock file, so that it is a matter of which file it is.
+            drop(new.lock().unwrap());
+            let old = store.lock().unwrap();
+            let (waits, is_waiting) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                let (store, lock) = (&store, &lock);
+                let waiter = s.spawn(move || {
+                    ON_LOCK_WAIT.set(Some(waits));
+                    let _guard = lock(store).unwrap().unwrap();
+                    store.write_head("rev1").unwrap();
+                    let new_file = fs::File::open(store.lock_path()).unwrap();
+                    assert!(new_file.try_lock().is_err(), "not the new store's lock");
+                });
+                is_waiting.recv().unwrap();
+                fs::rename(store.verso_dir(), &away).unwrap();
+                fs::rename(new.verso_dir(), store.verso_dir()).unwrap();
+                drop(old);
+                waiter.join().unwrap();
+            });
+            assert_eq!(store.read_head().unwrap().as_deref(), Some("rev1"));
+            fs::remove_dir_all(&away).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same with nothing put in its place.
+    #[cfg(unix)]
+    #[test]
+    fn test_waiting_for_the_lock_of_a_store_that_goes_away_fails() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "document").unwrap();
+        let guard = store.lock().unwrap();
+        let (waits, is_waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let store = &store;
+            let waiter = s.spawn(move || {
+                ON_LOCK_WAIT.set(Some(waits));
+                store.lock_with_timeout(Duration::from_secs(30)).map(drop)
+            });
+            is_waiting.recv().unwrap();
+            fs::rename(store.verso_dir(), dir.join("away")).unwrap();
+            drop(guard);
+            let err = waiter.join().unwrap().unwrap_err();
+            assert!(
+                err.to_string().contains("failed to open lock file"),
+                "{err}"
+            );
+        });
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -3898,6 +3898,7 @@ fn bundle_parent_dir(bundle: &Path) -> &Path {
 /// A store that `unpack --force` is replacing. Dropping this puts it back,
 /// instead of whatever has taken its place.
 struct ReplacedStore {
+    /// Where the new store is, once there is one.
     path: PathBuf,
     /// Where it is meanwhile.
     old: PathBuf,
@@ -3909,7 +3910,7 @@ impl ReplacedStore {
     /// this moment would put its `lock` file back, and deleting the directory
     /// would fail.
     fn move_away(path: &Path) -> Result<Self> {
-        let old = path.with_file_name(format!(".verso-tmp-unpack-{}", std::process::id()));
+        let old = Self::unused_path_beside(path);
         // Not in the middle of a sync. Windows can't move a directory with an
         // open file in it.
         #[cfg(not(windows))]
@@ -3921,6 +3922,20 @@ impl ReplacedStore {
             old,
             is_deleted: false,
         })
+    }
+
+    /// A name nothing has. An interrupted `unpack` can leave a store behind,
+    /// maybe the only copy, and process IDs are used again.
+    fn unused_path_beside(path: &Path) -> PathBuf {
+        let name = format!(".verso-tmp-unpack-{}", std::process::id());
+        let mut unused = path.with_file_name(&name);
+        let mut n = 1;
+        // Also not a broken symlink, which `exists` doesn't see.
+        while fs::symlink_metadata(&unused).is_ok() {
+            unused = path.with_file_name(format!("{name}-{n}"));
+            n += 1;
+        }
+        unused
     }
 
     /// Delete it, now that the new store is complete.
@@ -3940,11 +3955,13 @@ impl Drop for ReplacedStore {
         if self.is_deleted {
             return;
         }
-        // The new one is moved first, for the same reason.
-        let new = self.old.with_extension("new");
-        if fs::rename(&self.path, &new).is_ok() {
-            let _ = fs::remove_dir_all(&new);
-        }
+        // The new one is moved first, for the same reason, and because a
+        // command could still write to it once its `lock` is deleted.
+        let new = Self::unused_path_beside(&self.path);
+        let is_moved = fs::rename(&self.path, &new).is_ok();
+        // If it can't be moved, it still must not be in the way. Windows can't
+        // while a command waits for its lock, but can most likely delete it.
+        let _ = fs::remove_dir_all(if is_moved { &new } else { &self.path });
         if let Err(e) = fs::rename(&self.old, &self.path) {
             eprintln!(
                 "warning: could not put the old store back, it is now at {}: {e}",
@@ -4132,7 +4149,9 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     }
 
     let mut paths = entries_data.iter().map(|(path, _)| path);
-    if !paths.any(|path| is_store_file(path, "config.toml")) {
+    // In lowercase: a file system that tells `CONFIG.TOML` apart would be left
+    // without a config.
+    if !paths.any(|path| store_path(path) == Path::new("config.toml")) {
         bail!("invalid bundle: it has no config.toml");
     }
 
@@ -4188,11 +4207,21 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // if anything below fails.
     // Windows can't move a directory with an open file in it.
     let old_lock = old_lock.filter(|_| !cfg!(windows));
+    // The new store's lock. Declared before `replaced`, so that it is released
+    // after the old store was put back: whoever waits for it would otherwise
+    // write to the new store just before that is deleted.
+    #[cfg(not(windows))]
+    let _lock_until_restored;
     let replaced = if verso_dir_path.exists() {
         Some(ReplacedStore::move_away(&verso_dir_path)?)
     } else {
         None
     };
+    // Before the old store's lock is released, so that whoever waits for that
+    // finds a store here. They pause before they try its lock, which is normally
+    // taken below by then.
+    std::fs::create_dir_all(&verso_dir_path)
+        .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
     // Its key is the path, where the new store gets a lock of its own.
     drop(old_lock);
     // On Windows, it wasn't locked just before the move.
@@ -4213,9 +4242,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
     // Held until the store is complete and checked: the daemon may already
     // be waiting to sync with it. A bundle's own `lock` is of no use.
-    std::fs::create_dir_all(&verso_dir_path)
-        .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
     let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
+    #[cfg(not(windows))]
+    {
+        _lock_until_restored = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
+    }
     entries_data.retain(|(path, _)| !is_store_file(path, "lock"));
 
     // Extract all files into .verso.<stem>/ (flat archive layout per spec §22.2).
@@ -4308,7 +4339,10 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // Windows doesn't delete a file that is open.
     drop(lock);
     if let Err(e) = unpack_result {
-        let _ = fs::remove_dir_all(&verso_dir_path);
+        // Otherwise `replaced` does it.
+        if replaced.is_none() {
+            let _ = fs::remove_dir_all(&verso_dir_path);
+        }
         for path in &written_paths {
             let _ = fs::remove_file(path);
         }
@@ -4348,12 +4382,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 /// Compared as a path, so that "./comments.jsonl" counts too, and without
 /// case, as some file systems do.
 fn is_store_file(path: &str, name: &str) -> bool {
+    store_path(path).as_os_str().eq_ignore_ascii_case(name)
+}
+
+/// `path`, of an entry in a bundle, without any `.` in it.
+fn store_path(path: &str) -> PathBuf {
     Path::new(path)
         .components()
         .filter(|c| *c != std::path::Component::CurDir)
-        .collect::<PathBuf>()
-        .as_os_str()
-        .eq_ignore_ascii_case(name)
+        .collect()
 }
 
 /// `new`, a config that replaces `old`, with `auto_push = false` for the remote
@@ -5827,7 +5864,7 @@ fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str> {
 /// `windows`, PowerShell. PowerShell also takes a single-quoted string
 /// literally, but writes an embedded `'` as `''`, and reads a bare leading
 /// `@` as splatting, so those arguments are quoted too.
-fn quote_for_shell(arg: &str, windows: bool) -> String {
+pub(crate) fn quote_for_shell(arg: &str, windows: bool) -> String {
     let quoted = shell_quote(arg);
     if windows && (quoted.starts_with('\'') || arg.starts_with('@')) {
         format!("'{}'", arg.replace('\'', "''"))
@@ -11279,6 +11316,116 @@ mod tests {
             email: "alice@example.com".to_string(),
             agent: agent.map(str::to_string),
         }
+    }
+
+    /// Write a bundle beside `store` that is extracted, with a file `is-new`,
+    /// and only then found to have no HEAD revision.
+    fn bundle_without_head(store: &Store) -> PathBuf {
+        let mut tar = tar::Builder::new(Vec::new());
+        let manifest = br#"{"format":"verso-bundle","format_version":"1.1"}"#;
+        let config = fs::read(store.verso_dir().join("config.toml")).unwrap();
+        for (path, data) in [
+            ("manifest.json", &manifest[..]),
+            ("config.toml", &config),
+            ("HEAD", b"null\n"),
+            ("is-new", b""),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, path, data).unwrap();
+        }
+        let packed = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+        let bundle = store.root.join(format!("{}.verso", store.stem));
+        fs::write(&bundle, packed).unwrap();
+        bundle
+    }
+
+    /// What an interrupted `unpack` with the same process ID left behind is
+    /// neither in the way nor deleted.
+    #[test]
+    fn test_a_forced_unpack_works_around_leftovers_of_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path(), "doc").unwrap();
+        store.set_excluded(true).unwrap();
+        let bundle = bundle_without_head(&store);
+        let name = format!(".verso-tmp-unpack-{}", std::process::id());
+        let leftovers = ["", ".new", "-1"].map(|end| dir.path().join(format!("{name}{end}")));
+        for leftover in &leftovers {
+            fs::create_dir(leftover).unwrap();
+            fs::write(leftover.join("HEAD"), "left over").unwrap();
+        }
+        let count = || fs::read_dir(dir.path()).unwrap().count();
+        let before = count();
+
+        let error = format!("{:#}", cmd_unpack(bundle, true, true).unwrap_err());
+        assert!(error.contains("no HEAD revision"), "{error}");
+        assert!(!store.verso_dir().join("is-new").exists());
+        assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
+        for leftover in &leftovers {
+            let head = fs::read_to_string(leftover.join("HEAD")).unwrap();
+            assert_eq!(head, "left over");
+        }
+        assert_eq!(count(), before, "nothing new is left behind");
+    }
+
+    /// Whoever waits for the lock of a store that `unpack --force` is about to
+    /// give up must not get it while that store is still there: what they write
+    /// would be deleted with it.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_failed_forced_unpack_keeps_its_lock_until_the_old_store_is_back() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path(), "doc").unwrap();
+        store.set_excluded(true).unwrap();
+        let bundle = bundle_without_head(&store);
+
+        let is_new = store.verso_dir().join("is-new");
+        let (is_done, waits) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let errors = std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                while !is_done.load(Ordering::Relaxed) {
+                    // Once this is there, `unpack` holds the lock.
+                    if !is_new.exists() {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let Ok(lock) = fs::File::open(store.lock_path()) else {
+                        continue;
+                    };
+                    // Returns as soon as it is released, unlike `Store::lock`.
+                    lock.lock().unwrap();
+                    waits.fetch_add(1, Ordering::Relaxed);
+                    let inode = lock.metadata().unwrap().ino();
+                    let now = fs::metadata(store.lock_path()).map(|m| m.ino());
+                    let is_there = now.is_ok_and(|now| now == inode) && is_new.exists();
+                    assert!(!is_there, "released before the old store was back");
+                }
+            });
+            // Checked once the other thread has stopped, which a panic here
+            // would keep it from.
+            let mut errors = Vec::new();
+            let started = std::time::Instant::now();
+            while (errors.len() < 20 || waits.load(Ordering::Relaxed) == 0)
+                && !waiting.is_finished()
+                && started.elapsed() < std::time::Duration::from_secs(60)
+            {
+                errors.push(cmd_unpack(bundle.clone(), true, true).err());
+            }
+            is_done.store(true, Ordering::Relaxed);
+            waiting.join().unwrap();
+            errors
+        });
+        for error in errors {
+            let error = format!("{:#}", error.unwrap());
+            assert!(error.contains("no HEAD revision"), "{error}");
+        }
+        assert!(waits.load(Ordering::Relaxed) > 0);
+        assert!(!is_new.exists());
+        assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
     }
 
     #[test]
