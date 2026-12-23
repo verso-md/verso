@@ -2970,7 +2970,8 @@ fn open_other_copy(from: &Path, local: &Store) -> Result<OtherCopy> {
     }
     for name in ["lock", "HEAD", "contributors.jsonl", "comments.jsonl"] {
         let path = store.verso_dir().join(name);
-        if path.exists() && !path.is_file() {
+        // A dangling symlink too: opening the lock would create its target.
+        if path.symlink_metadata().is_ok() && !path.is_file() {
             bail!("not a regular file: {}", path.display());
         }
     }
@@ -3066,8 +3067,9 @@ fn import_copy(store: &Store, other: &Store) -> Result<()> {
 }
 
 /// Combine `source` into HEAD: nothing if HEAD already has it, a fast-forward
-/// if HEAD is behind it, and otherwise a merge revision. Whatever can be
-/// refused is refused before the store changes.
+/// if HEAD is behind it, and otherwise a merge revision. Unrelated
+/// histories, uncommitted edits and a damaged other copy are refused before the
+/// store changes.
 pub(crate) fn cmd_merge(
     file: PathBuf,
     source: MergeSource,
@@ -3128,7 +3130,13 @@ pub(crate) fn cmd_merge(
         )?
     };
     if let Some(o) = other_store {
-        check_copy(&store, o).context("the other copy is damaged or incomplete")?;
+        check_copy(&store, o).context(match &source {
+            MergeSource::Copy(from) if from.is_dir() => {
+                "the other copy is damaged or incomplete\n  hint: if `verso pack` still works \
+                 there, merge the bundle it writes, which has only HEAD's history"
+            }
+            _ => "the other copy is damaged or incomplete",
+        })?;
         import_copy(&store, o)?;
     }
 
@@ -4157,6 +4165,10 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         let head = store
             .read_head()?
             .context("unpacked bundle has no HEAD revision")?;
+        // It could be a path, such as one to a FIFO, which would block.
+        if !verso_core::store::is_valid_object_name(&head) {
+            bail!("invalid HEAD in bundle: {head:?}");
+        }
         let head_rev = store
             .read_revision(&head)
             .context("unpacked bundle HEAD revision is corrupt or missing")?;

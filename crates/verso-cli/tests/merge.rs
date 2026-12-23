@@ -394,15 +394,8 @@ fn craft_content_hash(env: &Env, content_hash: &str) {
     env.write("theirs/.verso.doc/HEAD", &format!("{id}\n"));
 }
 
-/// A revision can't name a file outside the store as its content.
-#[test]
-fn a_crafted_content_hash_reads_no_other_file() {
-    let env = Env::new();
-    env.write("secret.txt", "secret");
-    env.commit("theirs", "one\n\ntwo\n\nTHREE\n");
-    // Written by hand: `verso pack` might not write such a bundle.
-    let secret = env.path("secret.txt");
-    craft_content_hash(&env, secret.to_str().unwrap());
+/// Write `theirs` to `theirs.verso` as it is, which `verso pack` might refuse.
+fn bundle_by_hand(env: &Env) {
     let bundle = std::fs::File::create(env.path("theirs.verso")).unwrap();
     let encoder = zstd::Encoder::new(bundle, 3).unwrap().auto_finish();
     let mut tar = tar::Builder::new(encoder);
@@ -417,6 +410,17 @@ fn a_crafted_content_hash_reads_no_other_file() {
         tar.append_data(&mut header, path, data.as_slice()).unwrap();
     }
     drop(tar);
+}
+
+/// A revision can't name a file outside the store as its content.
+#[test]
+fn a_crafted_content_hash_reads_no_other_file() {
+    let env = Env::new();
+    env.write("secret.txt", "secret");
+    env.commit("theirs", "one\n\ntwo\n\nTHREE\n");
+    let secret = env.path("secret.txt");
+    craft_content_hash(&env, secret.to_str().unwrap());
+    bundle_by_hand(&env);
 
     let before = files(&env.path("ours"));
     for from in ["theirs", "theirs.verso"] {
@@ -496,6 +500,18 @@ fn a_fifo_is_refused() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_dangling_lock_symlink_is_not_followed() {
+    let env = Env::new();
+    let lock = env.path("theirs/.verso.doc/lock");
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(env.path("planted"), &lock).unwrap();
+    let (_, stderr) = env.fails(&["merge", "ours/doc.md", "--from", "theirs"]);
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+    assert!(!env.path("planted").exists());
+}
+
 #[test]
 fn a_missing_working_copy_is_written_again() {
     let env = Env::new();
@@ -503,4 +519,19 @@ fn a_missing_working_copy_is_written_again() {
     std::fs::remove_file(env.path("ours/doc.md")).unwrap();
     env.ok(&["merge", "ours/doc.md", "--from", "theirs"]);
     assert_eq!(env.read("ours/doc.md"), "one\n\ntwo\n\nTHREE\n");
+}
+
+/// A path as a bundle's HEAD is refused, not opened.
+#[cfg(unix)]
+#[test]
+fn unpack_does_not_open_a_path_in_head() {
+    let env = Env::new();
+    let fifo = env.path("fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    env.write("theirs/.verso.doc/HEAD", fifo.to_str().unwrap());
+    bundle_by_hand(&env);
+    let (_, stderr) = env.fails(&["unpack", "theirs.verso"]);
+    assert!(stderr.contains("invalid HEAD"), "{stderr}");
+    assert!(!env.path(".verso.theirs").exists());
 }
