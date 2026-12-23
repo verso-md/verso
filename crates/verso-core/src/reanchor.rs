@@ -3,7 +3,7 @@ use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
 use crate::tables::{is_evidence, TableContext, Tables};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use unicode_normalization::UnicodeNormalization;
 
 /// Anchor state after re-anchoring per spec Sections 14 and 15.2.
@@ -474,6 +474,9 @@ struct NewText<'a> {
 
 impl<'a> NewText<'a> {
     fn new(text: &'a str) -> Self {
+        #[cfg(test)]
+        tests::NEW_TEXT_COUNT.with(|c| c.set(c.get() + 1));
+
         NewText {
             text,
             chars: text.chars().collect(),
@@ -1834,8 +1837,9 @@ pub fn reanchor_all_comments(
     let mut updates = Vec::new();
     // Shared across every anchor in this batch: the step-2c Markdown render and the
     // tables are identical for every anchor since they all reanchor against the
-    // same `new_content`, so compute them at most once per call.
-    let new = NewText::new(new_content);
+    // same `new_content`, so compute them at most once per call. Often, there is
+    // nothing to re-anchor, and then the text isn't even decoded.
+    let new = LazyCell::new(|| NewText::new(new_content));
 
     for obj in comments {
         let obj_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -2923,6 +2927,10 @@ mod tests {
         pub(super) static MARKDOWN_PLAINTEXT_RENDER_COUNT: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
 
+        // How often a new text was decoded, counted for the same reason.
+        pub(super) static NEW_TEXT_COUNT: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+
         // The scan the last step 4 search on this thread ran, so tests can
         // assert it without timing the search. Isolated as above.
         pub(super) static LAST_STEP4_SCAN: std::cell::Cell<Option<Step4Scan>> =
@@ -3912,6 +3920,34 @@ mod tests {
         assert_eq!(
             render_count, 1,
             "markdown_plaintext_ws_map should render new_content exactly once per batch, not once per anchor"
+        );
+    }
+
+    #[test]
+    fn test_reanchor_all_comments_decodes_the_text_only_if_an_anchor_needs_it() {
+        let comment = |status: &str, rev: &str| {
+            let anchor = make_anchor(rev, 0, 5, "Hello", "", " world");
+            serde_json::json!({ "id": "c", "type": "comment", "status": status, "anchor": anchor })
+        };
+        let mut on_document = comment("active", "r1");
+        on_document["anchor"] = serde_json::Value::Null;
+        let count = |comments: &[serde_json::Value]| {
+            NEW_TEXT_COUNT.with(|c| c.set(0));
+            reanchor_all_comments(comments, "Hello world\n", "r2");
+            NEW_TEXT_COUNT.with(|c| c.get())
+        };
+        assert_eq!(count(&[]), 0);
+        assert_eq!(
+            count(&[
+                comment("resolved", "r1"),
+                on_document,
+                comment("active", "r2"),
+            ]),
+            0
+        );
+        assert_eq!(
+            count(&[comment("active", "r1"), comment("active", "r0")]),
+            1
         );
     }
 
