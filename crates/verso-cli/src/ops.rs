@@ -3202,7 +3202,13 @@ fn quote_span(search: &Search, quote: &str, occurrence: Option<usize>) -> Result
                 how,
                 occurrence_arg
             );
-            for (i, Candidate { token, line, text }) in candidates.iter().enumerate() {
+            for (
+                i,
+                Candidate {
+                    token, line, text, ..
+                },
+            ) in candidates.iter().enumerate()
+            {
                 let token = token.as_ref().map(|token| format!("[{token}] "));
                 let token = token.unwrap_or_default();
                 message.push_str(&format!("\n  {}. {token}line {line}: {text}", i + 1));
