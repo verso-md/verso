@@ -64,6 +64,6 @@ Remotes are stored in `.verso.<stem>/config.toml`. The default remote is
 - `remote 'origin' not found`: the document was never shared. Run
   `verso share doc.md --server <url>`, or, if it already exists on a server,
   `verso remote doc.md add origin <url> --doc-id <doc-id>`.
-- `not a fast-forward`: someone else pushed first. See `verso guide merge`.
+- `push rejected`: someone else pushed first. See `verso guide merge`.
 - `Diverged` after pull: merge the remote revision, then push. See
   `verso guide merge`.

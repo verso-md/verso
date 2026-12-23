@@ -178,6 +178,9 @@ struct RemoteDoc {
     checks: usize,
     /// Why pushes are refused, if they are.
     refusal: Option<String>,
+    /// The error for a push that is not a fast-forward, instead of the old
+    /// text without a code.
+    conflict: Option<Value>,
     /// Sends a message to every WebSocket.
     events: tokio::sync::broadcast::Sender<()>,
     /// Whether it accepts WebSockets.
@@ -243,6 +246,7 @@ pub(crate) async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
         pulls: 0,
         checks: 0,
         refusal: None,
+        conflict: None,
         events: tokio::sync::broadcast::channel(16).0,
         has_sockets: true,
     })));
@@ -323,7 +327,14 @@ fn answer(remote: &Remote, req: &Value) -> Value {
         let _ = state.events.send(());
         match push(&state.store, input) {
             Ok(head) => json!({ "data": { "push": { "head": head, "revisionCount": 1 } } }),
-            Err(e) => json!({ "data": null, "errors": [{ "message": format!("{e:#}") }] }),
+            Err(e) => {
+                let message = format!("{e:#}");
+                let error = match &state.conflict {
+                    Some(error) if message.starts_with("not a fast-forward") => error.clone(),
+                    _ => json!({ "message": message }),
+                };
+                json!({ "data": null, "errors": [error] })
+            }
         }
     } else if query.contains("documentSyncStates") {
         state.checks += 1;
@@ -981,17 +992,31 @@ async fn edit_during_a_merge_write_is_kept() {
     assert_eq!(a.read_working_copy().unwrap(), edited);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_push_that_loses_a_race_pulls_merges_and_retries() {
-    let (_tmp, a, remote) = setup().await;
-    commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
-    // Bob's push lands after this sync fetched, before its push.
+/// Ann's commit, and Bob's push that lands after her next sync fetched,
+/// before its push.
+fn lose_the_next_race(a: &Store, remote: &Remote) {
+    commit(a, &contributor("Ann"), &BASE.replace("First", "1st"));
     remote.before_next_push(|server| {
         let head = server.read_head().unwrap().unwrap();
         let theirs = BASE.replace("Third.", "3rd.");
         let id = revision(server, &[&head], &contributor("Bob"), &theirs, Vec::new());
         server.write_head(&id).unwrap();
     });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_loses_a_race_pulls_merges_and_retries() {
+    // The code alone is enough, and so is the old text without a code.
+    let coded = json!({ "message": "Too late", "extensions": { "code": "CONFLICT" } });
+    for conflict in [Some(coded), None] {
+        loses_a_race_and_retries(conflict).await;
+    }
+}
+
+async fn loses_a_race_and_retries(conflict: Option<Value>) {
+    let (_tmp, a, remote) = setup().await;
+    remote.0.lock().unwrap().conflict = conflict;
+    lose_the_next_race(&a, &remote);
 
     let report = sync_document(&a, "origin", None).await.unwrap();
     assert_eq!(report.state, SyncState::Synced);
@@ -1002,6 +1027,19 @@ async fn a_push_that_loses_a_race_pulls_merges_and_retries() {
     assert_eq!(remote.head(), head);
     let text = a.read_working_copy().unwrap();
     assert!(text.contains("1st") && text.contains("3rd."), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_with_another_code_is_not_retried_as_a_conflict() {
+    let (_tmp, a, remote) = setup().await;
+    let message = "not a fast-forward: quoted by another error";
+    remote.0.lock().unwrap().conflict =
+        Some(json!({ "message": message, "extensions": { "code": "SOMETHING_NEW" } }));
+    lose_the_next_race(&a, &remote);
+
+    let err = sync_document(&a, "origin", None).await.unwrap_err();
+    assert!(is_push_failure(&err), "{err:#}");
+    assert_eq!(remote.pushes(), 1);
 }
 
 /// `--` keeps clap from reading a file named `-draft.md` as an option.
