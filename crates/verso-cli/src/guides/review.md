@@ -17,16 +17,19 @@ verso comment doc.md resolve 3f9a2c1b
   starts with the comment ID. A unique prefix is enough for `--reply-to` and
   `resolve`.
 - Replies have no anchor of their own, so `--reply-to` can't be combined
-  with `--quote` or `--line`.
+  with `--quote`, `--anchor` or `--line`.
 - Resolve the thread's top comment when the point is addressed.
-- `working copy has uncommitted changes` from `--quote` or `--line`: anchors
-  point into HEAD. Commit (or discard your edits), then retry.
+- `working copy has uncommitted changes` from `--quote`, `--anchor` or
+  `--line`: anchors point into HEAD. Commit (or discard your edits), then
+  retry.
 
-See `verso guide anchors` for `--quote` vs `--line`.
+See `verso guide anchors` for `--quote` vs `--anchor` vs `--line`.
 
 ## Suggestions
 
 ```
+verso suggest doc.md create --quote "grew 40%" "grew 38%"
+verso suggest doc.md create --anchor 3f9a12cd "New text for the whole block"
 verso suggest doc.md create --line 12 "Replacement text for line 12"
 verso suggest doc.md create --line 13 --delete
 verso suggest doc.md list
@@ -35,6 +38,8 @@ verso suggest doc.md apply 9c41e07d --commit
 verso suggest doc.md reject 9c41e07d --reason "Too informal"
 ```
 
+- `create` takes exactly one of `--quote`, `--anchor` and `--line`, and
+  replaces just that text.
 - `apply` accepts the suggestion and rewrites the working copy. Without
   `--commit` the change is left uncommitted; run `verso commit doc.md`.
 - Applying a suggestion marks other pending suggestions on the same text as
@@ -43,10 +48,18 @@ verso suggest doc.md reject 9c41e07d --reason "Too informal"
 
 ## When it fails
 
+- `not found in HEAD`: nothing was written. If the text was changed, the error
+  lists the closest blocks. See `verso guide anchors`.
 - `anchor is stale` / `anchor is orphaned` on apply: the text changed since
   the suggestion was made. Reject it and suggest again against the current
   text.
 - `anchor revision ... does not match current HEAD` on apply: the suggestion
   targets a different revision. Reject it and suggest again against HEAD.
+- `is ambiguous ... commit first` on apply: the text occurs more than once,
+  and with uncommitted changes the suggestion's position can't tell which one
+  is meant. Commit, check which one the suggestion is on, then apply.
+- `uncommitted changes affect its anchored text` on apply: they may have
+  changed or moved it. Undo them, or reject the suggestion and suggest again.
+  Don't just commit and retry: the suggestion can end up on other text.
 - `already resolved` / `not pending`: someone acted on it first. Run
   `verso pull doc.md` to see the current state.

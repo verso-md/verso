@@ -44,8 +44,9 @@ verso commit --agent claude -m "Fix typos"   # or per command, if exports don't 
 | `verso merge [file] <rev_id>` | Merge a revision into HEAD (always produces clean output): a no-op if HEAD already has it, a fast-forward if HEAD is behind |
 | `verso merge [file] --from <bundle_or_dir>` | The same with another copy of the document, a `.verso` bundle or the directory that holds it. Also brings in its comments, suggestions, contributors and assets |
 | `verso comment <file> add <body> --line N` | Add a comment anchored to a line |
-| `verso comment <file> add <body> --quote TEXT [--occurrence N]` | Add a comment anchored to the span matching `TEXT` exactly in HEAD (may span paragraphs). If `TEXT` matches more than once, the error lists candidates; `--occurrence N` (1-based) picks one |
-| `verso suggest <file> create --line N <replacement>` | Suggest a replacement for a line |
+| `verso comment <file> add <body> --anchor TOKEN` | Add a comment anchored to the block with this token, from `verso read --anchors` |
+| `verso comment <file> add <body> --quote TEXT [--occurrence N]` | Add a comment anchored to the span matching `TEXT` in HEAD (may span paragraphs; only whitespace, such as line wrapping or a paragraph break, may differ). If `TEXT` isn't there, the error lists the closest blocks. If `TEXT` matches more than once, the error lists candidates; `--occurrence N` (1-based) picks one |
+| `verso suggest <file> create (--quote TEXT [--occurrence N] \| --anchor TOKEN \| --line N) <replacement>` | Suggest a replacement for the quoted text, a block or a line, found as for comments. `--delete` instead of a replacement suggests deleting it |
 | `verso gc [file] --assets [--keep-recent N]` | Prune asset blobs no retained revision references (default: keep only HEAD's; `N` must be at least 1). Asks first; `--yes` skips the prompt |
 | `verso pack [file] [--output PATH] [--assets all\|recent:N\|head]` | Bundle the document + full history into a portable `<stem>.verso` file (tar+zstd), or into `PATH` |
 | `verso unpack <bundle.verso>` | Restore the store and check out the working copy from a bundle |
@@ -104,7 +105,8 @@ verso read doc.md --max-block-chars 80             # the start of every block
 - `start_line` in the JSON is what `comment add --line` and `suggest create --line` take, as long as `modified` is false. If it is true, commit first.
 - To see what surrounds a match, take its `index` from the JSON and read again with `--offset` a little before it and `--limit`.
 - JSON `text` leaves out list markers, task checkboxes and code fences. The plain output shows them, but `--grep` doesn't search them, so `--grep mermaid` doesn't find ` ```mermaid ` blocks.
-- A token (`[3f9a12cd]`) names a block by its text, so it survives edits elsewhere but not edits to that block. Tokens aren't part of the document: never write them into the `.md` file. `comment` and `suggest` don't take them yet.
+- A token (`[3f9a12cd]`) names a block by its text, so it survives edits elsewhere but not edits to that block. Tokens aren't part of the document: never write them into the `.md` file.
+- To comment on a block or suggest a replacement for it, pass its token to `--anchor` without the brackets. For part of a block, use `--quote`. A replacement is for the block's `text` as in the JSON, so without the list marker or code fences. To delete a list item with its marker, use `--line`. Put `--` before a replacement that starts with a dash: `--line 14 -- "- New item"`.
 
 ### Checking status and history
 
