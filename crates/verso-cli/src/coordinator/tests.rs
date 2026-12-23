@@ -450,13 +450,15 @@ async fn an_unreadable_document_is_not_read_over_and_over() {
     // On macOS, each change to what is watched is one of these.
     let mut events = coordinator.registry.watcher().subscribe();
     let mut rescans = 0;
-    settled("watching", || {
+    let rescans = settled("watching", || {
         while let Ok(event) = events.try_recv() {
             rescans += usize::from(event.need_rescan());
         }
         rescans
     })
     .await;
+    // The first look at the document may still have been going on.
+    assert!(rescans <= 2, "{rescans} rescans");
 
     std::fs::write(&log, "").unwrap();
     let head = doc.commit(&BASE.replace("Third", "3rd"));

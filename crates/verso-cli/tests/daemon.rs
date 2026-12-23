@@ -247,6 +247,21 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Delete `dir`, again if a running daemon creates a file in it meanwhile, such
+/// as a lock.
+fn remove_dir_all(dir: &Path) {
+    wait_for(
+        "the directory to be deleted",
+        || match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
+            result => {
+                result.unwrap();
+                true
+            }
+        },
+    );
+}
+
 #[test]
 fn open_reuses_one_daemon_across_directories() {
     let env = Env::new();
@@ -1814,7 +1829,7 @@ fn an_unpacked_documents_remote_is_not_synced_with_until_allowed() {
     std::fs::copy(dir.join("a/plan.verso"), &theirs).unwrap();
     unpack(&["--force"]);
     assert!(is_excluded());
-    std::fs::remove_dir_all(there.join("b/.verso.plan")).unwrap();
+    remove_dir_all(&there.join("b/.verso.plan"));
     std::fs::remove_file(&unpacked).unwrap();
     unpack(&[]);
     assert!(is_excluded(), "by the index");
@@ -2193,7 +2208,7 @@ fn an_exclusion_belongs_to_the_document_not_to_its_path() {
             copy_dir(&dir.join("a"), &dir.join("b"));
             let copy = dir.join("b/plan.md");
             env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
-            std::fs::remove_dir_all(dir.join("a")).unwrap();
+            remove_dir_all(&dir.join("a"));
             std::fs::rename(dir.join("b"), dir.join("a")).unwrap();
         }),
         ("copied back", "a", |env, dir, _| {
@@ -2239,7 +2254,7 @@ fn only_the_excluded_copy_is_excluded() {
     copy_dir(&dir.join("a"), &dir.join("b"));
     let copy = dir.join("b/plan.md");
     env.ok(&["daemon", "exclude", copy.to_str().unwrap()]);
-    std::fs::remove_dir_all(dir.join("b")).unwrap();
+    remove_dir_all(&dir.join("b"));
     env.ok(&["daemon", "start"]);
     wait_for("the push", || pushes() > 0);
 }

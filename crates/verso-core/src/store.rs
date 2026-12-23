@@ -2249,6 +2249,13 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// verso-cli's tests take anything faster than their copy of the default,
+    /// `FULL_LOCK_WAIT`, as proof that a held lock wasn't waited for.
+    #[test]
+    fn test_default_lock_timeout_is_not_below_the_copy_in_verso_cli() {
+        const { assert!(DEFAULT_LOCK_TIMEOUT_SECS >= 30) };
+    }
+
     #[test]
     fn test_lock_stores_canonical_order_avoids_deadlock() {
         let dir = tmp_dir();

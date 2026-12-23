@@ -757,11 +757,12 @@ describe('renderProseDiff: ids in added nested blocks', () => {
 
 describe('renderProseDiff: pairing cost in large runs', () => {
   it('bounds candidates when removed blocks share rare words with many added blocks', () => {
-    // Each added block has a word shared with 3 others; each removed block carries 250 of them.
-    const n = 1000;
+    // Each added block has a word shared with 3 others; each removed block carries all of
+    // those words. n * n is well above PAIR_ALL_LIMIT.
+    const n = 200;
     const adds = Array.from({ length: n }, (_, i) => `Added text g${Math.floor(i / 4)} more words here.`).join('\n\n');
     const dels = Array.from({ length: n }, (_, i) =>
-      Array.from({ length: 250 }, (_, k) => `g${(i * 7 + k) % (n / 4)}`).join(' ')).join('\n\n');
+      Array.from({ length: n / 4 }, (_, k) => `g${(i * 7 + k) % (n / 4)}`).join(' ')).join('\n\n');
     pairWork.scored = 0;
     renderProseDiff(dels, adds);
     // At most 17 nearby and 16 far candidates per removed block; uncapped, all n * n
