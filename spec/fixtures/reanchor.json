@@ -999,7 +999,7 @@
     {
       "id": "choice/edited-in-place",
       "section": "14.7",
-      "description": "an occurrence at the old offsets where one side fits is final",
+      "description": "an occurrence newly inside a word at the old offsets is final if all stored context fits",
       "anchor": {
         "rev": "rev1",
         "start": 2,
@@ -1036,6 +1036,27 @@
         "end": 5,
         "prefix": "B ",
         "suffix": " ran.\n\nMy cat is old.\n"
+      }
+    },
+    {
+      "id": "choice/moved-from-its-old-place",
+      "section": "14.7",
+      "description": "the stored suffix does not fit at the old offsets, so an unchanged occurrence elsewhere wins",
+      "anchor": {
+        "rev": "rev1",
+        "start": 0,
+        "end": 3,
+        "exact": "Fox",
+        "prefix": "",
+        "suffix": " ran."
+      },
+      "content": "Foxes hid.\n\nFox ran.\n",
+      "expected": {
+        "state": "ATTACHED",
+        "start": 12,
+        "end": 15,
+        "prefix": "Foxes hid.\n\n",
+        "suffix": " ran.\n"
       }
     }
   ]

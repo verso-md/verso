@@ -1007,9 +1007,9 @@ A result of ATTACHED in Steps 2 to 4 is subject to Section 14.7, which makes it 
 
 Extract text at `[A.start, A.end)` in **R_new**. If it byte-equals `A.exact`, compare its surroundings per Section 14.7:
 
-- The prefix or the suffix fits, and the match is not newly inside a word: the anchor is **ATTACHED** at the original position. Done.
-- The prefix or the suffix fits, but the match is newly inside a word: the anchor is **STALE** at the original position. Done.
-- Neither fits: proceed to Step 2, since the text may have moved elsewhere.
+- The match is not doubtful: the anchor is **ATTACHED** at the original position. Done.
+- The match is newly inside a word, and each of the prefix and the suffix either fits or has an empty own context in the old text: the anchor is **STALE** at the original position. Done.
+- Otherwise, proceed to Step 2, since the text may have moved elsewhere.
 
 ## 14.2 Step 2 — Exact Text Search
 
@@ -1138,7 +1138,7 @@ If `A.prefix` and `A.suffix` are both empty, the anchor is **ATTACHED** to the s
 Otherwise:
 
 - Score >= 0.7: **ATTACHED**.
-- Score < 0.7: **ORPHANED**, or **STALE** at the original position if the text at `[A.start, A.end)` equals `A.exact` (Step 1 found it, but nothing around it fits).
+- Score < 0.7: **ORPHANED**, or **STALE** at the original position if the text at `[A.start, A.end)` equals `A.exact` (Step 1 found it, but it is doubtful).
 
 **Doubtful selection.** If the selected candidate would be ATTACHED but is doubtful (Section 14.7), look at the candidates that are *unchanged*: not newly inside a word, with both the prefix and the suffix fitting. Of those that score >= 0.7, or of all of them if `A.prefix` and `A.suffix` are both empty, select the highest-scoring one, breaking ties per Section 14.6; the anchor is **ATTACHED** there. If there is none, the anchor is **STALE** at the doubtful candidate.
 
@@ -1274,11 +1274,11 @@ The **suffix fits** likewise, with the own context after, and with the new text 
 Conformance cases are in `spec/fixtures/reanchor.json`.
 
 > **Rationale (doubtful matches).**
-> A suggestion's replacement is spliced over the match, so attaching it to text that only looks the same changes the wrong text: `10` → `20` turns `$100` into `$200`. Making it again costs little. One side is enough to fit, because an edit next to the anchored text is common and leaves the other side alone. This makes some correct matches STALE, when both sides were edited, and can't detect a match with the same text on one side, such as `10 USD` for another amount.
+> A suggestion's replacement is spliced over the match, so attaching it to text that only looks the same changes the wrong text: `10` → `20` turns `$100` into `$200`. Making it again costs little. One side is enough to fit, because an edit next to the anchored text is common and leaves the other side alone. This makes some correct matches STALE, when both sides were edited, and can't detect a match with the same text on one side, such as `10 USD` for another amount, or one that begins or ends its block as the anchored text did, such as an amount at the end of another list item. A table is one block (Section 13.2), so changes to the rows on both sides of an anchor make it STALE too.
 >
 > An empty own context means that the block began or ended there, so it fits as long as that is still so. An anchor with no context is therefore taken for a whole block.
 >
-> If the text is still at its old offsets but became part of a longer word, it was most likely edited there, even if the same text also occurs elsewhere, so Step 1 decides. Otherwise an unchanged occurrence wins over a doubtful one: a longer word that happens to be nearer shouldn't affect an anchor whose block only moved.
+> If the text is still at its old offsets with all of its context, but became part of a longer word, it was most likely edited there, even if the same text also occurs elsewhere, so Step 1 decides. Otherwise an unchanged occurrence wins over a doubtful one: a longer word that happens to be nearer shouldn't affect an anchor whose block only moved.
 
 ---
 

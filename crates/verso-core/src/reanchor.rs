@@ -676,9 +676,11 @@ fn reanchor_with_cache(
         .filter(|&end| new_chars.get(anchor.start..end) == Some(&exact_chars[..]));
     if let Some(end) = in_place {
         let fit = context.fit(&new_chars, anchor.start, end);
-        // If only a side changed, or the text became part of a word, it was edited
-        // here. If nothing around it fits, the text may have moved elsewhere.
-        if fit.before || fit.after {
+        // Text that became part of a word was edited here if all the context it had
+        // still fits. Otherwise, it may have moved elsewhere.
+        let edited_here =
+            (fit.before || context.before.is_empty()) && (fit.after || context.after.is_empty());
+        if !fit.is_doubtful() || (fit.cut && edited_here) {
             return place(anchor.start, end);
         }
     }
@@ -4483,6 +4485,12 @@ mod tests {
                 "Fox",
                 &["A\n\nFoxes ran.\n\nFox\n\nEnd.\n"],
             ),
+            // So is one at its old place.
+            (
+                "Fox ran.\n\nEnd.\n",
+                "Fox",
+                &["Foxes hid.\n\nFox ran.\n\nEnd.\n"],
+            ),
             // Any character can begin a word in these.
             (
                 "\u{732B}\n",
@@ -4553,7 +4561,9 @@ mod tests {
         record["anchor"] =
             serde_json::to_value(crate::anchor::build_anchor(text, "rev1", 7, 9)).unwrap();
         let commit = |record: &mut serde_json::Value, text: &str, rev: &str| {
-            if let Some((new, _)) = reanchor_all_comments(&[record.clone()], text, rev).pop() {
+            if let Some((new, _)) =
+                reanchor_all_comments(std::slice::from_ref(record), text, rev).pop()
+            {
                 *record = new;
             }
             record["anchor_state"].as_str().unwrap().to_string()

@@ -93,8 +93,8 @@ suggestion against the new text:
 verso comment doc.md list
 ```
 
-A change on one side of the text, or to other paragraphs, doesn't make an
-annotation stale. Moving the paragraph it is in doesn't either.
+A change on one side of the text, or to other paragraphs, doesn't normally make
+an annotation stale. Moving the paragraph it is in doesn't either.
 
 A stale or orphaned suggestion stays pending. Restoring the original text
 and committing can re-attach it; otherwise reject it and make a new one.
