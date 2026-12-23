@@ -28,7 +28,7 @@ use verso_core::anchor::build_anchor;
 use verso_core::annotations::{parse_instant, to_storage_json};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
-use verso_core::edit::{accept_span, moved_span, usv_range_to_bytes, MAX_EDITS};
+use verso_core::edit::{accept_span, moved_span, occurrences, usv_range_to_bytes, MAX_EDITS};
 use verso_core::objects::{
     self, compute_agent_contributor_id, compute_contributor_id, compute_suggestion_id, Anchor,
     Comment, Contributor, Revision, Suggestion,
@@ -1377,7 +1377,7 @@ impl<'a> AcceptTarget<'a> {
     /// Which of `others` overlap `accepted`, all on revision `rev`, going by their
     /// offsets alone. Those can be for the text of `rev` or, if that is `HEAD`, for
     /// the file. Only if every text that one fits has both, or has it at the same
-    /// place as one that does, do they overlap for certain.
+    /// place as one that does and nowhere else, do they overlap for certain.
     fn overlap_by_offsets(&self, rev: &str, accepted: &Anchor, others: &[&Anchor]) -> Vec<bool> {
         let older;
         let texts = match self.head {
@@ -1398,11 +1398,17 @@ impl<'a> AcceptTarget<'a> {
         let accepted_fits: Vec<bool> = texts.iter().map(|t| fits(t, accepted)).collect();
         // Whether the offset is for the same place in both texts, as when the only
         // edits are after it. An edit there can be in the context of just one of them.
+        // Not if text was inserted right there that is the same up to the edit, so an
+        // anchor must also be the only one that fits.
         let same_place = |a: &str, b: &str, at: usize| {
             let byte = |text: &str| usv_range_to_bytes(text, at, at).map(|(start, _)| start);
             byte(a).zip(byte(b)).is_some_and(|(in_a, in_b)| {
                 a[..in_a] == b[..in_b] || (in_a == in_b && a[in_a..] == b[in_b..])
             })
+        };
+        let is_only_one = |text: &str, anchor: &Anchor| {
+            let in_context = [&*anchor.prefix, &*anchor.exact, &*anchor.suffix].concat();
+            occurrences(text, in_context).take(2).count() == 1
         };
         let overlaps = |other: &&Anchor| {
             if accepted.start >= other.end || other.start >= accepted.end {
@@ -1414,8 +1420,11 @@ impl<'a> AcceptTarget<'a> {
                 .filter(|(text, _)| fits(text, other))
                 .partition(|(_, accepted_fits)| **accepted_fits);
             both.first().is_some_and(|(text, _)| {
-                let is_same = |(t, _): &(&&str, &bool)| same_place(text, t, other.start);
-                only_other.iter().all(is_same)
+                only_other.iter().all(|(edited, _)| {
+                    same_place(text, edited, other.start)
+                        && is_only_one(text, other)
+                        && is_only_one(edited, other)
+                })
             })
         };
         others.iter().map(overlaps).collect()
@@ -6088,6 +6097,27 @@ mod tests {
                 assert_eq!(applied.not_applicable, expected, "{by_suggestion}");
             }
         }
+    }
+
+    /// The browser makes the same anchor on a line that was inserted above one with the
+    /// same beginning as on that one, so it isn't certain which it is for.
+    #[test]
+    fn a_suggestion_on_an_inserted_copy_does_not_overlap_the_original() {
+        let line = "teh cat and the dog went out to buy some green and red apples and pears";
+        let head = format!("{line} today.\n");
+        let file = format!("{line} yesterday.\n{head}");
+        let (_dir, store) = doc(&head);
+        let whole = suggest(&store, &quote(head.trim_end(), None), "X");
+        store.overwrite_working_copy(&file).unwrap();
+        suggest_at(&store, "bbbbbbbb", &file, ("teh", "the"));
+        let mut made = store.read_comments().unwrap().pop().unwrap();
+        let rev = store.read_head().unwrap().unwrap();
+        made["anchor"] = serde_json::to_value(build_anchor(&file, &rev, 0, 3)).unwrap();
+        store.append_comment(&made.to_string()).unwrap();
+
+        let applied = apply_suggestion(&store, &whole.unwrap().value.id, false, AGENT).unwrap();
+        assert_eq!(store_text(&store), format!("{line} yesterday.\nX\n"));
+        assert_eq!(applied.value.not_applicable, Vec::<String>::new());
     }
 
     /// Deleting all of a line's words deletes the line.

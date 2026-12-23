@@ -499,8 +499,8 @@ pub fn accept_span(content: &str, start: usize, end: usize, replacement: &str) -
 /// kept before or after it must not have been joined to it by removing what was
 /// between, or come from another line that changed, as when `A costs 10` and
 /// `B costs 20` become `A costs 20`. Nor may any two parts of its line have been
-/// joined that way, even if they aren't next to it. If other words took the place of what
-/// was removed, that counts as rewording it, not as joining the parts.
+/// joined that way, even if they aren't next to it. If other words took the place
+/// of what was removed, that counts as rewording it, not as joining the parts.
 ///
 /// Also `None` for text that moved past other text, and for large documents that
 /// were mostly rewritten, as comparing those takes long.
