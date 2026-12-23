@@ -279,7 +279,7 @@ mutation Push($id: ID!, $input: PushInput!) {
 }
 ```
 
-The server computes the `rev_id` of each revision object. `newHead` MUST match one of them or a revision the server already has. If `newHead` is neither the server's current head nor a descendant of it, the server MUST reject the push as not a fast-forward, with a GraphQL error whose `extensions.code` is `CONFLICT` (Section 3.4). A server MUST NOT use `CONFLICT` for any other error on `push`, such as a `newHead` that matches no revision. The message is for people, and clients MUST NOT depend on its wording, except that a client MAY recognize an error without a code by its text, for servers written before the code was specified.
+The server computes the `rev_id` of each revision object. `newHead` MUST match one of them or a revision the server already has. If it does, but is neither the server's current head nor a descendant of it, the server MUST reject the push as not a fast-forward, with a GraphQL error whose `extensions.code` is `CONFLICT` (Section 3.4). A server MUST NOT use `CONFLICT` for any other error on `push`, such as a `newHead` that matches no revision. The message is for people, and clients MUST NOT depend on its wording, except that a client MAY recognize an error without a code by its text, for servers written before the code was specified.
 
 If `newHead` equals the current head, `objects` MAY be empty, and the server MUST still merge the comments, suggestions and contributors. This is how a client sends new comments without a new revision. A revision the server already has MUST be accepted and changes nothing.
 
@@ -362,7 +362,7 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 5. Errors with a code SHOULD be returned as HTTP 200 with an `errors` array. The CLI reads codes only from successful responses (Section 3.3).
 6. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
 
-The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`. The daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
+The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT`; for `CONFLICT`, `verso push` prints the steps to recover. After a `CONFLICT`, the daemon repeats the sync at once, up to twice (Section 2.2). Otherwise it tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
 
 ## 3.5 Document Links
 

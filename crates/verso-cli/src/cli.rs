@@ -17333,6 +17333,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_push_recognizes_a_conflict_among_several_errors() {
+        let msg = push_error(serde_json::json!([
+            { "message": "first" },
+            { "message": "second", "extensions": { "code": "CONFLICT" } },
+        ]))
+        .await;
+        assert!(
+            msg.starts_with("push rejected: server error: first; second\n"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_push_leaves_errors_that_quote_a_conflict_alone() {
         let old = "not a fast-forward: a is not a descendant of b";
         for code in ["SOMETHING_NEW", "TOO_MANY_IDS"] {

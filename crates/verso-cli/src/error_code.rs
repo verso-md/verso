@@ -1,7 +1,8 @@
 //! The error codes of a sync server that the CLI acts on (protocol §3.4).
 //!
-//! Read a code only with [`ErrorCode::of`]: the tests check that every code
-//! here is in the spec, and that no other file reads `extensions.code`.
+//! Read a code only with [`ErrorCode::of`] and [`ErrorCode::is_present`]: the
+//! tests check that every code here is in the spec, and that no other file
+//! reads `extensions.code`.
 
 use serde_json::Value;
 

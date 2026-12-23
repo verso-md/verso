@@ -165,7 +165,7 @@ Push local revisions to remote (default: `origin`). `<remote>` is a remote name 
 
 In remote mode, a successful push likewise refreshes the index entry when the remote can be read. `--quiet` suppresses all of the output above.
 
-**Errors:** Behind → `push rejected: local is behind remote (pull first)`. Diverged → `push rejected: histories have diverged (pull and merge first)`.
+**Errors:** Behind or diverged → `push rejected: server error: <the server's message>`, followed by the commands to pull, merge if needed, and push again (Protocol Section 3.2).
 
 ## `verso pull <target> [<remote>] [--assets <all|recent:N|head>]`
 
