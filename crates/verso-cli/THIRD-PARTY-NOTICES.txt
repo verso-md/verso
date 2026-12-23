@@ -12655,6 +12655,34 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 --------------------------------------------------------------------------------
 MIT
 
+  entity-decode 2.0.1
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2018
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+MIT
+
   es-toolkit 1.53.2
 --------------------------------------------------------------------------------
 
@@ -13264,6 +13292,38 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  khroma 2.1.0
+--------------------------------------------------------------------------------
+
+The function `mix` is adapted from Dart Sass, whose file for it also says
+"Copyright 2019 Google Inc.":
+
+  https://github.com/sass/dart-sass/blob/7457d2e9e7e623d9844ffd037a070cf32d39c348/lib/src/functions/color.dart
+
+Copyright (c) 2016, Google Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
 MIT
 
   langium 4.4.0
@@ -13342,6 +13402,20 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
+Code from elsewhere in
+
+  layout-base 1.0.2
+  layout-base 2.0.1
+--------------------------------------------------------------------------------
+
+The function `RandomSeed.nextDouble` is adapted from an answer by Antti Kissaniemi
+on Stack Overflow, under the Creative Commons Attribution-ShareAlike 4.0
+International license (CC BY-SA 4.0).
+
+  https://stackoverflow.com/a/19303725
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+--------------------------------------------------------------------------------
 Comments in the source code of
 
   layout-base 1.0.2
@@ -13356,6 +13430,19 @@ This class maintains a list of static geometry related utility methods.
 
 
 Copyright: i-Vis Research Group, Bilkent University, 2007 - present
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  layout-base 2.0.1
+--------------------------------------------------------------------------------
+
+The functions `SVD.svd` and `SVD.hypot` are adapted from JamaJS, a JavaScript
+version of JAMA by MathWorks and NIST, under the Apache License 2.0. layout-base
+changed them to take arrays instead of JAMA's matrices, and its source code lists
+the changes. The text of that license is elsewhere in this file.
+
+  https://github.com/dragonfly-ai/JamaJS
 
 --------------------------------------------------------------------------------
 Comments in the source code of
@@ -13808,6 +13895,19 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  mermaid 12.3.0
+--------------------------------------------------------------------------------
+
+The function `checkUnique`, for Gantt charts, is adapted from an answer by Justin
+Johnson on Stack Overflow, under the Creative Commons Attribution-ShareAlike 2.5
+Generic license (CC BY-SA 2.5).
+
+  https://stackoverflow.com/a/1890233
+  https://creativecommons.org/licenses/by-sa/2.5/
 
 --------------------------------------------------------------------------------
 MIT
@@ -14324,6 +14424,36 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Code from elsewhere in
+
+  vfile 6.0.3
+--------------------------------------------------------------------------------
+
+The function `isUrl` is from Node.js:
+
+  https://github.com/nodejs/node/blob/6a3403c/lib/internal/url.js
+
+Copyright Node.js contributors. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 Comments in the source code of

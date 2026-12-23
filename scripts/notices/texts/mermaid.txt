@@ -1,0 +1,6 @@
+The function `checkUnique`, for Gantt charts, is adapted from an answer by Justin
+Johnson on Stack Overflow, under the Creative Commons Attribution-ShareAlike 2.5
+Generic license (CC BY-SA 2.5).
+
+  https://stackoverflow.com/a/1890233
+  https://creativecommons.org/licenses/by-sa/2.5/

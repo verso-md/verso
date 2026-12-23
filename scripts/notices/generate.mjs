@@ -126,9 +126,7 @@ const NPM_ALLOWED = new Set(['MIT', 'ISC', 'BSD-2-Clause', 'BSD-3-Clause', 'Apac
 //   license  the one used
 //   preface  a file in texts/ to put before the license text
 //   text     a file in texts/ to use as the license text
-//   other    a file in texts/ on code in it from elsewhere, which isn't a package
 const NPM_PACKAGES = {
-  cytoscape: { declared: 'MIT', version: '3.35.0', license: 'MIT', other: 'cytoscape.txt' },
   dompurify: { declared: '(MPL-2.0 OR Apache-2.0)', license: 'Apache-2.0' },
   // EPL-2.0 asks to say where the source code can be found.
   elkjs: {
@@ -143,7 +141,6 @@ const NPM_PACKAGES = {
   format: { declared: undefined, version: '0.2.2', license: 'MIT', text: 'format.txt' },
   // Its license is in README.md.
   jison: { declared: 'MIT', version: '0.4.18', license: 'MIT', text: 'jison.txt' },
-  katex: { declared: 'MIT', version: '0.18.10', license: 'MIT', other: 'katex.txt' },
   // Has the MIT license's text, but no `license` in package.json.
   khroma: { declared: undefined, license: 'MIT' },
 };
@@ -153,21 +150,24 @@ const VIRTUAL_MODULES = { 'vite/': 'vite', 'rolldown/': 'rolldown' };
 
 // npm packages that contain others, or code based on them, that nothing but this
 // list can tell. (Where a bundler leaves comments with paths, `addModule` finds
-// them.) The versions of the others are those whose license to use. Packages that
-// BUNDLER_CODE matches must be here, even if there is nothing else in them.
+// them.) The versions of the others are those whose license to use. A name that
+// ends in `.txt` is a file in texts/, on code that isn't from an npm package.
+// Packages that BUNDLER_CODE matches must be here, even if there is nothing else
+// in them.
 //
 // Each entry is for one version. For another, look again: at what the package's
-// `devDependencies` are for, and at links and names in its code.
+// `devDependencies` are for, and at links and names in its code, and in the
+// original code that its `.map` files have.
 const BUNDLED_IN = {
   '@chevrotain/utils@13.2.0': ['bluebird@3.7.2'],
   // Its parsers have the runtime of the generator that made them.
-  'mermaid@12.3.0': ['jison@0.4.18'],
+  'mermaid@12.3.0': ['entity-decode@2.0.1', 'jison@0.4.18', 'mermaid.txt'],
   '@mermaid-js/parser@2.0.1': [],
   '@upsetjs/venn.js@2.0.0': ['fmin@0.0.4'],
   'cose-base@1.0.3': [],
   'cose-base@2.2.0': [],
-  // Its event object is based on jQuery's. See also texts/cytoscape.txt.
-  'cytoscape@3.35.0': ['gl-matrix@3.4.3', 'heap@0.2.7', 'jquery@3.7.1', 'lodash@4.17.21'],
+  // Its event object is based on jQuery's.
+  'cytoscape@3.35.0': ['cytoscape.txt', 'gl-matrix@3.4.3', 'heap@0.2.7', 'jquery@3.7.1', 'lodash@4.17.21'],
   'cytoscape-cose-bilkent@4.1.0': [],
   'cytoscape-fcose@2.2.0': [],
   // d3-sankey's. The UI only has its `max`, `min` and `sum`.
@@ -177,8 +177,10 @@ const BUNDLED_IN = {
   'elkjs@0.12.1': ['web-worker@1.4.1'],
   'entities@9.0.0': ['he@1.2.0'],
   'js-yaml@4.3.2': [],
-  'layout-base@1.0.2': [],
-  'layout-base@2.0.1': [],
+  'katex@0.18.10': ['katex.txt'],
+  'khroma@2.1.0': ['khroma.txt'],
+  'layout-base@1.0.2': ['layout-base.txt'],
+  'layout-base@2.0.1': ['jamajs.txt', 'layout-base.txt'],
   'roughjs@4.6.6': [
     'hachure-fill@0.5.2',
     'path-data-parser@0.1.0',
@@ -186,6 +188,7 @@ const BUNDLED_IN = {
     'points-on-path@0.2.1',
   ],
   'svelte@5.58.0': ['is-promise@4.0.0'],
+  'vfile@6.0.3': ['vfile.txt'],
   'vscode-uri@3.1.0': ['path-browserify@1.0.1'],
 };
 const BUNDLER_CODE =
@@ -568,7 +571,6 @@ function addNpmPackage(notices, { name, version, license: declared, text }) {
   }
   if (known?.preface) text = `${readText(known.preface)}\n\n${clean(text)}`;
   notices.add({ name, version, declared, license, text });
-  if (known?.other) notices.add({ name, version, about: 'Code from elsewhere in', text: readText(known.other) });
 }
 
 /** The directory of the package in node_modules that has a module. */
@@ -639,7 +641,8 @@ async function npmPackages() {
 
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'verso-notices-'));
   try {
-    const comments = await findBundled(modules, temp, add);
+    const { comments, texts } = await findBundled(modules, temp, add);
+    for (const text of texts) notices.add(text);
     const byId = (a, b) => compare(`${a.name} ${a.version}`, `${b.name} ${b.version}`);
     for (const { name, version, license, dir } of packages.sort(byId)) {
       const own = licenseFile(dir);
@@ -656,7 +659,7 @@ async function npmPackages() {
 /**
  * Some packages contain others that they were built with, which Vite can't see.
  * Finds those in the modules of the UI, passes them to `add`, and returns the
- * comments of all modules.
+ * comments of all modules, and the texts that BUNDLED_IN names.
  *
  * Bundlers leave a comment with the path of each module, and pnpm's paths have
  * the version: `// ../../node_modules/.pnpm/js-yaml@4.3.2/node_modules/js-yaml/…`.
@@ -666,6 +669,7 @@ async function npmPackages() {
 async function findBundled(modules, temp, add) {
   const packages = new Map(); // `name version` => what its modules have
   const bundled = new Map(); // `name@version` => its files that are used
+  const texts = [];
   const need = (spec, ...files) => {
     if (!bundled.has(spec)) bundled.set(spec, new Set());
     files.forEach((f) => bundled.get(spec).add(f));
@@ -676,8 +680,12 @@ async function findBundled(modules, temp, add) {
     if (!packages.has(id)) {
       const comments = new SourceComments({ name, version }, LICENSE_MENTION);
       packages.set(id, { name, dependencies, comments, imports: new Set(), isBundle: false });
-      if (Object.hasOwn(BUNDLED_IN, `${name}@${version}`)) BUNDLED_IN[`${name}@${version}`].forEach((spec) => need(spec));
-      else if (Object.keys(BUNDLED_IN).some((spec) => spec.startsWith(`${name}@`))) {
+      if (Object.hasOwn(BUNDLED_IN, `${name}@${version}`)) {
+        for (const spec of BUNDLED_IN[`${name}@${version}`]) {
+          if (spec.endsWith('.txt')) texts.push({ name, version, about: 'Code from elsewhere in', text: readText(spec) });
+          else need(spec);
+        }
+      } else if (Object.keys(BUNDLED_IN).some((spec) => spec.startsWith(`${name}@`))) {
         problem(
           `${id} isn't the version that was looked at. Check which other packages this one contains ` +
             `(BUNDLED_IN in generate.mjs says how), and update its entry there.`,
@@ -748,7 +756,7 @@ async function findBundled(modules, temp, add) {
       );
     }
   }
-  return [...packages.values()].map((p) => p.comments);
+  return { comments: [...packages.values()].map((p) => p.comments), texts };
 }
 
 // --- The file ---

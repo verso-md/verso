@@ -88,8 +88,9 @@ just notices
   contain others that they were built with, such as `langium` in Mermaid's
   parser. The script finds those by the comments their bundler leaves, or in its
   list `BUNDLED_IN`, and gets their licenses from the npm registry.
-- **Code from elsewhere inside a package:** from its other license files, and
-  from the copyright notices in its source code.
+- **Code from elsewhere inside a package:** from its other license files, from
+  the copyright notices in its source code, and for some npm packages, from
+  `scripts/notices/texts/`.
 - **The rest:** SQLite, Rust's standard library, musl, and packages without a
   usable license text, from `scripts/notices/texts/`.
 
@@ -109,9 +110,10 @@ It fails, and says what to do, if something needs a decision:
   with the reason.
 - **A package in `BUNDLED_IN` has a new version.** What such a package contains
   can change without a sign that the script can see. Look at what its
-  `devDependencies` are for, and at links and names in its code, and then update
-  the entry. Do the same for a new npm package that is one large file: the script
-  only asks about some of those.
+  `devDependencies` are for, and at links and names in its code and in the
+  original code that its `.map` files have, and then update the entry. Do the
+  same for a new npm package that is one large file: the script only asks about
+  some of those.
 - **The UI has a new font or image.** If it isn't verso's own, add its notice.
 - **Rust's standard library has a new part.** A new Rust release can cause this
   without any change in this repository. Changed texts, or a new version of
@@ -120,7 +122,7 @@ It fails, and says what to do, if something needs a decision:
 - **`elkjs` has a new version.** Mermaid uses it to lay out diagrams. It is under
   EPL-2.0, which asks to say where its source code can be found.
   `texts/elkjs.txt` says so for one version, and for the projects it is compiled
-  from, so update both the text and the version in `generate.mjs`.
+  from, so update the text, and the version in both places in `generate.mjs`.
 
 ## Homebrew
 
