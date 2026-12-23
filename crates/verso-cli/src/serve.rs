@@ -5368,7 +5368,8 @@ fn negotiate_doc(
 
 /// The response header with the ID of the revision that the address names. Clean
 /// Markdown has no other place for it.
-const REVISION_HEADER: &str = "x-verso-revision";
+pub(crate) const REVISION_HEADER: header::HeaderName =
+    header::HeaderName::from_static("x-verso-revision");
 
 fn json_response(doc: &DocRuntime, uri: &axum::http::Uri) -> Result<Response> {
     let Some(rev) = named_revision(uri)? else {
