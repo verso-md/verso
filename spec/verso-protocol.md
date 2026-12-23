@@ -12,7 +12,6 @@ This draft is enough to build a server for the `verso` CLI only together with th
 - **Change notifications.** The daemon opens a WebSocket at `{url}/d/{doc_id}/api/ws` for each recently used document. It takes any text message to mean that the document may have changed, and ignores the content. It reconnects after 100 seconds without any message, so a server should send pings more often than that. The endpoint is optional and not otherwise specified: without it, the daemon asks for changes about once a minute.
 - **Contributors.** The rules for merging contributor records on a server are not specified. The CLI expects the incoming record to replace a stored one with the same ID, except that a stored `agent` is kept when the incoming record has none.
 - **Rejected pushes.** The CLI recognizes a push that is not a fast-forward by an error message that starts with `not a fast-forward: `. An error code will replace this.
-- **Share links.** The CLI prints and accepts links of the form `{url}/d/{doc_id}`, optionally followed by `/` and the document's name. Serving a page there is optional.
 - **Sign-in.** Section 6 is not implemented. The CLI sends no `Authorization` header, so a server for it has to accept requests without one.
 - **Comment IDs.** Whether a server should recompute the IDs of comments and suggestions is not specified. Re-anchoring changes an anchor but not the ID made from the original, so an ID can't always be recomputed.
 
@@ -88,7 +87,7 @@ Remote endpoints are configured in the `[remotes]` section of `.verso.<stem>/con
 origin = { url = "https://example.com", doc_id = "DOC_ID" }
 ```
 
-The `url` field is the base server URL. The `doc_id` field is the server-assigned document identifier; it MAY be absent until after `verso share` or equivalent initial sync. A `doc_id` MUST match `[A-Za-z0-9_-]+`, because clients put it in URLs and file names. It SHOULD be long and random: clients look up local copies by `doc_id` alone, so IDs from different servers must not collide, and where the link is the only access control it must not be guessable. The GraphQL endpoint is `{url}/graphql`.
+The `url` field is the base server URL. The `doc_id` field is the server-assigned document identifier; it MAY be absent until after `verso share` or equivalent initial sync. A `doc_id` MUST match `[A-Za-z0-9_-]+` (ASCII letters, digits, `_` and `-`), because clients put it in URLs, as a single path segment, and in file names. It MUST NOT be `d`, which would make document links ambiguous (Section 3.5). It SHOULD be long and random: clients look up local copies by `doc_id` alone, so IDs from different servers must not collide, and where the link is the only access control it must not be guessable. The GraphQL endpoint is `{url}/graphql`.
 
 ## 3.2 GraphQL Schema
 
@@ -364,6 +363,26 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 6. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
 
 The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED`. The daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
+
+## 3.5 Document Links
+
+A document's link (its share link) is made from the remote's `url`, without a slash at the end, and its `doc_id`:
+
+```
+{url}/d/{doc_id}
+{url}/d/{doc_id}/{name}
+```
+
+`{name}` only makes the link readable. The CLI puts the document's file name there, without `.md` and percent-encoded as a single path segment. Clients build these links themselves; no response contains one.
+
+**Servers.**
+
+- A server that has web pages for documents SHOULD answer `GET {url}/d/{doc_id}` with the document's page or a redirect to it. A server whose pages are elsewhere needs only this redirect for the links clients print to work.
+- It SHOULD answer `GET {url}/d/{doc_id}/{name}` the same way, whatever `{name}` is. The name can be out of date, so a server MUST NOT use it to choose the document.
+- Where its pages offer a link to copy, that link SHOULD have one of the two forms above, because clients can't read a `doc_id` from any other.
+- A server without web pages for documents still conforms to this protocol. Documents sync as usual, but the links that clients print for them don't open.
+
+**Clients.** A client that accepts a document link reads `url` and `doc_id` from the end of its path, as the CLI Reference describes under `verso remote add`. It MUST reject a link whose `doc_id` does not match `[A-Za-z0-9_-]+` (Section 3.1), and MUST NOT decode or repair it. It sends its requests to `{url}/graphql` and doesn't need to fetch the link itself.
 
 ---
 
