@@ -1,9 +1,11 @@
+// @ts-expect-error The UI has no Node type definitions.
+import { cpuUsage } from 'node:process';
 import { describe, expect, it } from 'vitest';
 import { lineDiff } from './diff';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
-import { MAX_NESTING, nestingEstimate, nestingTooDeep, renderPassageDiff, renderProseDiff } from './proseDiff';
+import { MAX_NESTING, nestingEstimate, nestingTooDeep, pairWork, renderPassageDiff, renderProseDiff } from './proseDiff';
 
 function render(a: string, b: string) {
   const result = renderProseDiff(a, b)!;
@@ -11,6 +13,15 @@ function render(a: string, b: string) {
   el.innerHTML = result.html;
   return { ...result, el };
 }
+
+/**
+ * CPU time this process has used, in ms. Unlike the time on the clock, it hardly
+ * grows with the machine's load, so a limit on it checks the work done.
+ */
+const cpuTime = () => {
+  const { user, system } = cpuUsage();
+  return (user + system) / 1000;
+};
 
 const texts = (el: Element, sel: string) => Array.from(el.querySelectorAll(sel)).map(n => n.textContent);
 
@@ -265,10 +276,10 @@ describe('renderProseDiff: reference links, trailing columns, code spacing', () 
 
   it('renders many unmatched added blocks', () => {
     const md = Array.from({ length: 3000 }, (_, i) => `Paragraph number ${i}.`).join('\n\n');
-    const t = performance.now();
+    const t = cpuTime();
     const { changes } = renderProseDiff('', md)!;
     expect(changes).toBe(3000);
-    expect(performance.now() - t).toBeLessThan(5000);
+    expect(cpuTime() - t).toBeLessThan(5000);
   });
 });
 
@@ -411,10 +422,10 @@ describe('renderProseDiff: images in cells, blockquotes, pairing cost', () => {
   it('pairs many removed paragraphs against one long replacement quickly', () => {
     const old = Array.from({ length: 2000 }, (_, i) => `Removed paragraph ${i} about topic${i}.`).join('\n\n');
     const long = Array.from({ length: 20000 }, (_, i) => `word${i}`).join(' ');
-    const t = performance.now();
+    const t = cpuTime();
     const { changes } = renderProseDiff(old, long)!;
     expect(changes).toBe(2001);
-    expect(performance.now() - t).toBeLessThan(5000);
+    expect(cpuTime() - t).toBeLessThan(5000);
   });
 });
 
@@ -441,10 +452,10 @@ describe('renderProseDiff: table-wide columns, tables in list items, author clas
 
   it('places many unmatched removals without quadratic cost', () => {
     const old = Array.from({ length: 5000 }, (_, i) => `Old paragraph ${i} xq${i}.`).join('\n\n');
-    const t = performance.now();
+    const t = cpuTime();
     const { changes } = renderProseDiff(old, '')!;
     expect(changes).toBe(5000);
-    expect(performance.now() - t).toBeLessThan(5000);
+    expect(cpuTime() - t).toBeLessThan(5000);
   });
 
   it('ignores diff marker classes written by the author', () => {
@@ -646,9 +657,9 @@ describe('renderProseDiff: image identity, line breaks, nested block placement, 
     const newBody = Array.from({ length: m - 1 }, (_, i) => `x${i + 1}`);
     const a = row(oldHead) + sep(m) + row(oldBody).repeat(rows);
     const b = row(newHead) + sep(m - 1) + row(newBody).repeat(rows);
-    const t = performance.now();
+    const t = cpuTime();
     const { el } = render(a, b);
-    expect(performance.now() - t).toBeLessThan(10000);
+    expect(cpuTime() - t).toBeLessThan(10000);
     // The tables pair (so column alignment actually runs), not whole-block replace.
     expect(el.querySelector('del.diff-block, ins.diff-block')).toBeNull();
     const head = el.querySelectorAll('thead th');
@@ -751,11 +762,13 @@ describe('renderProseDiff: pairing cost in large runs', () => {
     const adds = Array.from({ length: n }, (_, i) => `Added text g${Math.floor(i / 4)} more words here.`).join('\n\n');
     const dels = Array.from({ length: n }, (_, i) =>
       Array.from({ length: 250 }, (_, k) => `g${(i * 7 + k) % (n / 4)}`).join(' ')).join('\n\n');
-    const t = performance.now();
+    pairWork.scored = 0;
     renderProseDiff(dels, adds);
-    // About 1s here; uncapped far candidates took over 10s.
-    expect(performance.now() - t).toBeLessThan(8000);
-  }, 30000);
+    // At most 17 nearby and 16 far candidates per removed block; uncapped, all n * n
+    // pairs. Counted, not timed, as the time depends on the machine's load.
+    expect(pairWork.scored).toBeGreaterThan(17 * n);
+    expect(pairWork.scored).toBeLessThanOrEqual(33 * n);
+  }, 60_000);
 });
 
 describe('renderProseDiff: ids in nested blocks of edited list items', () => {
@@ -899,13 +912,13 @@ describe('renderProseDiff: paragraph order around nested blocks, deep nesting', 
     expect(el.querySelector('del.diff-block')?.textContent).toContain('a b c');
   });
 
-  it('diffs a list nested 200 levels deep in under 300 ms', () => {
+  it('diffs a list nested 200 levels deep in under 300 ms of CPU time', () => {
     const [a, b] = [list(200, 'old'), list(200, 'new')];
-    const start = performance.now();
+    const start = cpuTime();
     // What Compare does: no prose diff past the bound, the source diff instead.
     expect(renderProseDiff(a, b)).toBeNull();
     const lines = lineDiff(a, b);
-    expect(performance.now() - start).toBeLessThan(300);
+    expect(cpuTime() - start).toBeLessThan(300);
     expect(lines.some(l => l.type === 'added')).toBe(true);
   });
 });

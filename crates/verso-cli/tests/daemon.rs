@@ -235,8 +235,12 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// How long to wait for something that must happen. Only a failure waits this
+/// long, so it allows for a heavily loaded machine.
+const ARRIVES: Duration = Duration::from_secs(60);
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + ARRIVES;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -1005,9 +1009,7 @@ impl Events {
 
     fn subscribe_raw(port: u16, auth: &str, query: &str) -> Self {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        stream.set_read_timeout(Some(ARRIVES)).unwrap();
         let token = auth.trim().strip_prefix("Authorization: ").unwrap();
         let request = tungstenite::http::Request::builder()
             .uri(format!("ws://127.0.0.1:{port}/graphql"))

@@ -102,6 +102,8 @@ fn bounded_levenshtein(
         let lo = i.saturating_sub(max_dist);
         let hi = std::cmp::min(m, i + max_dist);
 
+        #[cfg(test)]
+        tests::LEVENSHTEIN_CELLS.with(|c| c.set(c.get() + width as u64));
         curr.iter_mut().for_each(|v| *v = INF);
         let mut row_min = INF;
         if lo == 0 {
@@ -1560,6 +1562,11 @@ mod tests {
         // assert it without timing the search. Isolated as above.
         pub(super) static LAST_STEP4_SCAN: std::cell::Cell<Option<Step4Scan>> =
             const { std::cell::Cell::new(None) };
+
+        // The cells `bounded_levenshtein` has filled on this thread, so tests
+        // can bound its work without timing it. Isolated as above.
+        pub(super) static LEVENSHTEIN_CELLS: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(0) };
     }
 
     fn make_anchor(
@@ -3113,12 +3120,11 @@ mod tests {
     // -- Performance regression: long anchors must not fall into cubic fuzzy search --
 
     #[test]
-    fn test_step4_fuzzy_search_long_anchor_is_fast() {
+    fn test_step4_fuzzy_search_long_anchor_does_little_work() {
         // Regression test: a long `exact` anchor whose surrounding content
         // shifted just enough to miss step 1/2/3 previously took tens of seconds in
-        // step4_fuzzy_search. The bound below is generous (well above the ~10ms this
-        // takes locally) to absorb CI runner variance in debug builds while still
-        // catching a regression back to the old cubic behavior.
+        // step4_fuzzy_search. Checks the scan that ran and the work it did, not
+        // the time it took, which depends on the machine's load.
         let paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ";
         let paragraph_len = paragraph.chars().count();
         let repeats = 16_000_usize.div_ceil(paragraph_len);
@@ -3142,14 +3148,14 @@ mod tests {
             "",
         );
 
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
+        LEVENSHTEIN_CELLS.with(|c| c.set(0));
         let result = reanchor(&anchor, &doc, "rev2");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 5.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), Some(Step4Scan::Banded));
+        // About 140,000. Scoring every candidate in full takes over 100 billion.
+        let cells = LEVENSHTEIN_CELLS.with(|c| c.get());
+        assert!(cells < 1_000_000, "step 4 filled {cells} cells");
         assert_ne!(result.state, AnchorState::Orphaned);
     }
 
@@ -3188,20 +3194,14 @@ mod tests {
         // step 1 (exact position match) also misses.
         let new_content = format!("---\ntitle: Title\n---\n\n{hard_wrapped_source}\n");
 
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
         let result = reanchor(&anchor, &new_content, "rev2");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 1.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), None, "reached step 4");
         assert_eq!(result.state, AnchorState::Attached);
         // Step 2b leaves `exact` as the anchor's original rendered text
         // (spec 14.2b); step 4 would instead rewrite `exact` to the
-        // best-matching source span. Asserting this pins the test to step 2b
-        // specifically, since step 4 could otherwise also
-        // satisfy the runtime/resolved-text assertions above.
+        // best-matching source span.
         assert_eq!(result.anchor.exact, rendered_exact);
         let resolved_start = result.anchor.start;
         let resolved_end = result.anchor.end;
@@ -3222,7 +3222,7 @@ mod tests {
         // since the source retains `**`/`*` markers the rendered text never
         // had, so this anchor kept falling through to the slow step 4 fuzzy
         // search (the real ~31s hang) even with step 2b in place. This must
-        // resolve via step 2 (not step 4) in well under 1s.
+        // resolve via step 2 (not step 4).
         let line_src = "consectetur **adipiscing** elit sed do *eiusmod* tempor incididunt ut";
         let line_rendered = "consectetur adipiscing elit sed do eiusmod tempor incididunt ut";
         let num_lines = 10; // well over the 600-char threshold and the fuzzy window budget
@@ -3250,14 +3250,10 @@ mod tests {
         // step 1 (exact position match) also misses.
         let new_content = format!("---\ntitle: Title\n---\n\n{hard_wrapped_source}\n");
 
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
         let result = reanchor(&anchor, &new_content, "rev2");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 1.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), None, "reached step 4");
         assert_eq!(result.state, AnchorState::Attached);
         // Step 2c leaves `exact` as the anchor's original rendered text,
         // consistent with step 2b (spec 14.2b); step 4 would instead rewrite
@@ -3498,14 +3494,10 @@ mod tests {
         // anchored paragraph. Step 1 (exact position) and step 2 (byte-exact)
         // still can't match this anchor, so it must go through step 2b again.
         let content_rev3 = format!("{content_rev2}\n## Appendix\n\nmore text here\n");
-        let started = std::time::Instant::now();
+        LAST_STEP4_SCAN.with(|s| s.set(None));
         let result_rev3 = reanchor(&result_rev2.anchor, &content_rev3, "rev3");
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 1.0,
-            "reanchor took too long: {elapsed:?}"
-        );
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), None, "reached step 4");
         assert_eq!(result_rev3.state, AnchorState::Attached);
         assert_eq!(result_rev3.anchor.exact, rendered_exact);
         let resolved: String = content_rev3
