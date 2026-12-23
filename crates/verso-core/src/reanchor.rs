@@ -2162,7 +2162,8 @@ fn canonical_part(part: &str, is_first: bool) -> String {
 /// Where the byte range `at` of `raw` is in `text`, its canonical form, given the
 /// [`canonical_starts`] of `raw`. `None` if it begins or ends within what
 /// canonicalization changes, such as a decomposed `é`, or if nothing is left of it.
-/// Removed whitespace counts as the end of its line.
+/// Removed whitespace counts as the end of its line, after the two spaces of a hard line
+/// break, and removed lines at the end of `raw` as the end of `text`.
 fn canonical_span(
     raw: &str,
     text: &str,
@@ -2178,7 +2179,12 @@ fn canonical_span(
         };
         let before = &raw[from..at];
         let is_space = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r');
-        position_after(before).or_else(|| position_after(before.trim_end_matches(is_space)))
+        let line = before.trim_end_matches(is_space);
+        let after_break = || (line != before).then(|| position_after(&format!("{line}  ")));
+        position_after(before)
+            .or_else(|| after_break().flatten())
+            .or_else(|| position_after(line))
+            .or_else(|| raw[at..].trim().is_empty().then_some(text.len()))
     };
     let (start, end) = (position(at.start)?, position(at.end)?);
     (start < end).then_some(start..end)
@@ -2697,6 +2703,24 @@ mod tests {
         let raw = "- Todo \n\nIntro.\n\n- Todo list\n";
         let found = locate(raw, "Intro.\n", &a);
         assert_eq!(found, Err(UnsureAnchor::Edited));
+    }
+
+    /// Selections that begin or end in whitespace that canonicalization removes.
+    #[test]
+    fn locating_a_selection_with_removed_whitespace_at_its_edge() {
+        for (raw, exact, start, found) in [
+            // Everything in a file with blank lines at its end.
+            (" T\n\n", " T\n\n", 0, 0..3),
+            // A hard line break keeps two of its spaces.
+            ("x   \n\n\n\nTT", "x   ", 0, 0..3),
+            ("   \nT", "\nT", 3, 2..4),
+            ("Todo \nx\n", "Todo ", 0, 0..4),
+        ] {
+            let text = crate::canon::canonicalize(raw);
+            let a = spot(raw, exact, start, ("", ""));
+            let at = locate_anchored_text(&text, raw, Some(&text), &a);
+            assert_eq!(at, Ok(Some(found)), "{raw:?}");
+        }
     }
 
     /// Each part of a file is where canonicalizing all that is before it says.
