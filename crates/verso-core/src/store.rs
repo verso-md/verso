@@ -1216,15 +1216,24 @@ impl Store {
         write_atomic(&self.config_path(), content.as_bytes()).context("failed to write config.toml")
     }
 
-    /// Set `[sync] excluded` in `.verso.<stem>/config.toml`.
+    /// Set `[sync] excluded` in `.verso.<stem>/config.toml`. Keeps settings
+    /// that [`Config`] doesn't have.
     pub fn set_excluded(&self, excluded: bool) -> Result<()> {
         let _guard = self.lock()?;
-        let mut config = self.read_config()?;
-        if config.sync.excluded != Some(excluded) {
-            config.sync.excluded = Some(excluded);
-            self.write_config(&config)?;
+        if self.read_config()?.sync.excluded == Some(excluded) {
+            return Ok(());
         }
-        Ok(())
+        let content =
+            fs::read_to_string(self.config_path()).context("failed to read config.toml")?;
+        let mut config: toml::Table =
+            toml::from_str(&content).context("failed to parse config.toml")?;
+        let sync = config
+            .entry("sync")
+            .or_insert_with(|| toml::Table::new().into());
+        let sync = sync.as_table_mut().context("[sync] is not a table")?;
+        sync.insert("excluded".into(), excluded.into());
+        let content = toml::to_string_pretty(&config).context("failed to serialize config.toml")?;
+        write_atomic(&self.config_path(), content.as_bytes()).context("failed to write config.toml")
     }
 
     // -- Revisions ----------------------------------------------------------
@@ -1690,6 +1699,22 @@ mod tests {
             let sync = store.read_config().unwrap().sync;
             assert_eq!((sync.excluded, sync.auto_push), (Some(excluded), None));
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_excluding_keeps_settings_it_does_not_know() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "doc").unwrap();
+        let text = "spec_version = \"1.0\"\n[defaults]\nmessage_required = false\n\
+                    [sync]\nauto_push = false\nother = 1\n[x-team]\nowner = \"docs\"\n";
+        fs::write(store.config_path(), text).unwrap();
+        store.set_excluded(true).unwrap();
+        let mut expected: toml::Table = toml::from_str(text).unwrap();
+        let sync = expected["sync"].as_table_mut().unwrap();
+        sync.insert("excluded".into(), true.into());
+        let written = fs::read_to_string(store.config_path()).unwrap();
+        assert_eq!(toml::from_str::<toml::Table>(&written).unwrap(), expected);
         fs::remove_dir_all(&dir).unwrap();
     }
 

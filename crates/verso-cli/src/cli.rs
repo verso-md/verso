@@ -3764,11 +3764,12 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // The user's own `auto_push = false`, and whether they excluded the document
     // from background sync, outlive the store they were set in.
     let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
-    let old_config = match old_store.as_ref().map(Store::read_config) {
-        // Only busy: it isn't known what the config says.
+    // Locked until it is moved away, so that nothing changes this meanwhile.
+    let old_lock = match old_store.as_ref().map(Store::lock) {
         Some(Err(e)) if crate::catalog::is_held(&e) => return Err(e),
-        config => config.and_then(Result::ok),
+        lock => lock.and_then(Result::ok),
     };
+    let old_config = old_store.as_ref().and_then(|s| s.read_config().ok());
     let was_excluded = match (&old_store, &old_config) {
         (None, _) => Some(None),
         (Some(_), None) => None,
@@ -3809,11 +3810,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // With --force, move the existing store away so that extraction starts
     // from a clean state and no stale files remain from it. It is put back
     // if anything below fails.
+    // Windows can't move a directory with an open file in it.
+    let old_lock = old_lock.filter(|_| !cfg!(windows));
     let replaced = if verso_dir_path.exists() {
         Some(ReplacedStore::move_away(&verso_dir_path)?)
     } else {
         None
     };
+    // Its key is the path, where the new store gets a lock of its own.
+    drop(old_lock);
 
     // manifest.json is written unconditionally below, before the store is
     // even opened; remember whether it already existed so a failure further

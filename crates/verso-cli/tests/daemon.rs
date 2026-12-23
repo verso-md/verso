@@ -2056,7 +2056,9 @@ fn a_forced_unpack_needs_no_index() {
     };
 
     let mut homeless = env.command(Path::new(VERSO), &args);
-    homeless.env_remove("VERSO_HOME").env_remove("HOME");
+    for name in ["VERSO_HOME", "HOME", "USERPROFILE"] {
+        homeless.env_remove(name);
+    }
     let out = homeless.output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(!is_excluded());
@@ -2191,6 +2193,25 @@ fn only_the_excluded_copy_is_excluded() {
     std::fs::remove_dir_all(dir.join("b")).unwrap();
     env.ok(&["daemon", "start"]);
     wait_for("the push", || pushes() > 0);
+}
+
+/// A daemon that watches the document notices an edit of the config by hand.
+#[test]
+fn an_exclusion_set_by_hand_is_noticed_at_once() {
+    let env = Env::new();
+    let (file, url, pushes) = ahead_of_remote(&env, "a");
+    set_origin(&env, &file, &url);
+    env.ok(&["daemon", "start"]);
+    wait_for("the push", || pushes() > 0);
+    let status = env.ok(&["daemon", "status"]);
+    assert!(status.contains("active syncs: 1"), "{status}");
+    let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[sync]\nexcluded = true\n")).unwrap();
+    // Sooner than the poll that happens every minute.
+    wait_for("the exclusion", || {
+        env.ok(&["daemon", "status"]).contains("active syncs: 0")
+    });
 }
 
 /// An older verso kept the exclusion only in the index.

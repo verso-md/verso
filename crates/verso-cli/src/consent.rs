@@ -163,8 +163,13 @@ pub(crate) fn undecided() -> Result<Vec<(String, crate::sync::SyncTarget)>> {
     let mut found = Vec::new();
     let is_there = |e: &index::IndexEntry| Path::new(&e.path).exists();
     for entry in index::read_index()?.into_iter().filter(is_there) {
-        let config = Store::open_for_file(Path::new(&entry.path)).and_then(|s| s.read_config());
-        let Ok(config) = config else { continue };
+        let Ok(store) = Store::open_for_file(Path::new(&entry.path)) else {
+            continue;
+        };
+        // Without waiting for the store's lock, which would hold up all others.
+        let Some(config) = crate::catalog::read_config_now(&store) else {
+            continue;
+        };
         if config.sync.excluded.unwrap_or(entry.excluded) {
             continue;
         }

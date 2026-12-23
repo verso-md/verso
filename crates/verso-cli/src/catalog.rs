@@ -1111,8 +1111,11 @@ impl Catalog {
             let known = {
                 let records = self.records.lock().unwrap();
                 let record = records.get(&doc.id);
+                // A failed read is tried again: it may be readable by now
+                // without having changed.
                 record
                     .filter(|r| r.path == doc.path && stamp.is_some() && r.remote.stamp == stamp)
+                    .filter(|r| r.remote.configured.is_some())
                     .map(|r| (r.remote.configured.clone(), r.remote.excluded))
             };
             (doc.remote.configured, doc.remote.excluded) = known.unwrap_or_else(|| {
@@ -1399,7 +1402,12 @@ impl Catalog {
                     while index_changed.try_recv().is_ok() {}
                     self.refresh_in_background().await;
                 }
-                ids = self.registry.changes().next() => self.read_each(ids).await,
+                ids = self.registry.changes().next() => {
+                    self.read_each(ids.clone()).await;
+                    if self.is_config_changed(&ids) {
+                        self.refresh_in_background().await;
+                    }
+                }
                 _ = retry.tick() => {
                     let locked = self.locked.lock().unwrap().clone();
                     self.read_each(locked).await;
@@ -1411,6 +1419,17 @@ impl Catalog {
                 }
             }
         }
+    }
+
+    /// Whether the config of one of the documents `ids` was changed since the
+    /// last refresh read it, such as by hand.
+    fn is_config_changed(&self, ids: &HashSet<String>) -> bool {
+        let records = self.records.lock().unwrap();
+        let known = ids.iter().filter_map(|id| records.get(id));
+        // `read_each` has just read the stamp.
+        known
+            .filter_map(|r| Some((r.stamp.as_ref()?.0[CONFIG], r.remote.stamp)))
+            .any(|(now, then)| now != then)
     }
 
     async fn read_each(self: &Arc<Self>, ids: HashSet<String>) {

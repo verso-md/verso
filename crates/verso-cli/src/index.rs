@@ -422,8 +422,9 @@ pub(crate) fn exclude(store: &Store, excluded: bool) -> Result<()> {
 fn exclude_in(home_dir: &Path, store: &Store, excluded: bool) -> Result<()> {
     store.set_excluded(excluded)?;
     let path = canonicalize_index_path(&store.working_copy_path())?;
+    let config = config_at(&path);
     write(home_dir, |tx| {
-        let entry = upsert_row(tx, &path, &store.stem, None, None)?;
+        let entry = record(tx, &path, &store.stem, None, None, config.as_ref())?;
         set_flag(tx, &entry.local_id, "excluded", excluded)?;
         Ok(())
     })
