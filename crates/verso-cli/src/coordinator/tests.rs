@@ -144,7 +144,14 @@ async fn a_summary_says_whether_the_remote_is_the_same() {
 
     doc.set_auto_push(false);
     doc.commit(&BASE.replace("Third", "3rd"));
-    wait_for("the sync", || has("sync_state: Some(Synced)")).await;
+    // The new config alone can start a sync, which has nothing to push. Wait
+    // for the one that saw the commit, and until the catalog has its outcome.
+    wait_for("the sync of the commit", || {
+        let last = coordinator.last(&doc.id);
+        last.is_some_and(|l| l.report.unpushed) && has("syncing: false")
+    })
+    .await;
+    assert!(has("sync_state: Some(Synced)"));
     assert!(has("matches_remote: false"));
 
     // Still so after a check that finds nothing to do.
