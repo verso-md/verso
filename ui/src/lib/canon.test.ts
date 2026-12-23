@@ -51,7 +51,7 @@ describe('canonicalSpan', () => {
   });
 
   it('goes over a document once for many spans', () => {
-    // Canonicalizing up to each one takes over 20 seconds.
+    // Canonicalizing up to each one takes about 5 seconds, the time limit of a test.
     const content = 'Some words on a line.\r\n'.repeat(20_000);
     const canonical = canonicalize(content);
     for (let i = 19_000; i < 20_000; i++) {
