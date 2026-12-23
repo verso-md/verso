@@ -1,0 +1,743 @@
+//! `verso mcp`: an MCP server on stdin and stdout, with tools to read and review
+//! documents. It works on files directly, through [`ops`], and doesn't need the
+//! daemon.
+//!
+//! stdout carries only the protocol. What the CLI would tell the user
+//! ([`ops::Notice`]) goes to stderr.
+
+use anyhow::{Context, Result};
+use rmcp::handler::server::common::schema_for_input;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::schemars::{self, JsonSchema};
+use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
+use rmcp::{ErrorData, ServerHandler, ServiceExt};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::Arc;
+use std::time::Duration;
+use verso_core::store::Store;
+
+use crate::ops::{self, AnchorState, AnchorTarget, ErrorKind, Notice, NoticeKind};
+
+/// How many blocks `read` returns, and how much of each, unless asked for more.
+/// Together they keep a long document from filling an agent's context.
+const DEFAULT_LIMIT: usize = 50;
+const DEFAULT_MAX_BLOCK_CHARS: usize = 2000;
+
+/// The most characters of a block to show as a candidate in an error.
+const MAX_CANDIDATE_CHARS: usize = 500;
+
+/// How many operations' notices may wait to be written to stderr. More than
+/// that wait only if the client doesn't read it, and are dropped.
+const MAX_WAITING_NOTICES: usize = 100;
+
+/// How long to wait, at the end, for notices to be written.
+const LAST_NOTICES: Duration = Duration::from_secs(5);
+
+const INSTRUCTIONS: &str = "Read and review verso documents: Markdown files with a revision \
+history, comments and suggestions. Call `read` to get a document's blocks, each with a token. Pass \
+a block's token as `anchor`, or some of its text as `exact`, to `comment` or `suggest`. No tool \
+changes the document's text: a person accepts or rejects suggestions. Call `guide` with topic \
+`mcp` for more.";
+
+/// Who comments and suggestions are by.
+#[derive(Clone)]
+pub(crate) struct Identity {
+    /// `Name <email>`, if not the configured author.
+    pub(crate) author: Option<String>,
+    pub(crate) agent: ops::Agent<'static>,
+    /// Leave out the notices that `--quiet` hides in other commands.
+    pub(crate) quiet: bool,
+}
+
+/// Serve on stdin and stdout until stdin is closed.
+pub(crate) async fn run(identity: Identity) -> Result<()> {
+    // Now rather than on the first comment, which may be much later, and where
+    // only the agent sees the error.
+    if let Some(author) = &identity.author {
+        ops::parse_author_string(author)?;
+    }
+    identity.agent.name()?;
+    // On a thread of its own: a client that doesn't read stderr would otherwise
+    // block the tools, once the pipe is full.
+    let (notices, waiting) = sync_channel::<Vec<Notice>>(MAX_WAITING_NOTICES);
+    let (done, all_written) = tokio::sync::oneshot::channel::<()>();
+    let quiet = identity.quiet;
+    std::thread::spawn(move || {
+        for notices in waiting {
+            crate::cli::show_notices(&notices, quiet);
+        }
+        drop(done);
+    });
+    let result = serve(Server { identity, notices }).await;
+    // The thread is done once nothing has the sending end any more.
+    let _ = tokio::time::timeout(LAST_NOTICES, all_written).await;
+    result
+}
+
+async fn serve(server: Server) -> Result<()> {
+    let service = match server.serve(rmcp::transport::stdio()).await {
+        Ok(service) => service,
+        // The client left before it said anything.
+        Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+        Err(e) => return Err(e).context("could not start the MCP session"),
+    };
+    service.waiting().await.context("the MCP server failed")?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Server {
+    identity: Identity,
+    /// To the thread that writes them to stderr.
+    notices: SyncSender<Vec<Notice>>,
+}
+
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("verso", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let tools = TOOLS.iter().map(ToolDef::describe).collect();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let Some(tool) = TOOLS.iter().find(|tool| tool.name == request.name) else {
+            let message = format!("unknown tool: {}", request.name);
+            return Err(ErrorData::invalid_params(message, None));
+        };
+        let server = self.clone();
+        let arguments = request.arguments.unwrap_or_default();
+        // The operations wait for file locks, so not on the async threads.
+        let result = tokio::task::spawn_blocking(move || (tool.call)(&server, arguments))
+            .await
+            .unwrap_or_else(|e| Err(ToolError::new(ErrorKind::Other, format!("{e}"))));
+        Ok(result.unwrap_or_else(ToolError::into_result).into())
+    }
+}
+
+type ToolResult = std::result::Result<CallToolResult, ToolError>;
+
+struct ToolDef {
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    /// Whether it adds something to the document's store.
+    writes: bool,
+    schema: fn() -> Arc<JsonObject>,
+    call: fn(&Server, JsonObject) -> ToolResult,
+}
+
+const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "guide",
+        title: "Read the verso guide",
+        description: "Get short workflow notes on a topic, or the list of topics without one. \
+            Topic `mcp` is about these tools; the others are written for the `verso` command line.",
+        writes: false,
+        schema: schema::<GuideArgs>,
+        call: |_, args| guide(parse(args)?),
+    },
+    ToolDef {
+        name: "read",
+        title: "Read a document",
+        description: "Read a verso document, uncommitted changes included, as a list of blocks \
+            (headings, paragraphs, list items, code blocks, table rows). Each has a `token`, to \
+            pass as `anchor` to `comment` or `suggest`; it changes when the block's text does. \
+            Returns at most 50 blocks of at most 2000 characters each unless `limit` and \
+            `max_block_chars` say otherwise. If `next_offset` is in the result, there is more: \
+            pass it as `offset`. A block with `cut: true` is longer than its `text`. \
+            `modified` says whether there are uncommitted changes.",
+        writes: false,
+        schema: schema::<ReadArgs>,
+        call: |server, args| server.read(parse(args)?),
+    },
+    ToolDef {
+        name: "status",
+        title: "Document status",
+        description: "Get a document's HEAD revision, whether it has uncommitted changes, and \
+            how many open comment threads and pending suggestions it has.",
+        writes: false,
+        schema: schema::<StatusArgs>,
+        call: |server, args| server.status(parse(args)?),
+    },
+    ToolDef {
+        name: "comment",
+        title: "Comment on a document",
+        description: "Add a comment. Pass at most one of `anchor` (a block), `exact` (some text) \
+            and `reply_to` (a comment); with none, the comment is on the whole document. `anchor` \
+            and `exact` are refused while the document has uncommitted changes. The document's \
+            text doesn't change. Comments stay on this machine until someone runs `verso push`, \
+            unless the verso daemon is syncing the document, which shares them with everyone who \
+            has access to it.",
+        writes: true,
+        schema: schema::<CommentArgs>,
+        call: |server, args| server.comment(parse(args)?),
+    },
+    ToolDef {
+        name: "suggest",
+        title: "Suggest a change",
+        description: "Suggest replacing some text of the document's last committed revision, for \
+            a person to accept or reject. Pass exactly one of `anchor` (a block) and `exact` \
+            (some text); just that text is replaced. An empty `replacement` suggests a deletion. \
+            A block's text has no list marker, task checkbox or code fence, so leave them out of \
+            the replacement too. If `read` gave the block with `cut: true`, `anchor` still \
+            replaces all of it: read the whole block first, or use `exact`. The document's text \
+            doesn't change. Suggestions stay on this \
+            machine until someone runs `verso push`, unless the verso daemon is syncing the \
+            document, which shares them with everyone who has access to it.",
+        writes: true,
+        schema: schema::<SuggestArgs>,
+        call: |server, args| server.suggest(parse(args)?),
+    },
+    ToolDef {
+        name: "list_annotations",
+        title: "List comments and suggestions",
+        description: "List a document's open comment threads and pending suggestions, with their \
+            IDs. `exact` is the text one is on; a thread without it is on the whole document. \
+            `token` is that of the block it starts in, as in `read`, and `line` its line, both \
+            in the committed text (`head`); they are left out if it isn't known where it is now. \
+            `anchor_state` is `attached`, `stale` (the text has changed since) or `orphaned` (it \
+            can't be found any more).",
+        writes: false,
+        schema: schema::<ListAnnotationsArgs>,
+        call: |server, args| server.list_annotations(parse(args)?),
+    },
+];
+
+impl ToolDef {
+    fn describe(&self) -> Tool {
+        let annotations = ToolAnnotations::with_title(self.title)
+            .read_only(!self.writes)
+            .destructive(false)
+            .open_world(false);
+        Tool::new(self.name, self.description, (self.schema)())
+            .with_title(self.title)
+            .with_annotations(annotations)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GuideArgs {
+    /// The topic. Leave out to list the topics.
+    topic: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory.
+    path: String,
+    /// How many blocks to skip. With `grep`, of those that match.
+    offset: Option<usize>,
+    /// The most blocks to return. Default: 50.
+    #[schemars(range(min = 1))]
+    limit: Option<usize>,
+    /// The most characters of each block to return. Default: 2000.
+    max_block_chars: Option<usize>,
+    /// Return only blocks that contain this text, ignoring case and differences in whitespace. Not a regular expression.
+    grep: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StatusArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory.
+    path: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CommentArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory.
+    path: String,
+    /// The comment, in Markdown.
+    text: String,
+    /// Token of the block to comment on, from `read`.
+    anchor: Option<String>,
+    /// Text to comment on, copied from the document's Markdown. It must occur exactly once, unless `occurrence` is given. Only whitespace may differ.
+    exact: Option<String>,
+    /// Which match of `exact` is meant, if there are several. The first is 1.
+    #[schemars(range(min = 1))]
+    occurrence: Option<usize>,
+    /// ID, or unique prefix of it, of the comment to reply to. A reply doesn't reopen a resolved thread.
+    reply_to: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SuggestArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory.
+    path: String,
+    /// The new text. Empty to suggest a deletion.
+    replacement: String,
+    /// Token of the block to replace, from `read`.
+    anchor: Option<String>,
+    /// Text to replace, copied from the document's Markdown. It must occur exactly once, unless `occurrence` is given. Only whitespace may differ.
+    exact: Option<String>,
+    /// Which match of `exact` is meant, if there are several. The first is 1.
+    #[schemars(range(min = 1))]
+    occurrence: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListAnnotationsArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory.
+    path: String,
+    /// Also list resolved and deleted comments, and suggestions already decided. Default: false.
+    include_closed: Option<bool>,
+}
+
+/// The JSON Schema of a tool's arguments, in the plain form all clients accept:
+/// an optional argument is one that isn't in `required`, without `null` as a
+/// second type, and there is no `format` such as `uint`, which isn't a standard one.
+fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
+    let schema = schema_for_input::<T>().expect("arguments are an object");
+    let mut schema = Arc::unwrap_or_clone(schema);
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    for property in properties.into_iter().flat_map(|p| p.values_mut()) {
+        let Some(property) = property.as_object_mut() else {
+            continue;
+        };
+        property.remove("format");
+        if let Some(Value::Array(types)) = property.get_mut("type") {
+            types.retain(|t| t != "null");
+            if let [only] = types.as_slice() {
+                let only = only.clone();
+                property.insert("type".to_string(), only);
+            }
+        }
+    }
+    Arc::new(schema)
+}
+
+fn parse<T: DeserializeOwned>(arguments: JsonObject) -> std::result::Result<T, ToolError> {
+    serde_json::from_value(Value::Object(arguments))
+        .map_err(|e| invalid(format!("invalid arguments: {e}")))
+}
+
+/// What `anchor`, or `exact` with `occurrence`, points at.
+fn target(
+    anchor: Option<String>,
+    exact: Option<String>,
+    occurrence: Option<usize>,
+) -> std::result::Result<Option<AnchorTarget>, ToolError> {
+    if occurrence.is_some() && exact.is_none() {
+        return Err(invalid("`occurrence` needs `exact`"));
+    }
+    match (anchor, exact) {
+        (Some(_), Some(_)) => Err(invalid("pass only one of `anchor` and `exact`")),
+        (Some(token), None) => Ok(Some(AnchorTarget::Token(token))),
+        (None, Some(text)) => Ok(Some(AnchorTarget::Quote { text, occurrence })),
+        (None, None) => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+fn guide(args: GuideArgs) -> ToolResult {
+    let text = crate::guide::text(args.topic.as_deref()).map_err(|e| invalid(format!("{e:#}")))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+impl Server {
+    fn open(&self, path: &str) -> std::result::Result<Store, ToolError> {
+        self.finish(ops::open(Path::new(path)).map(|value| ops::Outcome {
+            value,
+            notices: Vec::new(),
+        }))
+    }
+
+    /// Have an operation's notices written to stderr, and unwrap its result.
+    fn finish<T>(&self, result: ops::OpResult<T>) -> std::result::Result<T, ToolError> {
+        let (mut notices, result) = match result {
+            Ok(outcome) => (outcome.notices, Ok(outcome.value)),
+            Err(e) => (
+                e.notices,
+                Err(ToolError {
+                    code: e.kind,
+                    message: format!("{:#}", e.cause),
+                    candidates: e.candidates,
+                }),
+            ),
+        };
+        // `read` says so in its result, each time.
+        notices.retain(|notice| notice.kind != NoticeKind::Uncommitted);
+        if !notices.is_empty() {
+            let _ = self.notices.try_send(notices);
+        }
+        result
+    }
+
+    fn read(&self, args: ReadArgs) -> ToolResult {
+        #[derive(Serialize)]
+        struct Page {
+            #[serde(flatten)]
+            document: ops::Document,
+            /// How many blocks there are after these.
+            remaining_blocks: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            next_offset: Option<usize>,
+        }
+
+        if args.limit == Some(0) {
+            // `next_offset` would never get any further.
+            return Err(invalid("`limit` must be at least 1"));
+        }
+        let store = self.open(&args.path)?;
+        let options = ops::ReadOptions {
+            grep: args.grep.as_deref(),
+            offset: args.offset.unwrap_or(0),
+            limit: Some(args.limit.unwrap_or(DEFAULT_LIMIT)),
+            max_block_chars: Some(args.max_block_chars.unwrap_or(DEFAULT_MAX_BLOCK_CHARS)),
+        };
+        let document = self.finish(ops::read(&store, &options))?;
+        let end = options.offset.saturating_add(document.blocks.len());
+        let remaining_blocks = document.matching_blocks.saturating_sub(end);
+        reply(&Page {
+            document,
+            remaining_blocks,
+            next_offset: (remaining_blocks > 0).then_some(end),
+        })
+    }
+
+    fn status(&self, args: StatusArgs) -> ToolResult {
+        let store = self.open(&args.path)?;
+        let status = self.finish(ops::review_status(&store))?;
+        reply(&json!({
+            "head": status.head,
+            "modified": status.modified,
+            "open_comments": status.open_threads,
+            "pending_suggestions": status.pending_suggestions,
+        }))
+    }
+
+    fn comment(&self, args: CommentArgs) -> ToolResult {
+        if args.text.trim().is_empty() {
+            return Err(invalid("`text` is empty"));
+        }
+        let target = target(args.anchor, args.exact, args.occurrence)?;
+        if let Some(id) = &args.reply_to {
+            if target.is_some() {
+                let message = "a reply can't have an `anchor` or `exact`: it is on the text its \
+                    thread is on";
+                return Err(invalid(message));
+            }
+            // It would be a prefix of every ID.
+            if id.trim().is_empty() {
+                return Err(invalid("`reply_to` is empty"));
+            }
+        }
+        let store = self.open(&args.path)?;
+        let new = ops::NewComment {
+            body: &args.text,
+            target,
+            reply_to: args.reply_to.as_deref(),
+            author: self.identity.author.as_deref(),
+            timestamp: None,
+        };
+        let comment = self.finish(ops::add_comment(&store, new, self.identity.agent))?;
+        reply(&CommentView::new(comment))
+    }
+
+    fn suggest(&self, args: SuggestArgs) -> ToolResult {
+        let target = target(args.anchor, args.exact, args.occurrence)?
+            .ok_or_else(|| invalid("pass `anchor` or `exact`, for the text to replace"))?;
+        let store = self.open(&args.path)?;
+        let suggestion = self.finish(ops::create_suggestion(
+            &store,
+            &target,
+            &args.replacement,
+            self.identity.author.as_deref(),
+            self.identity.agent,
+        ))?;
+        reply(&SuggestionView::new(suggestion))
+    }
+
+    fn list_annotations(&self, args: ListAnnotationsArgs) -> ToolResult {
+        #[derive(Serialize)]
+        struct ThreadView {
+            #[serde(flatten)]
+            comment: CommentView,
+            #[serde(flatten)]
+            location: Option<ops::Location>,
+            replies: Vec<CommentView>,
+        }
+
+        #[derive(Serialize)]
+        struct LocatedSuggestion {
+            #[serde(flatten)]
+            suggestion: SuggestionView,
+            #[serde(flatten)]
+            location: Option<ops::Location>,
+        }
+
+        let store = self.open(&args.path)?;
+        let all = args.include_closed.unwrap_or(false);
+        let annotations = self.finish(ops::list_annotations(&store, all))?;
+        let mut locations = annotations.locations;
+        let threads: Vec<ThreadView> = annotations
+            .threads
+            .into_iter()
+            .map(|thread| ThreadView {
+                location: locations.remove(&thread.comment.id),
+                comment: CommentView::new(thread.comment),
+                replies: thread.replies.into_iter().map(CommentView::new).collect(),
+            })
+            .collect();
+        let suggestions: Vec<LocatedSuggestion> = annotations
+            .suggestions
+            .into_iter()
+            .map(|suggestion| LocatedSuggestion {
+                location: locations.remove(&suggestion.id),
+                suggestion: SuggestionView::new(suggestion),
+            })
+            .collect();
+        reply(&json!({
+            "head": annotations.head,
+            "threads": threads,
+            "suggestions": suggestions,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+fn reply(value: &impl Serialize) -> ToolResult {
+    match serde_json::to_value(value) {
+        Ok(value) => Ok(CallToolResult::structured(value)),
+        Err(e) => Err(ToolError::new(ErrorKind::Other, format!("{e}"))),
+    }
+}
+
+/// The text that a comment or suggestion is on, and the text around it.
+#[derive(Serialize)]
+struct Quote {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exact: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suffix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_state: Option<AnchorState>,
+}
+
+impl Quote {
+    fn new(anchor: Option<&Value>, anchor_state: Option<AnchorState>) -> Self {
+        let field = |name| anchor?.get(name)?.as_str().map(String::from);
+        Quote {
+            exact: field("exact"),
+            prefix: field("prefix"),
+            suffix: field("suffix"),
+            anchor_state,
+        }
+    }
+}
+
+/// A comment, with the names that the `comment` tool uses.
+#[derive(Serialize)]
+struct CommentView {
+    id: String,
+    status: String,
+    author: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to: Option<String>,
+    #[serde(flatten)]
+    quote: Quote,
+}
+
+impl CommentView {
+    fn new(comment: ops::CommentInfo) -> Self {
+        CommentView {
+            quote: Quote::new(comment.anchor.as_ref(), comment.anchor_state),
+            id: comment.id,
+            status: comment.status,
+            author: comment.author,
+            created_at: comment.created_at,
+            text: comment.body,
+            reply_to: comment.parent_comment_id,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SuggestionView {
+    id: String,
+    status: String,
+    author: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+    #[serde(flatten)]
+    quote: Quote,
+    replacement: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rejection_reason: Option<String>,
+}
+
+impl SuggestionView {
+    fn new(suggestion: ops::SuggestionInfo) -> Self {
+        SuggestionView {
+            quote: Quote::new(suggestion.anchor.as_ref(), suggestion.anchor_state),
+            id: suggestion.id,
+            status: suggestion.status,
+            author: suggestion.author,
+            created_at: suggestion.created_at,
+            replacement: suggestion.replacement,
+            rejection_reason: suggestion.rejection_reason,
+        }
+    }
+}
+
+struct ToolError {
+    code: ErrorKind,
+    message: String,
+    candidates: Vec<ops::Candidate>,
+}
+
+fn invalid(message: impl Into<String>) -> ToolError {
+    ToolError::new(ErrorKind::InvalidInput, message)
+}
+
+impl ToolError {
+    fn new(code: ErrorKind, message: impl Into<String>) -> Self {
+        ToolError {
+            code,
+            message: message.into(),
+            candidates: Vec::new(),
+        }
+    }
+
+    /// What to do about it with these tools, as the messages are written for the
+    /// command line.
+    fn hint(&self) -> Option<&'static str> {
+        Some(match self.code {
+            ErrorKind::DirtyWorkingCopy => {
+                "No tool here commits: ask the user to run `verso commit`. Until then, `suggest` \
+                 works on text that is already committed, and `comment` without `anchor` and `exact`."
+            }
+            ErrorKind::NoMatch => {
+                "Call `read` for the current text and tokens, or `list_annotations` for comment IDs."
+            }
+            ErrorKind::Ambiguous => match self.candidates.first() {
+                Some(ops::Candidate {
+                    occurrence: Some(_),
+                    ..
+                }) => {
+                    "Call again with the same `exact` and the `occurrence` of the match you mean, \
+                     or with a longer `exact`. A candidate's `token` is for its whole block, not \
+                     just the match."
+                }
+                Some(_) => {
+                    "The number of identical blocks has changed. Pass the token of the one you \
+                     mean, from `candidates`, as `anchor`."
+                }
+                None => "Pass a longer comment ID.",
+            },
+            ErrorKind::NoAuthor => {
+                "The user can also start the server with `--author \"Name <email>\"`."
+            }
+            ErrorKind::Busy | ErrorKind::WorkingCopyChanged => "Try again.",
+            _ => return None,
+        })
+    }
+
+    fn into_result(mut self) -> CallToolResult {
+        for candidate in &mut self.candidates {
+            if let Some((end, _)) = candidate.text.char_indices().nth(MAX_CANDIDATE_CHARS) {
+                candidate.text.truncate(end);
+                candidate.text.push('…');
+            }
+        }
+        let mut error = json!({ "code": self.code, "message": self.message });
+        if let Some(hint) = self.hint() {
+            error["hint"] = json!(hint);
+        }
+        if !self.candidates.is_empty() {
+            error["candidates"] = json!(self.candidates);
+        }
+        CallToolResult::structured_error(json!({ "error": error }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schemas_are_plain() {
+        for tool in TOOLS {
+            let schema = (tool.schema)();
+            assert_eq!(schema["type"], "object", "{}", tool.name);
+            assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
+            for (name, property) in schema["properties"].as_object().unwrap() {
+                let what = format!("{}.{name}: {property}", tool.name);
+                assert!(property["type"].is_string(), "{what}");
+                assert!(property.get("format").is_none(), "{what}");
+                assert!(property["description"].is_string(), "{what}");
+            }
+        }
+    }
+
+    /// The defaults are also in text that can't use the constants.
+    #[test]
+    fn descriptions_give_the_defaults() {
+        let read = TOOLS.iter().find(|tool| tool.name == "read").unwrap();
+        let blocks = format!("at most {DEFAULT_LIMIT} blocks");
+        let chars = format!("at most {DEFAULT_MAX_BLOCK_CHARS} characters");
+        assert!(read.description.contains(&blocks));
+        assert!(read.description.contains(&chars));
+
+        let schema = (read.schema)();
+        let argument = |name: &str| schema["properties"][name]["description"].to_string();
+        assert!(argument("limit").contains(&format!("Default: {DEFAULT_LIMIT}.")));
+        assert!(argument("max_block_chars").contains(&format!("{DEFAULT_MAX_BLOCK_CHARS}.")));
+    }
+
+    #[test]
+    fn long_candidates_are_cut() {
+        let mut error = ToolError::new(ErrorKind::NoMatch, "no");
+        error.candidates.push(ops::Candidate {
+            token: Some("3f9a12cd".to_string()),
+            occurrence: None,
+            line: 1,
+            text: "é".repeat(MAX_CANDIDATE_CHARS + 1),
+        });
+        let result = error.into_result().structured_content.unwrap();
+        let text = result["error"]["candidates"][0]["text"].as_str().unwrap();
+        assert_eq!(text.chars().count(), MAX_CANDIDATE_CHARS + 1);
+        assert!(text.ends_with("é…"));
+    }
+}

@@ -712,6 +712,16 @@ enum Command {
     /// title, headings, text or path. Uncommitted edits are searched too. The
     /// index is kept in ~/.verso/search/ and updated by each search.
     Search(SearchArgs),
+    /// Run an MCP server, for AI apps to read and review documents
+    ///
+    /// Speaks the Model Context Protocol on stdin and stdout; the app starts it.
+    /// Its tools read documents, comment and suggest changes, and never change
+    /// a document's text. See `verso guide mcp`.
+    Mcp {
+        /// Who comments and suggestions are by, if not the configured author
+        #[arg(long, value_name = "NAME <EMAIL>")]
+        author: Option<String>,
+    },
     /// Print workflow notes for a topic (run with no topic to list them)
     Guide {
         /// Topic name; omit to list the topics
@@ -783,6 +793,17 @@ enum DaemonAction {
     Include {
         /// Path to the .md file (optional if the directory has one document)
         file: Option<PathBuf>,
+    },
+    /// Say where a document is now that was moved or renamed
+    ///
+    /// It keeps its address in the browser, and whether it is pinned or
+    /// archived. Moves no files: do that first, with the `.verso.<name>/`
+    /// directory beside it. Works whether or not the daemon is running.
+    Relocate {
+        /// Where the .md file was
+        old: PathBuf,
+        /// Where it is now
+        new: PathBuf,
     },
     /// Let the daemon upload documents to their remotes
     ///
@@ -989,6 +1010,7 @@ fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             )
         );
     }
+    crate::daemon::note_if_archived(&file);
     let consent = consent::of(&target.url, &target.doc_id).unwrap_or_default();
     if consent == consent::Consent::default() {
         eprintln!(
@@ -1287,6 +1309,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 let file = resolve_document(file, DocUsage::new("daemon include"))?;
                 daemon::set_excluded(file, false, cli.quiet)
             }
+            DaemonAction::Relocate { old, new } => daemon::relocate(&old, &new, cli.quiet),
             DaemonAction::Allow { files, all } => {
                 let files = documents_or_inferred(files, all, "daemon allow")?;
                 daemon::set_upload(files, all, true, cli.quiet)
@@ -1298,6 +1321,16 @@ pub async fn run(cli: Cli) -> Result<()> {
         },
         Command::Recent => cmd_recent(),
         Command::Search(args) => search::command::run(args, cli.quiet).await,
+        Command::Mcp { author } => {
+            let agent = current_agent();
+            let quiet = cli.quiet;
+            crate::mcp::run(crate::mcp::Identity {
+                author,
+                agent,
+                quiet,
+            })
+            .await
+        }
         Command::Guide { topic } => crate::guide::run(topic.as_deref()),
         Command::Completions { shell } => {
             let mut command = Cli::command();
@@ -1615,7 +1648,7 @@ fn current_agent() -> ops::Agent<'static> {
 /// Show what `ops` had to say on stderr. `quiet` hides all but what the user
 /// has to know. Write errors (e.g. closed stderr) are ignored rather than
 /// panicking, as the operation has already taken effect.
-fn show_notices(notices: &[Notice], quiet: bool) {
+pub(crate) fn show_notices(notices: &[Notice], quiet: bool) {
     use std::io::Write as _;
     for Notice { kind, message } in notices {
         let label = match kind {
@@ -2809,7 +2842,7 @@ fn cmd_suggest_create(
     quiet: bool,
 ) -> Result<()> {
     let store = open_document(&file)?;
-    let created = ops::create_suggestion(&store, target, replacement, current_agent());
+    let created = ops::create_suggestion(&store, target, replacement, None, current_agent());
     let suggestion = finish(created, quiet)?;
     if !quiet {
         println!("Created suggestion {}", suggestion.id);
@@ -5710,6 +5743,9 @@ async fn cmd_share(
                 cfg!(windows)
             )
         );
+    }
+    if !quiet {
+        crate::daemon::note_if_archived(&file);
     }
     Ok(())
 }

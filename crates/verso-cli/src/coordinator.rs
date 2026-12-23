@@ -19,7 +19,7 @@
 //! is uploaded before the user agreed to it ([`crate::consent`]).
 //!
 //! A sync that fails is tried again by [`Timing::poll`], less and less often.
-//! A document that is excluded, or no longer on disk, isn't.
+//! A document that is excluded or archived, or no longer on disk, isn't.
 
 use anyhow::{Context, Result};
 use futures_util::{Stream, StreamExt};
@@ -727,6 +727,11 @@ impl Coordinator {
         let local = spawn_blocking(move || read_local(&store)).await;
         match self.sync(id, &doc, remote.clone(), true).await {
             Ok(_) => {}
+            // Nothing is known yet about the files it has now.
+            Err(_) if self.was_relocated(id, &doc).await => {
+                self.refresh().await;
+                self.request_check(id);
+            }
             Err(e) => {
                 self.log_once(id, &format!("{}: {}", known.path, describe(&e)));
                 self.note_failure(id, local.ok().flatten(), remote);
@@ -746,10 +751,17 @@ impl Coordinator {
         // As it is now: the catalog may not know yet. A config that can't be
         // read makes the sync fail, below.
         let store = doc.store().clone();
-        let is_excluded = spawn_blocking(move || {
-            index::is_excluded(&store, crate::catalog::read_config_now(&store).as_ref())
+        let (is_excluded, is_archived) = spawn_blocking(move || -> Result<_> {
+            let config = crate::catalog::read_config_now(&store);
+            let is_excluded = index::is_excluded(&store, config.as_ref())?;
+            Ok((is_excluded, index::is_archived(&store)?))
         })
         .await?;
+        anyhow::ensure!(
+            !is_archived,
+            "the document is archived, so it isn't synced\n  hint: unarchive it on verso's home \
+             page first (run `verso open` without a file)"
+        );
         anyhow::ensure!(
             !is_excluded,
             "the document is excluded from syncing\n  hint: run `verso daemon include` on it first"
@@ -798,6 +810,9 @@ impl Coordinator {
                 let message = report.message.clone();
                 spawn_blocking(move || catalog.synced(&key, state, message, matched)).await;
             }
+            Err(_) if self.was_relocated(id, doc).await => {
+                spawn_blocking(move || catalog.sync_dropped(&key)).await;
+            }
             Err(e) => {
                 let error = describe(e);
                 doc.note_sync_failure(crate::sync::is_push_failure(e)).await;
@@ -805,6 +820,11 @@ impl Coordinator {
             }
         }
         result
+    }
+
+    async fn was_relocated(&self, id: &str, doc: &DocRuntime) -> bool {
+        let (id, store) = (id.to_string(), doc.store().clone());
+        spawn_blocking(move || crate::sync::was_relocated(&id, &store)).await
     }
 
     // -- Failures ------------------------------------------------------------

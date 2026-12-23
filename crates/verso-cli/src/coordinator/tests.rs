@@ -3,7 +3,9 @@
 use super::*;
 use crate::consent;
 use crate::serve::ARRIVES;
-use crate::sync::tests::{clone, comment, commit, contributor, serve_remote, Remote, BASE};
+use crate::sync::tests::{
+    clone, comment, commit, contributor, register, serve_remote, Remote, BASE,
+};
 
 const TIMING: Timing = Timing {
     poll: Duration::from_millis(200),
@@ -75,12 +77,6 @@ impl Shared {
     fn is_current(&self) -> bool {
         self.store.read_head().unwrap() == Some(self.remote.head())
     }
-}
-
-/// Record `store`'s document in the index, and return its ID.
-fn register(store: &Store) -> String {
-    let doc = (store.working_copy_path(), store.stem.clone());
-    index::register(&[doc]).unwrap().remove(0).local_id
 }
 
 fn start(doc: &Shared, max_active: usize, timing: Timing) -> Arc<Coordinator> {
@@ -295,6 +291,85 @@ async fn an_excluded_document_never_syncs() {
     index::set_excluded(&doc.id, true).unwrap();
     wait_for("the socket to close", || {
         coordinator.followed_count() == 0 && doc.remote.sockets() == 0
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archived_document_stops_syncing_until_it_is_back() {
+    let doc = Shared::new().await;
+    let coordinator = start(&doc, 50, TIMING);
+    wait_for("the socket", || doc.remote.sockets() > 0).await;
+    index::set_archived(&doc.id, true).unwrap();
+    wait_for("the socket to close", || {
+        coordinator.followed_count() == 0 && doc.remote.sockets() == 0
+    })
+    .await;
+    let before = (doc.remote.pulls(), doc.remote.pushes());
+    let head = doc.commit(&BASE.replace("Third", "3rd"));
+    coordinator.sync_all();
+    let error = coordinator.sync_now(&doc.id).await.unwrap_err();
+    assert!(error.to_string().contains("archived"), "{error}");
+    tokio::time::sleep(A_WHILE).await;
+    assert_eq!((doc.remote.pulls(), doc.remote.pushes()), before);
+
+    index::set_archived(&doc.id, false).unwrap();
+    wait_for("the push", || doc.remote.head() == head).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_sync_stops_once_the_document_is_archived_or_forgotten() {
+    let doc = Shared::new().await;
+    let config = doc.store.read_config().unwrap();
+    let origin = &config.remotes["origin"];
+    let may_push = |id: &str| crate::sync::ensure_may_push(&doc.store, "origin", origin, Some(id));
+    may_push(&doc.id).unwrap();
+    index::set_archived(&doc.id, true).unwrap();
+    let error = may_push(&doc.id).unwrap_err().to_string();
+    assert!(error.contains("archived"), "{error}");
+    index::set_archived(&doc.id, false).unwrap();
+    may_push(&doc.id).unwrap();
+
+    index::forget(&doc.id).unwrap();
+    let error = may_push(&doc.id).unwrap_err().to_string();
+    assert!(error.contains("forgotten"), "{error}");
+    // Listed again, it is another one.
+    let new = register(&doc.store);
+    may_push(&new).unwrap();
+    assert!(may_push(&doc.id).is_err());
+}
+
+/// It keeps its ID, but a sync of the old files says nothing about the new ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_relocated_during_a_sync_is_synced_where_it_is_now() {
+    let doc = Shared::new().await;
+    let new = clone(&doc.store, doc.tmp.path(), "relocated");
+    new.write_config(&doc.store.read_config().unwrap()).unwrap();
+    let coordinator = start(&doc, 50, TIMING);
+    wait_for("the socket", || doc.remote.sockets() > 0).await;
+    let runtime = coordinator.registry.get(&doc.id).unwrap();
+    let lock = runtime.write_lock();
+    let held = lock.lock().await;
+    let pulls = doc.remote.pulls();
+    crate::sync::tests::push_from_elsewhere(&doc.remote, &BASE.replace("Third", "3rd"));
+    doc.remote.announce();
+    // It has fetched, and waits to apply that.
+    wait_for("the fetch", || doc.remote.pulls() > pulls).await;
+    let old_head = doc.store.read_head().unwrap();
+    std::fs::remove_file(doc.store.working_copy_path()).unwrap();
+    index::relocate(&doc.id, &new.working_copy_path(), false).unwrap();
+    drop(held);
+
+    wait_for("the sync of the new files", || {
+        new.read_head().unwrap() == Some(doc.remote.head())
+    })
+    .await;
+    assert_eq!(doc.store.read_head().unwrap(), old_head);
+    assert!(coordinator.failures.lock().unwrap().is_empty());
+    wait_for("the outcome", || {
+        let summary = format!("{:?}", coordinator.catalog.summary(&doc.id));
+        assert!(!summary.contains("relocated during"), "{summary}");
+        summary.contains("sync_state: Some(Synced)")
     })
     .await;
 }

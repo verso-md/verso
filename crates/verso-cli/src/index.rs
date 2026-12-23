@@ -30,10 +30,17 @@ pub struct IndexEntry {
     pub last_opened: Option<String>,
     /// Never synced in the background.
     pub excluded: bool,
+    /// Always among the documents synced as soon as either side changes.
+    pub pinned: bool,
+    /// Left out of the daemon's list and of searches, and never synced in the
+    /// background.
+    pub archived: bool,
 }
 
 /// The columns [`IndexEntry::from_row`] reads.
-const COLUMNS: &str = "path, slug, last_seen, local_id, doc_id, remote_url, last_opened, excluded";
+const COLUMNS: &str =
+    "path, slug, last_seen, local_id, doc_id, remote_url, last_opened, excluded, \
+                       pinned, archived";
 
 impl IndexEntry {
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -46,6 +53,8 @@ impl IndexEntry {
             remote_url: row.get(5)?,
             last_opened: row.get(6)?,
             excluded: row.get(7)?,
+            pinned: row.get(8)?,
+            archived: row.get(9)?,
         })
     }
 }
@@ -354,8 +363,7 @@ fn config_at(path: &str) -> Option<Config> {
     crate::catalog::read_config_now(&store)
 }
 
-/// [`upsert_row`], and note the remote that the document syncs with according
-/// to its `config`, unless one of its remotes is noted already.
+/// [`upsert_row`] and [`note_remote`].
 fn record(
     tx: &Transaction,
     path: &str,
@@ -368,6 +376,13 @@ fn record(
     if let (Some(doc_id), Some(url)) = (doc_id.filter(|id| !id.is_empty()), remote_url) {
         consent::note_set_up(tx, url, doc_id)?;
     }
+    note_remote(tx, entry, config)
+}
+
+/// Note the remote that the document `entry` syncs with according to its
+/// `config`, unless one of its remotes is noted already. Returns the entry as
+/// it is then.
+fn note_remote(tx: &Transaction, entry: IndexEntry, config: Option<&Config>) -> Result<IndexEntry> {
     let is_noted = |c: &Config| {
         let mut remotes = c.remotes.values();
         remotes.any(|r| is_for(&entry, &r.url, &r.doc_id))
@@ -478,6 +493,23 @@ pub(crate) fn is_excluded(store: &Store, config: Option<&Config>) -> Result<bool
     Ok(entry.is_some_and(|e| e.excluded))
 }
 
+/// The entry of the document `local_id`, as it is now.
+pub(crate) fn by_id(local_id: &str) -> Result<Option<IndexEntry>> {
+    let conn = state::open_to_read(&require_home()?)?;
+    Ok(find(&conn, "local_id", local_id)?)
+}
+
+/// Whether the document in `store` is archived, which stops background sync
+/// too.
+pub(crate) fn is_archived(store: &Store) -> Result<bool> {
+    let Some(home_dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
+        return Ok(false);
+    };
+    let path = canonicalize_index_path(&store.working_copy_path())?;
+    let entry = find(&state::open_to_read(&home_dir)?, "path", &path)?;
+    Ok(entry.is_some_and(|e| e.archived))
+}
+
 /// [`is_excluded`], for the document at `file_path`, as it is now.
 pub(crate) fn is_path_excluded(file_path: &Path) -> Result<bool> {
     let store = Store::open_for_file(file_path)?;
@@ -497,73 +529,233 @@ fn mark_opened_in(home_dir: &Path, local_id: &str) -> Result<()> {
     })
 }
 
-// The functions below have no callers until the UI can manage documents.
-
-/// Record that the document `local_id` is now at `file_path`, keeping its ID
-/// and flags. Returns its new entry, or `None` if there is no such document.
+/// Record that the document `local_id`, whose files are no longer where the
+/// index says, is now at `file_path`, keeping its ID and flags. Returns its new
+/// entry, or `None` if there is no such document. Fails, changing nothing, if
+/// there is no document at `file_path`, or it is in the index already.
 ///
-/// Commands may already have recorded the document at its new path, as another
-/// one. That entry is merged into this one, and its ID goes away. The result
-/// is pinned or excluded if either was, so an opt-out of syncing isn't lost.
-#[allow(dead_code)]
-pub(crate) fn relocate(local_id: &str, file_path: &Path) -> Result<Option<IndexEntry>> {
-    relocate_in(&require_home()?, local_id, file_path)
+/// `only_if_same`: also fail unless the document there has the remote that the
+/// index has for this one, and is the user's own ([`is_users_own`]). For whoever
+/// may not choose which files the daemon serves. The error is then always the
+/// same, so it tells nothing about the path.
+pub(crate) fn relocate(
+    local_id: &str,
+    file_path: &Path,
+    only_if_same: bool,
+) -> Result<Option<IndexEntry>> {
+    relocate_in(&require_home()?, local_id, file_path, only_if_same)
 }
 
-fn relocate_in(home_dir: &Path, local_id: &str, file_path: &Path) -> Result<Option<IndexEntry>> {
-    let path = canonicalize_index_path(file_path)?;
-    let slug = Path::new(&path)
-        .file_stem()
-        .with_context(|| format!("not a file: {path}"))?
-        .to_string_lossy()
-        .into_owned();
-    write(home_dir, |tx| {
-        if find(tx, "local_id", local_id)?.is_none() {
-            return Ok(None);
+/// [`relocate`], for the document whose files were at `old_path`.
+pub(crate) fn relocate_from(old_path: &Path, file_path: &Path) -> Result<IndexEntry> {
+    let home_dir = require_home()?;
+    let conn = state::open(&home_dir)?;
+    // As given first: a directory that was real when the document was recorded
+    // may be a symlink now.
+    let given = lexical_normalize(&std::path::absolute(old_path)?);
+    let known = match find(&conn, "path", &given.to_string_lossy())? {
+        None => find(&conn, "path", &canonicalize_old_path(&given))?,
+        known => known,
+    };
+    drop(conn);
+    known
+        .map(|e| relocate_in(&home_dir, &e.local_id, file_path, false))
+        .transpose()?
+        .flatten()
+        .with_context(|| format!("no document in the list was at {}", old_path.display()))
+}
+
+fn relocate_in(
+    home_dir: &Path,
+    local_id: &str,
+    file_path: &Path,
+    only_if_same: bool,
+) -> Result<Option<IndexEntry>> {
+    let find_missing = |conn: &Connection| -> Result<Option<IndexEntry>> {
+        let known = find(conn, "local_id", local_id)?;
+        if let Some(known) = &known {
+            anyhow::ensure!(
+                !is_on_disk(Path::new(&known.path)),
+                "the document is still at {}",
+                home::display_path(&known.path)
+            );
         }
-        // MAX is NULL if either value is.
-        tx.execute(
-            "UPDATE documents SET
-                 -- An ID means nothing on another server, so a URL is only
-                 -- taken with its ID, or for the same one.
-                 doc_id = COALESCE(documents.doc_id, other.doc_id),
-                 remote_url = CASE
-                     WHEN documents.doc_id IS other.doc_id
-                         THEN COALESCE(documents.remote_url, other.remote_url)
-                     WHEN documents.doc_id IS NULL THEN other.remote_url
-                     ELSE documents.remote_url
-                 END,
-                 pinned = MAX(documents.pinned, other.pinned),
-                 excluded = MAX(documents.excluded, other.excluded),
-                 last_seen = MAX(documents.last_seen, other.last_seen),
-                 last_opened = COALESCE(MAX(documents.last_opened, other.last_opened),
-                     documents.last_opened, other.last_opened),
-                 last_local_commit = COALESCE(
-                     MAX(documents.last_local_commit, other.last_local_commit),
-                     documents.last_local_commit, other.last_local_commit),
-                 last_remote_activity = COALESCE(
-                     MAX(documents.last_remote_activity, other.last_remote_activity),
-                     documents.last_remote_activity, other.last_remote_activity)
-             FROM documents AS other
-             WHERE documents.local_id = ?1 AND other.path = ?2 AND other.local_id <> ?1",
-            (local_id, &path),
-        )?;
-        tx.execute(
-            "DELETE FROM documents WHERE path = ?2 AND local_id <> ?1",
-            (local_id, &path),
-        )?;
+        Ok(known)
+    };
+    // Before looking at `file_path`: whoever may only do this for a missing
+    // document must not learn about other files.
+    let Some(known) = find_missing(&state::open(home_dir)?)? else {
+        return Ok(None);
+    };
+    let found = match only_if_same {
+        true if !is_users_own(file_path, home_dir) => Err(anyhow::anyhow!("not the user's own")),
+        _ => document_at(file_path),
+    };
+    let ensure_allowed = |known: &IndexEntry| {
+        let config = found.as_ref().ok().and_then(|(_, _, c)| c.as_ref());
+        anyhow::ensure!(
+            !only_if_same || config.is_some_and(|c| has_noted_remote(known, c)),
+            "verso can't confirm from here that this document is now at {}\n  \
+             hint: if it is, run `{}` in a terminal",
+            home::display_path(&file_path.to_string_lossy()),
+            crate::cli::verso_command(
+                &["daemon", "relocate"],
+                &[&known.path, &file_path.to_string_lossy()],
+                cfg!(windows)
+            )
+        );
+        Ok(())
+    };
+    ensure_allowed(&known)?;
+    let (slug, path, config) = found.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    write(home_dir, |tx| {
+        let Some(known) = find_missing(tx)? else {
+            return Ok(None);
+        };
+        ensure_allowed(&known)?;
+        let entries = read_entries(tx)?;
+        let mut others = entries.iter().filter(|e| e.local_id != local_id);
+        if let Some(other) = others.find(|e| is_same_document(&e.path, path)) {
+            anyhow::bail!(
+                "{} is already in the list, as another document\n  hint: forget that one first",
+                home::display_path(&other.path)
+            );
+        }
         tx.execute(
             "UPDATE documents SET path = ?2, slug = ?3 WHERE local_id = ?1",
-            (local_id, &path, &slug),
+            (local_id, path, slug),
         )?;
-        Ok(find(tx, "local_id", local_id)?)
+        let moved = IndexEntry {
+            path: path.clone(),
+            slug: slug.clone(),
+            ..known
+        };
+        note_remote(tx, moved, config.as_ref()).map(Some)
     })
+}
+
+/// [`canonicalize_index_path`], for a normalized path whose directory may be
+/// gone too.
+fn canonicalize_old_path(path: &Path) -> String {
+    let found = path.ancestors().skip(1).find_map(|dir| {
+        let canonical = std::fs::canonicalize(dir).ok()?;
+        Some(canonical.join(path.strip_prefix(dir).ok()?))
+    });
+    let path = found.unwrap_or_else(|| path.to_path_buf());
+    path.to_string_lossy().into_owned()
+}
+
+/// Whether the document at `file_path` can only have been put there by the user
+/// whose state directory is `home_dir`, and doesn't lead to files elsewhere. The
+/// config of any other may claim to be a document that it isn't.
+fn is_users_own(file_path: &Path, home_dir: &Path) -> bool {
+    // On Windows, only looking at `\\host\share` would contact that host.
+    let is_local = match file_path.components().next() {
+        Some(Component::Prefix(p)) => matches!(p.kind(), std::path::Prefix::Disk(_)),
+        _ => true,
+    };
+    if !is_local {
+        return false;
+    }
+    let Ok(store) = Store::open_for_file(file_path) else {
+        return false;
+    };
+    let file = store.working_copy_path();
+    let is_own = |meta: std::io::Result<std::fs::Metadata>| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let user = std::fs::metadata(home_dir).map(|m| m.uid());
+            meta.is_ok_and(|m| !m.is_symlink() && user.is_ok_and(|u| u == m.uid()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = home_dir;
+            meta.is_ok_and(|m| !m.is_symlink())
+        }
+    };
+    // Whoever owns the directory can replace what is in it later.
+    let dir = file.parent().map(std::fs::metadata);
+    is_own(std::fs::symlink_metadata(&file))
+        && is_own(std::fs::symlink_metadata(store.verso_dir()))
+        && dir.is_some_and(is_own)
+}
+
+/// The slug, canonical path and config of the document at `file_path`.
+fn document_at(file_path: &Path) -> Result<(String, String, Option<Config>)> {
+    let store = Store::open_for_file(file_path)?;
+    ensure_working_copy(&store)?;
+    let path = canonicalize_index_path(&store.working_copy_path())?;
+    let config = crate::catalog::read_config_now(&store);
+    Ok((store.stem, path, config))
+}
+
+/// Fail unless the working copy of `store` is a file: a store can outlive it,
+/// and reading a named pipe would never end.
+pub(crate) fn ensure_working_copy(store: &Store) -> Result<()> {
+    let path = store.working_copy_path();
+    let meta = std::fs::metadata(&path);
+    let meta = meta.with_context(|| format!("file not found: {}", path.display()))?;
+    anyhow::ensure!(meta.is_file(), "not a regular file: {}", path.display());
+    Ok(())
+}
+
+/// Whether the remote noted for `entry` is one of those in `config`. The server
+/// chose its `doc_id`, so if the config can be trusted, that is the same
+/// document.
+fn has_noted_remote(entry: &IndexEntry, config: &Config) -> bool {
+    let mut remotes = config.remotes.values();
+    remotes.any(|r| !r.url.is_empty() && !r.doc_id.is_empty() && is_for(entry, &r.url, &r.doc_id))
+}
+
+/// Whether the files of `entry` are those of `store`.
+pub(crate) fn is_at(entry: &IndexEntry, store: &Store) -> Result<bool> {
+    let path = store.working_copy_path();
+    // The entry's path too: a directory on it may have become a symlink.
+    Ok(Path::new(&entry.path) == path
+        || is_same_document(
+            &canonical_entry_path(&entry.path),
+            &canonicalize_index_path(&path)?,
+        ))
+}
+
+/// Whether two canonical paths lead to the same document. On a disk that
+/// ignores case, they can differ in the case of the file name.
+fn is_same_document(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.to_lowercase() != b.to_lowercase() {
+        return false;
+    }
+    let store_dir = |path: &str| {
+        let store = Store::open_for_file(Path::new(path)).ok()?;
+        std::fs::metadata(store.verso_dir()).ok()
+    };
+    let (Some(a), Some(b)) = (store_dir(a), store_dir(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    // Elsewhere, disks that tell case apart are rare.
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// Whether the document at `path` has both its file and its store.
+pub(crate) fn is_on_disk(path: &Path) -> bool {
+    Store::open_for_file(path).is_ok_and(|s| s.working_copy_path().exists())
 }
 
 /// Remove the document `local_id` from the index. Its files are left alone,
 /// and the next command that writes to it adds it again, with a new ID.
 /// Returns whether it was there.
-#[allow(dead_code)]
 pub(crate) fn forget(local_id: &str) -> Result<bool> {
     forget_in(&require_home()?, local_id)
 }
@@ -576,12 +768,10 @@ fn forget_in(home_dir: &Path, local_id: &str) -> Result<bool> {
 }
 
 /// Each returns whether there is such a document.
-#[allow(dead_code)]
 pub(crate) fn set_pinned(local_id: &str, pinned: bool) -> Result<bool> {
     set_flag_in(&require_home()?, local_id, "pinned", pinned)
 }
 
-#[allow(dead_code)]
 pub(crate) fn set_archived(local_id: &str, archived: bool) -> Result<bool> {
     set_flag_in(&require_home()?, local_id, "archived", archived)
 }
@@ -660,6 +850,13 @@ mod tests {
             path
         }
 
+        /// [`Self::doc`], with a store.
+        fn stored(&self, name: &str) -> PathBuf {
+            let path = self.doc(name);
+            Store::init(path.parent().unwrap(), name.trim_end_matches(".md")).unwrap();
+            path
+        }
+
         fn add(&self, path: &Path) -> IndexEntry {
             upsert_in(&self.home(), path, "doc", None, None).unwrap()
         }
@@ -691,6 +888,8 @@ mod tests {
             slug: "b".into(),
             last_seen: again.last_seen.clone(),
             excluded: true,
+            pinned: true,
+            archived: true,
             ..first.clone()
         };
         assert_eq!(again, expected);
@@ -832,51 +1031,215 @@ mod tests {
     #[test]
     fn test_relocate_keeps_the_id_and_flags() {
         let env = Env::new();
-        let (old, new) = (env.doc("old.md"), env.doc("new.md"));
+        let old = env.doc("old.md");
         let entry = upsert_in(&env.home(), &old, "old", Some("d"), None).unwrap();
-        set_flag_in(&env.home(), &entry.local_id, "pinned", true).unwrap();
+        for flag in ["pinned", "archived"] {
+            set_flag_in(&env.home(), &entry.local_id, flag, true).unwrap();
+        }
+        let new = env.stored("new.md");
+        std::fs::remove_file(&old).unwrap();
 
-        let moved = relocate_in(&env.home(), &entry.local_id, &new).unwrap();
+        let moved = relocate_in(&env.home(), &entry.local_id, &new, false).unwrap();
         let expected = IndexEntry {
             path: new.to_string_lossy().into_owned(),
             slug: "new".into(),
-            ..entry.clone()
+            pinned: true,
+            archived: true,
+            ..entry
         };
         assert_eq!(moved, Some(expected.clone()));
-        assert_eq!(env.flags(&entry.local_id), (true, false, false));
-        // To where it already is.
-        let again = relocate_in(&env.home(), &entry.local_id, &new).unwrap();
-        assert_eq!(again, Some(expected.clone()));
         assert_eq!(read_index_in(&env.home()).unwrap(), [expected]);
-        assert_eq!(relocate_in(&env.home(), "unknown", &old).unwrap(), None);
+        assert_eq!(
+            relocate_in(&env.home(), "unknown", &new, false).unwrap(),
+            None
+        );
+        let nowhere = Path::new("/nowhere/x.md");
+        let unknown = relocate_in(&env.home(), "unknown", nowhere, false).unwrap();
+        assert_eq!(unknown, None, "without telling about the path");
     }
 
     #[test]
-    fn test_relocate_takes_over_the_entry_at_the_new_path() {
+    fn test_relocate_refuses_what_is_no_free_document() {
         let env = Env::new();
-        let (old, new) = (env.doc("old.md"), env.doc("new.md"));
+        let old = env.stored("old.md");
         let entry = env.add(&old);
-        // Moved by hand, then committed and shared there.
-        let other = upsert_in(&env.home(), &new, "new", Some("d"), Some("https://one")).unwrap();
-        set_flag_in(&env.home(), &other.local_id, "excluded", true).unwrap();
-        let sql = "UPDATE documents SET last_opened = '5' WHERE local_id = ?1";
-        let conn = state::open(&env.home()).unwrap();
-        conn.execute(sql, [&other.local_id]).unwrap();
-
-        let moved = relocate_in(&env.home(), &entry.local_id, &new).unwrap();
-        let expected = IndexEntry {
-            local_id: entry.local_id,
-            excluded: true,
-            last_opened: Some("5".into()),
-            ..other
+        let refused = |path: &Path| {
+            let result = relocate_in(&env.home(), &entry.local_id, path, false);
+            let error = format!("{:#}", result.unwrap_err());
+            let unchanged = read_index_in(&env.home()).unwrap();
+            assert!(unchanged.iter().any(|e| e.path == entry.path), "{error}");
+            error
         };
-        assert_eq!(moved, Some(expected.clone()));
-        assert_eq!(env.flags(&expected.local_id), (false, true, false));
-        assert_eq!(read_index_in(&env.home()).unwrap(), [expected]);
-        let opened: String = conn
-            .query_row("SELECT last_opened FROM documents", [], |r| r.get(0))
+        let new = env.stored("new.md");
+        let error = refused(&new);
+        assert!(error.contains("still at"), "{error}");
+
+        std::fs::remove_file(&old).unwrap();
+        let error = refused(&env.doc("plain.md"));
+        assert!(error.contains("no store found"), "{error}");
+        let error = refused(new.parent().unwrap());
+        assert!(error.contains("expected a .md file"), "{error}");
+        let empty = env.stored("empty.md");
+        std::fs::remove_file(&empty).unwrap();
+        let error = refused(&empty);
+        assert!(error.contains("file not found"), "{error}");
+        // Nor what can't be read like a file.
+        std::fs::create_dir(&empty).unwrap();
+        let error = refused(&empty);
+        assert!(error.contains("not a regular file"), "{error}");
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&empty).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&empty).status();
+            assert!(made.unwrap().success());
+            let error = refused(&empty);
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+        let other = env.add(&new);
+        // Another spelling of its path.
+        let error = refused(&new.parent().unwrap().join("./new.md"));
+        assert!(error.contains("already in the list"), "{error}");
+        // On a disk that ignores case, this is the same file.
+        let other_case = new.with_file_name("NEW.md");
+        if other_case.exists() {
+            let error = refused(&other_case);
+            assert!(error.contains("already in the list"), "{error}");
+        }
+        assert!(read_index_in(&env.home()).unwrap().contains(&other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_directory_that_became_a_symlink_is_no_relocation() {
+        let env = Env::new();
+        let root = std::fs::canonicalize(env.tmp.path()).unwrap();
+        let (before, after) = (root.join("notes"), root.join("synced"));
+        std::fs::create_dir(&before).unwrap();
+        let doc = env.doc("notes/a.md");
+        Store::init(&before, "a").unwrap();
+        let entry = env.add(&doc);
+        std::fs::rename(&before, &after).unwrap();
+        std::os::unix::fs::symlink(&after, &before).unwrap();
+        for dir in [&before, &after] {
+            let store = Store::open_for_file(&dir.join("a.md")).unwrap();
+            assert!(is_at(&entry, &store).unwrap());
+        }
+        let other = Store::open_for_file(&env.stored("b.md")).unwrap();
+        assert!(!is_at(&entry, &other).unwrap());
+
+        // The old path as an error shows it, which is the one in the index.
+        let home = home::verso_home_dir().unwrap();
+        let entry = upsert_in(&home, &before.join("a.md"), "a", None, None).unwrap();
+        let sql = "UPDATE documents SET path = ?2 WHERE local_id = ?1";
+        let conn = state::open(&home).unwrap();
+        conn.execute(sql, (&entry.local_id, doc.to_str().unwrap()))
             .unwrap();
-        assert_eq!(opened, "5");
+        std::fs::remove_file(after.join("a.md")).unwrap();
+        let moved = relocate_from(&doc, &root.join("b.md")).unwrap();
+        assert_eq!(moved.local_id, entry.local_id);
+    }
+
+    #[test]
+    fn test_relocating_only_the_same_document() {
+        let env = Env::new();
+        let shared = |name: &str, url: &str, doc_id: &str| {
+            let path = env.stored(name);
+            let store = Store::open_for_file(&path).unwrap();
+            let mut config = store.read_config().unwrap();
+            let remote = verso_core::store::RemoteConfig {
+                url: url.into(),
+                doc_id: doc_id.into(),
+                ..Default::default()
+            };
+            config.remotes.insert("origin".into(), remote);
+            store.write_config(&config).unwrap();
+            path
+        };
+        let missing = |path: PathBuf| {
+            let entry = env.add(&path);
+            std::fs::remove_file(path).unwrap();
+            entry
+        };
+        let relocate = |entry: &IndexEntry, path: &Path| {
+            relocate_in(&env.home(), &entry.local_id, path, true).map(|e| e.unwrap().path)
+        };
+        let known = missing(shared("known.md", "https://one", "d1"));
+        let local = missing(env.stored("local.md"));
+        let half = missing(shared("half.md", "https://one", ""));
+        let same = shared("same.md", "https://one/", "d1");
+        let others = [
+            shared("other.md", "https://one", "d2"),
+            shared("other-server.md", "https://two", "d1"),
+            shared("other-half.md", "https://one", ""),
+            env.stored("unshared.md"),
+            env.doc("plain.md"),
+            PathBuf::from("/nowhere/x.md"),
+        ];
+        // Nothing to compare: not even what looks the same is accepted.
+        let tries = others
+            .iter()
+            .flat_map(|o| [(&known, o), (&local, o), (&half, o)]);
+        for (entry, path) in tries.chain([(&local, &same), (&half, &same)]) {
+            let error = relocate(entry, path).unwrap_err().to_string();
+            let command = crate::cli::verso_command(
+                &["daemon", "relocate"],
+                &[&entry.path, path.to_str().unwrap()],
+                cfg!(windows),
+            );
+            let shown = home::display_path(path.to_str().unwrap());
+            let expected = format!(
+                "verso can't confirm from here that this document is now at {shown}\n  \
+                 hint: if it is, run `{command}` in a terminal"
+            );
+            assert_eq!(error, expected, "tells nothing about the path");
+            let now = find(
+                &state::open(&env.home()).unwrap(),
+                "local_id",
+                &entry.local_id,
+            );
+            assert_eq!(now.unwrap().as_ref(), Some(entry));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Made to look the same, but it leads to another file, now or later.
+            let planted = shared("planted.md", "https://one", "d1");
+            std::fs::remove_file(&planted).unwrap();
+            symlink(env.doc("private.md"), &planted).unwrap();
+            let error = relocate(&known, &planted).unwrap_err().to_string();
+            assert!(error.contains("can't confirm from here"), "{error}");
+            std::fs::remove_file(&planted).unwrap();
+            std::fs::write(&planted, "# Doc\n").unwrap();
+            let store = planted.with_file_name(".verso.planted");
+            std::fs::rename(&store, planted.with_file_name("store")).unwrap();
+            symlink(planted.with_file_name("store"), &store).unwrap();
+            let error = relocate(&known, &planted).unwrap_err().to_string();
+            assert!(error.contains("can't confirm from here"), "{error}");
+        }
+        assert_eq!(relocate(&known, &same).unwrap(), same.to_str().unwrap());
+    }
+
+    #[test]
+    fn test_relocate_notes_the_remote_of_the_document_there() {
+        let env = Env::new();
+        let old = env.doc("old.md");
+        let id = upsert_in(&env.home(), &old, "old", Some("d1"), Some("https://one"))
+            .unwrap()
+            .local_id;
+        std::fs::remove_file(&old).unwrap();
+        let new = env.stored("new.md");
+        let store = Store::open_for_file(&new).unwrap();
+        let mut config = store.read_config().unwrap();
+        let remote = verso_core::store::RemoteConfig {
+            url: "https://two".into(),
+            doc_id: "d2".into(),
+            ..Default::default()
+        };
+        config.remotes.insert("origin".into(), remote);
+        store.write_config(&config).unwrap();
+        let moved = relocate_in(&env.home(), &id, &new, false).unwrap().unwrap();
+        assert_eq!(moved.doc_id.as_deref(), Some("d2"));
+        assert_eq!(moved.remote_url.as_deref(), Some("https://two"));
     }
 
     #[test]
@@ -954,30 +1317,6 @@ mod tests {
             .read_if_changed_in(&env.home(), Some(stamp))
             .unwrap()
             .is_none());
-    }
-
-    #[test]
-    fn test_relocate_takes_a_url_only_with_its_id() {
-        type Remote = (Option<&'static str>, Option<&'static str>);
-        let (one, two) = (Some("https://one"), Some("https://two"));
-        let cases: [(Remote, Remote, Remote); 5] = [
-            ((None, None), (Some("d"), two), (Some("d"), two)),
-            ((Some("d"), None), (Some("d"), two), (Some("d"), two)),
-            ((Some("d"), None), (Some("other"), two), (Some("d"), None)),
-            ((Some("d"), one), (Some("d"), two), (Some("d"), one)),
-            ((Some("d"), one), (None, None), (Some("d"), one)),
-        ];
-        for (own, other, expected) in cases {
-            let env = Env::new();
-            let (old, new) = (env.doc("old.md"), env.doc("new.md"));
-            let id = upsert_in(&env.home(), &old, "old", own.0, own.1)
-                .unwrap()
-                .local_id;
-            upsert_in(&env.home(), &new, "new", other.0, other.1).unwrap();
-            let moved = relocate_in(&env.home(), &id, &new).unwrap().unwrap();
-            let remote = (moved.doc_id.as_deref(), moved.remote_url.as_deref());
-            assert_eq!(remote, expected, "{own:?} onto {other:?}");
-        }
     }
 
     #[test]

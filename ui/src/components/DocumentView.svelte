@@ -11,7 +11,7 @@
   import rehypeAutolinkHeadings from 'rehype-autolink-headings';
   import rehypeSanitize from 'rehype-sanitize';
   import rehypeStringify from 'rehype-stringify';
-  import { doc, comments, suggestions, contributors, outlineItems, activeHeadingId, titleHeadingInView, scrollToAnchorRequest, showSuggestionHistory, reviewPanelOpen, reviewPanelScrollToThread, showResolvedComments, sidebarOpen, outlinePaneOpen, openThreadRequest, selectedRevision, revisions, takeModeSwitchAnchor, currentDocId, savesSettling } from '../lib/stores';
+  import { doc, comments, suggestions, contributors, outlineItems, activeHeadingId, titleHeadingInView, scrollToAnchorRequest, showSuggestionHistory, reviewPanelOpen, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, showResolvedComments, sidebarOpen, outlinePaneOpen, openThreadRequest, selectedRevision, revisions, takeModeSwitchAnchor, currentDocId, savesSettling } from '../lib/stores';
   import { restoreReadAnchor, type ModeSwitchAnchor } from '../lib/modeSwitchAnchor';
   import { oldRevisionView, viewRevision } from '../lib/revisionView';
   import { activeHeadingAt } from '../lib/outlineTracking';
@@ -44,7 +44,7 @@
     unmergeStackedStops,
   } from '../lib/nestedHighlights';
   import type { Comment, Suggestion } from '../lib/types';
-  import { parseAnchorFragment, parseCommentFragment, findTextInDom, findTextBySourcePosition, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
+  import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, findTextBySourcePosition, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
   import { linkBase } from '../lib/api';
   import { addDirAuto, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
   import { clickedMarker, onTaskBox, renderedMarkers, retargetToNearestBox, syncTaskBoxes } from '../lib/taskBoxes';
@@ -981,6 +981,14 @@
     // Non-comment hash — clear any pending comment deep link
     pendingCommentFragment = null;
 
+    // Suggestion deep link: #suggestion=<id>
+    pendingSuggestionFragment = parseSuggestionFragment(hash);
+    if (pendingSuggestionFragment) {
+      // Otherwise once they are loaded.
+      if (get(suggestions).length > 0) followSuggestionFragment();
+      return;
+    }
+
     const anchor = parseAnchorFragment(hash);
     if (anchor) {
       // Text-anchor deep link: #anchor=...&prefix=...&suffix=...
@@ -1002,6 +1010,44 @@
 
   // Plain let — only written in callbacks, never read in the template; $state not needed.
   let pendingCommentFragment: string | null = null;
+  let pendingSuggestionFragment: string | null = null;
+
+  function followSuggestionFragment() {
+    const id = pendingSuggestionFragment;
+    pendingSuggestionFragment = null;
+    // The URL may have changed while the suggestions were loading.
+    if (id && parseSuggestionFragment(window.location.hash) === id) void handleSuggestionDeepLink(id);
+  }
+
+  /** Scroll to a suggestion and open its popover, or its card in the review
+   *  panel if it has no highlight. */
+  async function handleSuggestionDeepLink(id: string) {
+    cancelPendingThreadOpen();
+    const seq = threadOpenSeq;
+    const suggestion = get(suggestions).find(s => s.id === id);
+    if (!suggestion) return;
+    // As for comments, only the latest text has the highlight.
+    if (isViewingOldRevision()) await viewRevision(null).catch(() => {});
+    if (suggestion.status !== 'pending') showSuggestionHistory.set(true);
+    // One tick renders, the next highlights.
+    await tick();
+    await tick();
+    if (seq !== threadOpenSeq || isViewingOldRevision()) return;
+    const findMark = () => contentEl?.querySelector<HTMLElement>(`mark.suggestion-hl[data-suggestion-id="${CSS.escape(id)}"]`);
+    const article = contentEl?.querySelector('.prose');
+    const range = findMark() && article ? locateAnchor(article, suggestion.anchor, docDefinitions()) : null;
+    if (!range) {
+      reviewPanelOpen.set(true);
+      reviewPanelScrollToSuggestion.set(id);
+      return;
+    }
+    onceScrolledTo(scrollToAndHighlight(range)[0], untilDone(() => {
+      if (seq !== threadOpenSeq) return true;
+      const mark = findMark();
+      if (mark) openHighlight(mark);
+      return !!mark;
+    }));
+  }
 
   function openReviewPanelForThread(root: Comment) {
     // Ensure resolved threads are visible if this comment is resolved.
@@ -1106,53 +1152,58 @@
         }
         return false;
       });
-      // Wait for scroll to finish before measuring position. scrollend fires
-      // on the element that scrolled and doesn't bubble: listen on the
-      // document's scroll container.
-      const scroller = contentEl?.closest('.content-area');
-      if (scroller) {
-        // Nothing to wait for when the passage is already where the scroll
-        // will put it: open right away instead of after the fallback timer.
-        // scrollToAndHighlight centers its first mark, and the smooth scroll
-        // hasn't moved yet, so compare against that target directly.
-        const mark = flashMarks[0];
-        if (mark) {
-          const rect = mark.getBoundingClientRect();
-          const view = scroller.getBoundingClientRect();
-          const maxTop = scroller.scrollHeight - scroller.clientHeight;
-          const target = Math.min(
-            maxTop,
-            Math.max(0, scroller.scrollTop + (rect.top + rect.height / 2) - (view.top + view.height / 2)),
-          );
-          if (Math.abs(target - scroller.scrollTop) < 1) positionPopover();
-        }
-      }
-      // Open once the scroll settles: on scrollend, or once scroll events
-      // stop for a moment (no scrollend support), or after a second if the
-      // scroll never starts. A fixed timer alone could fire mid-scroll on a
-      // long document, opening the popover while its passage is still off
-      // screen, which closes it again at once.
-      const target: EventTarget = scroller || document.scrollingElement || document;
-      let timer: ReturnType<typeof setTimeout>;
-      const stopWaiting = () => {
-        clearTimeout(timer);
-        target.removeEventListener('scrollend', settle);
-        target.removeEventListener('scroll', onScroll);
-        if (stopThreadOpenWait === stopWaiting) stopThreadOpenWait = null;
-      };
-      const settle = () => {
-        stopWaiting();
-        positionPopover();
-      };
-      const onScroll = () => {
-        clearTimeout(timer);
-        timer = setTimeout(settle, 150);
-      };
-      target.addEventListener('scrollend', settle);
-      target.addEventListener('scroll', onScroll, { passive: true });
-      timer = setTimeout(settle, 1000);
-      stopThreadOpenWait = stopWaiting;
+      onceScrolledTo(flashMarks[0], positionPopover);
     }
+  }
+
+  /** Call `open` once the smooth scroll that centers `mark` has settled. It
+   *  can be called more than once. */
+  function onceScrolledTo(mark: HTMLElement | undefined, open: () => unknown) {
+    // Wait for scroll to finish before measuring position. scrollend fires
+    // on the element that scrolled and doesn't bubble: listen on the
+    // document's scroll container.
+    const scroller = contentEl?.closest('.content-area');
+    if (scroller) {
+      // Nothing to wait for when the passage is already where the scroll
+      // will put it: open right away instead of after the fallback timer.
+      // scrollToAndHighlight centers its first mark, and the smooth scroll
+      // hasn't moved yet, so compare against that target directly.
+      if (mark) {
+        const rect = mark.getBoundingClientRect();
+        const view = scroller.getBoundingClientRect();
+        const maxTop = scroller.scrollHeight - scroller.clientHeight;
+        const target = Math.min(
+          maxTop,
+          Math.max(0, scroller.scrollTop + (rect.top + rect.height / 2) - (view.top + view.height / 2)),
+        );
+        if (Math.abs(target - scroller.scrollTop) < 1) open();
+      }
+    }
+    // Open once the scroll settles: on scrollend, or once scroll events
+    // stop for a moment (no scrollend support), or after a second if the
+    // scroll never starts. A fixed timer alone could fire mid-scroll on a
+    // long document, opening the popover while its passage is still off
+    // screen, which closes it again at once.
+    const target: EventTarget = scroller || document.scrollingElement || document;
+    let timer: ReturnType<typeof setTimeout>;
+    const stopWaiting = () => {
+      clearTimeout(timer);
+      target.removeEventListener('scrollend', settle);
+      target.removeEventListener('scroll', onScroll);
+      if (stopThreadOpenWait === stopWaiting) stopThreadOpenWait = null;
+    };
+    const settle = () => {
+      stopWaiting();
+      open();
+    };
+    const onScroll = () => {
+      clearTimeout(timer);
+      timer = setTimeout(settle, 150);
+    };
+    target.addEventListener('scrollend', settle);
+    target.addEventListener('scroll', onScroll, { passive: true });
+    timer = setTimeout(settle, 1000);
+    stopThreadOpenWait = stopWaiting;
   }
 
   // Plain let — flag only read/written in callbacks; $state not needed.
@@ -1345,7 +1396,10 @@
   });
 
   $effect(() => {
-    return suggestions.subscribe(() => { void scheduleHighlightSuggestions(); });
+    return suggestions.subscribe(async all => {
+      await scheduleHighlightSuggestions();
+      if (pendingSuggestionFragment && all.length > 0) followSuggestionFragment();
+    });
   });
 
   $effect(() => {

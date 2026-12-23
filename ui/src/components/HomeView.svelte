@@ -1,13 +1,14 @@
 <script lang="ts">
   import { loadRecentDocs, type RecentEntry } from '../lib/recentDocs';
   import { getWorkspaceDocs, UnreadableReplyError } from '../lib/api';
-  import { getCapabilities, type DaemonDocument } from '../lib/daemonApi';
-  import { asWorkspaceDoc, followDocuments } from '../lib/liveDocuments';
+  import { getCapabilities, MAX_OPEN_ITEMS, type DaemonDocument, type OpenItem } from '../lib/daemonApi';
+  import { asWorkspaceDoc, followDocuments, listOf, type DocList } from '../lib/liveDocuments';
   import { signedOutOf, workspaceDocs } from '../lib/stores';
   import { docHref, docFilePath } from '../lib/localNav';
   import { IS_VSO_PUB, landingUrl, showHomeIntro } from '../lib/vsoPub';
   import type { WorkspaceDoc } from '../lib/types';
   import LiveDocumentList from './LiveDocumentList.svelte';
+  import OpenItemList from './OpenItemList.svelte';
 
   // Local: the daemon's documents, or the ones `verso serve` is serving.
   // Hosted: recently visited.
@@ -21,6 +22,40 @@
   // lists what it serves.
   let liveDocs = $state.raw<DaemonDocument[] | null>(null);
   let showSync = $state(false);
+  let showControls = $state(false);
+  // Null until fetched.
+  let openItems = $state.raw<OpenItem[] | null>(null);
+  let openItemsFailed = $state(false);
+
+  // Which list is shown is in the URL, so that Back from a document leads to it.
+  type View = DocList | 'review';
+  const viewFromUrl = (): View => {
+    const name = window.location.hash.slice(1);
+    return name === 'review' || name === 'archived' || name === 'missing' ? name : 'documents';
+  };
+  let view = $state(viewFromUrl());
+  $effect(() => {
+    const update = () => { view = viewFromUrl(); };
+    window.addEventListener('hashchange', update);
+    return () => window.removeEventListener('hashchange', update);
+  });
+
+  const lists = $derived({
+    documents: (liveDocs ?? []).filter(d => listOf(d) === 'documents'),
+    archived: (liveDocs ?? []).filter(d => listOf(d) === 'archived'),
+    missing: (liveDocs ?? []).filter(d => listOf(d) === 'missing'),
+  });
+  const views = $derived.by(() => {
+    const items = openItems?.length;
+    const all: { name: View; label: string; count: string }[] = [
+      { name: 'documents', label: 'documents', count: `${lists.documents.length}` },
+      { name: 'review', label: 'to review', count: items === undefined ? '' : items >= MAX_OPEN_ITEMS ? `${items}+` : `${items}` },
+      { name: 'archived', label: 'archived', count: `${lists.archived.length}` },
+      { name: 'missing', label: 'not found', count: `${lists.missing.length}` },
+    ];
+    // Without a document in them, the last two are only in the way.
+    return all.filter(v => v.name === 'documents' || v.name === 'review' || v.name === view || v.count !== '0');
+  });
 
   $effect(() => {
     if (!local) {
@@ -42,14 +77,16 @@
         if (stopped) return;
         if (capabilities?.localDocuments) {
           showSync = capabilities.backgroundSync;
+          showControls = capabilities.documentControls;
           unfollow = followDocuments(docs => {
-            // Not for an empty list: `/` might send the browser back here.
-            const mayLeave = liveDocs === null && docs.length > 0;
-            if (show(docs.map(asWorkspaceDoc), mayLeave)) liveDocs = docs;
+            // Also with a single document: its controls, and what there is to
+            // review in it, are here. (`/` goes to the document.)
+            show(docs.filter(d => d.state !== 'MISSING').map(asWorkspaceDoc), false);
+            liveDocs = docs;
           }, () => { localState = 'unreadable'; }, () => {
             // A list on view stays; the top bar says that it isn't live.
             if (liveDocs === null) localState = 'error';
-          });
+          }, items => { openItems = items; }, () => { openItemsFailed = true; });
           return;
         }
         const docs = await getWorkspaceDocs();
@@ -70,15 +107,14 @@
   }
 
   /** Show `docs`, or, on arriving here (`mayLeave`), go to the only one. */
-  function show(docs: WorkspaceDoc[], mayLeave: boolean): boolean {
+  function show(docs: WorkspaceDoc[], mayLeave: boolean): void {
     // One document has nothing to list: show it.
     if (mayLeave && docs.length <= 1) {
       window.location.replace(docs.length === 1 ? docHref(docs[0]) : '/');
-      return false;
+      return;
     }
     workspaceDocs.set(docs);
     localState = 'ready';
-    return true;
   }
 
   function formatDate(iso: string): string {
@@ -111,7 +147,23 @@
           This page and the server may be from different versions. Reload the page. If that doesn't help, verso may need to be updated or restarted.
         </p>
       {:else if localState === 'ready' && liveDocs}
-        <LiveDocumentList docs={liveDocs} {showSync} />
+        <nav class="views" aria-label="Lists">
+          {#each views as v (v.name)}
+            <a href="#{v.name}" aria-current={view === v.name ? 'page' : undefined}>{v.label} <span class="count">{v.count}</span></a>
+          {/each}
+        </nav>
+        {#if view === 'review'}
+          {#if openItems}
+            <OpenItemList items={openItems} />
+          {:else}
+            <!-- Once there is a list, it stays when fetching it again fails. -->
+            <p class="empty-state" role="status">
+              {#if openItemsFailed}Can't load the comments and suggestions. Still trying.{:else}Loading…{/if}
+            </p>
+          {/if}
+        {:else}
+          <LiveDocumentList docs={lists[view]} list={view} hasOthers={liveDocs.length > 0} {showSync} {showControls} />
+        {/if}
       {:else if localState === 'ready'}
         <ul class="doc-list">
           {#each $workspaceDocs as d (d.local_id)}
@@ -181,6 +233,45 @@
     color: var(--ink);
     margin: 0 0 24px 0;
     letter-spacing: -0.01em;
+  }
+
+  .views {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 20px;
+    margin: 0 0 16px;
+    padding: 0 12px;
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+  }
+
+  .views a {
+    padding: 4px 0;
+    color: var(--ink-faint);
+    text-decoration: none;
+    border-bottom: 1px solid transparent;
+  }
+
+  .views a[aria-current] {
+    color: var(--ink);
+    border-bottom-color: var(--accent);
+  }
+
+  @media (hover: hover) {
+    .views a:hover {
+      color: var(--ink);
+    }
+  }
+
+  .views a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  @media (pointer: coarse) {
+    .views a {
+      padding: 12px 0;
+    }
   }
 
   .home-intro {
