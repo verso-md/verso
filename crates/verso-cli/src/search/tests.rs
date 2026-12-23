@@ -615,6 +615,36 @@ fn a_first_build_elsewhere_is_waited_for() {
     });
 }
 
+#[test]
+fn documents_not_indexed_yet_are_waited_for() {
+    let mut library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    library.write("b.md", "# B\n\ntext\n");
+    let lock = try_lock(&library.root()).unwrap().unwrap();
+    // One of the two is better than nothing.
+    let outcome = library.run(&library.options("text"));
+    assert_eq!(outcome.freshness, Freshness::Snapshot);
+    assert_eq!(slugs(&outcome.results), ["a"]);
+    library.paths = vec![library.file("b.md")];
+    assert_still_building(&library);
+    drop(lock);
+    assert_eq!(library.slugs("text"), ["b"]);
+}
+
+#[test]
+fn a_checked_index_stays_searchable_when_another_process_resets_it() {
+    let library = Library::new(&[("a.md", "# A\n\ntext\n")]);
+    library.search("text");
+    let scope = [library.key("a.md")];
+    let (snapshot, _) = check_unchanged(&library.data(), &scope).unwrap().unwrap();
+    remove_index(&library.data());
+    fs::create_dir_all(lexical_dir(&library.data())).unwrap();
+    LexicalIndex::create(&lexical_dir(&library.data())).unwrap();
+    assert_eq!(snapshot.search("text", &scope, 10, 1).unwrap().len(), 1);
+    // The empty index isn't what the manifest describes.
+    assert!(check_unchanged(&library.data(), &scope).unwrap().is_none());
+}
+
 /// Check that a search that can't wait fails, as opposed to finding nothing.
 fn assert_still_building(library: &Library) {
     let error = search_in(&library.root(), &library.options("text"), Duration::ZERO).unwrap_err();

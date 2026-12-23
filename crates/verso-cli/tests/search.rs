@@ -482,7 +482,8 @@ fn searches_at_the_same_time_all_find_the_document() {
             let out = search.wait_with_output().unwrap();
             assert!(out.status.success(), "{out:?}");
             assert!(out.stdout.starts_with(b"1. A (a.md)"), "{round}: {out:?}");
-            assert!(out.stderr.is_empty(), "{round}: {out:?}");
+            // While one updates the index, others may say so.
+            assert!(round == 0 || out.stderr.is_empty(), "{out:?}");
         }
     }
 }

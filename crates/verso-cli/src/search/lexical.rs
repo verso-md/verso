@@ -62,6 +62,7 @@ pub(super) fn analyzer() -> TextAnalyzer {
         .build()
 }
 
+#[derive(Clone, Copy)]
 struct Fields {
     record_kind: Field,
     path_exact: Field,
@@ -162,7 +163,7 @@ impl LexicalIndex {
     }
 
     /// A view of the last commit, which later ones don't affect.
-    pub fn snapshot(&self) -> tantivy::Result<Snapshot<'_>> {
+    pub fn snapshot(&self) -> tantivy::Result<Snapshot> {
         let reader = self
             .index
             .reader_builder()
@@ -170,9 +171,24 @@ impl LexicalIndex {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
         Ok(Snapshot {
-            fields: &self.fields,
+            fields: self.fields,
             searcher: reader.searcher(),
         })
+    }
+
+    /// A view of the last commit if it is the one with this fingerprint.
+    pub fn snapshot_of(&self, fingerprint: &str) -> tantivy::Result<Option<Snapshot>> {
+        let commit = self.index.load_metas()?;
+        if commit.payload.as_deref() != Some(fingerprint) {
+            return Ok(None);
+        }
+        let snapshot = self.snapshot()?;
+        // Another process may have replaced it since, perhaps with an empty
+        // index that it is about to fill.
+        let committed: HashSet<_> = commit.segments.iter().map(|s| s.id()).collect();
+        let segments = snapshot.searcher.segment_readers().iter();
+        let opened: HashSet<_> = segments.map(|s| s.segment_id()).collect();
+        Ok((committed == opened).then_some(snapshot))
     }
 }
 
@@ -276,8 +292,8 @@ impl Writer<'_> {
     }
 }
 
-pub struct Snapshot<'a> {
-    fields: &'a Fields,
+pub struct Snapshot {
+    fields: Fields,
     searcher: Searcher,
 }
 
@@ -345,7 +361,7 @@ impl SegmentCollector for SegmentBest {
     }
 }
 
-impl Snapshot<'_> {
+impl Snapshot {
     pub fn is_empty(&self) -> bool {
         self.searcher.num_docs() == 0
     }
@@ -734,7 +750,7 @@ impl Snapshot<'_> {
 /// averages over all records. Only one record per document has a title, so
 /// every title would seem far too long, more so the more sections there are,
 /// and a title match would end up below a mention in the text.
-impl Bm25StatisticsProvider for Snapshot<'_> {
+impl Bm25StatisticsProvider for Snapshot {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
         let f = self.fields;
         let tokens = Bm25StatisticsProvider::total_num_tokens(&self.searcher, field)?;
