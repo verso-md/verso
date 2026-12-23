@@ -438,7 +438,7 @@ async function rustCrates() {
   if (version.trim() !== `cargo-about ${CARGO_ABOUT}`) {
     throw new Error(
       `this needs cargo-about ${CARGO_ABOUT}, and found ${version.trim()}. ` +
-        `Run: cargo install --locked cargo-about@${CARGO_ABOUT}`,
+        `Run: cargo install --locked cargo-about@${CARGO_ABOUT} --features cli`,
     );
   }
 

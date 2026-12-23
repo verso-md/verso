@@ -73,7 +73,7 @@ audit:
 
 # What needs which notice, and why: docs/dev/releasing.md, "Third-party notices".
 #
-# Rewrite the third-party notices after a dependency changed (requires: cargo install --locked cargo-about@0.9.3)
+# Rewrite the third-party notices after a dependency changed (requires: cargo install --locked cargo-about@0.9.3 --features cli)
 notices:
     cd ui && npm install
     node scripts/notices/generate.mjs

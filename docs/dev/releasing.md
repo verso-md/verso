@@ -76,7 +76,7 @@ is out of date. After changing a dependency, run `just notices` and commit the
 result. That needs cargo-about, in the version CI uses:
 
 ```sh
-cargo install --locked cargo-about@0.9.3
+cargo install --locked cargo-about@0.9.3 --features cli
 just notices
 ```
 

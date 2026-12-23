@@ -27,7 +27,7 @@ This builds the UI if it changed, then runs `ui-check` (svelte-check), `ui-test`
 
 The local git hooks are a fast subset, not a full gate: the pre-commit hook runs `just fmt-check`, and the pre-push hook runs `just fmt-check && just lint`. Tests and the UI build only run in the full `just check` and in CI, so run `just check` before pushing anything you want to be confident about.
 
-If you add, update or remove a dependency in `Cargo.lock` or `ui/package-lock.json`, also run `just notices` and commit the result. It rewrites `crates/verso-cli/THIRD-PARTY-NOTICES.txt`, the licenses that ship with the binary, and needs `cargo install --locked cargo-about@0.9.3`. It fails if a dependency's license isn't on the allowed list; [Third-party notices](docs/dev/releasing.md#third-party-notices) says what to do then.
+If you add, update or remove a dependency in `Cargo.lock` or `ui/package-lock.json`, also run `just notices` and commit the result. It rewrites `crates/verso-cli/THIRD-PARTY-NOTICES.txt`, the licenses that ship with the binary, and needs `cargo install --locked cargo-about@0.9.3 --features cli`. It fails if a dependency's license isn't on the allowed list; [Third-party notices](docs/dev/releasing.md#third-party-notices) says what to do then.
 
 ## Workspace layout
 
