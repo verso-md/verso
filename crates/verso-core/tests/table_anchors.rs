@@ -1,7 +1,7 @@
 //! How well comments and suggestions keep their place in Markdown tables.
 //!
 //! These tests record what re-anchoring does **today**, right or wrong. A case where
-//! it attaches to the wrong cell is marked `WRONG`, so that a fix shows up as a
+//! it attaches to the wrong cell is [`Wrong`], so that a fix shows up as a
 //! changed test. Nothing here says that such a case is how it should be.
 //!
 //! - One test per kind of edit, on one table, with an anchor on each kind of target.
@@ -225,18 +225,16 @@ impl Rendered {
         }
     }
 
-    /// Whether `span` has text of `target`, and of no cell that isn't part of it.
-    fn is_on(&self, span: &Range<usize>, target: Target) -> bool {
-        let mut touched = self
-            .cells
+    /// For each cell that `span` has text of, whether it is part of `target`.
+    fn touched(&self, span: &Range<usize>, target: Target) -> Vec<bool> {
+        self.cells
             .iter()
             .filter(|(_, _, cell)| span.start < cell.end && cell.start < span.end)
-            .peekable();
-        touched.peek().is_some()
-            && touched.all(|&(row, col, _)| match target {
+            .map(|&(row, col, _)| match target {
                 Target::Cell(..) => target == Target::Cell(row, col),
                 _ => target.row() == row,
             })
+            .collect()
     }
 }
 
@@ -244,20 +242,20 @@ impl Rendered {
 // Re-anchoring and its result
 // ---------------------------------------------------------------------------
 
-/// Where a re-anchored record is. "On" the target means that its span has text of the
-/// anchored cell or row and of no other cell. It can still be shorter than the target, as
-/// after a fuzzy match for a row, or begin in the line of dashes.
+/// Where a re-anchored record is. This goes by the cells whose text its span has some of.
+/// So the span can still be shorter than the target, as after a fuzzy match for a row, or
+/// begin in the line of dashes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
-    /// Attached to the anchored cell or row.
+    /// Attached to the anchored cell or row, and to no other cell.
     Right,
-    /// Stale, and still on the anchored cell or row, or (a suggestion) not moved.
+    /// Stale, with some text of the anchored cell or row, and maybe of a cell next to it.
+    /// Or a stale suggestion, which isn't moved.
     Stale,
-    /// Stale, on other text than the anchored cell or row. Only comments: a stale
-    /// suggestion isn't moved.
+    /// Stale, with no text of the anchored cell or row. Only comments.
     StaleElsewhere,
     Orphaned,
-    /// Attached to other text than the anchored cell or row.
+    /// Attached, with text of another cell.
     Wrong,
 }
 
@@ -296,12 +294,13 @@ fn records(old: &Rendered, target: Target) -> [Value; 2] {
 
 fn outcome(after: &Value, new: &Rendered, target: Target) -> Outcome {
     let anchor = anchor_of(after);
-    let on_target = new.is_on(&(anchor.start..anchor.end), target);
+    let touched = new.touched(&(anchor.start..anchor.end), target);
+    let is_on_target = touched.contains(&true);
     match after["anchor_state"].as_str().unwrap_or("attached") {
-        "attached" if on_target => Right,
+        "attached" if is_on_target && !touched.contains(&false) => Right,
         "attached" => Wrong,
         // Not moved, so its offsets are for the old text.
-        "stale" if on_target || after["type"] == "suggestion" => Stale,
+        "stale" if is_on_target || after["type"] == "suggestion" => Stale,
         "stale" => StaleElsewhere,
         "orphaned" => Orphaned,
         other => panic!("unknown state {other}"),
@@ -1441,9 +1440,9 @@ const OUTCOMES: &str = "\
 | Rows shuffled | 400 | 106 | 242 | 19 | 27 | 6 | 106 | 261 | 27 | 6 |
 | Anchored row moved | 400 | 43 | 282 | 27 | 31 | 17 | 43 | 309 | 31 | 17 |
 | Column added | 500 | 117 | 353 | 1 | 29 | 0 | 116 | 355 | 29 | 0 |
-| Another column removed | 500 | 72 | 273 | 29 | 126 | 0 | 72 | 302 | 126 | 0 |
+| Another column removed | 500 | 72 | 299 | 3 | 126 | 0 | 72 | 302 | 126 | 0 |
 | Anchored column removed | 300 | 0 | 0 | 7 | 293 | 0 | 0 | 7 | 293 | 0 |
-| Column moved | 500 | 50 | 287 | 21 | 141 | 1 | 50 | 308 | 141 | 1 |
+| Column moved | 500 | 50 | 308 | 0 | 141 | 1 | 50 | 308 | 141 | 1 |
 | Column widths changed | 500 | 424 | 0 | 0 | 75 | 1 | 424 | 0 | 75 | 1 |
 | Another cell of the row edited | 500 | 366 | 94 | 6 | 34 | 0 | 285 | 181 | 34 | 0 |
 | Anchored cell edited | 300 | 0 | 96 | 53 | 144 | 7 | 0 | 149 | 144 | 7 |
@@ -1457,7 +1456,8 @@ const OUTCOMES: &str = "\
 /// elsewhere/orphaned/**wrong**. `-` is where the edit doesn't apply.
 ///
 /// If another cell of the row is edited, or a column changes, that also changes the text
-/// of an anchor on the whole row, but not that of an anchor on a cell.
+/// of an anchor on the whole row, but not that of an anchor on a cell. With two identical
+/// rows, a value that occurred once occurs twice.
 const BY_KIND: &str = "\
 | Row inserted further above | 99/0/0/1/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 | - |
 | Row inserted directly above | 96/0/1/1/2 | 98/0/1/0/1 | 100/0/0/0/0 | 100/0/0/0/0 | - |
@@ -1470,9 +1470,9 @@ const BY_KIND: &str = "\
 | Rows shuffled | 22/28/18/26/6 | 39/59/1/1/0 | 15/85/0/0/0 | 30/70/0/0/0 | - |
 | Anchored row moved | 13/13/26/31/17 | 17/82/1/0/0 | 0/100/0/0/0 | 13/87/0/0/0 | - |
 | Column added | 19/66/0/15/0 | 17/83/0/0/0 | 4/94/1/1/0 | 6/81/0/13/0 | 71/29/0/0/0 |
-| Another column removed | 10/43/2/45/0 | 13/87/0/0/0 | 0/49/16/35/0 | 0/43/11/46/0 | 49/51/0/0/0 |
+| Another column removed | 10/43/2/45/0 | 13/87/0/0/0 | 0/65/0/35/0 | 0/53/1/46/0 | 49/51/0/0/0 |
 | Anchored column removed | 0/0/7/93/0 | 0/0/0/100/0 | - | - | 0/0/0/100/0 |
-| Column moved | 9/55/0/35/1 | 2/98/0/0/0 | 0/37/14/49/0 | 0/36/7/57/0 | 39/61/0/0/0 |
+| Column moved | 9/55/0/35/1 | 2/98/0/0/0 | 0/51/0/49/0 | 0/43/0/57/0 | 39/61/0/0/0 |
 | Column widths changed | 27/0/0/72/1 | 97/0/0/3/0 | 100/0/0/0/0 | 100/0/0/0/0 | 100/0/0/0/0 |
 | Another cell of the row edited | 100/0/0/0/0 | 100/0/0/0/0 | 50/30/4/16/0 | 31/49/2/18/0 | 85/15/0/0/0 |
 | Anchored cell edited | 0/5/50/38/7 | 0/0/3/97/0 | - | - | 0/91/0/9/0 |
