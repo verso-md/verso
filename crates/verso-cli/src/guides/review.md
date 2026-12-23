@@ -46,6 +46,39 @@ verso suggest doc.md reject 9c41e07d --reason "Too informal"
   not applicable.
 - Suggestion IDs take a prefix of at least 8 characters.
 
+## Editing directly
+
+To change the text yourself instead of suggesting it, make up to 100 edits at
+once and commit them as one revision:
+
+```
+verso apply doc.md edits.json --dry-run
+verso apply doc.md edits.json -m "Tighten the intro"
+verso apply doc.md - --base 3f9a2c1b --json
+```
+
+`edits.json` (or stdin, with `-`) is an array. Each edit names its target by
+`anchor` (a token) or `exact` (a quote), as for `--anchor` and `--quote`:
+
+```json
+[
+  { "exact": "grew 40%", "replacement": "grew 38%" },
+  { "exact": "the service", "occurrence": 2, "replacement": "the API" },
+  { "anchor": "3f9a12cd", "replacement": "New text for the whole block" },
+  { "exact": "- Old item", "replacement": "" }
+]
+```
+
+- An empty `replacement` deletes the text, and its line if nothing is left.
+- All edits apply, or none do. The error lists each one that can't as
+  `edits[N]`, counting from 0, and why.
+- All targets are found in HEAD before anything changes, and edits can't
+  overlap. Combine two edits of the same text into one.
+- `--dry-run` prints the diff only. `--base REV` fails if HEAD has moved since
+  you read the document. `--json` gives the new revision and the lines of each
+  edit.
+- It refuses to run while there are uncommitted changes. Commit or undo them.
+
 ## When it fails
 
 - `not found in HEAD`: nothing was written. If the text was changed, the error
