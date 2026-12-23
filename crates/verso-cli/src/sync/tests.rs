@@ -1,6 +1,7 @@
 //! Tests of [`super`] against an in-process remote that keeps its document
 //! in a store of its own and, like the hosted server, refuses pushes that aren't
-//! fast-forwards. A refused push changes nothing there (protocol §3.2).
+//! fast-forwards. A refused push changes nothing that it stores (protocol
+//! §3.2). It ignores the file name in every push, so no test covers that.
 
 use super::*;
 use axum::extract::ws::Message;
