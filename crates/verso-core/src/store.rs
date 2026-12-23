@@ -72,6 +72,39 @@ pub struct FileLockGuard {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl FileLockGuard {
+    /// Keep the lock after its file was moved to `path`, for example with its
+    /// directory: this thread then holds the lock of `path`, and no longer that
+    /// of the path it was acquired at.
+    ///
+    /// Fails, and releases the lock, if the locked file isn't the one at `path`,
+    /// or if this thread has another guard for the old path or for `path`.
+    pub fn moved_to(mut self, path: &Path) -> Result<Self> {
+        let key = canonical_lock_key(path);
+        LOCK_DEPTH.with(|depths| {
+            let mut map = depths.borrow_mut();
+            let Some((1, file)) = map.get(&self.key) else {
+                bail!("lock {} is in use more than once", self.key.display());
+            };
+            let is_there = is_file_at(file, path)
+                .with_context(|| format!("failed to check lock file {}", path.display()))?;
+            if !is_there {
+                bail!("the locked file is not at {}", path.display());
+            }
+            if map.contains_key(&key) {
+                bail!("lock {} is already held", path.display());
+            }
+            if let Some(held) = map.remove(&self.key) {
+                map.insert(key.clone(), held);
+            }
+            Ok(())
+        })?;
+        self.key = key;
+        Ok(self)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
         let removed_file = LOCK_DEPTH.with(|depths| {
@@ -2219,6 +2252,66 @@ mod tests {
             assert_eq!(store.read_head().unwrap().as_deref(), Some("rev1"));
             fs::remove_dir_all(&away).unwrap();
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_lock_can_follow_its_store_to_another_path() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "document").unwrap();
+        let staged = Store::init(&dir.join("staged"), "document").unwrap();
+        let is_free = |path: &Path| fs::File::open(path).unwrap().try_lock().is_ok();
+        let old = store.lock().unwrap();
+        let away = dir.join("away");
+
+        let guard = staged.lock().unwrap();
+        fs::rename(store.verso_dir(), &away).unwrap();
+        fs::rename(staged.verso_dir(), store.verso_dir()).unwrap();
+        drop(old);
+        let guard = guard.moved_to(&store.lock_path()).unwrap();
+        assert!(is_free(&away.join("lock")));
+        assert!(!is_free(&store.lock_path()));
+
+        // Nested acquisitions find it at the new path.
+        drop(store.lock_with_timeout(Duration::ZERO).unwrap());
+        assert!(!is_free(&store.lock_path()));
+        // And not at the old one, where there can be another store.
+        let other = Store::init(&dir.join("staged"), "document").unwrap();
+        let other_guard = other.lock().unwrap();
+        assert!(!is_free(&other.lock_path()));
+        drop(other_guard);
+
+        drop(guard);
+        assert!(is_free(&store.lock_path()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_lock_does_not_follow_to_a_path_it_is_not_at() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "document").unwrap();
+        let other = Store::init(&dir, "other").unwrap();
+        let is_free = |path: &Path| fs::File::open(path).unwrap().try_lock().is_ok();
+        drop(other.lock().unwrap());
+
+        // Windows can't tell that it is another file.
+        #[cfg(unix)]
+        {
+            let guard = store.lock().unwrap();
+            let err = guard.moved_to(&other.lock_path()).unwrap_err();
+            assert!(err.to_string().contains("is not at"), "{err}");
+            assert!(is_free(&store.lock_path()));
+        }
+
+        let outer = store.lock().unwrap();
+        let nested = store.lock().unwrap();
+        let err = nested.moved_to(&other.lock_path()).unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+        // The other guard still holds it.
+        assert!(!is_free(&store.lock_path()));
+        drop(outer);
+        assert!(is_free(&store.lock_path()));
         fs::remove_dir_all(&dir).unwrap();
     }
 

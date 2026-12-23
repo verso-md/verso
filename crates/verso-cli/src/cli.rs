@@ -4158,9 +4158,36 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
     }
 
-    // With --force, move the existing store away so that extraction starts
-    // from a clean state and no stale files remain from it. It is put back
-    // if anything below fails.
+    // The new store is put together in a directory of its own, and moved into
+    // place with all its files. A command that finds it there never sees it
+    // incomplete, and can't write what the extraction would then overwrite.
+    let staging = tempfile::Builder::new()
+        .prefix(".verso-tmp-unpack-")
+        .tempdir_in(bundle_dir)
+        .with_context(|| format!("failed to create a directory in {}", bundle_dir.display()))?;
+    let staged_path = staging.path().join(&verso_dir_name);
+    fs::create_dir(&staged_path)
+        .with_context(|| format!("failed to create {}", staged_path.display()))?;
+    // Locked before anyone can find it. Windows can't move a directory with an
+    // open file in it, so there it is locked once it is in place.
+    #[cfg(not(windows))]
+    let staged_lock = verso_core::store::lock_file(&staged_path.join("lock"))?;
+    // A bundle's own `lock` is of no use. The manifest goes beside the store.
+    entries_data.retain(|(path, _)| !is_store_file(path, "lock"));
+    for (path, data) in entries_data.iter().filter(|(p, _)| p != "manifest.json") {
+        let dest = staged_path.join(path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, data).with_context(|| format!("failed to write {}", dest.display()))?;
+    }
+    // A bundle with no tracked assets carries no asset-blobs/ entry (Section
+    // 23.6). Create it anyway so an unpacked store has the same shape as one
+    // from `Store::init` (`Store::store_asset_blob` also creates it lazily).
+    fs::create_dir_all(staged_path.join("asset-blobs")).context("failed to create asset-blobs/")?;
+
+    // With --force, move the existing store away, so that no stale files remain
+    // from it. It is put back if anything below fails.
     // Windows can't move a directory with an open file in it.
     let old_lock = old_lock.filter(|_| !cfg!(windows));
     // The new store's lock. Declared before `replaced`, so that it is released
@@ -4174,12 +4201,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         None
     };
     // Before the old store's lock is released, so that whoever waits for that
-    // finds a store here. They pause before they try its lock, which is normally
-    // taken below by then.
-    std::fs::create_dir_all(&verso_dir_path)
+    // finds a store here.
+    fs::rename(&staged_path, &verso_dir_path)
         .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
-    // Its key is the path, where the new store gets a lock of its own.
+    // Its key is the path, which is now the new store's.
     drop(old_lock);
+    #[cfg(not(windows))]
+    {
+        _lock_until_restored = staged_lock.moved_to(&verso_dir_path.join("lock"))?;
+    }
     // On Windows, it wasn't locked just before the move.
     if let Some(replaced) = replaced.as_ref().filter(|_| cfg!(windows)) {
         let config = fs::read_to_string(replaced.old.join("config.toml")).ok();
@@ -4188,46 +4218,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             bail!("the document's settings were just changed; try again");
         }
     }
+    // Held until the store is checked: the daemon may already be waiting to
+    // sync with it.
+    let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
 
-    // manifest.json is written unconditionally below, before the store is
-    // even opened; remember whether it already existed so a failure further
+    // Remember whether manifest.json already existed, so a failure further
     // down doesn't delete pre-existing state that wasn't created by this
     // unpack attempt.
     let manifest_path = bundle_dir.join("manifest.json");
     let manifest_existed_before = manifest_path.exists();
-
-    // Held until the store is complete and checked: the daemon may already
-    // be waiting to sync with it. A bundle's own `lock` is of no use.
-    let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
-    #[cfg(not(windows))]
-    {
-        _lock_until_restored = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
-    }
-    entries_data.retain(|(path, _)| !is_store_file(path, "lock"));
-
-    // Extract all files into .verso.<stem>/ (flat archive layout per spec §22.2).
-    // "manifest.json" goes to the bundle directory root; all other entries are
-    // redirected into .verso.<stem>/ to reconstruct the on-disk store layout.
-    for (path, data) in &entries_data {
-        let dest = if path == "manifest.json" {
-            // manifest lives alongside the bundle, not inside the store
-            bundle_dir.join(path)
-        } else {
-            // All other entries go into .verso.<stem>/
-            verso_dir_path.join(path)
-        };
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&dest, data)
-            .with_context(|| format!("failed to write {}", dest.display()))?;
-    }
-
-    // A bundle with no tracked assets carries no asset-blobs/ entry (Section
-    // 23.6). Create it anyway so an unpacked store has the same shape as one
-    // from `Store::init` (`Store::store_asset_blob` also creates it lazily).
-    std::fs::create_dir_all(verso_dir_path.join("asset-blobs"))
-        .context("failed to create asset-blobs/")?;
 
     // Open the store and verify integrity *before* touching the working
     // copy or restoring any asset (§22.6 step 5 precedes steps 6-7): a
@@ -4242,6 +4241,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     let mut written_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let unpack_result: Result<()> = (|| {
+        for (_, data) in entries_data.iter().filter(|(p, _)| p == "manifest.json") {
+            fs::write(&manifest_path, data)
+                .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+        }
+
         let store = Store::open_for_file(&md_path)
             .context("unpacked bundle does not contain a valid verso document")?;
 
@@ -11366,6 +11370,69 @@ mod tests {
         assert!(waits.load(Ordering::Relaxed) > 0);
         assert!(!is_new.exists());
         assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
+    }
+
+    /// Nor may they get the lock of the new store before that is complete: what
+    /// they write would be overwritten.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_forced_unpack_never_leaves_an_incomplete_store_unlocked() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        init_in_dir(dir.path());
+        let file = dir.path().join("document.md");
+        let store = Store::open_for_file(&file).unwrap();
+        cmd_pack(file, None, false, AssetsMode::All, true).unwrap();
+        let bundle = dir.path().join("document.verso");
+
+        let (is_done, locked) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let errors = std::thread::scope(|s| {
+            let command = s.spawn(|| {
+                let mut last = 0;
+                while !is_done.load(Ordering::Relaxed) {
+                    // As `Store::lock` does, but without its pauses.
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true).create(true).truncate(false);
+                    let Ok(lock) = options.open(store.lock_path()) else {
+                        continue;
+                    };
+                    let inode = lock.metadata().unwrap().ino();
+                    // Once per store, so that `unpack` gets its turn.
+                    if inode == last || lock.try_lock().is_err() {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let now = fs::metadata(store.lock_path()).map(|m| m.ino());
+                    if now.is_ok_and(|now| now == inode) {
+                        last = inode;
+                        locked.fetch_add(1, Ordering::Relaxed);
+                        let has_head = store.verso_dir().join("HEAD").exists();
+                        assert!(has_head, "an incomplete store was not locked");
+                    }
+                }
+            });
+            // Checked once the other thread has stopped, which a panic here
+            // would keep it from.
+            let mut errors = Vec::new();
+            let started = std::time::Instant::now();
+            while (errors.len() < 100 || locked.load(Ordering::Relaxed) < 2)
+                && !command.is_finished()
+                && started.elapsed() < std::time::Duration::from_secs(60)
+            {
+                errors.push(cmd_unpack(bundle.clone(), true, true).err());
+            }
+            is_done.store(true, Ordering::Relaxed);
+            command.join().unwrap();
+            errors
+        });
+        for error in errors {
+            assert!(error.is_none(), "{error:?}");
+        }
+        assert!(locked.load(Ordering::Relaxed) >= 2);
+        // The bundle, its manifest, the document and its store.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]
