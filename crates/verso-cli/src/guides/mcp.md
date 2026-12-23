@@ -1,4 +1,4 @@
-# mcp: read and review from an AI app
+# mcp: read, review and edit from an AI app
 
 `verso mcp` is an MCP server on stdin and stdout, for AI apps that can't run
 commands. The app starts it; add it to the app's MCP config:
@@ -19,11 +19,21 @@ An app that can run commands can use the `verso` command line instead.
 - `comment`: comment on a block, some text or the whole document, or reply
 - `suggest`: suggest a replacement or a deletion
 - `list_annotations`: comment threads and suggestions, with their IDs
+- `edit`: change the text and commit it as one revision
+- `accept`, `reject`: decide on a suggestion. `accept` commits it
+- `resolve`: resolve a comment thread
+- `log`: the revisions, newest first
 - `status`: revision, uncommitted changes, open comments and suggestions
 - `guide`: these notes
 
 All but `guide` take the `path` of a `.md` file, absolute or relative to the
-directory the server was started in. No tool changes the document's text.
+directory the server was started in. It can also be the document's share URL, if
+there is a copy on this machine; nothing is downloaded. If the URL names a
+revision (`?rev=<id>`), that has to be HEAD.
+
+Only `edit` and `accept` change the document's text. They are marked as
+destructive, and the tools that change nothing as read-only, so that the app can
+ask before it runs them.
 
 ## Reviewing a document
 
@@ -37,13 +47,41 @@ directory the server was started in. No tool changes the document's text.
 A block with `cut: true` has more text than was returned. Pass a larger
 `max_block_chars` to get all of it before you replace the block.
 
-Comments and suggestions stay on this machine until the user runs
-`verso push doc.md`, unless the verso daemon is syncing the document.
+## Editing a document
+
+Use `edit` if the user asked for the change itself, and `suggest` if someone
+should decide on it first.
+
+1. `read`, and keep its `head`.
+2. `edit` with that as `base`, and up to 100 `edits`. Each has a `replacement`
+   and either `anchor` or `exact`. All apply, or none do. With `dry_run: true`
+   you get the `diff` only.
+3. If it fails, correct the edits that the error lists in `edits`, for example
+   with the token of a candidate, and send all of them again.
+
+An empty `replacement` deletes the text. To delete a list item, use `exact` with
+its marker (`- Old item`): `anchor` leaves the marker there.
+
+`edit` and `accept` refuse while there are uncommitted changes, so as not to
+commit someone's unfinished work.
+
+## Closing a review
+
+`list_annotations` gives the IDs. `accept` or `reject` each suggestion the user
+decided on, with a `reason` if there is one. `resolve` a comment, by the ID of
+the thread's first one, once it is dealt with.
+
+## Publishing
+
+Revisions, comments and suggestions stay on this machine until the user runs
+`verso push doc.md`, unless the verso daemon is syncing the document: then they
+are pushed automatically. `auto_push = false` in the document's config stops
+that.
 
 ## Errors
 
-An error has a `code` and a `message`. Nothing was written. If `exact` didn't
-match one place, `candidates` has the matches, or the closest blocks if there
+An error has a `code` and a `message`. If `exact` didn't match one place, nothing
+was written, and `candidates` has the matches, or the closest blocks if there
 are any, with their tokens.
 
 - `no_match`: the text or block isn't there. Read again; the document may have
@@ -51,16 +89,27 @@ are any, with their tokens.
 - `ambiguous`: `exact` occurs more than once. Pass the `occurrence` of the
   candidate you mean, or a longer `exact`. Don't pass its token instead: that is
   for the whole block.
-- `dirty_working_copy`: comments can't be anchored while there are uncommitted
-  changes. The user has to run `verso commit doc.md`.
+- `edits_failed`: some of the `edits` can't be applied, so none were. The error's
+  own `edits` has each of those, with its `index` (from 0), `code`, `message` and
+  `candidates`. `overlap` means that two replace some of the same text.
+- `head_moved`: there is a newer revision than `base`, or than the one the share
+  URL names. Read again.
+- `dirty_working_copy`: there are uncommitted changes, so comments can't be
+  anchored and nothing can be committed. The user has to run
+  `verso commit doc.md`, or undo them.
+- `not_pending`, `not_active`: the suggestion was already decided on, or the
+  comment already resolved.
+- `stale_anchor`, `orphaned_anchor`: the text that the suggestion replaces has
+  changed since. Reject it, and suggest again if it still applies.
 - `not_a_document`: the file isn't tracked by verso. The user can run
-  `verso new doc.md` on it.
+  `verso new doc.md` on it. For a share URL: there is no copy on this machine.
+  The user can run `verso pull <url>`.
 - `busy`, `working_copy_changed`: another program was using the document. Try
   again.
 
-## Who the comments are by
+## Who the changes are by
 
-By default, the same author as for commands. To say which agent wrote them, or
+By default, the same author as for commands. To say which agent it was, or
 to give the agent an identity of its own, add one of these to `args`:
 
 ```

@@ -82,6 +82,10 @@ impl Env {
         std::fs::read_to_string(self.store(file)).unwrap_or_default()
     }
 
+    fn text(&self) -> String {
+        std::fs::read_to_string(self.tmp.path().join("doc.md")).unwrap()
+    }
+
     /// Start `verso mcp` and do the handshake.
     fn serve(&self, args: &[&str]) -> Client {
         self.serve_command(self.command(&[&["mcp"], args].concat()))
@@ -239,14 +243,23 @@ fn lists_and_calls_every_tool() {
             "status",
             "comment",
             "suggest",
-            "list_annotations"
+            "list_annotations",
+            "edit",
+            "accept",
+            "reject",
+            "resolve",
+            "log"
         ]
     );
     for tool in tools {
-        let writes = ["comment", "suggest"].contains(&tool["name"].as_str().unwrap());
+        let name = tool["name"].as_str().unwrap();
+        let edits = ["edit", "accept"].contains(&name);
+        let writes = edits || ["comment", "suggest", "reject", "resolve"].contains(&name);
         assert_eq!(tool["annotations"]["readOnlyHint"], !writes, "{tool}");
-        let says_local = tool["description"].as_str().unwrap().contains("verso push");
-        assert_eq!(says_local, writes, "{tool}");
+        assert_eq!(tool["annotations"]["destructiveHint"], edits, "{tool}");
+        let description = tool["description"].as_str().unwrap();
+        assert_eq!(description.contains("verso push"), writes, "{tool}");
+        assert_eq!(description.contains("auto_push = false"), edits, "{tool}");
         let required = tool["inputSchema"]["required"].as_array();
         let needs_path = required.is_some_and(|r| r.contains(&json!("path")));
         assert_eq!(needs_path, tool["name"] != "guide", "{tool}");
@@ -332,9 +345,8 @@ fn lists_and_calls_every_tool() {
     assert_eq!(list["threads"][0]["replies"][0]["text"], "Because.");
 
     client.close();
-    // No tool changes the document.
-    let text = std::fs::read_to_string(env.tmp.path().join("doc.md")).unwrap();
-    assert_eq!(text, TEXT);
+    // None of these tools changes the document.
+    assert_eq!(env.text(), TEXT);
     assert_eq!(env.read("HEAD"), head);
 }
 
@@ -403,7 +415,7 @@ fn errors_are_structured_and_the_server_keeps_running() {
     let mut client = env.serve(&[]);
 
     for path in ["plain.md", "missing.md", "doc.txt", "", "/"] {
-        for tool in ["read", "status", "list_annotations"] {
+        for tool in ["read", "status", "list_annotations", "log"] {
             let error = client.err(tool, json!({ "path": path }));
             assert_eq!(error["code"], "not_a_document", "{path:?}: {error}");
             assert!(!error["message"].as_str().unwrap().is_empty());
@@ -440,6 +452,20 @@ fn errors_are_structured_and_the_server_keeps_running() {
         ("suggest", json!({ "anchor": anchor })),
         ("read", json!({ "limit": -1 })),
         ("read", json!({ "limit": 0 })),
+        ("log", json!({ "limit": 0 })),
+        ("edit", json!({ "edits": [] })),
+        ("edit", json!({ "edits": [{ "exact": "First" }] })),
+        (
+            "edit",
+            json!({ "edits": [{ "exact": "First", "replacement": "x", "text": "y" }] }),
+        ),
+        (
+            "edit",
+            json!({ "edits": [{ "exact": "First", "replacement": "x" }], "base": "nope" }),
+        ),
+        ("accept", json!({ "id": "" })),
+        ("reject", json!({ "id": "abc" })),
+        ("resolve", json!({ "id": " " })),
         ("guide", json!({ "topic": "nope" })),
     ] {
         let mut args = args;
@@ -532,7 +558,7 @@ fn read_only_tools_write_nothing() {
     };
     let before = files();
     let mut client = env.serve(&[]);
-    for tool in ["read", "status", "list_annotations"] {
+    for tool in ["read", "status", "list_annotations", "log"] {
         client.ok(tool, json!({ "path": "doc.md" }));
     }
     client.close();
@@ -643,4 +669,281 @@ fn stops_when_the_client_leaves_before_the_handshake() {
     let out = env.command(&["mcp"]).stdin(Stdio::null()).output().unwrap();
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
+}
+
+/// With nothing but the tools' own results, and no other access to the file.
+#[test]
+fn reads_edits_and_lists_the_revision() {
+    let env = Env::new();
+    let mut client = env.serve(&[]);
+    let document = client.ok("read", json!({ "path": "doc.md" }));
+    let sales = token(&document, "Sales grew 40% last year.");
+    let edits = json!([
+        { "anchor": sales, "replacement": "Sales grew 38% last year." },
+        { "exact": "- Second", "replacement": "" },
+    ]);
+    let args = |dry_run: bool| {
+        json!({
+            "path": "doc.md",
+            "edits": edits,
+            "message": "Correct the numbers",
+            "base": document["head"],
+            "dry_run": dry_run,
+        })
+    };
+
+    let dry = client.ok("edit", args(true));
+    assert_eq!(dry["committed"], false);
+    assert_eq!(dry["rev_id"], document["head"]);
+    let diff = dry["diff"].as_str().unwrap();
+    assert!(diff.contains("+Sales grew 38% last year."), "{diff}");
+    let log = client.ok("log", json!({ "path": "doc.md" }));
+    assert_eq!(log["revisions"].as_array().unwrap().len(), 1);
+
+    let edited = client.ok("edit", args(false));
+    assert_eq!(edited["committed"], true);
+    assert_eq!(
+        edited["edits"][0],
+        json!({ "start_line": 3, "end_line": 3 })
+    );
+
+    let log = client.ok("log", json!({ "path": "doc.md" }));
+    assert_eq!(log["remaining_revisions"], 0);
+    let revisions = log["revisions"].as_array().unwrap();
+    assert_eq!(revisions.len(), 2);
+    assert_eq!(revisions[0]["rev_id"], edited["rev_id"]);
+    assert_eq!(revisions[0]["message"], "Correct the numbers");
+    assert_eq!(revisions[0]["parents"], json!([document["head"]]));
+    assert_eq!(revisions[0]["author"], "Git User <git@example.com>");
+    assert!(revisions[0]["created_at"].is_string());
+    let log = client.ok("log", json!({ "path": "doc.md", "limit": 1 }));
+    assert_eq!(log["revisions"], json!([revisions[0]]));
+    assert_eq!(log["remaining_revisions"], 1);
+
+    let after = client.ok("read", json!({ "path": "doc.md" }));
+    assert_eq!(after["modified"], false);
+    assert_eq!(after["head"], edited["rev_id"]);
+    token(&after, "Sales grew 38% last year.");
+    assert_eq!(after["total_blocks"], 4);
+
+    // `base` is no longer HEAD.
+    let error = client.err("edit", args(false));
+    assert_eq!(error["code"], "head_moved");
+    client.close();
+}
+
+#[test]
+fn a_failed_edit_can_be_corrected_with_a_candidate() {
+    let env = Env::new();
+    let head = env.read("HEAD");
+    let mut client = env.serve(&[]);
+    let good = json!({ "exact": "The end.", "replacement": "Fin." });
+    let bad = json!({ "exact": "Sales grew 45% last year", "replacement": "Sales fell." });
+    let args = json!({ "path": "doc.md", "edits": [good, bad] });
+    let error = client.err("edit", args);
+    assert_eq!(error["code"], "edits_failed");
+    let failed = error["edits"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["index"], 1);
+    assert_eq!(failed[0]["code"], "no_match");
+    let candidate = &failed[0]["candidates"][0];
+    assert_eq!(candidate["text"], "Sales grew 40% last year.");
+    // None were applied.
+    assert_eq!(env.text(), TEXT);
+    assert_eq!(env.read("HEAD"), head);
+
+    let fixed = json!({ "anchor": candidate["token"], "replacement": "Sales fell." });
+    let args = json!({ "path": "doc.md", "edits": [good, fixed] });
+    assert_eq!(client.ok("edit", args)["committed"], true);
+    client.close();
+    let expected = "# Plan\n\nSales fell.\n\n- First\n- Second\n\nFin.\n";
+    assert_eq!(env.text(), expected);
+}
+
+#[test]
+fn edit_and_accept_leave_uncommitted_changes_alone() {
+    let env = Env::new();
+    let mut client = env.serve(&[]);
+    let args = json!({ "path": "doc.md", "exact": "First", "replacement": "1st" });
+    let id = client.ok("suggest", args)["id"].clone();
+    let (head, comments) = (env.read("HEAD"), env.read("comments.jsonl"));
+    let refused = |client: &mut Client| {
+        let edits = json!([{ "exact": "The end.", "replacement": "Fin." }]);
+        for (tool, args) in [
+            ("edit", json!({ "path": "doc.md", "edits": edits })),
+            ("accept", json!({ "path": "doc.md", "id": id })),
+        ] {
+            let error = client.err(tool, args);
+            assert_eq!(error["code"], "dirty_working_copy", "{tool}: {error}");
+            assert!(error["hint"].as_str().unwrap().contains("verso commit"));
+            assert_eq!(env.read("HEAD"), head);
+            assert_eq!(env.read("comments.jsonl"), comments);
+        }
+    };
+
+    let unfinished = format!("{TEXT}\nUnfinished");
+    env.write(&unfinished);
+    refused(&mut client);
+    assert_eq!(env.text(), unfinished);
+
+    env.write(TEXT);
+    let accepted = client.ok("accept", json!({ "path": "doc.md", "id": id }));
+    assert_eq!(accepted["committed"], true);
+    client.close();
+    assert_eq!(env.text(), TEXT.replace("First", "1st"));
+}
+
+/// An asset that changed would be in the commit too.
+#[test]
+fn edit_and_accept_refuse_while_an_asset_has_changed() {
+    let env = Env::new();
+    let assets = env.tmp.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(assets.join("a.png"), "one").unwrap();
+    let text = format!("{TEXT}\n![A](assets/a.png)\n");
+    env.write(&text);
+    env.cli(&["commit", "doc.md", "-m", "asset"]);
+    let mut client = env.serve(&[]);
+    let args = json!({ "path": "doc.md", "exact": "First", "replacement": "1st" });
+    let id = client.ok("suggest", args)["id"].clone();
+    std::fs::write(assets.join("a.png"), "two").unwrap();
+
+    let head = env.read("HEAD");
+    let edits = json!([{ "exact": "The end.", "replacement": "Fin." }]);
+    let error = client.err("edit", json!({ "path": "doc.md", "edits": edits }));
+    assert_eq!(error["code"], "dirty_working_copy");
+    let error = client.err("accept", json!({ "path": "doc.md", "id": id }));
+    assert_eq!(error["code"], "dirty_working_copy");
+    client.close();
+    assert_eq!(env.text(), text);
+    assert_eq!(env.read("HEAD"), head);
+}
+
+#[test]
+fn decisions_and_edits_are_by_the_given_author() {
+    const BOT: &str = "Bot <bot@example.com>";
+    let env = Env::new();
+    // By the configured author.
+    let mut client = env.serve(&[]);
+    let mut suggest = |exact: &str| {
+        let args = json!({ "path": "doc.md", "exact": exact, "replacement": "X" });
+        client.ok("suggest", args)["id"].clone()
+    };
+    // The second is on the same text as the first.
+    let (first, overlapping, second) = (suggest("First"), suggest("- First"), suggest("Second"));
+    let comment = client.ok("comment", json!({ "path": "doc.md", "text": "Hi" }))["id"].clone();
+    client.close();
+    let config = env.read("config.toml");
+
+    let mut client = env.serve(&["--author", BOT]);
+    let accepted = client.ok("accept", json!({ "path": "doc.md", "id": first }));
+    assert_eq!(accepted["suggestion"]["status"], "accepted");
+    assert_eq!(accepted["not_applicable"], json!([overlapping]));
+    let args = json!({ "path": "doc.md", "id": second, "reason": "Too short" });
+    let rejected = client.ok("reject", args);
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["rejection_reason"], "Too short");
+    let resolved = client.ok("resolve", json!({ "path": "doc.md", "id": comment }));
+    assert_eq!(resolved["status"], "resolved");
+    let edits = json!([{ "exact": "The end.", "replacement": "Fin." }]);
+    client.ok("edit", json!({ "path": "doc.md", "edits": edits }));
+
+    let log = client.ok("log", json!({ "path": "doc.md", "limit": 2 }));
+    assert_eq!(log["revisions"][0]["author"], BOT);
+    assert_eq!(log["revisions"][1]["author"], BOT);
+    assert_eq!(log["revisions"][1]["rev_id"], accepted["rev_id"]);
+
+    // Already decided.
+    let error = client.err("accept", json!({ "path": "doc.md", "id": second }));
+    assert_eq!(error["code"], "not_pending");
+    let error = client.err("reject", json!({ "path": "doc.md", "id": first }));
+    assert_eq!(error["code"], "not_pending");
+    let error = client.err("resolve", json!({ "path": "doc.md", "id": comment }));
+    assert_eq!(error["code"], "not_active");
+    client.close();
+
+    let lines = |file: &str| -> Vec<Value> {
+        let text = env.read(file);
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let contributors = lines("contributors.jsonl");
+    let bot = contributors
+        .iter()
+        .find(|c| c["email"] == "bot@example.com");
+    let bot = &bot.unwrap()["id"];
+    let records = lines("comments.jsonl");
+    let latest = |id: &Value| records.iter().rev().find(|r| r["id"] == *id).unwrap();
+    assert_eq!(latest(&first)["accepted_by"], *bot);
+    assert_eq!(latest(&first)["applied_in_rev"], accepted["rev_id"]);
+    assert_eq!(latest(&second)["rejected_by"], *bot);
+    assert_eq!(latest(&comment)["resolved_by"], *bot);
+    assert_eq!(env.read("config.toml"), config);
+}
+
+#[test]
+fn share_urls_find_documents_on_this_machine_only() {
+    let env = Env::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let link = format!("{server}/d/abc123xyz456");
+    let mut client = env.serve(&[]);
+
+    for tool in ["read", "status", "list_annotations", "log"] {
+        let error = client.err(tool, json!({ "path": link }));
+        assert_eq!(error["code"], "not_a_document", "{error}");
+        assert!(error["message"].as_str().unwrap().contains("verso pull"));
+    }
+    let edits = json!([{ "exact": "First", "replacement": "1st" }]);
+    let error = client.err("edit", json!({ "path": link, "edits": edits }));
+    assert_eq!(error["code"], "not_a_document");
+
+    env.cli(&["remote", "doc.md", "add", "origin", &link]);
+    // Any command records it in the index.
+    env.cli(&["comment", "doc.md", "add", "Hi"]);
+    let head = client.ok("status", json!({ "path": link }))["head"].clone();
+    assert_eq!(head, env.read("HEAD").trim());
+    let short = &head.as_str().unwrap()[..12];
+    for suffix in [
+        "/any-name".to_string(),
+        "?ref=share".to_string(),
+        "#comment=5a5a".to_string(),
+        format!("/doc?rev={short}"),
+        format!("#rev={}", head.as_str().unwrap()),
+    ] {
+        let url = format!("{link}{suffix}");
+        let status = client.ok("status", json!({ "path": url }));
+        assert_eq!(status["head"], head, "{suffix}");
+    }
+
+    let edited = client.ok("edit", json!({ "path": link, "edits": edits }));
+    assert_eq!(edited["committed"], true);
+    assert!(env.text().contains("- 1st"));
+
+    // No longer HEAD.
+    for suffix in [format!("?rev={short}"), format!("#revision={short}")] {
+        let error = client.err("read", json!({ "path": format!("{link}{suffix}") }));
+        assert_eq!(error["code"], "head_moved", "{suffix}: {error}");
+    }
+    for url in [
+        format!("{link}?rev="),
+        format!("{link}?rev=latest"),
+        format!("{link}?rev={short}#rev=0123456789"),
+        format!("{link}/doc/more"),
+        format!("{server}/abc123xyz456"),
+    ] {
+        let error = client.err("read", json!({ "path": url }));
+        assert_eq!(error["code"], "invalid_input", "{url}: {error}");
+    }
+    // Another server's document can have the same ID.
+    let other = "https://other.example/d/abc123xyz456";
+    let error = client.err("read", json!({ "path": other }));
+    assert_eq!(error["code"], "not_a_document");
+    assert!(error["message"].as_str().unwrap().contains("doc.md"));
+
+    client.close();
+    let contacted = listener.accept().map(drop).unwrap_err();
+    assert_eq!(contacted.kind(), std::io::ErrorKind::WouldBlock);
 }

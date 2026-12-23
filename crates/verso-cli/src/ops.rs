@@ -94,7 +94,6 @@ pub(crate) struct Error {
     /// found or is ambiguous. The message lists these too.
     pub(crate) candidates: Vec<Candidate>,
     /// The edits that [`apply_edits`] couldn't apply. The message lists these too.
-    #[allow(dead_code)]
     pub(crate) failed_edits: Vec<FailedEdit>,
     /// The message and its causes.
     pub(crate) cause: anyhow::Error,
@@ -318,6 +317,48 @@ impl Agent<'_> {
     }
 }
 
+/// Who a write is by.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct By<'a> {
+    /// `Name <email>`, if not the configured author.
+    pub(crate) author: Option<&'a str>,
+    pub(crate) agent: Agent<'a>,
+}
+
+/// The configured author, with this agent.
+impl<'a> From<Agent<'a>> for By<'a> {
+    fn from(agent: Agent<'a>) -> Self {
+        By {
+            author: None,
+            agent,
+        }
+    }
+}
+
+impl By<'_> {
+    /// Register them as a contributor, and return the ID, name and email. This
+    /// can write to the store.
+    fn register(
+        self,
+        store: &Store,
+        notices: &mut Vec<Notice>,
+    ) -> Result<(String, String, String)> {
+        match self.author {
+            Some(author) => register_author(store, author, self.agent),
+            None => ensure_contributor(store, self.agent, notices),
+        }
+    }
+
+    /// Fail if [`By::register`] would for lack of a valid author or agent.
+    fn check(self, store: &Store) -> Result<()> {
+        self.agent.name()?;
+        match self.author {
+            Some(author) => parse_author_string(author).map(drop),
+            None => resolve_author_identity(store).map(drop),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Operations
 // ---------------------------------------------------------------------------
@@ -331,6 +372,86 @@ pub(crate) fn open(file: &Path) -> std::result::Result<Store, Error> {
         failed_edits: Vec::new(),
         cause,
     })
+}
+
+/// Open the copy on this machine of the document with this share URL. Only
+/// looks in the document index, never on the network. If the URL names a
+/// revision, that must be `HEAD`.
+pub(crate) fn open_shared(url: &str) -> OpResult<Store> {
+    run(|_| {
+        let (server, doc_id, _) = crate::cli::parse_verso_url(url)
+            .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("{e:#}")))?;
+        let revision = url_revision(url)?;
+        let known = index::find_local_copy(&server, &doc_id)
+            .context("could not read the document index")?;
+        let Some(entry) = known else {
+            fail!(
+                NotADocument,
+                "no copy of {url} is known on this machine; \
+                 the user can download it with `verso pull <url>`"
+            );
+        };
+        let store = open(Path::new(&entry.path)).map_err(|e| {
+            let message = format!("the copy of {url} at {}: {:#}", entry.path, e.cause);
+            Failure::new(ErrorKind::NotADocument, message)
+        })?;
+        // The index may be outdated, and falls back to another server's document
+        // with the same ID.
+        let config = store.read_config()?;
+        let is_it = config.remotes.values().any(|remote| {
+            remote.doc_id == doc_id && crate::cli::same_server_url(&remote.url, &server)
+        });
+        if !is_it {
+            fail!(
+                NotADocument,
+                "no copy of {url} is known on this machine: {} has the same document ID, \
+                 but no remote for {server}; pass its path if it is the one you mean",
+                entry.path
+            );
+        }
+        if let Some(revision) = revision {
+            let head = store.read_head()?.context("no HEAD revision")?;
+            if !head.starts_with(&revision) {
+                fail!(
+                    HeadMoved,
+                    "the URL is for revision {revision}, but HEAD is {head}; \
+                     leave the revision out of the URL to use HEAD"
+                );
+            }
+        }
+        Ok(store)
+    })
+}
+
+/// The revision that a share URL names, as `rev` or `revision` in its query or
+/// fragment: an ID, or at least 8 characters of one. An error if it names several.
+fn url_revision(url: &str) -> Result<Option<String>> {
+    let url = reqwest::Url::parse(url)
+        .map_err(|e| Failure::new(ErrorKind::InvalidInput, format!("invalid URL: {e}")))?;
+    // To read the fragment like a query.
+    let mut fragment = url.clone();
+    fragment.set_query(url.fragment());
+    let mut revisions: Vec<String> = url
+        .query_pairs()
+        .chain(fragment.query_pairs())
+        .filter(|(name, _)| name == "rev" || name == "revision")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .collect();
+    revisions.dedup();
+    if revisions.len() > 1 {
+        fail!(InvalidInput, "the URL names more than one revision");
+    }
+    let revision = revisions.pop();
+    if let Some(revision) = &revision {
+        if revision.len() < 8 || !revision.chars().all(|c| c.is_ascii_hexdigit()) {
+            fail!(
+                InvalidInput,
+                "the URL has an invalid revision {revision:?}: \
+                 give an ID, or at least its first 8 characters"
+            );
+        }
+    }
+    Ok(revision)
 }
 
 /// How well an anchor is known to match the text at `HEAD`.
@@ -1128,10 +1249,11 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
         };
 
         // Only now, as this can write to the store.
-        let (contributor_id, contributor_name, contributor_email) = match new.author {
-            Some(author) => register_author(store, author, agent)?,
-            None => ensure_contributor(store, agent, notices)?,
+        let by = By {
+            author: new.author,
+            agent,
         };
+        let (contributor_id, contributor_name, contributor_email) = by.register(store, notices)?;
 
         let id = objects::compute_comment_id(
             &contributor_id,
@@ -1184,11 +1306,12 @@ fn append_comment(store: &Store, comment: &Comment) -> Result<CommentInfo> {
 }
 
 /// Resolve the comment with this ID or unique prefix.
-pub(crate) fn resolve_comment(
+pub(crate) fn resolve_comment<'a>(
     store: &Store,
     comment_id: &str,
-    agent: Agent,
+    by: impl Into<By<'a>>,
 ) -> OpResult<CommentInfo> {
+    let by = by.into();
     run_write(store, |notices, changed| {
         let comments = store.read_comments()?;
 
@@ -1210,7 +1333,7 @@ pub(crate) fn resolve_comment(
             );
         }
 
-        let (resolver, _, _) = ensure_contributor(store, agent, notices)?;
+        let (resolver, _, _) = by.register(store, notices)?;
         let resolved_at = now_iso8601();
 
         comment.status = "resolved".to_string();
@@ -1239,10 +1362,8 @@ pub(crate) fn create_suggestion(
         // NFC-normalize replacement text per spec Section 3.7
         let replacement_nfc: String = replacement.nfc().collect();
 
-        let (contributor_id, contributor_name, contributor_email) = match author {
-            Some(author) => register_author(store, author, agent)?,
-            None => ensure_contributor(store, agent, notices)?,
-        };
+        let (contributor_id, contributor_name, contributor_email) =
+            By { author, agent }.register(store, notices)?;
         let created_at = now_iso8601();
         let id = compute_suggestion_id(&contributor_id, &created_at, &replacement_nfc, &anchor);
 
@@ -1293,17 +1414,50 @@ pub(crate) struct AppliedSuggestion {
 }
 
 /// Apply the suggestion with this ID prefix to the working copy, and commit
-/// the working copy if `and_commit`.
-pub(crate) fn apply_suggestion(
+/// the working copy if `and_commit`, with any other changes in it.
+pub(crate) fn apply_suggestion<'a>(
     store: &Store,
     suggestion_id: &str,
     and_commit: bool,
-    agent: Agent,
+    by: impl Into<By<'a>>,
+) -> OpResult<AppliedSuggestion> {
+    let mode = if and_commit {
+        ApplyMode::CommitAll
+    } else {
+        ApplyMode::LeaveUncommitted
+    };
+    apply_suggestion_as(store, suggestion_id, mode, by.into())
+}
+
+/// Apply the suggestion with this ID prefix and commit just that. Fails if there
+/// are uncommitted changes, which the commit would include.
+pub(crate) fn accept_suggestion<'a>(
+    store: &Store,
+    suggestion_id: &str,
+    by: impl Into<By<'a>>,
+) -> OpResult<AppliedSuggestion> {
+    apply_suggestion_as(store, suggestion_id, ApplyMode::CommitOnlyThis, by.into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    LeaveUncommitted,
+    /// Commit all that is in the working copy.
+    CommitAll,
+    /// Refuse if anything else would be committed.
+    CommitOnlyThis,
+}
+
+fn apply_suggestion_as(
+    store: &Store,
+    suggestion_id: &str,
+    mode: ApplyMode,
+    by: By,
 ) -> OpResult<AppliedSuggestion> {
     run_write(store, |notices, changed| {
-        if and_commit {
+        if mode != ApplyMode::LeaveUncommitted {
             // Fail on a malformed agent name before touching the working copy.
-            agent.name()?;
+            by.agent.name()?;
         }
         let (obj, all_comments) = resolve_suggestion_with_comments(store, suggestion_id)?;
         let id = obj.get("id").and_then(|v| v.as_str()).unwrap().to_string();
@@ -1365,6 +1519,12 @@ pub(crate) fn apply_suggestion(
         let exact = field("exact");
 
         let working = store.read_working_copy()?;
+        if mode == ApplyMode::CommitOnlyThis {
+            let committed = head_text(store)?;
+            check_text_committed(&working, &committed)?;
+            let head = store.read_head()?.context("no HEAD revision")?;
+            check_assets_committed(store, &committed, &store.read_revision(&head)?.assets)?;
+        }
         let mut content = working.clone();
 
         // Find and apply the replacement
@@ -1471,11 +1631,20 @@ pub(crate) fn apply_suggestion(
         }
 
         // Before anything is written, as it fails when no author is configured.
-        let (accepter, _, _) = ensure_contributor(store, agent, notices)?;
+        let (accepter, _, _) = by.register(store, notices)?;
 
         // Write the modified working copy first
-        replace_working_copy(store, Some(&working), &content)?;
-        *changed = true;
+        let message = format!("Apply suggestion {}", id);
+        let commit = if mode == ApplyMode::CommitOnlyThis {
+            let text = canon::canonicalize(&content);
+            let commit =
+                commit_edited(store, &working, &text, Some(&message), by, notices, changed)?;
+            Some(commit)
+        } else {
+            replace_working_copy(store, Some(&working), &content)?;
+            *changed = true;
+            None
+        };
 
         // Then update suggestion status (append after write succeeds)
         let now = now_iso8601();
@@ -1488,14 +1657,14 @@ pub(crate) fn apply_suggestion(
             &now,
         ));
 
-        let commit = if and_commit {
-            let message = format!("Apply suggestion {}", id);
-            let commit = commit_locked(store, Some(&message), agent, notices, changed)?;
-            updated["applied_in_rev"] = serde_json::Value::String(commit.rev_id.clone());
-            Some(commit)
+        let commit = if mode == ApplyMode::CommitAll {
+            Some(commit_locked(store, Some(&message), by, notices, changed)?)
         } else {
-            None
+            commit
         };
+        if let Some(commit) = &commit {
+            updated["applied_in_rev"] = serde_json::Value::String(commit.rev_id.clone());
+        }
 
         let json = serde_json::to_string(&updated)?;
         store.append_comment(&json).map_err(|e| match &commit {
@@ -1573,12 +1742,13 @@ pub(crate) fn apply_suggestion(
 }
 
 /// Reject the suggestion with this ID prefix.
-pub(crate) fn reject_suggestion(
+pub(crate) fn reject_suggestion<'a>(
     store: &Store,
     suggestion_id: &str,
     reason: Option<&str>,
-    agent: Agent,
+    by: impl Into<By<'a>>,
 ) -> OpResult<SuggestionInfo> {
+    let by = by.into();
     run_write(store, |notices, changed| {
         let obj = resolve_suggestion_id(store, suggestion_id)?;
         let id = obj.get("id").and_then(|v| v.as_str()).unwrap().to_string();
@@ -1593,7 +1763,7 @@ pub(crate) fn reject_suggestion(
             );
         }
 
-        let (rejecter, _, _) = ensure_contributor(store, agent, notices)?;
+        let (rejecter, _, _) = by.register(store, notices)?;
         let now = now_iso8601();
         let mut updated = obj.clone();
         updated["status"] = serde_json::Value::String("rejected".to_string());
@@ -1692,12 +1862,13 @@ pub(crate) struct EditedLines {
 /// Apply all `edits` to the text of `HEAD` and commit the result as one
 /// revision or, if any of them can't be applied, change nothing. Fails if there
 /// are uncommitted changes, which the commit would include.
-pub(crate) fn apply_edits(
+pub(crate) fn apply_edits<'a>(
     store: &Store,
     edits: &[BatchEdit],
     options: ApplyOptions,
-    agent: Agent,
+    by: impl Into<By<'a>>,
 ) -> OpResult<AppliedEdits> {
+    let by = by.into();
     run_write(store, |notices, changed| {
         if edits.len() > MAX_EDITS {
             fail!(
@@ -1722,12 +1893,7 @@ pub(crate) fn apply_edits(
 
         let working = store.read_working_copy()?;
         let content = head_text(store)?;
-        if canon::canonicalize(&working) != content {
-            fail!(
-                DirtyWorkingCopy,
-                "working copy has uncommitted changes; commit or undo them first"
-            );
-        }
+        check_text_committed(&working, &content)?;
 
         // Re-anchoring reads them only once HEAD has moved.
         store.read_comments()?;
@@ -1740,22 +1906,12 @@ pub(crate) fn apply_edits(
         // An asset that was changed or added would be committed too. Checked as
         // late as possible, as the commit reads them again.
         let head_assets = store.read_revision(&head)?.assets;
-        let unchanged = {
-            let (assets, _) = collect_commit_assets(store, &content, &head_assets)?;
-            assets.iter().map(|asset| &asset.entry).eq(&head_assets)
-        };
-        if !unchanged {
-            fail!(
-                DirtyWorkingCopy,
-                "assets have uncommitted changes (see `verso status`); commit or undo them first"
-            );
-        }
+        check_assets_committed(store, &content, &head_assets)?;
 
         if options.dry_run {
             if text != content {
                 // What the commit would fail on or warn about.
-                agent.name()?;
-                resolve_author_identity(store)?;
+                by.check(store)?;
                 let (_, warnings) = collect_commit_assets(store, &text, &head_assets)?;
                 let warnings = warnings.into_iter();
                 notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
@@ -1769,32 +1925,84 @@ pub(crate) fn apply_edits(
             });
         }
 
-        // Unlike a commit of what is in the file, this fails if another program
-        // changes it meanwhile: the edits weren't made to that text.
-        let wrote = Cell::new(false);
-        let write = || {
-            wrote.set(replace_working_copy_if_different(store, &working, &text)?);
-            Ok(true)
-        };
-        let message = options.message;
-        let commit = commit_text(store, &text, write, message, agent, notices, changed);
-        let commit = commit.map_err(|e| {
-            if !wrote.get() || !store.read_head().is_ok_and(|now| now == Some(head)) {
-                return e;
-            }
-            // Take the edits back out of the file. If another program changed it
-            // since, they may be part of its text.
-            match replace_working_copy(store, Some(&text), &working) {
-                Ok(()) => e,
-                Err(_) => e.context("the edits may still be in the file, uncommitted"),
-            }
-        })?;
+        let commit = commit_edited(
+            store,
+            &working,
+            &text,
+            options.message,
+            by,
+            notices,
+            changed,
+        )?;
         Ok(AppliedEdits {
             committed: commit.committed,
             rev_id: commit.rev_id,
             edits: lines,
             diff: None,
         })
+    })
+}
+
+/// Fail unless `working`, the text of the working copy, is `committed`, that of
+/// `HEAD`.
+fn check_text_committed(working: &str, committed: &str) -> Result<()> {
+    if canon::canonicalize(working) != committed {
+        fail!(
+            DirtyWorkingCopy,
+            "working copy has uncommitted changes; commit or undo them first"
+        );
+    }
+    Ok(())
+}
+
+/// Fail if a commit of `content`, the text of `HEAD`, would include an asset that
+/// was changed or added since, when they were `head_assets`.
+fn check_assets_committed(
+    store: &Store,
+    content: &str,
+    head_assets: &[objects::AssetEntry],
+) -> Result<()> {
+    let (assets, _) = collect_commit_assets(store, content, head_assets)?;
+    if !assets.iter().map(|asset| &asset.entry).eq(head_assets) {
+        fail!(
+            DirtyWorkingCopy,
+            "assets have uncommitted changes (see `verso status`); commit or undo them first"
+        );
+    }
+    Ok(())
+}
+
+/// Commit `text`, made by editing `working`, the text read from the working copy.
+/// If that fails, `working` is put back. Within [`run_write`].
+///
+/// Unlike a commit of what is in the file, this fails if another program
+/// changes it meanwhile: the edits weren't made to that text.
+fn commit_edited(
+    store: &Store,
+    working: &str,
+    text: &str,
+    message: Option<&str>,
+    by: By,
+    notices: &mut Vec<Notice>,
+    changed: &mut bool,
+) -> Result<Commit> {
+    let head = store.read_head()?;
+    let wrote = Cell::new(false);
+    let write = || {
+        wrote.set(replace_working_copy_if_different(store, working, text)?);
+        Ok(true)
+    };
+    let commit = commit_text(store, text, write, message, by, notices, changed);
+    commit.map_err(|e| {
+        if !wrote.get() || !store.read_head().is_ok_and(|now| now == head) {
+            return e;
+        }
+        // Take the edits back out of the file. If another program changed it
+        // since, they may be part of its text.
+        match replace_working_copy(store, Some(text), working) {
+            Ok(()) => e,
+            Err(_) => e.context("the edits may still be in the file, uncommitted"),
+        }
     })
 }
 
@@ -1983,7 +2191,7 @@ pub(crate) struct Commit {
 /// Commit the working copy.
 pub(crate) fn commit(store: &Store, message: Option<&str>, agent: Agent) -> OpResult<Commit> {
     run_write(store, |notices, changed| {
-        commit_locked(store, message, agent, notices, changed)
+        commit_locked(store, message, agent.into(), notices, changed)
     })
 }
 
@@ -1991,14 +2199,14 @@ pub(crate) fn commit(store: &Store, message: Option<&str>, agent: Agent) -> OpRe
 fn commit_locked(
     store: &Store,
     message: Option<&str>,
-    agent: Agent,
+    by: By,
     notices: &mut Vec<Notice>,
     changed: &mut bool,
 ) -> Result<Commit> {
     let content = store.read_working_copy()?;
     let canonical = canon::canonicalize(&content);
     let write = || canonicalize_working_copy(store, &content, &canonical);
-    commit_text(store, &canonical, write, message, agent, notices, changed)
+    commit_text(store, &canonical, write, message, by, notices, changed)
 }
 
 /// Commit `canonical`, within [`run_write`]. `write` puts it in the working
@@ -2009,7 +2217,7 @@ fn commit_text(
     canonical: &str,
     write: impl FnOnce() -> Result<bool>,
     message: Option<&str>,
-    agent: Agent,
+    by: By,
     notices: &mut Vec<Notice>,
     changed: &mut bool,
 ) -> Result<Commit> {
@@ -2038,7 +2246,7 @@ fn commit_text(
         });
     }
 
-    let (contributor_id, _, _) = ensure_contributor(store, agent, notices)?;
+    let (contributor_id, _, _) = by.register(store, notices)?;
 
     // Before anything is stored, so that if this fails no revision is left behind.
     let undisturbed = write()?;
@@ -5213,6 +5421,57 @@ mod tests {
         assert_eq!(suggested.anchor_state, Some(AnchorState::Attached));
         let applied = apply_suggestion(&store, &suggested.id, true, AGENT).unwrap();
         assert_eq!(applied.value.suggestion.anchor_state, None);
+    }
+
+    /// [`accept_suggestion`] commits nothing that another program writes
+    /// meanwhile, and leaves no trace when it fails.
+    #[test]
+    fn accepting_commits_only_the_suggestion() {
+        let (_dir, store) = doc("one\n\ntwo\n");
+        let target = AnchorTarget::Line(1);
+        let made = create_suggestion(&store, &target, "ONE", None, AGENT).unwrap();
+        let id = made.value.id;
+        let head = store.read_head().unwrap();
+        let unchanged = || {
+            assert_eq!(store.read_head().unwrap(), head);
+            let suggestions = list_suggestions(&store, false).unwrap().value;
+            assert_eq!(suggestions.len(), 1);
+        };
+
+        {
+            let _guard = outside_edit::before_next_write("one\n\ntwo and more\n");
+            let result = accept_suggestion(&store, &id, AGENT);
+            assert_fails(result, ErrorKind::WorkingCopyChanged);
+        }
+        unchanged();
+        let text = store.read_working_copy().unwrap();
+        assert_eq!(text, "one\n\ntwo and more\n");
+        fs::write(store.working_copy_path(), "one\n\ntwo\n").unwrap();
+
+        // HEAD can't be written, after the file was.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let set_mode = |store: &Store, mode| {
+                fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let before = "one\r\n\r\ntwo\r\n";
+            fs::write(store.working_copy_path(), before).unwrap();
+            let guard = outside_edit::before_each_write(move |store| set_mode(store, 0o500));
+            let result = accept_suggestion(&store, &id, AGENT);
+            drop(guard);
+            set_mode(&store, 0o700);
+            result.unwrap_err();
+            unchanged();
+            assert_eq!(store.read_working_copy().unwrap(), before);
+        }
+
+        let accepted = accept_suggestion(&store, &id, AGENT).unwrap().value;
+        assert_eq!(store.read_working_copy().unwrap(), "ONE\n\ntwo\n");
+        assert_eq!(
+            store.read_head().unwrap(),
+            Some(accepted.commit.unwrap().rev_id)
+        );
     }
 
     #[test]

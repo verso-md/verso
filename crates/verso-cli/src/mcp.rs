@@ -1,5 +1,5 @@
-//! `verso mcp`: an MCP server on stdin and stdout, with tools to read and review
-//! documents. It works on files directly, through [`ops`], and doesn't need the
+//! `verso mcp`: an MCP server on stdin and stdout, with tools to read, review
+//! and edit documents. It works on files directly, through [`ops`], and doesn't need the
 //! daemon.
 //!
 //! stdout carries only the protocol. What the CLI would tell the user
@@ -31,6 +31,9 @@ use crate::ops::{self, AnchorState, AnchorTarget, ErrorKind, Notice, NoticeKind}
 const DEFAULT_LIMIT: usize = 50;
 const DEFAULT_MAX_BLOCK_CHARS: usize = 2000;
 
+/// How many revisions `log` returns unless asked for more.
+const DEFAULT_LOG_LIMIT: usize = 20;
+
 /// The most characters of a block to show as a candidate in an error.
 const MAX_CANDIDATE_CHARS: usize = 500;
 
@@ -41,13 +44,13 @@ const MAX_WAITING_NOTICES: usize = 100;
 /// How long to wait, at the end, for notices to be written.
 const LAST_NOTICES: Duration = Duration::from_secs(5);
 
-const INSTRUCTIONS: &str = "Read and review verso documents: Markdown files with a revision \
+const INSTRUCTIONS: &str = "Read, review and edit verso documents: Markdown files with a revision \
 history, comments and suggestions. Call `read` to get a document's blocks, each with a token. Pass \
-a block's token as `anchor`, or some of its text as `exact`, to `comment` or `suggest`. No tool \
-changes the document's text: a person accepts or rejects suggestions. Call `guide` with topic \
-`mcp` for more.";
+a block's token as `anchor`, or some of its text as `exact`, to `comment`, `suggest` or `edit`. \
+`suggest` proposes a change for a person to decide on; `edit` changes the document and commits it, \
+and so does `accept`. Call `guide` with topic `mcp` for more.";
 
-/// Who comments and suggestions are by.
+/// Who changes, comments and decisions are by.
 #[derive(Clone)]
 pub(crate) struct Identity {
     /// `Name <email>`, if not the configured author.
@@ -55,6 +58,15 @@ pub(crate) struct Identity {
     pub(crate) agent: ops::Agent<'static>,
     /// Leave out the notices that `--quiet` hides in other commands.
     pub(crate) quiet: bool,
+}
+
+impl Identity {
+    fn by(&self) -> ops::By<'_> {
+        ops::By {
+            author: self.author.as_deref(),
+            agent: self.agent,
+        }
+    }
 }
 
 /// Serve on stdin and stdout until stdin is closed.
@@ -141,10 +153,20 @@ struct ToolDef {
     name: &'static str,
     title: &'static str,
     description: &'static str,
-    /// Whether it adds something to the document's store.
-    writes: bool,
+    effect: Effect,
     schema: fn() -> Arc<JsonObject>,
     call: fn(&Server, JsonObject) -> ToolResult,
+}
+
+/// What a tool changes. Clients are told, so that they can ask for approval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    /// Nothing.
+    Reads,
+    /// The document's comments and suggestions, but not its text.
+    Reviews,
+    /// The document's text.
+    Edits,
 }
 
 const TOOLS: &[ToolDef] = &[
@@ -153,7 +175,7 @@ const TOOLS: &[ToolDef] = &[
         title: "Read the verso guide",
         description: "Get short workflow notes on a topic, or the list of topics without one. \
             Topic `mcp` is about these tools; the others are written for the `verso` command line.",
-        writes: false,
+        effect: Effect::Reads,
         schema: schema::<GuideArgs>,
         call: |_, args| guide(parse(args)?),
     },
@@ -162,12 +184,12 @@ const TOOLS: &[ToolDef] = &[
         title: "Read a document",
         description: "Read a verso document, uncommitted changes included, as a list of blocks \
             (headings, paragraphs, list items, code blocks, table rows). Each has a `token`, to \
-            pass as `anchor` to `comment` or `suggest`; it changes when the block's text does. \
+            pass as `anchor` to `comment`, `suggest` or `edit`; it changes when the block's text does. \
             Returns at most 50 blocks of at most 2000 characters each unless `limit` and \
             `max_block_chars` say otherwise. If `next_offset` is in the result, there is more: \
             pass it as `offset`. A block with `cut: true` is longer than its `text`. \
             `modified` says whether there are uncommitted changes.",
-        writes: false,
+        effect: Effect::Reads,
         schema: schema::<ReadArgs>,
         call: |server, args| server.read(parse(args)?),
     },
@@ -176,7 +198,7 @@ const TOOLS: &[ToolDef] = &[
         title: "Document status",
         description: "Get a document's HEAD revision, whether it has uncommitted changes, and \
             how many open comment threads and pending suggestions it has.",
-        writes: false,
+        effect: Effect::Reads,
         schema: schema::<StatusArgs>,
         call: |server, args| server.status(parse(args)?),
     },
@@ -189,7 +211,7 @@ const TOOLS: &[ToolDef] = &[
             text doesn't change. Comments stay on this machine until someone runs `verso push`, \
             unless the verso daemon is syncing the document, which shares them with everyone who \
             has access to it.",
-        writes: true,
+        effect: Effect::Reviews,
         schema: schema::<CommentArgs>,
         call: |server, args| server.comment(parse(args)?),
     },
@@ -205,7 +227,7 @@ const TOOLS: &[ToolDef] = &[
             doesn't change. Suggestions stay on this \
             machine until someone runs `verso push`, unless the verso daemon is syncing the \
             document, which shares them with everyone who has access to it.",
-        writes: true,
+        effect: Effect::Reviews,
         schema: schema::<SuggestArgs>,
         call: |server, args| server.suggest(parse(args)?),
     },
@@ -218,17 +240,82 @@ const TOOLS: &[ToolDef] = &[
             in the committed text (`head`); they are left out if it isn't known where it is now. \
             `anchor_state` is `attached`, `stale` (the text has changed since) or `orphaned` (it \
             can't be found any more).",
-        writes: false,
+        effect: Effect::Reads,
         schema: schema::<ListAnnotationsArgs>,
         call: |server, args| server.list_annotations(parse(args)?),
+    },
+    ToolDef {
+        name: "edit",
+        title: "Edit a document",
+        description: "Change the document's text and commit it as one revision. Use `suggest` \
+            instead to let a person decide. Takes up to 100 `edits`: all are applied, or, if any \
+            can't be, none. Each has a `replacement` and exactly one of `anchor` (a block) and \
+            `exact` (some text); just that text is replaced, and an empty `replacement` deletes \
+            it. All are found in the text before any change, and they can't overlap. A block's \
+            text has no list marker, task checkbox or code fence; to delete those too, use \
+            `exact` with them. If `read` gave a block with `cut: true`, `anchor` still replaces \
+            all of it. With `dry_run`, nothing changes and the result has the `diff`. Refused \
+            while the document has uncommitted changes. If the verso daemon is syncing the \
+            document, the commit is pushed automatically to everyone who has access to it, unless \
+            the document's config has `auto_push = false`; otherwise it stays on this machine \
+            until someone runs `verso push`. If some edits fail, the error lists them in `edits`, \
+            with `candidates` to correct them.",
+        effect: Effect::Edits,
+        schema: schema::<EditArgs>,
+        call: |server, args| server.edit(parse(args)?),
+    },
+    ToolDef {
+        name: "accept",
+        title: "Accept a suggestion",
+        description: "Apply a pending suggestion to the document's text and commit it as one \
+            revision. Other pending suggestions on the same text become `not_applicable`. Refused \
+            while the document has uncommitted changes. Records who accepted it. If the verso \
+            daemon is syncing the document, the commit is pushed automatically to everyone who \
+            has access to it, unless the document's config has `auto_push = false`; otherwise it \
+            stays on this machine until someone runs `verso push`.",
+        effect: Effect::Edits,
+        schema: schema::<AcceptArgs>,
+        call: |server, args| server.accept(parse(args)?),
+    },
+    ToolDef {
+        name: "reject",
+        title: "Reject a suggestion",
+        description: "Reject a pending suggestion, with a reason if you have one. Records who \
+            rejected it, and can't be undone. The document's text doesn't change. This stays on \
+            this machine until someone runs `verso push`, unless the verso daemon is syncing the \
+            document, which shares it with everyone who has access to it.",
+        effect: Effect::Reviews,
+        schema: schema::<RejectArgs>,
+        call: |server, args| server.reject(parse(args)?),
+    },
+    ToolDef {
+        name: "resolve",
+        title: "Resolve a comment",
+        description: "Mark a comment thread as resolved, by the ID of its first comment, once \
+            what it asks for is done. The document's text doesn't change. This stays on this \
+            machine until someone runs `verso push`, unless the verso daemon is syncing the \
+            document, which shares it with everyone who has access to it.",
+        effect: Effect::Reviews,
+        schema: schema::<ResolveArgs>,
+        call: |server, args| server.resolve(parse(args)?),
+    },
+    ToolDef {
+        name: "log",
+        title: "Revision history",
+        description: "List a document's revisions, newest first, starting with HEAD. Returns at \
+            most 20 unless `limit` says otherwise; `remaining_revisions` is how many more there \
+            are.",
+        effect: Effect::Reads,
+        schema: schema::<LogArgs>,
+        call: |server, args| server.log(parse(args)?),
     },
 ];
 
 impl ToolDef {
     fn describe(&self) -> Tool {
         let annotations = ToolAnnotations::with_title(self.title)
-            .read_only(!self.writes)
-            .destructive(false)
+            .read_only(self.effect == Effect::Reads)
+            .destructive(self.effect == Effect::Edits)
             .open_world(false);
         Tool::new(self.name, self.description, (self.schema)())
             .with_title(self.title)
@@ -250,7 +337,7 @@ struct GuideArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
-    /// Path of the .md file: absolute, or relative to the server's working directory.
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
     path: String,
     /// How many blocks to skip. With `grep`, of those that match.
     offset: Option<usize>,
@@ -266,14 +353,14 @@ struct ReadArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StatusArgs {
-    /// Path of the .md file: absolute, or relative to the server's working directory.
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
     path: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CommentArgs {
-    /// Path of the .md file: absolute, or relative to the server's working directory.
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
     path: String,
     /// The comment, in Markdown.
     text: String,
@@ -291,7 +378,7 @@ struct CommentArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SuggestArgs {
-    /// Path of the .md file: absolute, or relative to the server's working directory.
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
     path: String,
     /// The new text. Empty to suggest a deletion.
     replacement: String,
@@ -307,10 +394,80 @@ struct SuggestArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListAnnotationsArgs {
-    /// Path of the .md file: absolute, or relative to the server's working directory.
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
     path: String,
     /// Also list resolved and deleted comments, and suggestions already decided. Default: false.
     include_closed: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
+    path: String,
+    /// The edits, at most 100.
+    #[schemars(length(min = 1, max = 100))]
+    edits: Vec<EditArg>,
+    /// What was changed and why, for the revision history.
+    message: Option<String>,
+    /// The `head` that `read` returned. If given, the edits fail if there is a newer revision.
+    base: Option<String>,
+    /// Change nothing, and return the diff. Default: false.
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct EditArg {
+    /// Token of the block to replace, from `read`.
+    anchor: Option<String>,
+    /// Text to replace, copied from the document's Markdown. It must occur exactly once, unless `occurrence` is given. Only whitespace may differ.
+    exact: Option<String>,
+    /// Which match of `exact` is meant, if there are several. The first is 1.
+    #[schemars(range(min = 1))]
+    occurrence: Option<usize>,
+    /// The new text. Empty to delete the text.
+    replacement: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AcceptArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
+    path: String,
+    /// ID of the suggestion, or at least its first 8 characters.
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RejectArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
+    path: String,
+    /// ID of the suggestion, or at least its first 8 characters.
+    id: String,
+    /// Why, for whoever made the suggestion.
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ResolveArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
+    path: String,
+    /// ID, or unique prefix of it, of the comment.
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LogArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory. Or the share URL of a document that is already on this machine.
+    path: String,
+    /// The most revisions to return. Default: 20.
+    #[schemars(range(min = 1))]
+    limit: Option<usize>,
 }
 
 /// The JSON Schema of a tool's arguments, in the plain form all clients accept:
@@ -319,6 +476,11 @@ struct ListAnnotationsArgs {
 fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
     let schema = schema_for_input::<T>().expect("arguments are an object");
     let mut schema = Arc::unwrap_or_clone(schema);
+    simplify_properties(&mut schema);
+    Arc::new(schema)
+}
+
+fn simplify_properties(schema: &mut JsonObject) {
     let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
     for property in properties.into_iter().flat_map(|p| p.values_mut()) {
         let Some(property) = property.as_object_mut() else {
@@ -332,8 +494,10 @@ fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
                 property.insert("type".to_string(), only);
             }
         }
+        if let Some(items) = property.get_mut("items").and_then(Value::as_object_mut) {
+            simplify_properties(items);
+        }
     }
-    Arc::new(schema)
 }
 
 fn parse<T: DeserializeOwned>(arguments: JsonObject) -> std::result::Result<T, ToolError> {
@@ -369,6 +533,9 @@ fn guide(args: GuideArgs) -> ToolResult {
 
 impl Server {
     fn open(&self, path: &str) -> std::result::Result<Store, ToolError> {
+        if crate::cli::is_verso_url(path) {
+            return self.finish(ops::open_shared(path));
+        }
         self.finish(ops::open(Path::new(path)).map(|value| ops::Outcome {
             value,
             notices: Vec::new(),
@@ -383,8 +550,14 @@ impl Server {
                 e.notices,
                 Err(ToolError {
                     code: e.kind,
-                    message: format!("{:#}", e.cause),
+                    // With failed edits, it repeats all of their messages.
+                    message: match e.failed_edits.len() {
+                        0 => format!("{:#}", e.cause),
+                        1 => "1 edit can't be applied, so nothing was changed".to_string(),
+                        n => format!("{n} edits can't be applied, so nothing was changed"),
+                    },
                     candidates: e.candidates,
+                    failed_edits: e.failed_edits,
                 }),
             ),
         };
@@ -526,6 +699,79 @@ impl Server {
             "suggestions": suggestions,
         }))
     }
+
+    fn edit(&self, args: EditArgs) -> ToolResult {
+        if args.edits.is_empty() {
+            return Err(invalid("`edits` is empty"));
+        }
+        let edits: Vec<ops::BatchEdit> = args
+            .edits
+            .into_iter()
+            .map(|edit| ops::BatchEdit {
+                anchor: edit.anchor,
+                exact: edit.exact,
+                occurrence: edit.occurrence,
+                replacement: edit.replacement,
+            })
+            .collect();
+        let store = self.open(&args.path)?;
+        let options = ops::ApplyOptions {
+            base: args.base.as_deref(),
+            message: args.message.as_deref().filter(|m| !m.trim().is_empty()),
+            dry_run: args.dry_run.unwrap_or(false),
+        };
+        let by = self.identity.by();
+        reply(&self.finish(ops::apply_edits(&store, &edits, options, by))?)
+    }
+
+    fn accept(&self, args: AcceptArgs) -> ToolResult {
+        let store = self.open(&args.path)?;
+        let accepted = ops::accept_suggestion(&store, &args.id, self.identity.by());
+        let accepted = self.finish(accepted)?;
+        let mut result = json!({
+            "suggestion": SuggestionView::new(accepted.suggestion),
+            "not_applicable": accepted.not_applicable,
+        });
+        if let Some(commit) = accepted.commit {
+            result["committed"] = json!(commit.committed);
+            result["rev_id"] = json!(commit.rev_id);
+        }
+        reply(&result)
+    }
+
+    fn reject(&self, args: RejectArgs) -> ToolResult {
+        let store = self.open(&args.path)?;
+        let by = self.identity.by();
+        let rejected = ops::reject_suggestion(&store, &args.id, args.reason.as_deref(), by);
+        reply(&SuggestionView::new(self.finish(rejected)?))
+    }
+
+    fn resolve(&self, args: ResolveArgs) -> ToolResult {
+        // It would be a prefix of every ID.
+        if args.id.trim().is_empty() {
+            return Err(invalid("`id` is empty"));
+        }
+        let store = self.open(&args.path)?;
+        let resolved = ops::resolve_comment(&store, &args.id, self.identity.by());
+        reply(&CommentView::new(self.finish(resolved)?))
+    }
+
+    fn log(&self, args: LogArgs) -> ToolResult {
+        let limit = args.limit.unwrap_or(DEFAULT_LOG_LIMIT);
+        if limit == 0 {
+            return Err(invalid("`limit` must be at least 1"));
+        }
+        let store = self.open(&args.path)?;
+        // It reads them all anyway.
+        let entries = self.finish(ops::log(&store, None))?;
+        let remaining = entries.len().saturating_sub(limit);
+        let revisions: Vec<RevisionView> = entries
+            .into_iter()
+            .take(limit)
+            .map(RevisionView::new)
+            .collect();
+        reply(&json!({ "revisions": revisions, "remaining_revisions": remaining }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -621,10 +867,47 @@ impl SuggestionView {
     }
 }
 
+/// A revision in `log`.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum RevisionView {
+    Readable {
+        rev_id: String,
+        parents: Vec<String>,
+        author: String,
+        created_at: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    Unreadable {
+        rev_id: String,
+        error: String,
+    },
+}
+
+impl RevisionView {
+    fn new(entry: ops::LogEntry) -> Self {
+        match entry {
+            ops::LogEntry::Readable { revision, author } => RevisionView::Readable {
+                rev_id: revision.rev_id,
+                parents: revision.parents,
+                author,
+                created_at: revision.created_at,
+                message: revision.message,
+            },
+            ops::LogEntry::Unreadable { rev_id, error } => {
+                RevisionView::Unreadable { rev_id, error }
+            }
+        }
+    }
+}
+
 struct ToolError {
     code: ErrorKind,
     message: String,
     candidates: Vec<ops::Candidate>,
+    /// For `edit`: the edits that can't be applied.
+    failed_edits: Vec<ops::FailedEdit>,
 }
 
 fn invalid(message: impl Into<String>) -> ToolError {
@@ -637,6 +920,7 @@ impl ToolError {
             code,
             message: message.into(),
             candidates: Vec::new(),
+            failed_edits: Vec::new(),
         }
     }
 
@@ -645,11 +929,13 @@ impl ToolError {
     fn hint(&self) -> Option<&'static str> {
         Some(match self.code {
             ErrorKind::DirtyWorkingCopy => {
-                "No tool here commits: ask the user to run `verso commit`. Until then, `suggest` \
-                 works on text that is already committed, and `comment` without `anchor` and `exact`."
+                "They may be a person's unfinished work: ask the user to run `verso commit`, or to \
+                 undo them. Until then, `suggest` works on text that is already committed, and \
+                 `comment` without `anchor` and `exact`."
             }
             ErrorKind::NoMatch => {
-                "Call `read` for the current text and tokens, or `list_annotations` for comment IDs."
+                "Call `read` for the current text and tokens, or `list_annotations` for the IDs of \
+                 comments and suggestions."
             }
             ErrorKind::Ambiguous => match self.candidates.first() {
                 Some(ops::Candidate {
@@ -664,17 +950,32 @@ impl ToolError {
                     "The number of identical blocks has changed. Pass the token of the one you \
                      mean, from `candidates`, as `anchor`."
                 }
-                None => "Pass a longer comment ID.",
+                None => {
+                    "If it is the ID, pass more of it. If it is a suggestion's text, `reject` the \
+                     suggestion and `suggest` again."
+                }
             },
             ErrorKind::NoAuthor => {
                 "The user can also start the server with `--author \"Name <email>\"`."
+            }
+            ErrorKind::EditsFailed => {
+                "Correct the edits listed in `edits`, then send all of them again. `index` counts \
+                 from 0."
+            }
+            ErrorKind::HeadMoved => "Call `read` for the current text, tokens and `head`.",
+            ErrorKind::StaleAnchor | ErrorKind::OrphanedAnchor => {
+                "Its text has changed since. `reject` it, and `suggest` again if it still applies."
             }
             ErrorKind::Busy | ErrorKind::WorkingCopyChanged => "Try again.",
             _ => return None,
         })
     }
 
-    fn into_result(mut self) -> CallToolResult {
+    fn into_result(self) -> CallToolResult {
+        CallToolResult::structured_error(json!({ "error": self.into_json() }))
+    }
+
+    fn into_json(mut self) -> Value {
         for candidate in &mut self.candidates {
             if let Some((end, _)) = candidate.text.char_indices().nth(MAX_CANDIDATE_CHARS) {
                 candidate.text.truncate(end);
@@ -688,25 +989,46 @@ impl ToolError {
         if !self.candidates.is_empty() {
             error["candidates"] = json!(self.candidates);
         }
-        CallToolResult::structured_error(json!({ "error": error }))
+        if !self.failed_edits.is_empty() {
+            let edits = self.failed_edits.into_iter().map(|edit| {
+                let index = edit.index;
+                let mut error = ToolError {
+                    candidates: edit.candidates,
+                    ..ToolError::new(edit.kind, edit.message)
+                }
+                .into_json();
+                error["index"] = json!(index);
+                error
+            });
+            error["edits"] = edits.collect();
+        }
+        error
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verso_core::edit::MAX_EDITS;
 
     #[test]
     fn schemas_are_plain() {
         for tool in TOOLS {
             let schema = (tool.schema)();
-            assert_eq!(schema["type"], "object", "{}", tool.name);
-            assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
-            for (name, property) in schema["properties"].as_object().unwrap() {
-                let what = format!("{}.{name}: {property}", tool.name);
-                assert!(property["type"].is_string(), "{what}");
-                assert!(property.get("format").is_none(), "{what}");
-                assert!(property["description"].is_string(), "{what}");
+            assert_plain(&Value::Object((*schema).clone()), tool.name);
+        }
+    }
+
+    fn assert_plain(schema: &Value, of: &str) {
+        assert_eq!(schema["type"], "object", "{of}");
+        assert_eq!(schema["additionalProperties"], false, "{of}");
+        for (name, property) in schema["properties"].as_object().unwrap() {
+            let what = format!("{of}.{name}");
+            assert!(property["type"].is_string(), "{what}: {property}");
+            assert!(property.get("format").is_none(), "{what}: {property}");
+            assert!(property["description"].is_string(), "{what}: {property}");
+            if property["type"] == "array" {
+                assert_plain(&property["items"], &what);
             }
         }
     }
@@ -724,6 +1046,21 @@ mod tests {
         let argument = |name: &str| schema["properties"][name]["description"].to_string();
         assert!(argument("limit").contains(&format!("Default: {DEFAULT_LIMIT}.")));
         assert!(argument("max_block_chars").contains(&format!("{DEFAULT_MAX_BLOCK_CHARS}.")));
+
+        let log = TOOLS.iter().find(|tool| tool.name == "log").unwrap();
+        let revisions = format!("at most {DEFAULT_LOG_LIMIT} unless");
+        assert!(log.description.contains(&revisions));
+        let limit = (log.schema)()["properties"]["limit"]["description"].to_string();
+        assert!(limit.contains(&format!("Default: {DEFAULT_LOG_LIMIT}.")));
+
+        let edit = TOOLS.iter().find(|tool| tool.name == "edit").unwrap();
+        assert!(edit
+            .description
+            .contains(&format!("up to {MAX_EDITS} `edits`")));
+        assert_eq!(
+            (edit.schema)()["properties"]["edits"]["maxItems"],
+            MAX_EDITS
+        );
     }
 
     #[test]
