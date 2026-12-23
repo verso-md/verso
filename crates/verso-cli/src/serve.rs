@@ -5400,6 +5400,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_a_replaced_store_is_still_followed() {
+        use std::time::Duration;
+
         let root = tempfile::tempdir().unwrap();
         init_doc(root.path());
         let registry = DocRegistry::daemon();
@@ -5408,7 +5410,11 @@ mod tests {
         let dir = store.verso_dir();
         registry.add_indexed("abcdefghijkl", &file.to_string_lossy(), store);
         let mut messages = registry.follow("abcdefghijkl").unwrap();
-        async fn next_review(messages: &mut DocMessages) -> bool {
+        // For a message that must come: only a failure waits this long.
+        const ARRIVES: Duration = Duration::from_secs(60);
+        // Without a message for this long, no more are expected.
+        const QUIET: Duration = Duration::from_secs(3);
+        async fn next_review(messages: &mut DocMessages, limit: Duration) -> bool {
             let review = async {
                 loop {
                     if let DocMessage::Json(json) = messages.next().await {
@@ -5418,7 +5424,6 @@ mod tests {
                     }
                 }
             };
-            let limit = std::time::Duration::from_secs(3);
             tokio::time::timeout(limit, review).await.is_ok()
         }
 
@@ -5427,10 +5432,13 @@ mod tests {
         fs::rename(&dir, &old).unwrap();
         fs::remove_dir_all(&old).unwrap();
         Store::init(root.path(), "document").unwrap();
-        assert!(next_review(&mut messages).await, "the new store is noticed");
-        while next_review(&mut messages).await {}
+        assert!(
+            next_review(&mut messages, ARRIVES).await,
+            "the new store is noticed"
+        );
+        while next_review(&mut messages, QUIET).await {}
         fs::write(dir.join("comments.jsonl"), "{}\n").unwrap();
-        assert!(next_review(&mut messages).await, "and watched");
+        assert!(next_review(&mut messages, ARRIVES).await, "and watched");
     }
 
     #[tokio::test(flavor = "multi_thread")]

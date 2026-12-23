@@ -1138,6 +1138,8 @@ fn step4_fuzzy_search_with(
     let mut scratch = LevenshteinScratch::default();
     let seed = step4_seed(anchor, new_chars, exact_chars, &window, &mut scratch);
     let scan = force.unwrap_or_else(|| choose_step4_scan(exact_chars, &window, seed));
+    #[cfg(test)]
+    tests::LAST_STEP4_SCAN.with(|s| s.set(Some(scan)));
     let best = match scan {
         Step4Scan::BitParallel => step4_scan_bit_parallel(anchor, new_chars, exact_chars, &window),
         Step4Scan::Banded => {
@@ -1553,6 +1555,11 @@ mod tests {
         // interleave on the same thread.
         pub(super) static MARKDOWN_PLAINTEXT_RENDER_COUNT: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
+
+        // The scan the last step 4 search on this thread ran, so tests can
+        // assert it without timing the search. Isolated as above.
+        pub(super) static LAST_STEP4_SCAN: std::cell::Cell<Option<Step4Scan>> =
+            const { std::cell::Cell::new(None) };
     }
 
     fn make_anchor(
@@ -2792,7 +2799,7 @@ mod tests {
     /// need ~470M word steps here, so the cost estimate must pick the
     /// banded scan, whose seeded band is 3 wide.
     #[test]
-    fn test_step4_long_barely_changed_anchor_uses_banded_scan_and_is_fast() {
+    fn test_step4_long_barely_changed_anchor_uses_banded_scan() {
         let mut exact = "a".repeat(2_500);
         exact.push('X');
         exact.push_str(&"a".repeat(2_499));
@@ -2815,17 +2822,16 @@ mod tests {
             Step4Scan::Banded
         );
 
-        // Generous bound for debug builds on CI; the bit-parallel scan takes
-        // minutes here.
-        let started = std::time::Instant::now();
+        // Checks the scan that ran, not the time it took, which depends on
+        // the machine's load.
+        LAST_STEP4_SCAN.with(|s| s.set(None));
         let result = step4_fuzzy_search(&anchor, &new_chars, "r2", &exact_chars);
-        let elapsed = started.elapsed();
-        assert!(elapsed.as_secs_f64() < 10.0, "step 4 took {elapsed:?}");
+        assert_eq!(LAST_STEP4_SCAN.with(|s| s.get()), Some(Step4Scan::Banded));
         assert_eq!(result.state, AnchorState::Attached);
         assert_eq!(result.anchor.start, 500);
 
         // Same answer as the reference and the forced banded scan (the forced
-        // bit-parallel scan is too slow here).
+        // bit-parallel scan would add seconds here).
         let want =
             step4_fuzzy_search_reference(&anchor, "r2", &new_chars, &exact_chars, new_chars.len());
         let banded = step4_fuzzy_search_with(
