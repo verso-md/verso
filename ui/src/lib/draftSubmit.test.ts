@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DraftStamp, TimeoutError, describeSubmitError, nowCreatedAt, submitDraft, submitFailureText } from './draftSubmit';
-import { DocumentFullError, HttpError, RateLimitedError, StaleRevisionError, postSuggestion } from './api';
+import { DocumentFullError, HttpError, RateLimitedError, StaleRevisionError, UncommittedCopyError, postSuggestion } from './api';
 import type { Anchor } from './types';
 
 const anchor: Anchor = { rev: 'r', start: 0, end: 5, exact: 'Hello', prefix: '', suffix: '' };
@@ -115,6 +115,15 @@ describe('describeSubmitError', () => {
   it("shows the server's message for a full document, without retry", () => {
     const info = describeSubmitError(new DocumentFullError('Document is full: run `verso pack`'));
     expect(info).toEqual({ message: 'Document is full: run `verso pack`', retryable: false });
+  });
+
+  it("shows the server's message for an uncommitted copy, with retry", async () => {
+    const error = 'This text has an uncommitted copy. Commit first, then suggest again.';
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      new Response(JSON.stringify({ error, code: 'UNCOMMITTED_COPY' }), { status: 409 })));
+    const e = await postSuggestion('Howdy', anchor).catch(e => e);
+    expect(e).toBeInstanceOf(UncommittedCopyError);
+    expect(describeSubmitError(e)).toEqual({ message: error, retryable: true });
   });
 
   it("shows the server's message for a rate limit, with retry", () => {

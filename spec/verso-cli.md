@@ -481,6 +481,8 @@ Its responses, like the daemon's, can't be shown in a frame.
 
 No credentials are needed by default. With `--auth`, requests need them as on the daemon; the token is new on each run, and is printed at startup along with a sign-in link that works once.
 
+A suggestion made in the browser on uncommitted text is refused with `409` and the `code` `UNCOMMITTED_COPY`, and nothing is stored, if that text, with the text around it, occurs more than once in the file and more often than in `HEAD`: it may be a copy, and if that were removed, accepting the suggestion could replace the original. The user should commit first and then suggest again. The daemon does the same. `verso suggest create` and the `suggest` tool of `verso mcp` only make suggestions on the text of `HEAD`, so this doesn't concern them.
+
 ## `verso mcp [--author "<name> <<email>>"]`
 
 Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read, review and edit documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr. The tools MUST keep working if the client doesn't read stderr; notes may then be dropped. There is no note about uncommitted changes, as `read` returns `modified`.

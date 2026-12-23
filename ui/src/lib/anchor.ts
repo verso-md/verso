@@ -14,6 +14,7 @@ import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import { toString as mdastToString } from 'mdast-util-to-string';
 import type { Anchor } from './types';
+import { canonicalize, canonicalSpan } from './canon';
 import { scrollBehavior } from './scroll';
 
 export interface TextAnchor {
@@ -191,6 +192,20 @@ export function buildAnchorFromUtf16(
 ): Anchor {
   const [start, end] = utf16OffsetsToUsv(content, start16, end16);
   return buildAnchorUsv(content, rev, start, end);
+}
+
+/**
+ * `anchor`, made on the uncommitted text `shown`, as an anchor on revision `rev` that
+ * was committed from it. `content` is that revision's text. A commit can change line
+ * endings, for example, and so the offsets. Null if `content` is other text.
+ */
+export function anchorAfterCommit(anchor: Anchor, shown: string, content: string, rev: string): Anchor | null {
+  if (content !== shown && content !== canonicalize(shown)) return null;
+  const chars = Array.from(shown);
+  const start = chars.slice(0, anchor.start).join('').length;
+  const end = start + chars.slice(anchor.start, anchor.end).join('').length;
+  const span = canonicalSpan(shown, content, { start, end });
+  return span && buildAnchorFromUtf16(content, rev, span.start, span.end);
 }
 
 /**

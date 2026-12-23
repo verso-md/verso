@@ -1,4 +1,4 @@
-import { DocumentFullError, HttpError, RateLimitedError, StaleRevisionError } from './api';
+import { DocumentFullError, HttpError, RateLimitedError, StaleRevisionError, UncommittedCopyError } from './api';
 
 // Retry-safe submission of a comment/suggestion draft.
 //
@@ -100,6 +100,8 @@ export function describeSubmitError(e: unknown): SubmitErrorInfo {
   }
   if (e instanceof TimeoutError) return { message: 'The server took too long to respond.', retryable: true };
   if (e instanceof DocumentFullError) return { message: e.message, retryable: false };
+  // The message says to commit first; resending after that can succeed.
+  if (e instanceof UncommittedCopyError) return { message: e.message, retryable: true };
   // The message says when; resending after that wait can succeed.
   if (e instanceof RateLimitedError) return { message: e.message, retryable: true };
   // 409 is excluded: without `from_rev` it means concurrent writers exhausted

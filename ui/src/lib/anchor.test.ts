@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  anchorAfterCommit,
   buildAnchorFromUtf16,
   buildAnchorsFromUtf16,
   buildAnchorUsv,
@@ -1301,5 +1302,26 @@ describe('buildAnchorsFromUtf16', () => {
     ];
     expect(buildAnchorsFromUtf16(doc, 'rev1', ranges))
       .toEqual(ranges.map(([start, end]) => buildAnchorFromUtf16(doc, 'rev1', start, end)));
+  });
+});
+
+describe('anchorAfterCommit', () => {
+  const text = '😀 Intro.\n\nCost: 10.\n\nCost: 10.\n';
+  const second = (content: string) => {
+    const at = content.lastIndexOf('10');
+    return buildAnchorFromUtf16(content, 'old', at, at + 2);
+  };
+
+  it('names the new revision when the text is the same', () => {
+    expect(anchorAfterCommit(second(text), text, text, 'new')).toEqual({ ...second(text), rev: 'new' });
+  });
+
+  it('moves the offsets when the commit changed line endings', () => {
+    const shown = '\uFEFF' + text.replace(/\n/g, '\r\n');
+    expect(anchorAfterCommit(second(shown), shown, text, 'new')).toEqual({ ...second(text), rev: 'new' });
+  });
+
+  it('is null when the document has other text', () => {
+    expect(anchorAfterCommit(second(text), text, `New.\n\n${text}`, 'new')).toBeNull();
   });
 });

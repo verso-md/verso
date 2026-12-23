@@ -1,11 +1,12 @@
 <script lang="ts">
   import { get } from 'svelte/store';
   import { tick } from 'svelte';
-  import { postComment, postSuggestion, StaleRevisionError } from '../lib/api';
+  import { getDoc, getRevision, postComment, postSuggestion, StaleRevisionError, UncommittedCopyError } from '../lib/api';
   import { doc, comments, suggestions, effectiveIdentity, currentDocId, selectedRevision, revisions } from '../lib/stores';
   import { shownRevision } from '../lib/revisionView';
   import type { Anchor } from '../lib/types';
   import {
+    anchorAfterCommit,
     buildAnchorFragment,
     buildAnchorFromUtf16,
     findExactOffsetInMarkdown,
@@ -102,6 +103,10 @@
   const suggestionStamp = new DraftStamp();
   let commentAnchor: Anchor | null = null;
   let suggestionAnchor: Anchor | null = null;
+  // The text that `suggestionAnchor` was made on.
+  let anchorContent = '';
+  // An attempt with this anchor was refused until the document is committed.
+  let awaitingCommit = false;
 
   // The content and revision the selection's source offsets refer to, captured when
   // the selection was made (this component is keyed on it and mounts then). Reading
@@ -146,6 +151,7 @@
     // update to the document can't retarget the anchor while the replacement still
     // restores the old text (which would silently undo that update on acceptance).
     suggestionAnchor = currentAnchor();
+    anchorContent = shownDoc.content;
     suggestionSource = suggestionAnchor.exact;
     replacementText = suggestionSource;
     if (!get(effectiveIdentity)) {
@@ -249,15 +255,32 @@
     // expected, since the anchor carries its `rev` and server-side reanchoring maps it
     // onto the newer revision, as for any annotation made against an older revision.
     const draftText = replacementText;
-    suggestionAnchor ??= currentAnchor();
-    const anchor = suggestionAnchor;
+    let anchor = suggestionAnchor ??= currentAnchor();
+    // A commit may have come since an attempt was refused for lack of one.
+    const wasAwaitingCommit = awaitingCommit;
+    let otherTextCommitted = false;
 
     try {
       const identity = get(effectiveIdentity) ?? undefined;
       const docId = get(currentDocId);
-      const s = await submitDraft(suggestionStamp, draftText, (opts) =>
-        postSuggestion(draftText, anchor, identity, { ...opts, fromRev: anchor.rev || undefined }, docId),
-      );
+      const s = await submitDraft(suggestionStamp, draftText, async (opts) => {
+        if (wasAwaitingCommit) {
+          // Ask the server: this page may not follow the file, and may show later edits.
+          const { head } = await getDoc(docId, opts.signal);
+          if (head && head !== anchor.rev) {
+            const { content } = await getRevision(head, docId, opts.signal);
+            const committed = anchorAfterCommit(anchor, anchorContent, content, head);
+            if (committed) {
+              suggestionAnchor = anchor = committed;
+              anchorContent = content;
+              awaitingCommit = false;
+            } else {
+              otherTextCommitted = true;
+            }
+          }
+        }
+        return postSuggestion(draftText, anchor, identity, { ...opts, fromRev: anchor.rev || undefined }, docId);
+      });
       suggestionAnchor = null;
       // Don't add it to another document's list if the reader navigated away.
       if (get(currentDocId) === docId) suggestions.update(all => {
@@ -269,6 +292,12 @@
       onClose();
     } catch (e) {
       console.error('Failed to post suggestion:', e);
+      if (e instanceof UncommittedCopyError) awaitingCommit = true;
+      if (e instanceof StaleRevisionError && wasAwaitingCommit && !otherTextCommitted) {
+        awaitingCommit = true;
+        submitError = { message: "Couldn't post suggestion. The document was committed just now. Try again.", retryable: true };
+        return;
+      }
       if (e instanceof StaleRevisionError) anchorStale = true;
       const info = describeSubmitError(e);
       submitError = { message: `Couldn't post suggestion. ${info.message}`, retryable: info.retryable };

@@ -2854,6 +2854,160 @@ fn check_suggestion_exact(
     )))
 }
 
+/// Whether byte `at` of `text` is inside a word or number: `Go` is not in `Google`, nor
+/// `10` in `10.5`. Only for ASCII, as in some scripts any character can begin a word.
+fn is_in_word(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let is_digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+    let is_word = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphanumeric);
+    let is_point = |at: usize| {
+        at > 0 && matches!(bytes.get(at), Some(b'.' | b',')) && is_digit(at - 1) && is_digit(at + 1)
+    };
+    at > 0 && ((is_word(at - 1) && is_word(at)) || is_point(at) || is_point(at - 1))
+}
+
+/// How often the anchor's text occurs in the canonical `text` with its context, ignoring
+/// differences in whitespace. `full` is the anchor with all the context it could have.
+fn count_copies(text: &str, anchor: &Anchor, full: &Anchor) -> usize {
+    use unicode_normalization::UnicodeNormalization;
+    use verso_core::reanchor::normalize_ws;
+
+    let with_context = format!("{}{}{}", anchor.prefix, anchor.exact, anchor.suffix);
+    let with_context = normalize_ws(&with_context.nfc().collect::<String>());
+    if with_context.trim().is_empty() {
+        return 0;
+    }
+    let text = normalize_ws(text);
+    // Where it can have no context, the text ended with its block, and re-anchoring
+    // wouldn't take part of a word for it.
+    verso_core::edit::occurrences(&text, &with_context)
+        .filter(|&(start, _)| {
+            let end = start + with_context.len();
+            !(full.prefix.is_empty() && is_in_word(&text, start)
+                || full.suffix.is_empty() && is_in_word(&text, end))
+        })
+        .count()
+}
+
+/// Whether the anchor was made on the committed text `content`, going by its offsets and
+/// what is around them. As in `AnchoredText::locate`, one with context on one side only
+/// ended its block on the other, and one without any may be from a client that sends none.
+fn fits_committed(content: &str, anchor: &Anchor) -> bool {
+    use verso_core::reanchor::anchor_fits;
+    if !anchor_fits(content, anchor) {
+        return false;
+    }
+    if anchor.prefix.is_empty() && anchor.suffix.is_empty() {
+        let at = verso_core::edit::usv_range_to_bytes(content, anchor.start, anchor.end);
+        return at
+            .is_some_and(|(start, end)| !is_in_word(content, start) && !is_in_word(content, end));
+    }
+    ends_blocks_like(content, anchor)
+}
+
+/// Whether, at the anchor's offsets, a block of `content` begins if the anchor has no
+/// prefix, and ends if it has no suffix.
+fn ends_blocks_like(content: &str, anchor: &Anchor) -> bool {
+    let there = verso_core::anchor::build_anchor(content, &anchor.rev, anchor.start, anchor.end);
+    (!anchor.prefix.is_empty() || there.prefix.trim().is_empty())
+        && (!anchor.suffix.is_empty() || there.suffix.trim().is_empty())
+}
+
+/// `anchor`, made on `file`, as an anchor on `text`, the canonical form of `file`: with
+/// all the context there, and with only the context that `anchor` has. `None` if it wasn't
+/// made on `file`, or nothing is left of its text.
+///
+/// Offsets in the file also count a byte order mark and the `\r` of CRLF. The context can
+/// start with half of a decomposed character, or a character off after a byte order mark.
+fn canonical_anchors(file: &str, text: &str, anchor: &Anchor) -> Option<(Anchor, Anchor)> {
+    if !verso_core::reanchor::anchor_fits(file, anchor) {
+        return None;
+    }
+    let (start, end) = verso_core::edit::usv_range_to_bytes(file, anchor.start, anchor.end)?;
+    let position = |at| {
+        let at = crate::ops::canonical_offset(file, text, at);
+        text[..at].chars().count()
+    };
+    let full = verso_core::anchor::build_anchor(text, &anchor.rev, position(start), position(end));
+    if full.exact.is_empty() {
+        return None;
+    }
+    // The text next to the anchored text isn't at the start or end of a document.
+    let before = canon::canonicalize(&format!("{}x", anchor.prefix));
+    let before = before.strip_suffix("x\n").unwrap_or("");
+    let after = canon::canonicalize(&format!("x{}", anchor.suffix));
+    let after = after.strip_prefix('x').unwrap_or("").trim_end_matches('\n');
+    let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    };
+    let kept_before = same(&mut full.prefix.chars().rev(), &mut before.chars().rev());
+    let kept_after = same(&mut full.suffix.chars(), &mut after.chars());
+    let left_out = full.prefix.chars().count() - kept_before;
+    let own = Anchor {
+        prefix: full.prefix.chars().skip(left_out).collect(),
+        suffix: full.suffix.chars().take(kept_after).collect(),
+        ..full.clone()
+    };
+    Some((full, own))
+}
+
+/// Refuse, with 409, a suggestion on text that may be an uncommitted copy of other
+/// text. An anchor doesn't say which of the two it was made on, so if the copy were
+/// removed again, accepting the suggestion could replace the original.
+fn check_uncommitted_copy(
+    store: &Store,
+    anchor: &Anchor,
+) -> Result<Option<(StatusCode, Json<serde_json::Value>)>, AppError> {
+    let Some(file) = store.read_working_copy_if_exists()? else {
+        return Ok(None);
+    };
+    let head_rev = store.read_head()?;
+    let head = match &head_rev {
+        Some(head) => match crate::ops::revision_text(store, head) {
+            Some(text) => text,
+            // Nothing to compare with, as in `check_suggestion_exact`.
+            None => return Ok(None),
+        },
+        None => String::new(),
+    };
+    let text = canon::canonicalize(&file);
+    if text == head {
+        return Ok(None);
+    }
+    // It was made on an older revision, by a client that doesn't send `from_rev`.
+    if Some(&anchor.rev) != head_rev.as_ref()
+        && crate::ops::revision_text(store, &anchor.rev)
+            .is_some_and(|text| fits_committed(&text, anchor))
+    {
+        return Ok(None);
+    }
+    // Offsets that fit the file are for that, even if they happen to fit HEAD as well.
+    let canonical = canonical_anchors(&file, &text, anchor);
+    let is_committed = match &canonical {
+        Some((full, own)) => {
+            verso_core::reanchor::anchor_fits(&head, own) && ends_blocks_like(&head, full)
+        }
+        None => fits_committed(&head, anchor),
+    };
+    if is_committed {
+        return Ok(None);
+    }
+    let (full, own) = canonical
+        .as_ref()
+        .map_or((anchor, anchor), |(full, own)| (full, own));
+    let copies = count_copies(&text, own, full);
+    if copies < 2 || copies <= count_copies(&head, own, full) {
+        return Ok(None);
+    }
+    Ok(Some((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "This text has an uncommitted copy. Commit first, then suggest again.",
+            "code": "UNCOMMITTED_COPY",
+        })),
+    )))
+}
+
 async fn post_suggestion(
     Doc(doc): Doc,
     headers: HeaderMap,
@@ -2939,6 +3093,9 @@ async fn post_suggestion(
             }
             if let Some(rejection) = check_suggestion_exact(store, &typed_anchor)? {
                 return Ok(rejection);
+            }
+            if let Some(refusal) = check_uncommitted_copy(store, &typed_anchor)? {
+                return Ok(refusal);
             }
 
             // Register contributor if not already present (same as post_comment)
@@ -8605,6 +8762,277 @@ mod tests {
             assert_eq!(accepted.status(), StatusCode::OK, "{exact:?} {start}");
             assert_eq!(store.read_working_copy().unwrap(), expected);
             fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Post a suggestion while the file is `on_disk`, on its `nth` text (from 0) that is
+    /// `exact` with that context, naming HEAD as the browser does. Returns the response,
+    /// and how many records are stored then.
+    async fn suggest_on_disk(
+        head: &str,
+        on_disk: &str,
+        (prefix, exact, suffix): (&str, &str, &str),
+        nth: usize,
+    ) -> (StatusCode, serde_json::Value, usize) {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        let rev = init_doc_with_revision(&root, head, "test-contributor");
+        fs::write(root.join("document.md"), on_disk).unwrap();
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let with_context = format!("{prefix}{exact}{suffix}");
+        let (at, _) = on_disk.match_indices(&with_context).nth(nth).unwrap();
+        let start = on_disk[..at + prefix.len()].chars().count();
+        let body = serde_json::json!({
+            "contributor_name": "Ann", "contributor_email": "ann@example.com",
+            "anchor": {"rev": rev, "start": start, "end": start + exact.chars().count(),
+                       "exact": exact, "prefix": prefix, "suffix": suffix},
+            "replacement": "X", "from_rev": rev,
+        });
+        let resp = build_router(DocRegistry::single(store.clone()))
+            .oneshot(
+                Request::post("/api/suggestions")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let stored = store.read_comments().unwrap().len();
+        fs::remove_dir_all(&root).unwrap();
+        (status, serde_json::from_slice(&body).unwrap(), stored)
+    }
+
+    /// If the copy were removed, accepting could replace the original.
+    #[tokio::test]
+    async fn test_suggestion_on_an_uncommitted_copy_is_refused() {
+        let head = "Intro.\n\nThe cost is 10.\n";
+        let ten = ("The cost is ", "10", ".");
+        let new_ten = ("The new cost is ", "10", ".");
+        let long = "x ".repeat(31) + " ";
+        let lines = "abcd\n".repeat(10) + "wxyz";
+        let edited = "Intro.\n\nThe new cost is 10.\n\nThe new cost is 10.\n";
+        for (head, on_disk, spot, nth) in [
+            (head, format!("{head}\nThe cost is 10.\n"), ten, 1),
+            (
+                head,
+                format!("{head}\nThe cost is 10.\n"),
+                ("", "The cost is 10.", ""),
+                1,
+            ),
+            // The original was edited too.
+            (head, edited.to_string(), new_ten, 1),
+            (head, edited.to_string(), new_ten, 0),
+            // The copy has other line endings, or is wrapped differently.
+            (
+                head,
+                format!("{head}\nThe cost is 10.\n").replace('\n', "\r\n"),
+                ten,
+                1,
+            ),
+            (
+                head,
+                format!("{head}\nThe cost\nis 10.\n"),
+                ("The cost\nis ", "10", "."),
+                0,
+            ),
+            // One more copy of text that was repeated already.
+            (
+                "Same.\n\nSame.\n",
+                "Same.\n\nSame.\n\nSame.\n".to_string(),
+                ("", "Same.", ""),
+                2,
+            ),
+            // Decomposed in the file.
+            (
+                "A caf\u{e9}.\n",
+                "A caf\u{e9}.\n\nA cafe\u{301}.\n".to_string(),
+                ("A ", "cafe\u{301}", "."),
+                0,
+            ),
+            // As the browser makes them in a file with a byte order mark.
+            (
+                "The cost is 10.\n\nMore.\n",
+                "\u{feff}The cost is 10.\n\nThe cost is 10.\n\nMore.\n".to_string(),
+                ("\nThe cost is ", "10", ""),
+                0,
+            ),
+            (
+                "Intro.\n\nThe cost is 10.\n",
+                "\u{feff}The cost is 10.\n\nIntro.\n\nThe cost is 10.\n".to_string(),
+                ("\u{feff}The cost is ", "10", ""),
+                0,
+            ),
+            // Part of a word, without the rest of it as context.
+            (
+                "Intro.\n\nBuy items\n",
+                "\u{feff}Intro.\n\nBuy items\n\nBuy items\n".to_string(),
+                ("Buy ", "item", ""),
+                1,
+            ),
+            // HEAD has part of a word, or of a block, at its offsets.
+            (
+                "Google it.\n\nGo\n",
+                "Go\n\nGoogle it.\n\nGo\n".to_string(),
+                ("", "Go", ""),
+                0,
+            ),
+            (
+                "Google it.\n\nGo\n",
+                "\u{feff}Go\n\nGoogle it.\n\nGo\n".to_string(),
+                ("", "Go", ""),
+                0,
+            ),
+            (
+                "Go fast.\n\nGo\n",
+                "Go\n\nGo fast.\n\nGo\n".to_string(),
+                ("", "Go", ""),
+                0,
+            ),
+            // Its offsets fit HEAD only because the byte order mark counts.
+            (
+                "A.\n\nCost: 10.\n",
+                "\u{feff}A\n\nCost: 10.\n\nCost: 10.\n".to_string(),
+                ("Cost: ", "10", "."),
+                0,
+            ),
+            // The context has fewer characters without the `\r`s, but still not the `A`.
+            (
+                &format!("A{lines}10.\n"),
+                format!("A{lines}10.\n\nB{lines}10.\n").replace('\n', "\r\n"),
+                (&lines.replace('\n', "\r\n"), "10", "."),
+                1,
+            ),
+            // The context is cut within a decomposed character.
+            (
+                &format!("Caf\u{e9}{long}10.\n"),
+                format!("Cafe\u{301}{long}10.\n\nCafe\u{301}{long}10.\n"),
+                (&format!("\u{301}{long}"), "10", "."),
+                1,
+            ),
+        ] {
+            let (status, body, stored) = suggest_on_disk(head, &on_disk, spot, nth).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{on_disk:?} {body}");
+            assert_eq!(body["code"], "UNCOMMITTED_COPY");
+            let message = body["error"].as_str().unwrap();
+            assert!(
+                message.contains("Commit first, then suggest again"),
+                "{message}"
+            );
+            assert_eq!(stored, 0, "{on_disk:?}");
+        }
+    }
+
+    /// A client can name an older revision, and a document can have none.
+    #[test]
+    fn test_uncommitted_copy_check_without_an_anchor_on_head() {
+        let root = tmp_dir();
+        let first = init_doc_with_revision(&root, "A.\n\nSame.\n", "test-contributor");
+        let store = Store::open_for_file(&root.join("document.md")).unwrap();
+        let mut config = store.read_config().unwrap();
+        config.author = Some(verso_core::store::AuthorConfig {
+            name: "Ann".to_string(),
+            email: "ann@example.com".to_string(),
+            contributor_id: None,
+        });
+        store.write_config(&config).unwrap();
+        store.overwrite_working_copy("Same.\n").unwrap();
+        crate::ops::commit(&store, None, crate::ops::Agent(None)).unwrap();
+        store.overwrite_working_copy("Same.\n\nSame.\n").unwrap();
+        let is_refused = |rev: &str, start| {
+            let anchor = Anchor {
+                rev: rev.to_string(),
+                start,
+                end: start + 5,
+                exact: "Same.".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+            };
+            let refusal = check_uncommitted_copy(&store, &anchor);
+            refusal.unwrap_or_else(|e| panic!("{}", e.0)).is_some()
+        };
+        // It was made on that revision's text.
+        assert!(!is_refused(&first, 4));
+        assert!(is_refused(&first, 7));
+        fs::write(root.join(".verso.document/HEAD"), "null\n").unwrap();
+        assert!(is_refused("", 0));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_suggestion_on_text_that_was_not_copied_is_accepted() {
+        let head = "Intro.\n\nThe cost is 10.\n";
+        let ten = ("The cost is ", "10", ".");
+        let twice = "# Notes\n\nA.\n\n# Notes\n\nB.\n";
+        let notes = ("", "Notes", "");
+        let copied = format!("{head}\nThe cost is 10.\n");
+        for (head, on_disk, spot, nth) in [
+            // Repeated in HEAD just as often.
+            (twice, format!("New.\n\n{twice}"), notes, 1),
+            // Unique, and edited or moved.
+            (
+                head,
+                "Intro.\n\nThe new cost is 10.\n".to_string(),
+                ("The new cost is ", "10", "."),
+                0,
+            ),
+            (head, "The cost is 10.\n\nIntro.\n".to_string(), ten, 0),
+            (head, format!("{head}\nMore.\n"), ("", "More.", ""), 0),
+            // Nothing uncommitted.
+            (twice, twice.to_string(), notes, 1),
+            (twice, twice.replace('\n', "\r\n"), notes, 1),
+            (twice, format!("\u{feff}{twice}"), notes, 1),
+            (
+                twice,
+                format!("\u{feff}{}", twice.replace('\n', "\r\n")),
+                notes,
+                1,
+            ),
+            // The original, where it was committed. The copy is elsewhere.
+            (head, copied.clone(), ten, 0),
+            (head, copied.replace('\n', "\r\n"), ten, 0),
+            (head, format!("\u{feff}{copied}"), ten, 0),
+            (
+                head,
+                copied.replace(".\n", ". \n"),
+                ("The cost is ", "10", ". "),
+                0,
+            ),
+            // Only part of another number.
+            (
+                "A.\n\n- 10\n",
+                "New 10.5.\n\nA.\n\n- 10\n".to_string(),
+                ("", "10", ""),
+                1,
+            ),
+            (
+                "A.\n\n- 10\n",
+                "New 5,10.\n\nA.\n\n- 10\n".to_string(),
+                ("", "10", ""),
+                1,
+            ),
+            // Only part of another word.
+            (
+                "- Rust\n\nGoogle it.\n",
+                "- Go\n\nGoogle it.\n".to_string(),
+                ("", "Go", ""),
+                0,
+            ),
+            // As the browser makes it in a file with a byte order mark.
+            (
+                "Notes\n\nA.\n\nNotes\n",
+                "\u{feff}New.\n\nNotes\n\nA.\n\nNotes\n".to_string(),
+                ("\n", "Notes", ""),
+                1,
+            ),
+        ] {
+            let (status, body, stored) = suggest_on_disk(head, &on_disk, spot, nth).await;
+            assert_eq!(status, StatusCode::CREATED, "{on_disk:?} {body}");
+            assert_eq!(stored, 1);
         }
     }
 
