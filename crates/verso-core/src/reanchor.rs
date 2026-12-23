@@ -1949,8 +1949,8 @@ impl<'a> AnchoredText<'a> {
     /// had CRLF or a byte order mark and no longer does: to take such offsets anyway
     /// would take more copies for the original. But a
     /// copy that began where the original was committed can't be told from it.
-    /// Not refused: if its context isn't committed either, the only text in the
-    /// document with that context is taken, wherever it is.
+    /// Not refused: if its context isn't committed either, and its offsets don't fit
+    /// `raw`, the only text in the document with that context is taken, wherever it is.
     pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
         let AnchoredText {
             text,
@@ -1974,7 +1974,8 @@ impl<'a> AnchoredText<'a> {
                 }
             })
         });
-        let in_raw = match anchored_span(raw, anchor) {
+        let raw_at = anchored_span(raw, anchor);
+        let in_raw = match raw_at.clone() {
             Some(at) if raw != text => {
                 let edits = self.from_raw.get_or_init(|| LineEdits::new(raw, text));
                 let moved = edits.moved_span(at.clone());
@@ -2039,8 +2040,17 @@ impl<'a> AnchoredText<'a> {
                 _ if !edited => {}
                 // It was made on uncommitted text, so what was committed says nothing.
                 _ => {
-                    if let Some(at) = only_fitting {
-                        return checked(at);
+                    if let Some(only) = only_fitting {
+                        if at.is_none() || at.as_ref() == Some(&only) {
+                            return checked(only);
+                        }
+                        // Canonicalization removed some of the context where the offsets
+                        // are, such as a space at the end of the line, so this is a copy.
+                        let there = raw_at.and_then(|at| canonical_span(raw, text, at));
+                        return match there {
+                            Some(there) if text[there.clone()] == anchor.exact => checked(there),
+                            _ => Err(UnsureAnchor::Edited),
+                        };
                     }
                 }
             }
@@ -2599,6 +2609,35 @@ mod tests {
             let found = locate_anchored_text(head, head, Some(head), &original);
             assert_eq!(found, Ok(Some(start..start + exact.len())), "{exact}");
         }
+    }
+
+    /// Canonicalization can remove what the context has, such as a space at the end of
+    /// a line, so that only another copy of the text still has all of it.
+    #[test]
+    fn locating_never_takes_a_copy_that_has_lost_context() {
+        let locate = |raw: &str, head: &str, a: &Anchor| {
+            let text = crate::canon::canonicalize(raw);
+            locate_anchored_text(&text, raw, Some(head), a)
+        };
+        let head = "Intro.\n\nTodo list for later.\n";
+        let a = spot("", "Todo", 0, ("", " "));
+        for raw in [
+            format!("Todo \n\n{head}"),
+            format!("Todo \r\n\r\n{}", head.replace('\n', "\r\n")),
+        ] {
+            assert_eq!(locate(&raw, head, &a), Ok(Some(0..4)), "{raw:?}");
+        }
+        // The copy is above, and text before it is canonicalized too.
+        let raw = format!("Cafe\u{301}\n\n\n\n\n{head}\nTodo \n");
+        let start = raw[..raw.rfind("Todo").unwrap()].chars().count();
+        let a = spot("", "Todo", start, ("", " "));
+        let at = crate::canon::canonicalize(&raw).rfind("Todo").unwrap();
+        assert_eq!(locate(&raw, head, &a), Ok(Some(at..at + 4)));
+        // The space was anchored too, and isn't there any more.
+        let a = spot("", "Todo ", 2, ("- ", ""));
+        let raw = "- Todo \n\nIntro.\n\n- Todo list\n";
+        let found = locate(raw, "Intro.\n", &a);
+        assert_eq!(found, Err(UnsureAnchor::Edited));
     }
 
     /// Comparing the text at each of the 500,000 positions would take minutes.

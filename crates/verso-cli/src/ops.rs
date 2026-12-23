@@ -5504,6 +5504,27 @@ mod tests {
         }
     }
 
+    /// The space after the text is not in the canonical text, where only the other
+    /// `Todo` is followed by one.
+    #[test]
+    fn a_copy_is_never_replaced_when_a_trailing_space_is_the_context() {
+        let head = "Intro.\n\nTodo list for later.\n";
+        let (_dir, store) = doc(head);
+        let made = suggest(&store, &quote("Todo", None), "DONE").unwrap().value;
+        let mut record = store.read_comments().unwrap().pop().unwrap();
+        record["anchor"]["start"] = json!(0);
+        record["anchor"]["end"] = json!(4);
+        record["anchor"]["prefix"] = json!("");
+        record["anchor"]["suffix"] = json!(" ");
+        store.append_comment(&record.to_string()).unwrap();
+        let edited = format!("Todo \n\n{head}");
+        store.overwrite_working_copy(&edited).unwrap();
+
+        apply_suggestion(&store, &made.id, false, AGENT).unwrap();
+        let after = store.read_working_copy().unwrap();
+        assert_eq!(after, format!("DONE \n\n{head}"));
+    }
+
     /// Its offsets fit `HEAD`, but could be for a text with other line endings, and its
     /// time could be from another clock. Only the context can tell.
     #[test]
