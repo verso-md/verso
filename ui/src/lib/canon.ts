@@ -54,19 +54,25 @@ function lineMapOf(content: string): LineMap {
   return lineMap;
 }
 
-/** Where offset `at` of `content` is in `canonical`. Null if what is before it on its line changes there. */
-function canonicalOffset({ content, starts, canonicalStarts }: LineMap, canonical: string, at: number): number | null {
+/** The last of the ascending `starts` that is at or before `at`. */
+function lineAt(starts: number[], at: number): number {
   let low = 0;
   for (let high = starts.length; high - low > 1;) {
     const middle = (low + high) >> 1;
     if (starts[middle] <= at) low = middle;
     else high = middle;
   }
+  return low;
+}
+
+/** Where offset `at` of `content` is in `canonical`. Null if what is before it on its line changes there. */
+function canonicalOffset({ content, starts, canonicalStarts }: LineMap, canonical: string, at: number): number | null {
+  const line = lineAt(starts, at);
   // Between the \r and the \n of a line ending counts as after it.
-  const before = content.slice(starts[low], at);
-  if (before.endsWith('\r')) return canonicalStarts[low + 1] ?? null;
+  const before = content.slice(starts[line], at);
+  if (before.endsWith('\r')) return canonicalStarts[line + 1] ?? null;
   const composed = before.normalize('NFC');
-  const start = canonicalStarts[low];
+  const start = canonicalStarts[line];
   return canonical.startsWith(composed, start) ? start + composed.length : null;
 }
 
@@ -84,4 +90,31 @@ export function canonicalSpan(
   const from = canonicalOffset(map, canonical, start);
   const to = canonicalOffset(map, canonical, end);
   return from !== null && to !== null && from < to && to <= canonical.length ? { start: from, end: to } : null;
+}
+
+/** Where offset `at` of the canonical form of `content` is in `content`. */
+function fileOffset({ content, starts, canonicalStarts }: LineMap, at: number): number {
+  const line = lineAt(canonicalStarts, at);
+  const text = content.slice(starts[line], starts[line + 1]).replace(/[\r\n]+$/, '');
+  const column = at - canonicalStarts[line];
+  // The most of the line that composes to `column` characters, so that a combining
+  // mark stays with its letter.
+  let low = 0;
+  for (let high = text.length + 1; high - low > 1;) {
+    const middle = (low + high) >> 1;
+    if (text.slice(0, middle).normalize('NFC').length <= column) low = middle;
+    else high = middle;
+  }
+  return starts[line] + low;
+}
+
+/** Where [start, end) of `canonical`, the canonical form of `content`, is in `content`. */
+export function fileSpan(
+  content: string,
+  canonical: string,
+  { start, end }: { start: number; end: number },
+): { start: number; end: number } {
+  if (content === canonical) return { start, end };
+  const map = lineMapOf(content);
+  return { start: fileOffset(map, start), end: fileOffset(map, end) };
 }

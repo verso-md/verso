@@ -8,7 +8,7 @@ import remarkParse from 'remark-parse';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkGfm from 'remark-gfm';
 import type { Anchor } from './types';
-import { canonicalize, canonicalSpan } from './canon';
+import { canonicalize, canonicalSpan, fileSpan } from './canon';
 import { MEDIA, nestingTooDeep, renderPassage, renderPassageDiff } from './proseDiff';
 
 export type SuggestionKind = 'replace' | 'delete' | 'insert';
@@ -152,6 +152,19 @@ export function certainSpan(content: string, anchor: Locatable): { start: number
   if (committed) return committed;
   const all = fitting(canonical, composed);
   return all.length === 1 ? spanAt(all[0]) : null;
+}
+
+/**
+ * Where `anchor` is in `content`, the file as it is, and its text there. When that
+ * isn't certain (see certainSpan), its own offsets, which may hold other text.
+ */
+export function spanInFile(content: string, anchor: Anchor): { exact: string; start: number; end: number } {
+  const certain = certainSpan(content, anchor);
+  if (!certain) {
+    return { exact: anchor.exact, start: usvToUtf16(content, anchor.start), end: usvToUtf16(content, anchor.end) };
+  }
+  const { start, end } = fileSpan(content, canonicalText(content), certain);
+  return { exact: content.slice(start, end), start, end };
 }
 
 /** The anchored span, if `anchor` fits `content` at code point `usv`. */

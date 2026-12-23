@@ -1165,7 +1165,8 @@ export function buildSourceElementIndex(root: Element): SourceElementBounds[] {
  * this falls back to matching its rendered plain-text equivalent.
  *
  * When multiple occurrences of `exact` exist within the scoped element, picks the one
- * whose rendered-text offset is closest to (anchorStart - elementSourceStart).
+ * whose rendered-text offset is closest to (anchorStart - elementSourceStart). Pass
+ * `source`, the text the offsets are for, to count whitespace there as it is rendered.
  *
  * Pass a precomputed `sourceIndex` (from `buildSourceElementIndex`) to avoid
  * rescanning the DOM on every call within a highlight pass.
@@ -1182,6 +1183,7 @@ export function findTextBySourcePosition(
   anchorEnd: number,
   sourceIndex?: SourceElementBounds[],
   definitions = '',
+  source?: string,
 ): Range | null {
   if (!exact) return null;
 
@@ -1241,7 +1243,9 @@ export function findTextBySourcePosition(
   // Multiple occurrences: pick the one whose rendered offset is closest to the
   // anchor's source-relative position. This approximation is good enough for
   // typical Markdown content where syntax characters add only a few bytes of offset.
-  const approxOffset = anchorStart - bestElStart;
+  const approxOffset = source === undefined
+    ? anchorStart - bestElStart
+    : source.slice(bestElStart, anchorStart).replace(/\s+/g, ' ').length;
   let best = occurrences[0];
   let bestDist = Math.abs(occurrences[0] - approxOffset);
   for (const pos of occurrences.slice(1)) {

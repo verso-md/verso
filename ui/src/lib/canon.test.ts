@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canonicalize, canonicalSpan } from './canon';
+import { canonicalize, canonicalSpan, fileSpan } from './canon';
 
 describe('canonicalize', () => {
   it('gives what the server does', () => {
@@ -62,5 +62,30 @@ describe('canonicalSpan', () => {
   it('is null for a part of a character that was composed', () => {
     expect(spanOf('Un Cafe\u0301 noir', 'Cafe')).toBeNull();
     expect(spanOf('Un Cafe\u0301 noir', '\u0301 noir')).toBeNull();
+  });
+});
+
+describe('fileSpan', () => {
+  it('undoes canonicalSpan', () => {
+    const parts = ['a', ' ', '  ', '\t', '\n', '\r\n', '\r', '\uFEFF', 'e\u0301', '\u0301', '🎉'];
+    let seed = 1;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    let mapped = 0;
+    for (let i = 0; i < 3000; i++) {
+      const content = Array.from({ length: 1 + random(12) }, () => parts[random(parts.length)]).join('');
+      const canonical = canonicalize(content);
+      const start = random(content.length);
+      const span = canonicalSpan(content, canonical, { start, end: start + 1 + random(content.length - start) });
+      if (!span) continue;
+      mapped++;
+      const back = fileSpan(content, canonical, span);
+      expect(canonicalSpan(content, canonical, back), JSON.stringify([content, span, back])).toEqual(span);
+    }
+    expect(mapped).toBeGreaterThan(1000);
+  });
+
+  it('keeps a combining mark with its letter', () => {
+    expect(fileSpan('Un Cafe\u0301 noir', 'Un Caf\u00e9 noir\n', { start: 3, end: 7 })).toEqual({ start: 3, end: 8 });
+    expect(fileSpan('Un Cafe\u0301 noir', 'Un Caf\u00e9 noir\n', { start: 7, end: 12 })).toEqual({ start: 8, end: 13 });
   });
 });
