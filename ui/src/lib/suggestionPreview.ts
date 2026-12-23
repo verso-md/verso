@@ -8,6 +8,7 @@ import remarkParse from 'remark-parse';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkGfm from 'remark-gfm';
 import type { Anchor } from './types';
+import { normalizeWhitespace } from './anchor';
 import { canonicalize, canonicalSpan, fileSpan } from './canon';
 import { MEDIA, nestingTooDeep, renderPassage, renderPassageDiff } from './proseDiff';
 
@@ -155,16 +156,39 @@ export function certainSpan(content: string, anchor: Locatable): { start: number
 }
 
 /**
- * Where `anchor` is in `content`, the file as it is, and its text there. When that
- * isn't certain (see certainSpan), its own offsets, which may hold other text.
+ * Where `anchor` is in `content`, the file as it is, and its text there. Its offsets
+ * are for the committed text or for the file (see certainSpan). When its context is
+ * gone, or it holds the text as rendered (`rendered` gives that of a part of the
+ * source), the offsets count if that text is there. Otherwise they are taken to be for
+ * the committed text, and what they hold in the file may be something else.
  */
-export function spanInFile(content: string, anchor: Anchor): { exact: string; start: number; end: number } {
+export function spanInFile(
+  content: string,
+  anchor: Anchor,
+  rendered: (source: string) => string,
+): { exact: string; start: number; end: number } {
+  const canonical = canonicalText(content);
+  const offsetsIn = (text: string) => ({ start: usvToUtf16(text, anchor.start), end: usvToUtf16(text, anchor.end) });
+  const committed = fileSpan(content, canonical, offsetsIn(canonical));
+  const readings = content === canonical ? [committed] : [committed, offsetsIn(content)];
+  const textAt = ({ start, end }: { start: number; end: number }) => content.slice(start, end);
+  const found = (span: { start: number; end: number }) => ({ exact: textAt(span), ...span });
+
   const certain = certainSpan(content, anchor);
-  if (!certain) {
-    return { exact: anchor.exact, start: usvToUtf16(content, anchor.start), end: usvToUtf16(content, anchor.end) };
+  const span = certain && fileSpan(content, canonical, certain);
+  if (span && readings.some(r => r.start === span.start)) return found(span);
+
+  const exact = canonicalize(anchor.exact);
+  const literal = readings.find(r => canonicalize(textAt(r)) === exact);
+  // Before a copy elsewhere, which only looks like the one the anchor is for because
+  // the source here has Markdown in it.
+  if (!literal) {
+    const plain = normalizeWhitespace(anchor.exact);
+    const asRendered = readings.find(r => normalizeWhitespace(rendered(textAt(r))) === plain);
+    if (asRendered) return { exact: anchor.exact, ...asRendered };
   }
-  const { start, end } = fileSpan(content, canonicalText(content), certain);
-  return { exact: content.slice(start, end), start, end };
+  if (span) return found(span);
+  return literal ? found(literal) : { exact: anchor.exact, ...committed };
 }
 
 /** The anchored span, if `anchor` fits `content` at code point `usv`. */

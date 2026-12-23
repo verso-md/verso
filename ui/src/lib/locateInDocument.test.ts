@@ -55,9 +55,9 @@ describe('locateInDocument', () => {
   });
 
   it('tells copies in one paragraph apart', () => {
-    // With more copies, some offsets fit one copy in the text and another in the file.
-    const text = 'Same.\n'.repeat(7);
-    for (let n = 0; n < 7; n++) {
+    // Some offsets also fit another copy in the file; those for the committed text win.
+    const text = 'Same.\n'.repeat(12);
+    for (let n = 0; n < 12; n++) {
       expect(copyFound(text, anchorFor(text, 'Same.', n))).toBe(n);
       expect(copyFound(crlf(text), anchorFor(text, 'Same.', n))).toBe(n);
     }
@@ -70,6 +70,37 @@ describe('locateInDocument', () => {
     }
   });
 
+  it('finds the copy whose context has changed', () => {
+    for (const file of [PLAN, crlf(PLAN)]) {
+      for (const n of [0, 1]) {
+        expect(copyFound(file, { ...anchorFor(PLAN, 'Same.', n), suffix: ' Gone.' })).toBe(n);
+        expect(copyFound(file, { ...anchorFor(file, 'Same.', n), suffix: ' Gone.' })).toBe(n);
+      }
+    }
+  });
+
+  it('finds the copy when the anchor has its text as rendered', () => {
+    const text = PLAN.replaceAll('Same.', '*Same* one.');
+    for (const file of [text, crlf(text)]) {
+      for (const n of [0, 1]) {
+        expect(copyFound(file, { ...anchorFor(text, '*Same* one.', n), exact: 'Same one.' })).toBe(n);
+      }
+    }
+    // Not the only place where the source has the same text.
+    const bold = '**bold** text here\n\nplain\n\nbold text here\n';
+    const anchor = { ...anchorFor(bold, '**bold** text', 0), exact: 'bold text' };
+    for (const suffix of ['', ' here']) {
+      for (const file of [bold, crlf(bold)]) expect(copyFound(file, { ...anchor, suffix })).toBe(0);
+    }
+  });
+
+  it('follows text past an uncommitted edit above it, not a copy where it was', () => {
+    const file = `Same. x\n\n${PLAN.replace('- Same.', '- The Same.')}`;
+    const anchor = { ...anchorFor(file, 'Same.', 2), prefix: 'The ', start: 0, end: 5 };
+    expect(copyFound(file, anchor)).toBe(2);
+    expect(copyFound(crlf(file), anchor)).toBe(2);
+  });
+
   it('finds the copy in a document shown as its source', () => {
     for (const file of [PLAN, crlf(PLAN)]) {
       for (const n of [0, 1]) expect(copyFound(file, anchorFor(PLAN, 'Same.', n), sourceFallbackHtml(file))).toBe(n);
@@ -78,7 +109,7 @@ describe('locateInDocument', () => {
 
   it('goes by the text around it in a document shown as its source when the offsets are for other text', () => {
     const file = 'Same. x\n\nThe Same. y\n';
-    const anchor = { ...anchorFor(file, 'Same.', 1), prefix: 'x The ', suffix: ' y', start: 0, end: 6 };
+    const anchor = { ...anchorFor(file, 'Same.', 1), prefix: 'x The ', suffix: ' y', start: 2, end: 7 };
     expect(copyFound(file, anchor, sourceFallbackHtml(file))).toBe(1);
   });
 

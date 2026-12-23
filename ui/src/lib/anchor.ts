@@ -282,7 +282,7 @@ export function markdownToPlainText(source: string): string {
  * DOM. Only the document's real definitions are used, so undefined bracketed text
  * (`[optional]`) keeps its brackets, as it does in the rendered document.
  */
-function plainTextWithDefinitions(definitions: string): (source: string) => string {
+export function plainTextWithDefinitions(definitions: string): (source: string) => string {
   if (!definitions) return markdownToPlainText;
   // Prepended, not appended: a fragment can end inside an unclosed fenced code block
   // (a selection ending partway through one), which would swallow trailing definitions

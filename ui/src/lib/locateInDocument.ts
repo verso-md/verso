@@ -1,4 +1,4 @@
-import { findTextBySourcePosition, findTextInDom, type SourceElementBounds, type TextIndex } from './anchor';
+import { findTextBySourcePosition, findTextInDom, plainTextWithDefinitions, type SourceElementBounds, type TextIndex } from './anchor';
 import { findInSourceFallback } from './renderDocument';
 import { spanInFile } from './suggestionPreview';
 import { sourceOffset } from './taskList';
@@ -17,7 +17,7 @@ export function locateInDocument(
   sourceIndex?: SourceElementBounds[],
   index?: TextIndex,
 ): Range | null {
-  const { exact, start, end } = spanInFile(content, anchor);
+  const { exact, start, end } = spanInFile(content, anchor, plainTextWithDefinitions(definitions));
   // Rendered elements have the offsets the Markdown parser reported.
   const skipped = sourceOffset(content, 0);
   const byPosition = article.querySelector('pre.source-fallback')
