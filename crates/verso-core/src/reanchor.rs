@@ -1930,6 +1930,8 @@ impl<'a> AnchoredText<'a> {
     /// uncommitted text, its context must be unique instead. If that text is gone,
     /// text like it that was committed is never certain to be it: a copy of a
     /// paragraph has the same context as the paragraph.
+    /// Not refused: if its context isn't committed either, the only text in the
+    /// document with that context is taken, wherever it is.
     pub fn locate(&self, anchor: &Anchor) -> Result<Option<std::ops::Range<usize>>, UnsureAnchor> {
         let AnchoredText {
             text,
