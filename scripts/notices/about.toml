@@ -17,8 +17,8 @@ accepted = [
 ]
 
 # The targets that .github/workflows/release.yml builds for, and others that people
-# build `verso` for with cargo: Linux with glibc, and Windows with MSVC, which is
-# Rust's default there.
+# build `verso` for with cargo: Linux with glibc, and 64-bit Windows with MSVC,
+# which is Rust's default there.
 targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",

@@ -27,3 +27,10 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Its code for I/O completion ports and named pipes on Windows is from the crates miow
+and mio-named-pipes, Copyright (c) 2014 Alex Crichton, used here under the Apache
+License 2.0. The text of that license is elsewhere in this file.
+
+  https://github.com/yoshuawuyts/miow
+  https://github.com/bbqsrc/mio-named-pipes

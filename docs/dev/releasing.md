@@ -89,8 +89,8 @@ just notices
 `scripts/notices/generate.mjs` puts the file together:
 
 - **Rust crates:** from [cargo-about](https://github.com/EmbarkStudios/cargo-about),
-  for all release targets, and for Linux with glibc and Windows, for which people
-  can build `verso` with cargo. Crates used only for building or testing are left
+  for all release targets, and for Linux with glibc and 64-bit Windows with MSVC,
+  for which people can build `verso` with cargo. Crates used only for building or testing are left
   out.
 - **npm packages:** from Vite's own license report on the built UI. Some packages
   contain others that they were built with, such as `langium` in Mermaid's
@@ -117,9 +117,9 @@ It fails, and says what to do, if something needs a decision:
   still have other terms in its files. So the license files of a package, and notices
   and other licenses next to them, have to be texts that are in the list
   `READ_TEXTS`, by checksum. The usual texts are in it, and lines with only a title
-  or a copyright don't count. Read a new one to the end before adding it. Comments in
-  source code aren't checked like this, only for the names of licenses that aren't
-  permissive. All of them that go into the file show up in its diff.
+  or a copyright don't count. Read a new one to the end before adding it. License
+  texts and comments in source code aren't checked like this, only for the names of
+  licenses that aren't permissive. All that goes into the file shows up in its diff.
 - **A crate in `about.toml` declares another license.** cargo-about uses the license
   that a `clarify` entry has, whatever the crate declares. The list `CLARIFIED` has
   what each crate declared when its entry was written. Check both.

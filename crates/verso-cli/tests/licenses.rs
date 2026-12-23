@@ -15,7 +15,8 @@ fn licenses() -> Command {
 fn prints_versos_license_and_the_notices_of_everything_in_the_binary() {
     let out = licenses().output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    let text = String::from_utf8(out.stdout).unwrap();
+    // Git for Windows checks text files out with CRLF.
+    let text = String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n");
 
     assert!(text.starts_with("MIT License\n"), "{}", &text[..200]);
     for expected in [

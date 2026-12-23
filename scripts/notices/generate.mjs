@@ -121,8 +121,9 @@ const TOOLCHAIN_LIBRARIES = new Set(
 // --- Both ---
 
 // The license texts that someone has read, and found that they ask for nothing but
-// their notice. A text that isn't here fails, whatever license the package
-// declares. The key is the checksum of its words, as `termsChecksum` calculates it.
+// their notice. A license file whose text isn't here fails, whatever license the
+// package declares, unless a list here has an entry for that package or file. The
+// key is the checksum of its words, as `termsChecksum` calculates it.
 const READ_TEXTS = {
   // The usual texts.
   '0cf21bdfd1964a97': 'MIT',
@@ -132,6 +133,7 @@ const READ_TEXTS = {
   '60839f2dbdfbd042': 'BSD-3-Clause',
   '9b83d3dee0616d07': 'BSD-3-Clause, in other words',
   'c1c0704caa0bece8': 'Apache-2.0',
+  '622fc03e7533c5f3': 'Apache-2.0, without the appendix',
   '1b8c5cd52eceb19a': 'Zlib',
   '53113a39b7925101': 'Unicode-3.0',
   'c87c6a77681a98fe': 'CC0-1.0',
@@ -364,18 +366,32 @@ const words = (text) => text.replace(/\s+/g, ' ').trim();
 const checksum = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 
 // Lines that differ between copies of the same license: its name, and whose
-// copyright it is. SAYS_MORE finds copyright lines that go on, for example with
-// what the code may be used for. Those count like the rest of the text.
+// copyright it is.
 const TITLE = /^\W*((the )?(mit|isc|(\d-clause )?bsd( \d-clause)?|apache)( licen[cs]e)?\W*((mit|isc)\W*)?|all rights reserved\W*)$/i;
-const COPYRIGHT = /^\W*(Copyright|COPYRIGHT|\([Cc]\) \d{4})\b/;
-const SAYS_MORE =
-  /(?<!\b[A-Z])[.;:]\s+(?!all rights|and |inc\b)\w|\b(for|only|us(e[ds]?|ing)|may|must|shall|not?|terms|notice|under|(un)?licen[cs]\w*|permi\w+|\w*commercial\w*)\b/i;
+
+// The words in lower case that copyright lines can have, some of them names. A
+// line with another one, or with one of TERMS, may say more than whose copyright
+// it is, for example what the code may be used for.
+const COPYRIGHT_WORDS = new Set(
+  `affiliates al and as authors by contributors copyright developers et file in listed of other
+  others owner present project the name yyyy
+  axum bluss de humantime iamkun kel quininer rusqlite scopeguard steffengy van`.split(/\s+/),
+);
+const TERMS =
+  /(?<!\b[A-Z])[.;:]\s+(?!and |inc\b)\w|\b(for|only|us(e[ds]?|ing)|may|must|shall|not?|terms|notice|under|see|(un)?licen[cs]\w*|permi\w+|\w*commercial\w*|prohibit\w*|redistribut\w*|restrict\w*|proprietary|evaluation|exclusive\w*|confidential|eula)\b/i;
+
+function isCopyrightLine(line) {
+  line = line.replace(/\ball rights reserved\b/i, '');
+  if (!/^\W*(Copyright|COPYRIGHT|\([Cc]\) \d{4})\b/.test(line)) return false;
+  if (TERMS.test(line) || NOT_PERMISSIVE.test(line) || /(?!\p{Script=Latin})\p{L}/u.test(line)) return false;
+  const words = line.split(/\s+/).map((w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''));
+  return words.every((w) => !/^\p{Ll}{2,}$/u.test(w) || COPYRIGHT_WORDS.has(w));
+}
 
 /** The checksum of a license text's words, without lines that only have a title or a copyright. */
 function termsChecksum(text) {
-  const lines = clean(text).split('\n');
-  const terms = lines.filter((l) => !TITLE.test(l) && !(COPYRIGHT.test(l) && !SAYS_MORE.test(l)));
-  return checksum(terms.join(' ').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim());
+  const terms = clean(text).split('\n').filter((line) => !TITLE.test(line) && !isCopyrightLine(line));
+  return checksum(terms.join(' ').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim());
 }
 
 /** Whether someone has read this text. `what` names it in the message if not. */
@@ -428,6 +444,10 @@ class Notices {
     const group = [...this.groups.values()].find((g) => g.license && g.words === words(text));
     if (group && !names(group, id)) group.labels.add(id);
     return Boolean(group);
+  }
+
+  licensesOf({ name, version }) {
+    return [...(this.packages.get(`${name} ${version}`) ?? [])];
   }
 
   /** All that is there for a package, as `words`. */
@@ -486,26 +506,35 @@ function filesIn(dir) {
 }
 
 const SOURCE_CODE = /\.([cm]?[jt]sx?|rs|py|sh|c|cc|cpp|h|inl|inc|s|asm|pl|map)$/i;
-const LICENSE_FILE = /licen[cs]e|copying|notice|copyright|third.?party/i;
+const LICENSE_FILE = /licen[cs]e|copying|notice|copyright|patents|eula|third.?party/i;
 const TEMPLATE = /<(year|owner|copyright holders?)>/i;
 
-// How files are named for the licenses that a package offers.
-const FILE_NAMES = [
-  [/apache/i, /Apache-2\.0/],
-  [/mit/i, /\bMIT\b/],
-  [/unlicen[cs]e/i, /Unlicense/],
-  [/zlib/i, /zlib/i],
-  [/boost|bsl/i, /BSL-1\.0/],
-  [/bsd/i, /BSD/],
-  [/isc/i, /\bISC\b/],
-  [/cc0/i, /CC0/],
-  [/mpl/i, /MPL-2\.0/],
-];
+// How files are named for a license, besides `LICENSE`, such as LICENSE-MIT.
+const FILE_NAMES = {
+  apache: /Apache-2\.0/,
+  'apache-2.0': /Apache-2\.0/,
+  'apache-2.0_with_llvm-exception': /LLVM-exception/,
+  boost: /BSL-1\.0/,
+  bsd: /BSD/,
+  cc0: /CC0/,
+  isc: /\bISC\b/,
+  mit: /\bMIT\b/,
+  mpl: /MPL-2\.0/,
+  unlicense: /Unlicense/,
+  zlib: /zlib/i,
+};
 
-/** Whether a file is for a license that `declared` offers, such as LICENSE-APACHE. */
-function isOffered(file, declared = '') {
-  if (!/\bOR\b|\//.test(declared) || /\/|third/i.test(file)) return false;
-  return FILE_NAMES.some(([name, license]) => name.test(file) && license.test(declared));
+/** What matches the license that a file is named for, if its whole name says so. */
+function namedFor(file) {
+  const name = file.toLowerCase().replace(/\.(md|txt)$/, '').replace(/^licen[cs]e[-_.]|[-_.]licen[cs]e$/, '');
+  return Object.hasOwn(FILE_NAMES, name) ? FILE_NAMES[name] : undefined;
+}
+
+/** Whether a file is for a license that a package offers, but that isn't the one used. */
+function isUnusedOffer(file, declared = '', used) {
+  const license = namedFor(file);
+  if (!license || !/\bOR\b|\//.test(declared)) return false;
+  return license.test(declared) && !used.some((u) => license.test(u));
 }
 
 /**
@@ -525,7 +554,8 @@ function addLicenseFiles(notices, { name, version, declared }, dir, files) {
       else if (license) notices.add({ name, version, license, text });
       continue;
     }
-    if (notices.addToLicense({ name, version }, text) || isOffered(file, declared)) continue;
+    if (isUnusedOffer(file, declared, notices.licensesOf({ name, version }))) continue;
+    if (notices.addToLicense({ name, version }, text)) continue;
     // Another license or a notice, or a file that says which licenses apply. If it
     // shouldn't be in the notices, or not like this, it goes into LICENSE_FILES.
     if (wasRead(`${key} (version ${version}; ${sum} in LICENSE_FILES)`, text)) notices.add({ name, version, about: `${file} of`, text });
@@ -660,11 +690,12 @@ async function rustCrates() {
   const apache = report.licenses.find((l) => l.id === 'Apache-2.0' && !l.source_path)?.text;
   for (let { crate, text, source_path, ids } of files.values()) {
     const license = [...ids].sort(compare).join(' AND ');
-    if (!source_path && TEMPLATE.test(text)) {
-      // cargo-about doesn't see files with names like `license-mit`, in lower case.
+    if (!source_path) {
+      // cargo-about has its own text of the license here, as it didn't recognize the
+      // crate's. It doesn't see files with names like `license-mit`, in lower case.
       const dir = path.dirname(crate.manifest_path);
-      const file = filesIn(dir).find((f) => /^licen[cs]e-/.test(f) && FILE_NAMES.some(([name, id]) => name.test(f) && id.test(license)));
-      if (file) text = fs.readFileSync(path.join(dir, file), 'utf8');
+      const file = filesIn(dir).find((f) => namedFor(f)?.test(license));
+      if (file) [source_path, text] = [file, fs.readFileSync(path.join(dir, file), 'utf8')];
     }
     const entry = { name: crate.name, version: crate.version, declared: crate.license };
     if (NO_TEXT_USE_APACHE.includes(crate.name)) {
@@ -1002,10 +1033,10 @@ async function main() {
     `The \`verso\` program contains code from the projects below, under their own
 licenses. verso itself is under the MIT license, in LICENSE.
 
-This covers verso's releases, and builds for macOS, Linux and Windows with the
-versions in verso's Cargo.lock. \`cargo install\` only uses those versions with
-\`--locked\`. Without it, a build can contain other versions of the Rust crates,
-or other crates.
+This covers verso's releases, and builds for macOS, Linux and Windows (64-bit,
+with MSVC) with the versions in verso's Cargo.lock. \`cargo install\` only uses
+those versions with \`--locked\`. Without it, a build can contain other versions of
+the Rust crates, or other crates.
 
 Each license is followed by the projects it applies to. What a project declares
 is in parentheses if it differs, such as a choice of several licenses.
