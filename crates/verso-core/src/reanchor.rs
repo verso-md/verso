@@ -1653,7 +1653,9 @@ impl<'a> AnchoredText<'a> {
             _ => None,
         };
         if committed_at.is_none() && has_context {
-            let before = committed.filter(|_| edited).unwrap_or("");
+            // Offsets that fit the file say that it was made on that, not on what was
+            // committed.
+            let before = committed.filter(|_| edited && at.is_none()).unwrap_or("");
             let mut fitting =
                 context_matches(before, anchor).map(|(start, _)| start..start + anchor.exact.len());
             match (fitting.next(), fitting.next()) {
@@ -1958,6 +1960,16 @@ mod tests {
         let two = "A\n\nCost: $10\n\nCost: $10\n";
         let repeated = Err(UnsureAnchor::Repeated);
         assert_eq!(locate("A\n\nCost: $10\n", two, &ten), repeated);
+        // But not if they fit the file: it was made there, after the other was deleted.
+        let ten_now = spot("", "10", 11, ("Cost: $", ""));
+        let two_plans = "A\n\nCost: $10\n\nBe\n\nCost: $10\n";
+        let left = "Be\n\nCost: $10\n";
+        assert_eq!(locate(left, two_plans, &ten_now), Ok(Some(11)));
+        // Or after its paragraph moved.
+        let head = "Intro one.\n\nCost: $10\n\nTail two.\n";
+        let moved = "Cost: $10\n\nIntro one.\n\nTail two.\n";
+        let ten_first = spot("", "10", 7, ("Cost: $", ""));
+        assert_eq!(locate(moved, head, &ten_first), Ok(Some(7)));
         // There was only one.
         let one = "A\n\nCost: $10\n";
         let edited = format!("New.\n\n{one}");

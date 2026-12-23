@@ -534,8 +534,11 @@ impl<'a> LineEdits<'a> {
                 // They can differ in the whitespace at their ends.
                 let text = |line: &str| line.trim_end_matches(['\r', '\n']).len();
                 new_starts[line_now]
-                    + if into == was.len() {
+                    + if into > text(was) && into == was.len() {
                         now.len()
+                    } else if into >= text(was) && into > old_lines[line].len() {
+                        // After the spaces at the end of the line.
+                        text(now)
                     } else if was[..text(was)] == now[..text(now)] {
                         into.min(text(was))
                     } else {
@@ -714,9 +717,9 @@ impl Token<'_> {
 }
 
 /// Whether `c` is of a script that has spaces between words: it is before the
-/// CJK blocks.
+/// CJK blocks, or a fullwidth digit or Latin letter.
 pub(crate) fn is_spaced(c: char) -> bool {
-    c < '\u{2E80}'
+    c < '\u{2E80}' || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
 }
 
 fn tokens(text: &str) -> Vec<Token<'_>> {
@@ -789,6 +792,23 @@ mod tests {
         assert_eq!(
             moved("First.\nx\n", "First.\r\nx\r\n", "First.\n"),
             Some((0, "First.\r\n"))
+        );
+        // Only the last line had no line ending.
+        assert_eq!(moved("a", "a\n", "a"), Some((0, "a")));
+        // Other spaces at the end of the line.
+        assert_eq!(
+            moved("Hello  \nx\n", "Hello\t  \nx\n", "Hello  "),
+            Some((0, "Hello\t  "))
+        );
+        assert_eq!(
+            moved("Hello  \nx\n", "Hello\t  \nx\n", "Hello"),
+            Some((0, "Hello"))
+        );
+        // A number in fullwidth digits that got longer.
+        assert_eq!(moved("Cost: $１２\n", "Cost: $１２３\n", "１２"), None);
+        assert_eq!(
+            moved("Cost: $１２ now\n", "Cost: $１２ then\n", "１２"),
+            Some((7, "１２"))
         );
         // An unchanged line, shifted, and with other line endings.
         assert_eq!(moved("a\n\nb c\n", "x\ny\n\nb c\n", "c"), Some((7, "c")));

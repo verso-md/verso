@@ -12,7 +12,7 @@ use axum::{
 };
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -2700,6 +2700,13 @@ async fn get_suggestions(Doc(doc): Doc) -> Result<Json<Vec<serde_json::Value>>, 
     Ok(Json(suggestions))
 }
 
+/// Whether `rev` is a well-formed revision ID (64 lowercase hex characters). An
+/// anchor's `rev` is client input and names an object file, so only look it up
+/// if this is true.
+fn is_well_formed_rev(rev: &str) -> bool {
+    rev.len() == 64 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Spec §16.2: a suggestion's `exact` must be the source text it replaces.
 /// One holding rendered text (markup stripped) could never be accepted, and
 /// re-anchoring would flag it STALE on the next commit, so reject it up front
@@ -2709,14 +2716,7 @@ fn check_suggestion_exact(
     store: &Store,
     anchor: &Anchor,
 ) -> Result<Option<(StatusCode, Json<serde_json::Value>)>, AppError> {
-    // `anchor.rev` is client input and names an object file: only look up
-    // well-formed revision IDs (64 lowercase hex chars).
-    let well_formed = anchor.rev.len() == 64
-        && anchor
-            .rev
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !well_formed {
+    if !is_well_formed_rev(&anchor.rev) {
         return Ok(None);
     }
     let Ok(rev) = store.read_revision(&anchor.rev) else {
@@ -2921,10 +2921,70 @@ async fn accept_suggestion(
     accept_suggestion_as(&doc, &id, &request_identity(&headers, &body)?).await
 }
 
-/// The text of revision `rev`, if it is here.
+/// The text of the revision an anchor names, if it is here.
 fn revision_text(store: &Store, rev: &str) -> Option<String> {
+    if !is_well_formed_rev(rev) {
+        return None;
+    }
     let hash = store.read_revision(rev).ok()?.content_hash;
     String::from_utf8(store.read_object(&hash).ok()?).ok()
+}
+
+/// The file an accepted suggestion changes, to find anchors in.
+struct AcceptTarget<'a> {
+    store: &'a Store,
+    /// `HEAD` and its text, if there is one.
+    head: Option<(&'a str, &'a str)>,
+    /// The file, for anchors on `HEAD`.
+    file: verso_core::reanchor::AnchoredText<'a>,
+    /// The file, for offsets that can only be for the text of `HEAD`.
+    from_head: verso_core::reanchor::AnchoredText<'a>,
+}
+
+type Located = Result<Option<std::ops::Range<usize>>, verso_core::reanchor::UnsureAnchor>;
+
+impl<'a> AcceptTarget<'a> {
+    /// `text` is `content`, the file, canonicalized.
+    fn new(
+        store: &'a Store,
+        text: &'a str,
+        content: &'a str,
+        head: Option<(&'a str, &'a str)>,
+    ) -> Self {
+        use verso_core::reanchor::AnchoredText;
+        let committed = head.map(|(_, text)| text);
+        AcceptTarget {
+            store,
+            head,
+            file: AnchoredText::new(text, content, committed),
+            from_head: AnchoredText::new(text, "", committed),
+        }
+    }
+
+    /// Where the text of each of `anchors`, all on revision `rev`, is in the
+    /// canonicalized file. `None` if `rev` isn't here.
+    ///
+    /// It needn't be `HEAD`: a browser can make an anchor just after another
+    /// commit. The text is then followed to `HEAD` first, as that can have other
+    /// copies of it.
+    fn locate(&self, rev: &str, anchors: &[&Anchor]) -> Option<Vec<Located>> {
+        let (head, head_text) = match self.head {
+            Some(head) if head.0 != rev => head,
+            _ => return Some(anchors.iter().map(|a| self.file.locate(a)).collect()),
+        };
+        let older = revision_text(self.store, rev)?;
+        let to_head = verso_core::reanchor::AnchoredText::new(head_text, "", Some(&older));
+        let locate = |anchor: &&Anchor| {
+            let Some(at) = to_head.locate(anchor)? else {
+                return Ok(None);
+            };
+            let start = head_text[..at.start].chars().count();
+            let end = start + head_text[at].chars().count();
+            let anchor = verso_core::anchor::build_anchor(head_text, head, start, end);
+            self.from_head.locate(&anchor)
+        };
+        Some(anchors.iter().map(locate).collect())
+    }
 }
 
 async fn accept_suggestion_as(
@@ -2987,37 +3047,20 @@ async fn accept_suggestion_as(
                 .ok_or_else(|| anyhow::anyhow!("missing replacement"))?
                 .to_string();
 
-            use verso_core::reanchor::{AnchoredText, UnsureAnchor};
+            use verso_core::reanchor::UnsureAnchor;
             let content = store.read_working_copy()?;
 
             // The result is canonicalized anyway, and anchors are for canonical text.
             let text = canon::canonicalize(&content);
-            let head_text = match store.read_head()? {
-                Some(_) => Some(crate::ops::head_text(store)?),
+            let head = match store.read_head()? {
+                Some(head) => Some((head, crate::ops::head_text(store)?)),
                 None => None,
             };
-            // An anchor's offsets are for its own revision, which needn't be HEAD: a
-            // browser can make one just after another commit.
-            let anchors_of_pending = all.iter().filter(|o| o["status"] == "pending");
-            let mut revisions: HashMap<String, Option<String>> = HashMap::new();
-            for other in anchors_of_pending.chain([&suggestion]) {
-                let rev = other["anchor"]["rev"].as_str().unwrap_or_default();
-                if !revisions.contains_key(rev) {
-                    revisions.insert(rev.to_string(), revision_text(store, rev));
-                }
-            }
-            let documents: HashMap<&str, _> = revisions
-                .iter()
-                .filter_map(|(rev, committed)| {
-                    // Without a HEAD, nothing is committed.
-                    if committed.is_none() && head_text.is_some() {
-                        return None;
-                    }
-                    let document = AnchoredText::new(&text, &content, committed.as_deref());
-                    Some((rev.as_str(), document))
-                })
-                .collect();
-            let is_dirty = head_text.as_ref().is_some_and(|head| *head != text);
+            let head = head
+                .as_ref()
+                .map(|(rev, text)| (rev.as_str(), text.as_str()));
+            let target = AcceptTarget::new(store, &text, &content, head);
+            let is_dirty = head.is_some_and(|(_, head)| head != text);
             // Committing would attach the suggestion to the text that is there now,
             // which is only right if that is the same text.
             let hint = |e| match e {
@@ -3030,11 +3073,12 @@ async fn accept_suggestion_as(
                     "; undo the changes to it, or reject the suggestion and make it again"
                 }
             };
-            let document = documents.get(typed_anchor.rev.as_str()).ok_or_else(|| {
-                ConflictError("the suggestion is for a revision that isn't here".into())
-            })?;
-            let found = document
-                .locate(&typed_anchor)
+            let found = target
+                .locate(&typed_anchor.rev, &[&typed_anchor])
+                .and_then(|mut found| found.pop())
+                .ok_or_else(|| {
+                    ConflictError("the suggestion is for a revision that isn't here".into())
+                })?
                 .map_err(|e| ConflictError(format!("cannot tell what to replace: {e}{}", hint(e))))?
                 .ok_or_else(|| anyhow::anyhow!("could not locate anchor text in document"))?;
             // A deletion that empties its line removes the line too, as `verso suggest
@@ -3156,6 +3200,8 @@ async fn accept_suggestion_as(
             // Mark overlapping pending suggestions as not_applicable.
             // Use `locate` for byte-position comparison (consistent with
             // found_start/found_end) rather than the stored USV offsets in oa.start/oa.end.
+            // Grouped by revision, to hold the text of only one at a time.
+            let mut others: BTreeMap<String, Vec<(&serde_json::Value, Anchor)>> = BTreeMap::new();
             for other in &all {
                 if other.get("id").and_then(|i| i.as_str()) == Some(id) {
                     continue;
@@ -3169,14 +3215,22 @@ async fn accept_suggestion_as(
                 let other_anchor: Option<Anchor> = other
                     .get("anchor")
                     .and_then(|a| serde_json::from_value(a.clone()).ok());
-                if let Some(ref oa) = other_anchor {
-                    // Locate the other suggestion's text in the pre-edit content using
-                    // byte positions so the overlap test is in a consistent coordinate space.
-                    // One that can't be located for certain stays pending.
-                    let document = documents.get(oa.rev.as_str());
-                    if let Some(Ok(Some(at))) = document.map(|d| d.locate(oa)) {
+                if let Some(oa) = other_anchor {
+                    others.entry(oa.rev.clone()).or_default().push((other, oa));
+                }
+            }
+            for (rev, others) in others {
+                // Locate the other suggestions' text in the pre-edit content using
+                // byte positions so the overlap test is in a consistent coordinate space.
+                // One that can't be located for certain stays pending.
+                let anchors: Vec<&Anchor> = others.iter().map(|(_, oa)| oa).collect();
+                let Some(found) = target.locate(&rev, &anchors) else {
+                    continue;
+                };
+                for ((other, _), at) in others.iter().zip(found) {
+                    if let Ok(Some(at)) = at {
                         if at.start < found_end && at.end > found_start {
-                            let mut na = other.clone();
+                            let mut na = (*other).clone();
                             na["status"] = serde_json::json!("not_applicable");
                             na["last_modified"] =
                                 serde_json::json!(crate::time::next_last_modified(
@@ -8191,15 +8245,84 @@ mod tests {
         }
     }
 
+    /// An anchor's `rev` comes from the client. Used as a path, it could name a
+    /// file that is huge or, like this pipe, never ends.
+    #[cfg(unix)]
+    #[test]
+    fn test_revision_text_opens_only_revision_ids() {
+        let root = tmp_dir();
+        let rev = init_doc_with_revision(&root, "Text.\n", "test-contributor");
+        let store = Store::open_for_file(&root.join("document.md")).unwrap();
+        assert_eq!(revision_text(&store, &rev).as_deref(), Some("Text.\n"));
+
+        let pipe = root.canonicalize().unwrap().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(revision_text(&store, pipe.to_str().unwrap())));
+        let text = receive.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(text.expect("it opened the pipe"), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A browser can post an anchor on a revision that is no longer HEAD.
     #[tokio::test]
-    async fn test_accept_reads_offsets_in_the_anchors_own_revision() {
+    async fn test_accept_follows_an_anchor_on_an_older_revision() {
+        use axum::body::to_bytes;
         use axum::http::Request;
         use tower::ServiceExt;
 
-        let old = "Intro\n\nSame.\n\nSame.\n";
-        // The older revision, and one that isn't here.
-        for rev in [None, Some("0")] {
+        const SAME: (&str, usize, &str) = ("Same.", 7, "");
+        const TEN: (&str, usize, &str) = ("10", 15, "Cost: $");
+        let plan_b = "Plan B\n\nCost: $10\n";
+        let both = format!("Plan A\n\nCost: $10\n\n{plan_b}");
+        let two = "Intro\n\nSame.\n\nSame.\n";
+        for (is_known, old, head, file, (exact, start, prefix), expected) in [
+            // Its offsets fit the other copy in HEAD.
+            (
+                true,
+                two,
+                "Same.\n\nSame.\n",
+                "Same.\n\nSame.\n",
+                SAME,
+                Err("more than once"),
+            ),
+            (
+                false,
+                two,
+                "Same.\n\nSame.\n",
+                "Same.\n\nSame.\n",
+                SAME,
+                Err("revision that isn't here"),
+            ),
+            // HEAD had a copy that is the only one left in the file.
+            (
+                true,
+                plan_b,
+                &both,
+                "Plan A\n\nCost: $10\n",
+                TEN,
+                Err("more than once"),
+            ),
+            // Changed since HEAD.
+            (
+                true,
+                plan_b,
+                "New.\n\nPlan B\n\nCost: $10\n",
+                "New.\n\nPlan B\n\nCost: $100\n",
+                TEN,
+                Err("; undo the changes to it, or reject"),
+            ),
+            // Kept, both in HEAD and in the file.
+            (
+                true,
+                plan_b,
+                "New.\n\nPlan B\n\nCost: $10\n",
+                "Newer.\n\nPlan B\n\nCost: $10\n",
+                TEN,
+                Ok("Newer.\n\nPlan B\n\nCost: $X\n"),
+            ),
+        ] {
             let root = tmp_dir();
             let first = init_doc_with_revision(&root, old, "test-contributor");
             let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
@@ -8210,17 +8333,17 @@ mod tests {
                 contributor_id: None,
             });
             store.write_config(&config).unwrap();
-            let now = "Same.\n\nSame.\n";
-            store.overwrite_working_copy(now).unwrap();
+            store.overwrite_working_copy(head).unwrap();
             crate::ops::commit(&store, None, crate::ops::Agent(None)).unwrap();
-            let rev = rev.map_or(first, |digit| digit.repeat(64));
+            store.overwrite_working_copy(file).unwrap();
+            let rev = if is_known { first } else { "0".repeat(64) };
             let s = serde_json::json!({
                 "id": "aabbccdd11223344", "type": "suggestion",
                 "contributor": "test-contributor",
                 "created_at": "2025-01-01T00:00:00.000Z",
                 "last_modified": "2025-01-01T00:00:00.000Z",
-                "anchor": {"rev": rev, "start": 7, "end": 12,
-                           "exact": "Same.", "prefix": "", "suffix": ""},
+                "anchor": {"rev": rev, "start": start, "end": start + exact.len(),
+                           "exact": exact, "prefix": prefix, "suffix": ""},
                 "replacement": "X", "status": "pending",
                 "applied_at": null, "applied_in_rev": null
             });
@@ -8233,8 +8356,21 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::CONFLICT);
-            assert_eq!(store.read_working_copy().unwrap(), now);
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let after = store.read_working_copy().unwrap();
+            match expected {
+                Ok(text) => {
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert_eq!(after, text);
+                }
+                Err(message) => {
+                    assert_eq!(status, StatusCode::CONFLICT, "{file:?}");
+                    assert!(body.contains(message), "{body}");
+                    assert_eq!(after, file);
+                }
+            }
             fs::remove_dir_all(&root).unwrap();
         }
     }

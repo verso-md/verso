@@ -3417,6 +3417,7 @@ mod tests {
             let message = assert_fails(result, ErrorKind::StaleAnchor);
             // Committing would attach the suggestion to that other text.
             assert!(!message.contains("commit first"), "{message}");
+            assert!(!message.contains("commit and try again"), "{message}");
             assert!(message.contains("undo them"), "{message}");
             assert_eq!(after, edited);
         }
