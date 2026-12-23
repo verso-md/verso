@@ -356,7 +356,7 @@ fn merges_are_not_the_agents() {
     env.ok(&["commit", "-m", "theirs", "copy/doc.md"]);
     env.write("ONE\n\ntwo\n\nthree\n");
     env.ok(&["commit", "-m", "ours", "doc.md"]);
-    env.ok_with_env("claude", &["merge", "doc.md", "copy"]);
+    env.ok_with_env("claude", &["merge", "doc.md", "--from", "copy"]);
     let contributor = env.head_contributor();
     assert!(contributor.starts_with("verso-merge"), "{contributor}");
 }

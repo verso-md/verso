@@ -1707,7 +1707,13 @@ async fn a_manual_merge_restores_the_image_that_won() {
     assert_eq!(report.state, SyncState::Conflict);
 
     let options = cli::MergeOptions::default();
-    cli::cmd_merge(a.working_copy_path(), theirs, options, true).unwrap();
+    cli::cmd_merge(
+        a.working_copy_path(),
+        cli::MergeSource::Revision(theirs),
+        options,
+        true,
+    )
+    .unwrap();
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
     let report = sync_document(&a, "origin", None).await.unwrap();
     assert_eq!(report.state, SyncState::Synced);
