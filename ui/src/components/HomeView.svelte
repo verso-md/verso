@@ -1,35 +1,81 @@
 <script lang="ts">
   import { loadRecentDocs, type RecentEntry } from '../lib/recentDocs';
   import { getWorkspaceDocs, UnreadableReplyError } from '../lib/api';
+  import { getCapabilities, type DaemonDocument } from '../lib/daemonApi';
+  import { asWorkspaceDoc, followDocuments } from '../lib/liveDocuments';
   import { signedOutOf, workspaceDocs } from '../lib/stores';
   import { docHref, docFilePath } from '../lib/localNav';
   import { IS_VSO_PUB, landingUrl, showHomeIntro } from '../lib/vsoPub';
+  import type { WorkspaceDoc } from '../lib/types';
+  import LiveDocumentList from './LiveDocumentList.svelte';
 
-  // Local: the documents `verso serve` is serving. Hosted: recently visited.
+  // Local: the daemon's documents, or the ones `verso serve` is serving.
+  // Hosted: recently visited.
   let { local = false }: { local?: boolean } = $props();
+
+  const RETRY_MS = 3000;
 
   let entries: RecentEntry[] = $state([]);
   let localState = $state<'loading' | 'ready' | 'error' | 'unreadable'>('loading');
+  // The daemon's documents, kept up to date. Null on `verso serve`, which only
+  // lists what it serves.
+  let liveDocs = $state.raw<DaemonDocument[] | null>(null);
+  let showSync = $state(false);
 
   $effect(() => {
     if (!local) {
       entries = loadRecentDocs(window.location.origin);
       return;
     }
-    getWorkspaceDocs()
-      .then(docs => {
-        // One document has nothing to list: show it.
-        if (docs.length <= 1) {
-          window.location.replace(docs.length === 1 ? docHref(docs[0]) : '/');
+    return showLocalDocs();
+  });
+
+  /** Fill in the local list. Returns a function that stops updating it. */
+  function showLocalDocs(): () => void {
+    let stopped = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let unfollow: (() => void) | undefined;
+
+    async function start() {
+      try {
+        const capabilities = await getCapabilities();
+        if (stopped) return;
+        if (capabilities?.localDocuments) {
+          showSync = capabilities.backgroundSync;
+          unfollow = followDocuments(docs => {
+            const isFirst = liveDocs === null;
+            if (show(docs.map(asWorkspaceDoc), isFirst)) liveDocs = docs;
+          }, () => { localState = 'unreadable'; });
           return;
         }
-        workspaceDocs.set(docs);
-        localState = 'ready';
-      })
-      .catch(e => {
+        const docs = await getWorkspaceDocs();
+        if (!stopped) show(docs, true);
+      } catch (e) {
+        if (stopped) return;
         localState = e instanceof UnreadableReplyError ? 'unreadable' : 'error';
-      });
-  });
+        if (localState === 'error') retry = setTimeout(start, RETRY_MS);
+      }
+    }
+    start();
+
+    return () => {
+      stopped = true;
+      clearTimeout(retry);
+      unfollow?.();
+    };
+  }
+
+  /** Show `docs`, or on arriving here (`isFirst`), leave for the only one. */
+  function show(docs: WorkspaceDoc[], isFirst: boolean): boolean {
+    // One document has nothing to list: show it.
+    if (isFirst && docs.length <= 1) {
+      window.location.replace(docs.length === 1 ? docHref(docs[0]) : '/');
+      return false;
+    }
+    workspaceDocs.set(docs);
+    localState = 'ready';
+    return true;
+  }
 
   function formatDate(iso: string): string {
     try {
@@ -54,12 +100,14 @@
       <h1 class="home-heading">Documents</h1>
       {#if localState === 'error'}
         <p class="empty-state">
-          {#if $signedOutOf}Reconnect this browser to verso, then reload this page.{:else}Can't reach the verso server. Try again in a moment.{/if}
+          {#if $signedOutOf}Reconnect this browser to verso to see your documents.{:else}Can't reach the verso server. Still trying.{/if}
         </p>
       {:else if localState === 'unreadable'}
         <p class="empty-state">
           This page and the server may be from different versions. Reload the page. If that doesn't help, verso may need to be updated or restarted.
         </p>
+      {:else if localState === 'ready' && liveDocs}
+        <LiveDocumentList docs={liveDocs} {showSync} />
       {:else if localState === 'ready'}
         <ul class="doc-list">
           {#each $workspaceDocs as d (d.local_id)}

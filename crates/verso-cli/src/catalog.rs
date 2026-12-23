@@ -108,6 +108,9 @@ pub(crate) struct DocumentSummary {
     id: ID,
     /// Absolute path of the `.md` file.
     path: String,
+    /// `path` for people to read: `~/...` for a file in the user's home
+    /// directory.
+    display_path: String,
     /// The first heading, or the file name until the document has been read.
     title: String,
     state: DocumentLifecycleState,
@@ -137,6 +140,10 @@ pub(crate) struct DocumentSummary {
     /// How the last sync since the daemon started left the document. Null if
     /// there was none.
     sync_state: Option<SyncState>,
+    /// Whether the remote had the same revision, comments and suggestions when
+    /// it was last checked or synced with. Unlike `syncState`, this is also
+    /// known when a check found nothing to sync. False until either was done.
+    matches_remote: bool,
     /// Whether it is being synced right now.
     syncing: bool,
     /// Why the remote couldn't be checked or synced with, if the last try
@@ -663,6 +670,7 @@ struct Record {
     /// When `details` were read, as a [`Catalog::reads`] number.
     read: u64,
     sync_state: Option<SyncState>,
+    matches_remote: bool,
     syncing: bool,
     sync_error: Option<String>,
 }
@@ -721,6 +729,7 @@ impl Record {
         DocumentSummary {
             id: ID(id.to_string()),
             path: self.path.clone(),
+            display_path: crate::home::display_path(&self.path),
             title: self.title(),
             state: self.state,
             excluded: self.excluded,
@@ -733,6 +742,7 @@ impl Record {
             pending_suggestion_count: details.and_then(|d| d.pending_suggestions),
             last_activity_at: details.and_then(|d| d.last_activity).map(format_time),
             sync_state: self.sync_state,
+            matches_remote: self.matches_remote,
             syncing: self.syncing,
             sync_error: self.sync_error.clone(),
         }
@@ -1005,13 +1015,14 @@ impl Catalog {
         self.update_sync(id, |r| r.syncing = true);
     }
 
-    /// Record how a sync left the document `id`, and read it again, as the
-    /// sync may have changed it.
-    pub(crate) fn synced(&self, id: &str, state: SyncState) {
+    /// Record how a sync left the document `id`, and whether it is now the same
+    /// as its remote. Reads it again, as the sync may have changed it.
+    pub(crate) fn synced(&self, id: &str, state: SyncState, matches_remote: bool) {
         self.update_sync(id, |r| {
             r.syncing = false;
             r.sync_error = None;
             r.sync_state = Some(state);
+            r.matches_remote = matches_remote;
         });
         self.read(id);
     }
@@ -1026,10 +1037,15 @@ impl Catalog {
         self.read(id);
     }
 
-    /// Record whether the document's remote could be checked.
-    pub(crate) fn remote_checked(&self, id: &str, error: Option<String>) {
-        self.update_sync(id, |r| {
-            r.sync_error = error;
+    /// Record whether the document's remote was found to be the same as the
+    /// document, or why it couldn't be checked.
+    pub(crate) fn remote_checked(&self, id: &str, found: Result<bool, String>) {
+        self.update_sync(id, |r| match found {
+            Ok(matches) => {
+                r.matches_remote = matches;
+                r.sync_error = None;
+            }
+            Err(error) => r.sync_error = Some(error),
         });
     }
 
@@ -1175,6 +1191,7 @@ impl Catalog {
                         stamp: None,
                         read: 0,
                         sync_state: None,
+                        matches_remote: false,
                         syncing: false,
                         sync_error: None,
                     },
@@ -1190,6 +1207,10 @@ impl Catalog {
                 || record.last_seen != doc.last_seen
             {
                 before.insert(doc.id.clone(), record.summary(&doc.id));
+            }
+            let target = |r: &Remote| r.target().map(|t| (t.url.clone(), t.doc_id.clone()));
+            if target(&record.remote) != target(&doc.remote) {
+                record.matches_remote = false;
             }
             record.path = doc.path;
             record.last_seen = doc.last_seen;

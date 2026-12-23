@@ -1,0 +1,247 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { applyEvent, asWorkspaceDoc, followDocuments, listed, reviewCounts, syncStatusOf, timeAgo } from './liveDocuments';
+import { getCapabilities, type DaemonDocument, type DaemonEvent } from './daemonApi';
+
+const REMOTE = 'https://vso.example';
+
+function docOf(over: Partial<DaemonDocument> = {}): DaemonDocument {
+  return {
+    id: 'a', path: '/Users/ann/notes/plan.md', displayPath: '~/notes/plan.md', title: 'Plan', state: 'ACTIVE',
+    excluded: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
+    unresolvedCommentCount: 0, pendingSuggestionCount: 0, lastActivityAt: null,
+    syncState: null, matchesRemote: false, syncing: false, syncError: null, ...over,
+  };
+}
+
+describe('syncStatusOf', () => {
+  it.each<[string, Partial<DaemonDocument>, string | undefined]>([
+    ['no remote', { remoteUrl: null, upload: null }, undefined],
+    ['never checked', {}, 'unchecked'],
+    ['found the same without a sync', { matchesRemote: true }, 'synced'],
+    ['synced', { matchesRemote: true, syncState: 'SYNCED' }, 'synced'],
+    ['synced, with changes that stay here', { syncState: 'SYNCED', upload: 'HELD' }, 'not-uploaded'],
+    ['running', { syncing: true, syncState: 'CONFLICT', syncError: 'x' }, 'syncing'],
+    ['held back by edits', { syncState: 'REMOTE_AHEAD' }, 'remote-ahead'],
+    ['conflict', { syncState: 'CONFLICT' }, 'conflict'],
+    ['conflict, now unreachable', { syncState: 'CONFLICT', syncError: 'x' }, 'conflict'],
+    ['conflict settled since', { syncState: 'CONFLICT', matchesRemote: true }, 'synced'],
+    ['unreachable', { syncState: 'SYNCED', matchesRemote: true, syncError: 'x' }, 'offline'],
+    ['excluded', { excluded: true, state: 'EXCLUDED', matchesRemote: true }, 'paused'],
+    ['never used remote', { upload: 'UNKNOWN_REMOTE' }, 'unknown-remote'],
+  ])('%s', (_, over, kind) => {
+    expect(syncStatusOf(docOf(over))?.kind).toBe(kind);
+  });
+
+  it('says why a document is offline', () => {
+    expect(syncStatusOf(docOf({ syncError: 'connection refused' }))?.detail).toContain('connection refused');
+  });
+});
+
+it('lists documents on disk, latest first, as the daemon does', () => {
+  const docs = [
+    docOf({ id: 'never', lastUsedAt: null }),
+    docOf({ id: 'old' }),
+    docOf({ id: 'gone', state: 'MISSING' }),
+    docOf({ id: 'z', lastUsedAt: '2026-01-03T00:00:00.000Z' }),
+    docOf({ id: 'b', lastUsedAt: '2026-01-03T00:00:00.000Z' }),
+  ];
+  expect(listed(docs).map(d => d.id)).toEqual(['b', 'z', 'old', 'never']);
+});
+
+it('applies events', () => {
+  const event = (type: DaemonEvent['type'], id: string, document: DaemonDocument | null) => ({ type, documentId: id, document });
+  let docs = [docOf()];
+  docs = applyEvent(docs, event('DOCUMENT_ADDED', 'b', docOf({ id: 'b' })));
+  docs = applyEvent(docs, event('DOCUMENT_UPDATED', 'a', docOf({ title: 'New' })));
+  expect(docs.map(d => [d.id, d.title])).toEqual([['b', 'Plan'], ['a', 'New']]);
+  docs = applyEvent(docs, event('DOCUMENT_REMOVED', 'b', null));
+  expect(docs.map(d => d.id)).toEqual(['a']);
+});
+
+it('leaves out counts that are zero or unknown', () => {
+  expect(reviewCounts(docOf({ unresolvedCommentCount: 1, pendingSuggestionCount: 2 }))).toEqual(['1 comment', '2 suggestions']);
+  expect(reviewCounts(docOf({ unresolvedCommentCount: null, pendingSuggestionCount: 0 }))).toEqual([]);
+});
+
+it('describes a document as /api/workspace does', () => {
+  expect(asWorkspaceDoc(docOf())).toEqual({ local_id: 'a', path: 'Users/ann/notes/plan', title: 'Plan', filename: 'plan.md', default: false });
+});
+
+it('says how long ago', () => {
+  const now = Date.parse('2026-01-10T12:00:00Z');
+  const ago = (minutes: number) => timeAgo(new Date(now - minutes * 60_000).toISOString(), now);
+  expect([0.5, 5, 90, 30 * 60, 72 * 60].map(ago)).toEqual(['just now', '5 min ago', '1 h ago', 'yesterday', '3 days ago']);
+  expect(ago(-5)).toBe('just now');
+  expect(ago(30 * 24 * 60)).toContain('2025');
+  expect(timeAgo('nonsense', now)).toBe('');
+});
+
+class FakeSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  static all: FakeSocket[] = [];
+  static get last() { return FakeSocket.all[FakeSocket.all.length - 1]; }
+  readyState = FakeSocket.CONNECTING;
+  sent: { type: string; id?: string }[] = [];
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onmessage: ((e: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(public url: string, public protocol?: string) { FakeSocket.all.push(this); }
+  send(text: string) { this.sent.push(JSON.parse(text)); }
+  close() {
+    if (this.readyState === FakeSocket.CLOSED) return;
+    this.readyState = FakeSocket.CLOSED;
+    this.onclose?.();
+  }
+  receive(message: unknown) { this.onmessage!({ data: JSON.stringify(message) }); }
+  event(event: Partial<DaemonEvent>) {
+    this.receive({ id: '1', type: 'next', payload: { data: { daemonEvents: { documentId: null, document: null, ...event } } } });
+  }
+  /** Open it, up to the first event. */
+  subscribe() {
+    this.readyState = FakeSocket.OPEN;
+    this.onopen!();
+    this.receive({ type: 'connection_ack' });
+    this.event({ type: 'SUBSCRIBED' });
+  }
+}
+
+const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const flush = () => vi.advanceTimersByTimeAsync(0);
+
+describe('followDocuments', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeSocket.all = [];
+    vi.stubGlobal('WebSocket', FakeSocket);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function follow(answer: () => Promise<Response>) {
+    const fetchMock = vi.fn(answer);
+    vi.stubGlobal('fetch', fetchMock);
+    const onChange = vi.fn();
+    const onIncompatible = vi.fn();
+    const stop = followDocuments(onChange, onIncompatible);
+    const titles = () => (onChange.mock.lastCall?.[0] as DaemonDocument[] | undefined)?.map(d => d.title);
+    return { stop, onChange, onIncompatible, fetchMock, titles };
+  }
+  const documents = (...docs: DaemonDocument[]) => async () => reply({ data: { documents: docs } });
+  const update = (doc: DaemonDocument) => ({ type: 'DOCUMENT_UPDATED', documentId: doc.id, document: doc }) as const;
+
+  it('fetches the list once subscribed, then applies events', async () => {
+    const f = follow(documents(docOf()));
+    expect(FakeSocket.last.protocol).toBe('graphql-transport-ws');
+    expect(f.fetchMock).not.toHaveBeenCalled();
+    FakeSocket.last.subscribe();
+    await flush();
+    expect(FakeSocket.last.sent.map(m => m.type)).toEqual(['connection_init', 'subscribe']);
+    expect(f.titles()).toEqual(['Plan']);
+    FakeSocket.last.event(update(docOf({ title: 'New' })));
+    expect(f.titles()).toEqual(['New']);
+    expect(f.fetchMock).toHaveBeenCalledTimes(1);
+    f.stop();
+  });
+
+  it("doesn't lose an event that arrives while the list is fetched", async () => {
+    let answer!: (r: Response) => void;
+    const f = follow(() => new Promise(resolve => { answer = resolve; }));
+    FakeSocket.last.subscribe();
+    FakeSocket.last.event(update(docOf({ title: 'New' })));
+    expect(f.onChange).not.toHaveBeenCalled();
+    answer(reply({ data: { documents: [docOf()] } }));
+    await flush();
+    expect(f.titles()).toEqual(['New']);
+    f.stop();
+  });
+
+  it.each([
+    ['the socket drops', async () => {
+      FakeSocket.last.close();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(FakeSocket.all).toHaveLength(2);
+      FakeSocket.last.subscribe();
+    }],
+    ['the subscription ends', async () => {
+      FakeSocket.last.receive({ id: '1', type: 'complete' });
+      await vi.advanceTimersByTimeAsync(1000);
+      FakeSocket.last.subscribe();
+    }],
+    ['events were missed', async () => FakeSocket.last.event({ type: 'EVENTS_MISSED' })],
+  ])('fetches the list again after %s', async (_, happen) => {
+    let title = 'Plan';
+    const f = follow(async () => reply({ data: { documents: [docOf({ title })], capabilities: {} } }));
+    FakeSocket.last.subscribe();
+    await flush();
+    title = 'Changed meanwhile';
+    await happen();
+    await flush();
+    expect(f.titles()).toEqual(['Changed meanwhile']);
+    f.stop();
+  });
+
+  it('tries again when the list cannot be fetched', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let isDown = true;
+    const f = follow(async () => {
+      if (isDown) throw new TypeError('Failed to fetch');
+      return reply({ data: { documents: [docOf()] } });
+    });
+    FakeSocket.last.subscribe();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(f.onChange).not.toHaveBeenCalled();
+    isDown = false;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.titles()).toEqual(['Plan']);
+    f.stop();
+  });
+
+  it('stops when the daemon refuses the query or the subscription', async () => {
+    const f = follow(async () => reply({ data: null, errors: [{ message: 'Unknown field' }] }));
+    FakeSocket.last.subscribe();
+    await flush();
+    expect(f.onIncompatible).toHaveBeenCalledTimes(1);
+
+    const g = follow(documents());
+    FakeSocket.last.receive({ id: '1', type: 'error', payload: [{ message: 'Unknown field' }] });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(g.onIncompatible).toHaveBeenCalledTimes(1);
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  it('is quiet once stopped', async () => {
+    const f = follow(documents(docOf()));
+    FakeSocket.last.subscribe();
+    f.stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.onChange).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(1);
+  });
+});
+
+describe('getCapabilities', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const answering = (res: () => Response) => { vi.stubGlobal('fetch', async () => res()); return getCapabilities(); };
+
+  it('returns what the daemon offers', async () => {
+    const capabilities = { localDocuments: true, backgroundSync: true };
+    expect(await answering(() => reply({ data: { capabilities } }))).toEqual(capabilities);
+  });
+
+  it('is null on a server without the API', async () => {
+    expect(await answering(() => new Response('', { status: 405 }))).toBeNull();
+    expect(await answering(() => new Response('<!doctype html>'))).toBeNull();
+  });
+
+  it("fails when the server can't answer now", async () => {
+    await expect(answering(() => reply({}, 401))).rejects.toThrow('401');
+    await expect(answering(() => reply({}, 500))).rejects.toThrow('500');
+  });
+});

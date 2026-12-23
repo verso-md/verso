@@ -3,7 +3,6 @@
 use super::*;
 use crate::consent;
 use crate::sync::tests::{clone, comment, commit, contributor, serve_remote, Remote, BASE};
-use crate::sync::SyncState;
 
 const TIMING: Timing = Timing {
     poll: Duration::from_millis(200),
@@ -111,6 +110,35 @@ async fn an_active_document_syncs_both_ways_by_itself() {
     tokio::time::sleep(A_WHILE).await;
     assert_eq!((doc.remote.pulls(), doc.remote.pushes()), before);
     assert_eq!(doc.remote.pushes(), 1);
+}
+
+/// Also when no sync was needed to find out, which leaves `sync_state` empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_says_whether_the_remote_is_the_same() {
+    let doc = Shared::new().await;
+    let coordinator = start(50, TIMING);
+    let has = |what: &str| {
+        let summary = coordinator.catalog.summary(&doc.id);
+        format!("{summary:?}").contains(what)
+    };
+    wait_for("the check", || has("matches_remote: true")).await;
+    assert!(has("sync_state: None"));
+
+    doc.set_auto_push(false);
+    doc.commit(&BASE.replace("Third", "3rd"));
+    wait_for("the sync", || has("matches_remote: false")).await;
+    assert!(has("sync_state: Some(Synced)"));
+
+    // Still so after a check that finds nothing to do.
+    let checks = doc.remote.checks();
+    doc.remote.announce();
+    wait_for("another check", || doc.remote.checks() > checks).await;
+    tokio::time::sleep(A_WHILE).await;
+    assert!(has("matches_remote: false"));
+
+    doc.set_auto_push(true);
+    register(&doc.store);
+    wait_for("the push", || has("matches_remote: true")).await;
 }
 
 /// Not through the index: `git checkout`, or `verso serve`.

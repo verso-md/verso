@@ -39,8 +39,8 @@ use crate::cli;
 use crate::index;
 use crate::serve::{redact_url_userinfo, spawn_blocking, DocRegistry, DocRuntime};
 use crate::sync::{
-    describe_discarded, needs_sync, LastSync, LocalState, RemoteState, SyncRequest, SyncTarget,
-    Syncer,
+    describe_discarded, needs_sync, LastSync, LocalState, RemoteState, SyncRequest, SyncState,
+    SyncTarget, Syncer,
 };
 use crate::watch::{is_store_noise, DirWatch};
 
@@ -629,7 +629,7 @@ impl Coordinator {
                         }
                         continue;
                     }
-                    self.catalog.remote_checked(id, Some(error.clone()));
+                    self.catalog.remote_checked(id, Err(error.clone()));
                     if let Some(doc) = self.registry.get(id) {
                         doc.note_sync_failure(false).await;
                     }
@@ -646,7 +646,7 @@ impl Coordinator {
             let Some(remote) = states.get(&local.target.doc_id) else {
                 let error = "the server doesn't have this document".to_string();
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
-                self.catalog.remote_checked(id, Some(error));
+                self.catalog.remote_checked(id, Err(error));
                 self.failures.lock().unwrap().remove(id);
                 continue;
             };
@@ -661,7 +661,7 @@ impl Coordinator {
                 self.request_sync(id, Some(remote.clone()));
             } else {
                 self.failures.lock().unwrap().remove(id);
-                self.catalog.remote_checked(id, None);
+                self.catalog.remote_checked(id, Ok(remote.matches(local)));
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {
@@ -784,8 +784,10 @@ impl Coordinator {
                 } else {
                     self.logged.lock().unwrap().remove(&format!("held {id}"));
                 }
-                let state = last.report.state;
-                spawn_blocking(move || catalog.synced(&key, state)).await;
+                let report = &last.report;
+                let state = report.state;
+                let matches = state == SyncState::Synced && !report.held && !report.unpushed;
+                spawn_blocking(move || catalog.synced(&key, state, matches)).await;
             }
             Err(e) => {
                 let error = describe(e);
