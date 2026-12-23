@@ -4386,6 +4386,12 @@ fn watch_docs(
                 if dir.exists() && !is_watched {
                     // Anything may have changed before it is watched again.
                     review_touched[i] = true;
+                    // HEAD too, and a store moved here whole has no event for it.
+                    if is_default(doc) {
+                        if let Some(push_tx) = &head_changed_tx {
+                            let _ = push_tx.try_send(());
+                        }
+                    }
                     match watcher.watch(&dir) {
                         Ok(watch) => {
                             stores[i] = Some(watch);
@@ -6328,6 +6334,46 @@ mod tests {
         })
         .await
         .expect("no review message")
+    }
+
+    /// A store that is moved into place whole, as by `unpack --force`, has no
+    /// event of its own for `HEAD`.
+    #[tokio::test]
+    async fn test_a_replaced_store_signals_a_sync() {
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        init_doc(root.path());
+        let staging = tempfile::tempdir().unwrap();
+        init_doc(staging.path());
+        let registry = DocRegistry::new(discover_folder(root.path()).unwrap(), ServeScope::Folder);
+        let doc = registry.default_doc().unwrap().clone();
+        let mut messages = doc.tx.subscribe();
+        let (push_tx, mut push_rx) = tokio::sync::mpsc::channel::<()>(16);
+        start_watcher(&registry, Some(push_tx)).unwrap();
+        // The watch can take a moment to go live.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for n in 0.. {
+                fs::write(root.path().join("document.md"), format!("# {n}\n")).unwrap();
+                let message = tokio::time::timeout(Duration::from_millis(500), messages.recv());
+                if message.await.is_ok() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("watcher never went live");
+        // Signals for the first store's own files.
+        while let Ok(signal) = tokio::time::timeout(Duration::from_secs(2), push_rx.recv()).await {
+            signal.unwrap();
+        }
+
+        let dir = doc.store.verso_dir();
+        fs::rename(&dir, staging.path().join("old")).unwrap();
+        fs::rename(staging.path().join(".verso.document"), &dir).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), push_rx.recv())
+            .await
+            .expect("the new store should signal a sync");
     }
 
     #[tokio::test]

@@ -1694,8 +1694,9 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
 
     let md_path = dir.join(format!("{stem}.md"));
     let verso_dir = dir.join(format!(".verso.{stem}"));
-    // `Store::init` refuses an existing store; never roll back one we didn't create.
-    let store_existed = verso_dir.symlink_metadata().is_ok();
+    // `Store::init` refuses an existing store; never roll back one we didn't
+    // create, also if another command did so just now.
+    let mut is_created = false;
     let md_existed = md_path.symlink_metadata().is_ok();
     // Follows symlinks, unlike `md_existed`: a dangling link has no text to adopt.
     let adopting = md_path.exists();
@@ -1704,7 +1705,18 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
     // created) if any later step fails, so a retry doesn't hit "already exists".
     let result = (|| -> Result<(String, bool)> {
         let store = Store::init(dir, stem)?;
+        is_created = true;
+        #[cfg(test)]
+        tests::before_new_locks(&store);
         let _guard = store.lock()?;
+        // Until it was locked, `unpack --force` could replace it.
+        if store.read_head()?.is_some() {
+            is_created = false;
+            bail!(
+                "{} was just changed by another command",
+                verso_dir.display()
+            );
+        }
         let content = store.read_working_copy()?;
         let canonical = canon::canonicalize(&content);
         let content_hash = canon::content_hash(&canonical);
@@ -1738,7 +1750,7 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
     let (rev_id, undisturbed) = match result {
         Ok(created) => created,
         Err(e) => {
-            if !store_existed {
+            if is_created {
                 if let Err(ce) = std::fs::remove_dir_all(&verso_dir) {
                     if ce.kind() != std::io::ErrorKind::NotFound {
                         eprintln!(
@@ -3896,12 +3908,15 @@ fn bundle_parent_dir(bundle: &Path) -> &Path {
 }
 
 /// A store that `unpack --force` is replacing. Dropping this puts it back,
-/// instead of whatever has taken its place.
+/// instead of the new one if that is in place. A store that another command
+/// created there is left alone, and the old one then stays where it is.
 struct ReplacedStore {
     /// Where the new store is, once there is one.
     path: PathBuf,
     /// Where it is meanwhile.
     old: PathBuf,
+    /// Whether the store at `path` is the new one.
+    is_new_in_place: bool,
     is_deleted: bool,
 }
 
@@ -3920,6 +3935,7 @@ impl ReplacedStore {
         Ok(ReplacedStore {
             path: path.to_path_buf(),
             old,
+            is_new_in_place: false,
             is_deleted: false,
         })
     }
@@ -3955,13 +3971,15 @@ impl Drop for ReplacedStore {
         if self.is_deleted {
             return;
         }
-        // The new one is moved first, for the same reason, and because a
-        // command could still write to it once its `lock` is deleted.
-        let new = Self::unused_path_beside(&self.path);
-        let is_moved = fs::rename(&self.path, &new).is_ok();
-        // If it can't be moved, it still must not be in the way. Windows can't
-        // while a command waits for its lock, but can most likely delete it.
-        let _ = fs::remove_dir_all(if is_moved { &new } else { &self.path });
+        if self.is_new_in_place {
+            // The new one is moved first, for the same reason, and because a
+            // command could still write to it once its `lock` is deleted.
+            let new = Self::unused_path_beside(&self.path);
+            let is_moved = fs::rename(&self.path, &new).is_ok();
+            // If it can't be moved, it still must not be in the way. Windows can't
+            // while a command waits for its lock, but can most likely delete it.
+            let _ = fs::remove_dir_all(if is_moved { &new } else { &self.path });
+        }
         if let Err(e) = fs::rename(&self.old, &self.path) {
             eprintln!(
                 "warning: could not put the old store back, it is now at {}: {e}",
@@ -4202,9 +4220,54 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
     }
 
-    // With --force, move the existing store away so that extraction starts
-    // from a clean state and no stale files remain from it. It is put back
-    // if anything below fails.
+    // The new store is put together in a directory of its own, and moved into
+    // place with all its files. A command that finds it there never sees it
+    // incomplete, and can't write what the extraction would then overwrite.
+    let staging = tempfile::Builder::new()
+        .prefix(".verso-tmp-unpack-")
+        .tempdir_in(bundle_dir)
+        .with_context(|| format!("failed to create a directory in {}", bundle_dir.display()))?;
+    let staged_path = staging.path().join(&verso_dir_name);
+    fs::create_dir(&staged_path)
+        .with_context(|| format!("failed to create {}", staged_path.display()))?;
+    // Locked before anyone can find it. Windows can't move a directory with an
+    // open file in it, so there it is locked once it is in place.
+    #[cfg(not(windows))]
+    let staged_lock = verso_core::store::lock_file(&staged_path.join("lock"))?;
+    // A bundle's own `lock` is of no use. The manifest goes beside the store.
+    entries_data.retain(|(path, _)| {
+        let path = store_path(path);
+        let first = path.components().next();
+        !first.is_some_and(|dir| dir.as_os_str().eq_ignore_ascii_case("lock"))
+    });
+    for (path, data) in entries_data.iter().filter(|(p, _)| p != "manifest.json") {
+        let dest = staged_path.join(path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, data).with_context(|| format!("failed to write {}", dest.display()))?;
+    }
+    // A bundle with no tracked assets carries no asset-blobs/ entry (Section
+    // 23.6). Create it anyway so an unpacked store has the same shape as one
+    // from `Store::init` (`Store::store_asset_blob` also creates it lazily).
+    fs::create_dir_all(staged_path.join("asset-blobs")).context("failed to create asset-blobs/")?;
+
+    #[cfg(test)]
+    tests::at_unpack_step(tests::UnpackStep::Staged);
+    // Another command may have created one since this was first checked. With
+    // --force too, as its settings weren't carried over. If one appears after
+    // this, the move into place fails: it isn't empty, not even at first.
+    if verso_dir_path.exists() && (!force || old_store.is_none()) {
+        bail!(
+            "{} was just created by another command — run this again with --force to overwrite it",
+            verso_dir_path.display()
+        );
+    }
+
+    #[cfg(test)]
+    tests::at_unpack_step(tests::UnpackStep::Checked);
+    // With --force, move the existing store away, so that no stale files remain
+    // from it. It is put back if anything below fails.
     // Windows can't move a directory with an open file in it.
     let old_lock = old_lock.filter(|_| !cfg!(windows));
     // The new store's lock. Declared before `replaced`, so that it is released
@@ -4212,18 +4275,35 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // write to the new store just before that is deleted.
     #[cfg(not(windows))]
     let _lock_until_restored;
-    let replaced = if verso_dir_path.exists() {
+    // Only if its settings were read above: any other was just created.
+    let mut replaced = if force && old_store.is_some() && verso_dir_path.exists() {
         Some(ReplacedStore::move_away(&verso_dir_path)?)
     } else {
         None
     };
     // Before the old store's lock is released, so that whoever waits for that
-    // finds a store here. They pause before they try its lock, which is normally
-    // taken below by then.
-    std::fs::create_dir_all(&verso_dir_path)
+    // finds a store here.
+    #[cfg(test)]
+    tests::at_unpack_step(tests::UnpackStep::Moving);
+    fs::rename(&staged_path, &verso_dir_path)
         .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
-    // Its key is the path, where the new store gets a lock of its own.
+    if let Some(replaced) = &mut replaced {
+        replaced.is_new_in_place = true;
+    }
+    // Its key is the path, which is now the new store's.
     drop(old_lock);
+    #[cfg(not(windows))]
+    {
+        _lock_until_restored = staged_lock
+            .moved_to(&verso_dir_path.join("lock"))
+            .inspect_err(|_| {
+                // Otherwise `replaced` does it. It is still the one just moved
+                // there: other commands wait for its lock before replacing it.
+                if replaced.is_none() {
+                    let _ = fs::remove_dir_all(&verso_dir_path);
+                }
+            })?;
+    }
     // On Windows, it wasn't locked just before the move.
     if let Some(replaced) = replaced.as_ref().filter(|_| cfg!(windows)) {
         let config = fs::read_to_string(replaced.old.join("config.toml")).ok();
@@ -4232,46 +4312,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             bail!("the document's settings were just changed; try again");
         }
     }
+    // Held until the store is checked: the daemon may already be waiting to
+    // sync with it.
+    let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
 
-    // manifest.json is written unconditionally below, before the store is
-    // even opened; remember whether it already existed so a failure further
+    // Remember whether manifest.json already existed, so a failure further
     // down doesn't delete pre-existing state that wasn't created by this
     // unpack attempt.
     let manifest_path = bundle_dir.join("manifest.json");
     let manifest_existed_before = manifest_path.exists();
-
-    // Held until the store is complete and checked: the daemon may already
-    // be waiting to sync with it. A bundle's own `lock` is of no use.
-    let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
-    #[cfg(not(windows))]
-    {
-        _lock_until_restored = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
-    }
-    entries_data.retain(|(path, _)| !is_store_file(path, "lock"));
-
-    // Extract all files into .verso.<stem>/ (flat archive layout per spec §22.2).
-    // "manifest.json" goes to the bundle directory root; all other entries are
-    // redirected into .verso.<stem>/ to reconstruct the on-disk store layout.
-    for (path, data) in &entries_data {
-        let dest = if path == "manifest.json" {
-            // manifest lives alongside the bundle, not inside the store
-            bundle_dir.join(path)
-        } else {
-            // All other entries go into .verso.<stem>/
-            verso_dir_path.join(path)
-        };
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&dest, data)
-            .with_context(|| format!("failed to write {}", dest.display()))?;
-    }
-
-    // A bundle with no tracked assets carries no asset-blobs/ entry (Section
-    // 23.6). Create it anyway so an unpacked store has the same shape as one
-    // from `Store::init` (`Store::store_asset_blob` also creates it lazily).
-    std::fs::create_dir_all(verso_dir_path.join("asset-blobs"))
-        .context("failed to create asset-blobs/")?;
 
     // Open the store and verify integrity *before* touching the working
     // copy or restoring any asset (§22.6 step 5 precedes steps 6-7): a
@@ -4279,9 +4328,9 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // anything outside `.verso.<stem>/`, so there is nothing beyond the
     // store directory itself to roll back on failure from this point.
     //
-    // The one exception is the working-copy checkout and asset restoration
-    // that follow verification — both write outside `.verso.<stem>/`, so
-    // failures there are tracked in `written_paths` and removed on error too.
+    // The one exception is what follows verification: the manifest, the
+    // working-copy checkout and asset restoration all write outside
+    // `.verso.<stem>/`, so what they created is removed on error too.
     let md_path = bundle_dir.join(format!("{}.md", bundle_stem));
     let mut written_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
@@ -4305,6 +4354,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         // Verify all asset blob hashes — applies to every blob in asset-blobs/,
         // not only ones referenced by HEAD (§22.6 step 5, §23.6).
         verify_asset_blob_hashes(&store)?;
+
+        for (_, data) in entries_data.iter().filter(|(p, _)| p == "manifest.json") {
+            fs::write(&manifest_path, data)
+                .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+        }
 
         // Check out HEAD blob to <stem>.md if working copy doesn't exist or we're forcing
         let head_content = String::from_utf8(store.read_object(&head_rev.content_hash)?)
@@ -11329,6 +11383,8 @@ mod tests {
             ("config.toml", &config),
             ("HEAD", b"null\n"),
             ("is-new", b""),
+            // Left out: it would be in the way of the new store's own.
+            ("lock/ignored", b""),
         ] {
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
@@ -11367,6 +11423,193 @@ mod tests {
             assert_eq!(head, "left over");
         }
         assert_eq!(count(), before, "nothing new is left behind");
+    }
+
+    std::thread_local! {
+        /// A bundle that is unpacked over the store a `new` on this thread has
+        /// just created, before that is locked.
+        static UNPACK_OVER_NEW: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_new_locks(store: &Store) {
+        if let Some(bundle) = UNPACK_OVER_NEW.take() {
+            assert_eq!(bundle.parent().unwrap(), store.root);
+            cmd_unpack(bundle, true, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_new_does_not_write_to_a_store_unpacked_over_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        init_in_dir(dir.path());
+        let file = dir.path().join("document.md");
+        let store = Store::open_for_file(&file).unwrap();
+        store.overwrite_working_copy("# Unpacked\n").unwrap();
+        cmd_commit(file.clone(), Some("edit"), true).unwrap();
+        let head = store.read_head().unwrap();
+        cmd_pack(file.clone(), None, false, AssetsMode::All, true).unwrap();
+        fs::remove_dir_all(store.verso_dir()).unwrap();
+
+        UNPACK_OVER_NEW.set(Some(dir.path().join("document.verso")));
+        let error = cmd_new(file.clone(), true).unwrap_err().to_string();
+        assert!(error.contains("changed by another command"), "{error}");
+        assert_eq!(store.read_head().unwrap(), head);
+        assert!(file.exists());
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum UnpackStep {
+        /// The new store is complete, but not in place.
+        Staged,
+        /// There was no store in the way, or only the one to be replaced.
+        Checked,
+        /// It is about to be moved there, and the old one is gone.
+        Moving,
+    }
+
+    type OnUnpackStep = Box<dyn Fn(UnpackStep)>;
+
+    std::thread_local! {
+        /// Called when an `unpack` on this thread gets to a step.
+        static ON_UNPACK_STEP: std::cell::RefCell<Option<OnUnpackStep>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn at_unpack_step(step: UnpackStep) {
+        ON_UNPACK_STEP.with_borrow(|on_step| {
+            if let Some(on_step) = on_step {
+                on_step(step);
+            }
+        });
+    }
+
+    /// Run `unpack` while another command creates an excluded store at `step`.
+    fn unpack_while_a_store_appears(bundle: &Path, force: bool, step: UnpackStep) -> String {
+        let dir = bundle.parent().unwrap().to_path_buf();
+        ON_UNPACK_STEP.set(Some(Box::new(move |now| {
+            if now == step {
+                let store = Store::init(&dir, "document").unwrap();
+                store.set_excluded(true).unwrap();
+            }
+        })));
+        let error = cmd_unpack(bundle.to_path_buf(), force, true).unwrap_err();
+        ON_UNPACK_STEP.set(None);
+        format!("{error:#}")
+    }
+
+    /// `unpack` neither replaces nor deletes it, and doesn't lose its settings.
+    #[test]
+    fn test_an_unpack_leaves_a_store_created_meanwhile_alone() {
+        for (force, step) in [
+            (false, UnpackStep::Staged),
+            (true, UnpackStep::Staged),
+            (false, UnpackStep::Checked),
+            (true, UnpackStep::Checked),
+            (false, UnpackStep::Moving),
+            (true, UnpackStep::Moving),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            init_in_dir(dir.path());
+            let file = dir.path().join("document.md");
+            let store = Store::open_for_file(&file).unwrap();
+            let old_head = store.read_head().unwrap();
+            cmd_pack(file, None, false, AssetsMode::All, true).unwrap();
+            // Only then is there one to move away.
+            let has_old = force && step == UnpackStep::Moving;
+            if !has_old {
+                fs::remove_dir_all(store.verso_dir()).unwrap();
+            }
+
+            let bundle = dir.path().join("document.verso");
+            let error = unpack_while_a_store_appears(&bundle, force, step);
+            let expected = match step {
+                UnpackStep::Staged => "just created by another command",
+                UnpackStep::Checked | UnpackStep::Moving => "failed to create",
+            };
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(store.read_head().unwrap(), None);
+            assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
+
+            // The one that was moved away is kept.
+            let names = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path());
+            let is_kept = |p: &PathBuf| p.to_string_lossy().contains(".verso-tmp-");
+            let kept: Vec<_> = names.filter(is_kept).collect();
+            assert_eq!(kept.len(), usize::from(has_old), "{kept:?}");
+            if let Some(kept) = kept.first() {
+                let head = fs::read_to_string(kept.join("HEAD")).unwrap();
+                assert_eq!(Some(head.trim()), old_head.as_deref());
+            }
+        }
+    }
+
+    /// Whichever comes first, the other must fail and not take it away.
+    #[test]
+    fn test_new_and_unpack_do_not_disturb_each_other() {
+        let source = tempfile::tempdir().unwrap();
+        init_in_dir(source.path());
+        let file = source.path().join("document.md");
+        cmd_pack(file, None, false, AssetsMode::All, true).unwrap();
+        for _ in 0..30 {
+            let dir = tempfile::tempdir().unwrap();
+            let bundle = dir.path().join("document.verso");
+            fs::copy(source.path().join("document.verso"), &bundle).unwrap();
+            let file = dir.path().join("document.md");
+            let barrier = std::sync::Barrier::new(2);
+            let (new, unpacked) = std::thread::scope(|s| {
+                let new = s.spawn(|| {
+                    barrier.wait();
+                    cmd_new(file.clone(), true).map(drop)
+                });
+                barrier.wait();
+                let unpacked = cmd_unpack(bundle, false, true);
+                (new.join().unwrap(), unpacked)
+            });
+            assert!(new.is_ok() != unpacked.is_ok(), "{new:?} {unpacked:?}");
+            let store = Store::open_for_file(&file).unwrap();
+            let head = store.read_head().unwrap().expect("a revision");
+            store.read_revision(&head).unwrap();
+        }
+    }
+
+    /// The bundle has a file where a directory has to go.
+    #[test]
+    fn test_an_unpack_that_fails_to_extract_changes_nothing() {
+        for force in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::init(dir.path(), "doc").unwrap();
+            let mut tar = tar::Builder::new(Vec::new());
+            let manifest = br#"{"format":"verso-bundle","format_version":"1.1"}"#;
+            let config = fs::read(store.verso_dir().join("config.toml")).unwrap();
+            for (path, data) in [
+                ("manifest.json", &manifest[..]),
+                ("config.toml", &config),
+                ("HEAD", b"null\n"),
+                ("HEAD/file", b""),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, path, data).unwrap();
+            }
+            let packed = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+            let bundle = dir.path().join("doc.verso");
+            fs::write(&bundle, packed).unwrap();
+            if force {
+                store.set_excluded(true).unwrap();
+            } else {
+                fs::remove_dir_all(store.verso_dir()).unwrap();
+            }
+            let count = || fs::read_dir(dir.path()).unwrap().count();
+            let before = count();
+
+            cmd_unpack(bundle, force, true).unwrap_err();
+            assert_eq!(count(), before);
+            assert_eq!(store.verso_dir().exists(), force);
+            if force {
+                assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
+            }
+        }
     }
 
     /// Whoever waits for the lock of a store that `unpack --force` is about to
@@ -11426,6 +11669,69 @@ mod tests {
         assert!(waits.load(Ordering::Relaxed) > 0);
         assert!(!is_new.exists());
         assert_eq!(store.read_config().unwrap().sync.excluded, Some(true));
+    }
+
+    /// Nor may they get the lock of the new store before that is complete: what
+    /// they write would be overwritten.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_forced_unpack_never_leaves_an_incomplete_store_unlocked() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        init_in_dir(dir.path());
+        let file = dir.path().join("document.md");
+        let store = Store::open_for_file(&file).unwrap();
+        cmd_pack(file, None, false, AssetsMode::All, true).unwrap();
+        let bundle = dir.path().join("document.verso");
+
+        let (is_done, locked) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let errors = std::thread::scope(|s| {
+            let command = s.spawn(|| {
+                let mut last = 0;
+                while !is_done.load(Ordering::Relaxed) {
+                    // As `Store::lock` does, but without its pauses.
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true).create(true).truncate(false);
+                    let Ok(lock) = options.open(store.lock_path()) else {
+                        continue;
+                    };
+                    let inode = lock.metadata().unwrap().ino();
+                    // Once per store, so that `unpack` gets its turn.
+                    if inode == last || lock.try_lock().is_err() {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let now = fs::metadata(store.lock_path()).map(|m| m.ino());
+                    if now.is_ok_and(|now| now == inode) {
+                        last = inode;
+                        locked.fetch_add(1, Ordering::Relaxed);
+                        let has_head = store.verso_dir().join("HEAD").exists();
+                        assert!(has_head, "an incomplete store was not locked");
+                    }
+                }
+            });
+            // Checked once the other thread has stopped, which a panic here
+            // would keep it from.
+            let mut errors = Vec::new();
+            let started = std::time::Instant::now();
+            while (errors.len() < 20 || locked.load(Ordering::Relaxed) < 2)
+                && !command.is_finished()
+                && started.elapsed() < std::time::Duration::from_secs(60)
+            {
+                errors.push(cmd_unpack(bundle.clone(), true, true).err());
+            }
+            is_done.store(true, Ordering::Relaxed);
+            command.join().unwrap();
+            errors
+        });
+        for error in errors {
+            assert!(error.is_none(), "{error:?}");
+        }
+        assert!(locked.load(Ordering::Relaxed) >= 2);
+        // The bundle, its manifest, the document and its store.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]
