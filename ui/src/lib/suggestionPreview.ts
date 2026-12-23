@@ -183,11 +183,20 @@ export function spanInFile(
   // Before a copy elsewhere, which only looks like the one the anchor is for because
   // the source here has Markdown in it.
   if (!literal) {
-    const plain = normalizeWhitespace(anchor.exact);
-    const bare = withoutMarkup(anchor.exact);
-    const asRendered = readings.find(r => r.start < r.end
-      && (normalizeWhitespace(rendered(textAt(r))) === plain || withoutMarkup(textAt(r)) === bare));
-    if (asRendered) return { exact: anchor.exact, ...asRendered };
+    const composed = anchor.exact.normalize('NFC');
+    const plain = normalizeWhitespace(composed);
+    const bare = withoutMarkup(composed);
+    for (const r of readings) {
+      if (r.start >= r.end) continue;
+      const source = textAt(r);
+      const text = normalizeWhitespace(rendered(source));
+      // The page has the characters of the file, which may be decomposed.
+      if (text.normalize('NFC') === plain) return { exact: text, ...r };
+      const composedSource = source.normalize('NFC');
+      if (withoutMarkup(composedSource) === bare) {
+        return { exact: source === composedSource ? composed : composed.normalize('NFD'), ...r };
+      }
+    }
   }
   if (span) return found(span);
   return literal ? found(literal) : { exact: anchor.exact, ...committed };
@@ -210,7 +219,11 @@ const composedText = (text: string) => text.replace(/\r\n?/g, '\n').normalize('N
 let canonicalCache: { content: string; canonical: string } | null = null;
 
 function canonicalText(content: string): string {
-  if (canonicalCache?.content !== content) canonicalCache = { content, canonical: canonicalize(content) };
+  if (canonicalCache?.content !== content) {
+    const canonical = canonicalize(content);
+    // The same string when they are equal, so that comparing them is immediate.
+    canonicalCache = { content, canonical: canonical === content ? content : canonical };
+  }
   return canonicalCache.canonical;
 }
 
@@ -312,11 +325,28 @@ export function approximateAnchor(
 
 /** The UTF-16 offset of code point `usv` in `content` (anchor offsets count code points). */
 function usvToUtf16(content: string, usv: number): number {
-  let i = 0;
-  for (let n = 0; n < usv && i < content.length; n++) {
-    i += (content.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+  const wide = wideCodePoints(content);
+  // How many of them are before `usv`.
+  let low = 0;
+  for (let high = wide.length; low < high;) {
+    const middle = (low + high) >> 1;
+    if (wide[middle] < usv) low = middle + 1;
+    else high = middle;
   }
-  return i;
+  return Math.min(usv + low, content.length);
+}
+
+// The file and its canonical text: every anchor asks about both.
+let wideCache: { content: string; wide: number[] }[] = [];
+
+/** Which code points of `content` take two UTF-16 units, ascending. */
+function wideCodePoints(content: string): number[] {
+  const cached = wideCache.find(c => c.content === content);
+  if (cached) return cached.wide;
+  const wide: number[] = [];
+  for (const match of content.matchAll(/[\u{10000}-\u{10FFFF}]/gu)) wide.push(match.index - wide.length);
+  wideCache = [{ content, wide }, ...wideCache.slice(0, 1)];
+  return wide;
 }
 
 /**

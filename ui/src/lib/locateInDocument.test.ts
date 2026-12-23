@@ -94,6 +94,18 @@ describe('locateInDocument', () => {
     }
   });
 
+  it('finds rendered text in a decomposed file', () => {
+    // The second has its offsets within the Markdown, not around it.
+    for (const [source, quoted] of [['*Caf\u00e9* one.', '*Caf\u00e9* one.'], ['**Caf\u00e9** one.', 'Caf\u00e9** one.']]) {
+      const text = PLAN.replaceAll('Same.', source);
+      for (const file of [text, text.normalize('NFD'), crlf(text.normalize('NFD'))]) {
+        for (const n of [0, 1]) {
+          expect(copyFound(file, { ...anchorFor(text, quoted, n), exact: 'Caf\u00e9 one.' }), JSON.stringify([file, n])).toBe(n);
+        }
+      }
+    }
+  });
+
   it('finds rendered text whose offsets are within Markdown or around HTML', () => {
     for (const [first, start, end] of [
       ['**bold** text here', 2, 13],
