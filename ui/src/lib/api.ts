@@ -188,9 +188,9 @@ export function identityFields(identity?: WriteIdentity): { author_name?: string
   return { author_name: identity.name, author_email: identity.email };
 }
 
-export async function getDoc(docId?: string | null): Promise<Doc> {
+export async function getDoc(docId?: string | null, signal?: AbortSignal): Promise<Doc> {
   const path = `${docBase(docId)}/api/doc`;
-  const res = await apiFetch(path);
+  const res = await (signal ? apiFetch(path, { signal }) : apiFetch(path));
   if (!res.ok) throw new HttpError(res.status, `GET ${path} failed: ${res.status}`);
   return readJson(res);
 }
@@ -203,9 +203,9 @@ export async function getRevisions(docId?: string | null): Promise<Revision[]> {
 }
 
 /** Fetch one revision with its content. */
-export async function getRevision(id: string, docId?: string | null): Promise<RevisionWithContent> {
+export async function getRevision(id: string, docId?: string | null, signal?: AbortSignal): Promise<RevisionWithContent> {
   const path = `${docBase(docId)}/api/revisions/${encodeURIComponent(id)}`;
-  const res = await apiFetch(path);
+  const res = await (signal ? apiFetch(path, { signal }) : apiFetch(path));
   if (!res.ok) throw new Error(`GET ${path} failed: ${res.status}`);
   return readJson(res);
 }

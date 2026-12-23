@@ -10,25 +10,25 @@ const refusal = 'This text has an uncommitted copy. Commit first, then suggest a
 const docAt = (head: string, content = text) =>
   ({ content, head, filename: 'a.md', title: 'a', author: { id: 'ann', name: 'Ann', email: 'ann@example.com' } }) as Doc;
 
-// The server: `head` is committed, and the text has an uncommitted copy until it isn't 'old'.
+// The server. The text has an uncommitted copy while `head` is in `copied`.
 let head: string;
+let file: string;
+let texts: Record<string, string>;
+let copied: string[];
 let sent: Anchor[];
 let app: object;
 const onClose = vi.fn();
 
-beforeEach(() => {
-  head = 'old';
-  sent = [];
-  vi.spyOn(console, 'error').mockImplementation(() => {});
-  vi.stubGlobal('fetch', vi.fn(async (_: string, init: RequestInit) => {
-    const { anchor, from_rev } = JSON.parse(init.body as string);
-    sent.push(anchor);
-    const reply = (body: object, status: number) => new Response(JSON.stringify(body), { status });
-    if (from_rev !== head) return reply({ error: 'stale_revision', head }, 409);
-    if (head === 'old') return reply({ error: refusal, code: 'UNCOMMITTED_COPY' }, 409);
-    return reply({ id: 's1', anchor }, 201);
-  }));
-  doc.set(docAt('old'));
+/** Commit `committed` as `rev`. The page isn't told. */
+function commit(rev: string, committed = text) {
+  head = rev;
+  file = texts[rev] = committed;
+}
+
+function open(shown: string) {
+  doc.set(docAt('old', shown));
+  file = shown;
+  const at = shown.lastIndexOf('10');
   app = mount(CommentTooltip, {
     target: document.body,
     props: { x: 0, y: 0, selectedText: '10', sourceStart: at, sourceEnd: at + 2, renderedContext: '', selectionOffset: 0, onClose },
@@ -39,6 +39,25 @@ beforeEach(() => {
   input.value = '20';
   input.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
+}
+
+beforeEach(() => {
+  head = 'old';
+  texts = { old: 'Cost: 10.\n' };
+  copied = ['old'];
+  sent = [];
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const reply = (body: object, status = 200) => new Response(JSON.stringify(body), { status });
+    if (url.endsWith('/api/doc')) return reply(docAt(head, file));
+    const rev = /\/api\/revisions\/(.+)$/.exec(url)?.[1];
+    if (rev) return reply({ rev_id: rev, content: texts[rev] });
+    const { anchor, from_rev } = JSON.parse(init!.body as string);
+    sent.push(anchor);
+    if (from_rev !== head) return reply({ error: 'stale_revision', head }, 409);
+    if (copied.includes(head)) return reply({ error: refusal, code: 'UNCOMMITTED_COPY' }, 409);
+    return reply({ id: 's1', anchor }, 201);
+  }));
 });
 afterEach(() => {
   unmount(app);
@@ -62,32 +81,64 @@ const error = () => document.querySelector('.tooltip-error')?.textContent;
 const draft = () => document.querySelector('textarea')!.value;
 
 it('sends the kept draft on the new revision after a commit', async () => {
+  open(text);
   await send('.tooltip-submit');
   expect(error()).toContain(refusal);
   expect(draft()).toBe('20');
   expect(onClose).not.toHaveBeenCalled();
-  head = 'new';
-  doc.set(docAt('new'));
+  await send('.tooltip-retry');
+  expect(error()).toContain(refusal);
+  // The page isn't told of the commit, as when the file can't be watched.
+  commit('new');
   await send('.tooltip-retry');
   expect(onClose).toHaveBeenCalled();
-  expect(sent.map(a => [a.rev, a.start])).toEqual([['old', at], ['new', at]]);
+  expect(sent.map(a => [a.rev, a.start])).toEqual([['old', at], ['old', at], ['new', at]]);
 });
 
-it('can still send it if the page got the commit late', async () => {
+it('can still send it if the file was edited again after the commit', async () => {
+  open(text);
   await send('.tooltip-submit');
-  head = 'new';
+  commit('new');
+  file = `New.\n\n${text}`;
+  doc.set(docAt('new', file));
   await send('.tooltip-retry');
-  expect(error()).toContain('still loading the commit');
+  expect(onClose).toHaveBeenCalled();
+  expect([sent.at(-1)!.rev, sent.at(-1)!.start]).toEqual(['new', at]);
+});
+
+it('keeps the anchor on the text through a second refusal and commit', async () => {
+  copied = ['old', 'new'];
+  open(text.replace(/\n/g, '\r\n'));
+  await send('.tooltip-submit');
+  commit('new');
+  await send('.tooltip-retry');
+  expect(error()).toContain(refusal);
+  commit('newer');
+  await send('.tooltip-retry');
+  expect(onClose).toHaveBeenCalled();
+  expect(sent.map(a => [a.rev, a.start, a.exact])).toEqual([['old', at + 2, '10'], ['new', at, '10'], ['newer', at, '10']]);
+});
+
+it('can still send it if the commit comes while it is being sent', async () => {
+  open(text);
+  await send('.tooltip-submit');
+  const answer = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (...args) => {
+    const before = await answer(...args);
+    commit('new');
+    return before;
+  });
+  await send('.tooltip-retry');
+  expect(error()).toContain('committed just now');
   expect(draft()).toBe('20');
-  doc.set(docAt('new'));
   await send('.tooltip-retry');
   expect(onClose).toHaveBeenCalled();
 });
 
 it('asks to select the text again if other text was committed', async () => {
+  open(text);
   await send('.tooltip-submit');
-  head = 'new';
-  doc.set(docAt('new', `New.\n\n${text}`));
+  commit('new', `New.\n\n${text}`);
   await send('.tooltip-retry');
   expect(error()).toContain('select the text again');
   expect(document.querySelector('.tooltip-retry')).toBeNull();
@@ -95,12 +146,12 @@ it('asks to select the text again if other text was committed', async () => {
 });
 
 it('can still send it if the server was unreachable in between', async () => {
+  open(text);
   await send('.tooltip-submit');
   vi.mocked(fetch).mockRejectedValueOnce(new TypeError('Failed to fetch'));
   await send('.tooltip-retry');
   expect(error()).toContain('Could not reach the server');
-  head = 'new';
-  doc.set(docAt('new'));
+  commit('new');
   await send('.tooltip-retry');
   expect(onClose).toHaveBeenCalled();
 });

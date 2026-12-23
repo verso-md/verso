@@ -196,7 +196,7 @@ export function buildAnchorFromUtf16(
 
 /**
  * `anchor`, made on the uncommitted text `shown`, as an anchor on revision `rev` that
- * was committed from it. `content` is the document now. A commit can change line
+ * was committed from it. `content` is that revision's text. A commit can change line
  * endings, for example, and so the offsets. Null if `content` is other text.
  */
 export function anchorAfterCommit(anchor: Anchor, shown: string, content: string, rev: string): Anchor | null {

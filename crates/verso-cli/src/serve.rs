@@ -2854,31 +2854,101 @@ fn check_suggestion_exact(
     )))
 }
 
-/// How often the anchor's text occurs in the canonical `text` with its context, ignoring
-/// differences in whitespace.
-fn count_copies(text: &str, anchor: &Anchor) -> usize {
-    use unicode_normalization::UnicodeNormalization;
-    let with_context = format!("{}{}{}", anchor.prefix, anchor.exact, anchor.suffix);
-    let with_context: String = with_context.nfc().collect();
-    // Without context on one side, the text ended there with its block. `Go` is not in
-    // `Google`, nor `10` in `10.5`, and re-anchoring wouldn't take it for that. Only for
-    // ASCII, as in some scripts any character can begin a word.
+/// Whether byte `at` of `text` is inside a word or number: `Go` is not in `Google`, nor
+/// `10` in `10.5`. Only for ASCII, as in some scripts any character can begin a word.
+fn is_in_word(text: &str, at: usize) -> bool {
     let bytes = text.as_bytes();
     let is_digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
     let is_word = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphanumeric);
     let is_point = |at: usize| {
         at > 0 && matches!(bytes.get(at), Some(b'.' | b',')) && is_digit(at - 1) && is_digit(at + 1)
     };
-    let is_in_word = |at: usize| {
-        at > 0 && ((is_word(at - 1) && is_word(at)) || is_point(at) || is_point(at - 1))
-    };
-    verso_core::reanchor::find_ws_insensitive_matches(text, &with_context)
-        .into_iter()
-        .filter(|at| {
-            !(anchor.prefix.is_empty() && is_in_word(at.start)
-                || anchor.suffix.is_empty() && is_in_word(at.end))
+    at > 0 && ((is_word(at - 1) && is_word(at)) || is_point(at) || is_point(at - 1))
+}
+
+/// How often the anchor's text occurs in the canonical `text` with its context, ignoring
+/// differences in whitespace. `full` is the anchor with all the context it could have.
+fn count_copies(text: &str, anchor: &Anchor, full: &Anchor) -> usize {
+    use unicode_normalization::UnicodeNormalization;
+    use verso_core::reanchor::normalize_ws;
+
+    let with_context = format!("{}{}{}", anchor.prefix, anchor.exact, anchor.suffix);
+    let with_context = normalize_ws(&with_context.nfc().collect::<String>());
+    if with_context.trim().is_empty() {
+        return 0;
+    }
+    let text = normalize_ws(text);
+    // Where it can have no context, the text ended with its block, and re-anchoring
+    // wouldn't take part of a word for it.
+    verso_core::edit::occurrences(&text, &with_context)
+        .filter(|&(start, _)| {
+            let end = start + with_context.len();
+            !(full.prefix.is_empty() && is_in_word(&text, start)
+                || full.suffix.is_empty() && is_in_word(&text, end))
         })
         .count()
+}
+
+/// Whether the anchor was made on the committed text `content`, going by its offsets and
+/// what is around them. As in `AnchoredText::locate`, one with context on one side only
+/// ended its block on the other, and one without any may be from a client that sends none.
+fn fits_committed(content: &str, anchor: &Anchor) -> bool {
+    use verso_core::reanchor::anchor_fits;
+    if !anchor_fits(content, anchor) {
+        return false;
+    }
+    if anchor.prefix.is_empty() && anchor.suffix.is_empty() {
+        let at = verso_core::edit::usv_range_to_bytes(content, anchor.start, anchor.end);
+        return at
+            .is_some_and(|(start, end)| !is_in_word(content, start) && !is_in_word(content, end));
+    }
+    ends_blocks_like(content, anchor)
+}
+
+/// Whether, at the anchor's offsets, a block of `content` begins if the anchor has no
+/// prefix, and ends if it has no suffix.
+fn ends_blocks_like(content: &str, anchor: &Anchor) -> bool {
+    let there = verso_core::anchor::build_anchor(content, &anchor.rev, anchor.start, anchor.end);
+    (!anchor.prefix.is_empty() || there.prefix.trim().is_empty())
+        && (!anchor.suffix.is_empty() || there.suffix.trim().is_empty())
+}
+
+/// `anchor`, made on `file`, as an anchor on `text`, the canonical form of `file`: with
+/// all the context there, and with only the context that `anchor` has. `None` if it wasn't
+/// made on `file`, or nothing is left of its text.
+///
+/// Offsets in the file also count a byte order mark and the `\r` of CRLF. The context can
+/// start with half of a decomposed character, or a character off after a byte order mark.
+fn canonical_anchors(file: &str, text: &str, anchor: &Anchor) -> Option<(Anchor, Anchor)> {
+    if !verso_core::reanchor::anchor_fits(file, anchor) {
+        return None;
+    }
+    let (start, end) = verso_core::edit::usv_range_to_bytes(file, anchor.start, anchor.end)?;
+    let position = |at| {
+        let at = crate::ops::canonical_offset(file, text, at);
+        text[..at].chars().count()
+    };
+    let full = verso_core::anchor::build_anchor(text, &anchor.rev, position(start), position(end));
+    if full.exact.is_empty() {
+        return None;
+    }
+    // The text next to the anchored text isn't at the start or end of a document.
+    let before = canon::canonicalize(&format!("{}x", anchor.prefix));
+    let before = before.strip_suffix("x\n").unwrap_or("");
+    let after = canon::canonicalize(&format!("x{}", anchor.suffix));
+    let after = after.strip_prefix('x').unwrap_or("").trim_end_matches('\n');
+    let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    };
+    let kept_before = same(&mut full.prefix.chars().rev(), &mut before.chars().rev());
+    let kept_after = same(&mut full.suffix.chars(), &mut after.chars());
+    let left_out = full.prefix.chars().count() - kept_before;
+    let own = Anchor {
+        prefix: full.prefix.chars().skip(left_out).collect(),
+        suffix: full.suffix.chars().take(kept_after).collect(),
+        ..full.clone()
+    };
+    Some((full, own))
 }
 
 /// Refuse, with 409, a suggestion on text that may be an uncommitted copy of other
@@ -2888,47 +2958,45 @@ fn check_uncommitted_copy(
     store: &Store,
     anchor: &Anchor,
 ) -> Result<Option<(StatusCode, Json<serde_json::Value>)>, AppError> {
-    use verso_core::anchor::build_anchor;
-    use verso_core::edit::usv_range_to_bytes;
-    use verso_core::reanchor::anchor_fits;
-
     let Some(file) = store.read_working_copy_if_exists()? else {
         return Ok(None);
     };
-    let head = match store.read_head()? {
-        Some(head) => match crate::ops::revision_text(store, &head) {
+    let head_rev = store.read_head()?;
+    let head = match &head_rev {
+        Some(head) => match crate::ops::revision_text(store, head) {
             Some(text) => text,
             // Nothing to compare with, as in `check_suggestion_exact`.
             None => return Ok(None),
         },
         None => String::new(),
     };
-    // It was made on committed text, if not on HEAD's.
-    let named = crate::ops::revision_text(store, &anchor.rev);
-    if anchor_fits(&head, anchor) || named.is_some_and(|text| anchor_fits(&text, anchor)) {
-        return Ok(None);
-    }
     let text = canon::canonicalize(&file);
-    // The anchor as it would be on the canonical text. The offsets of one on the file
-    // also count a byte order mark and the `\r` of CRLF, and its context can start with
-    // half of a decomposed character, or a character off after a byte order mark.
-    let canonical = Some(anchor)
-        .filter(|anchor| anchor_fits(&file, anchor))
-        .and_then(|anchor| usv_range_to_bytes(&file, anchor.start, anchor.end))
-        .map(|(start, end)| {
-            let position = |at| {
-                let at = crate::ops::canonical_offset(&file, &text, at);
-                text[..at].chars().count()
-            };
-            build_anchor(&text, &anchor.rev, position(start), position(end))
-        })
-        .filter(|canonical| !canonical.exact.is_empty());
-    if canonical.as_ref().is_some_and(|a| anchor_fits(&head, a)) {
+    if text == head {
         return Ok(None);
     }
-    let anchor = canonical.as_ref().unwrap_or(anchor);
-    let copies = count_copies(&text, anchor);
-    if copies < 2 || copies <= count_copies(&head, anchor) {
+    // It was made on an older revision, by a client that doesn't send `from_rev`.
+    if Some(&anchor.rev) != head_rev.as_ref()
+        && crate::ops::revision_text(store, &anchor.rev)
+            .is_some_and(|text| fits_committed(&text, anchor))
+    {
+        return Ok(None);
+    }
+    // Offsets that fit the file are for that, even if they happen to fit HEAD as well.
+    let canonical = canonical_anchors(&file, &text, anchor);
+    let is_committed = match &canonical {
+        Some((full, own)) => {
+            verso_core::reanchor::anchor_fits(&head, own) && ends_blocks_like(&head, full)
+        }
+        None => fits_committed(&head, anchor),
+    };
+    if is_committed {
+        return Ok(None);
+    }
+    let (full, own) = canonical
+        .as_ref()
+        .map_or((anchor, anchor), |(full, own)| (full, own));
+    let copies = count_copies(&text, own, full);
+    if copies < 2 || copies <= count_copies(&head, own, full) {
         return Ok(None);
     }
     Ok(Some((
@@ -8746,6 +8814,7 @@ mod tests {
         let ten = ("The cost is ", "10", ".");
         let new_ten = ("The new cost is ", "10", ".");
         let long = "x ".repeat(31) + " ";
+        let lines = "abcd\n".repeat(10) + "wxyz";
         let edited = "Intro.\n\nThe new cost is 10.\n\nThe new cost is 10.\n";
         for (head, on_disk, spot, nth) in [
             (head, format!("{head}\nThe cost is 10.\n"), ten, 1),
@@ -8797,6 +8866,46 @@ mod tests {
                 "\u{feff}The cost is 10.\n\nIntro.\n\nThe cost is 10.\n".to_string(),
                 ("\u{feff}The cost is ", "10", ""),
                 0,
+            ),
+            // Part of a word, without the rest of it as context.
+            (
+                "Intro.\n\nBuy items\n",
+                "\u{feff}Intro.\n\nBuy items\n\nBuy items\n".to_string(),
+                ("Buy ", "item", ""),
+                1,
+            ),
+            // HEAD has part of a word, or of a block, at its offsets.
+            (
+                "Google it.\n\nGo\n",
+                "Go\n\nGoogle it.\n\nGo\n".to_string(),
+                ("", "Go", ""),
+                0,
+            ),
+            (
+                "Google it.\n\nGo\n",
+                "\u{feff}Go\n\nGoogle it.\n\nGo\n".to_string(),
+                ("", "Go", ""),
+                0,
+            ),
+            (
+                "Go fast.\n\nGo\n",
+                "Go\n\nGo fast.\n\nGo\n".to_string(),
+                ("", "Go", ""),
+                0,
+            ),
+            // Its offsets fit HEAD only because the byte order mark counts.
+            (
+                "A.\n\nCost: 10.\n",
+                "\u{feff}A\n\nCost: 10.\n\nCost: 10.\n".to_string(),
+                ("Cost: ", "10", "."),
+                0,
+            ),
+            // The context has fewer characters without the `\r`s, but still not the `A`.
+            (
+                &format!("A{lines}10.\n"),
+                format!("A{lines}10.\n\nB{lines}10.\n").replace('\n', "\r\n"),
+                (&lines.replace('\n', "\r\n"), "10", "."),
+                1,
             ),
             // The context is cut within a decomposed character.
             (
