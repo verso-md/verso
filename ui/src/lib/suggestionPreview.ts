@@ -155,55 +155,111 @@ export function certainSpan(content: string, anchor: Locatable): { start: number
   return all.length === 1 ? spanAt(all[0]) : null;
 }
 
+interface Span { start: number; end: number }
+
 /**
- * Where `anchor` is in `content`, the file as it is, and its text there. Its offsets
- * are for the committed text or for the file (see certainSpan). When its context is
- * gone, or it holds the text as rendered (`rendered` gives that of a part of the
- * source), the offsets count if that text is there. Otherwise they are taken to be for
- * the committed text, and what they hold in the file may be something else.
+ * Where `anchor` is in `content`, the file as it is. `holds` says whether its text is
+ * there, and `exact` is that text with the characters of the file: as in the source,
+ * or as rendered if that is what the anchor has (`rendered` renders a part of the source).
+ *
+ * Its offsets are for the committed text or for the file (see certainSpan). When its
+ * context is gone, or it has rendered text, they count if its text is there, best with
+ * the context. Otherwise they are taken to be for the committed text.
  */
 export function spanInFile(
   content: string,
   anchor: Anchor,
   rendered: (source: string) => string,
-): { exact: string; start: number; end: number } {
+): Span & { exact: string; holds: boolean } {
   const canonical = canonicalText(content);
   const offsetsIn = (text: string) => ({ start: usvToUtf16(text, anchor.start), end: usvToUtf16(text, anchor.end) });
-  const committed = fileSpan(content, canonical, offsetsIn(canonical));
-  const readings = content === canonical ? [committed] : [committed, offsetsIn(content)];
-  const textAt = ({ start, end }: { start: number; end: number }) => content.slice(start, end);
-  const found = (span: { start: number; end: number }) => ({ exact: textAt(span), ...span });
+  const inCanonical = offsetsIn(canonical);
+  const committed = fileSpan(content, canonical, inCanonical);
+  const readings: { at: Span; canonicalAt: Span | null }[] = [{ at: committed, canonicalAt: inCanonical }];
+  if (content !== canonical) {
+    const at = offsetsIn(content);
+    readings.push({ at, canonicalAt: canonicalSpan(content, canonical, at) });
+  }
+  const found = (at: Span, exact = content.slice(at.start, at.end)) => ({ exact, ...at, holds: true });
 
   const certain = certainSpan(content, anchor);
   const span = certain && fileSpan(content, canonical, certain);
-  if (span && readings.some(r => r.start === span.start)) return found(span);
+  if (span && readings.some(r => r.at.start === span.start)) return found(span);
 
   const exact = canonicalize(anchor.exact);
-  const literal = readings.find(r => canonicalize(textAt(r)) === exact);
-  // Before a copy elsewhere, which only looks like the one the anchor is for because
-  // the source here has Markdown in it.
-  if (!literal) {
-    const composed = anchor.exact.normalize('NFC');
-    const plain = normalizeWhitespace(composed);
-    const bare = withoutMarkup(composed);
-    for (const r of readings) {
-      if (r.start >= r.end) continue;
-      const source = textAt(r);
-      const text = normalizeWhitespace(rendered(source));
-      // The page has the characters of the file, which may be decomposed.
-      if (text.normalize('NFC') === plain) return { exact: text, ...r };
-      const composedSource = source.normalize('NFC');
-      if (withoutMarkup(composedSource) === bare) {
-        return { exact: source === composedSource ? composed : composed.normalize('NFD'), ...r };
-      }
-    }
+  let best: { at: Span; exact?: string; context: number } | null = null;
+  for (const { at, canonicalAt } of readings) {
+    if (at.start >= at.end) continue;
+    const isLiteral = canonicalize(content.slice(at.start, at.end)) === exact;
+    const asRendered = isLiteral ? undefined : renderedExact(content.slice(at.start, at.end), canonical, canonicalAt, anchor.exact, rendered);
+    if (!isLiteral && asRendered === undefined) continue;
+    const context = canonicalAt ? contextKept(canonical, canonicalAt, anchor) : 0;
+    if (!best || context > best.context) best = { at, exact: asRendered, context };
   }
-  if (span) return found(span);
-  return literal ? found(literal) : { exact: anchor.exact, ...committed };
+  // The only copy with the text and context of the anchor, unless rendered text with
+  // that context is where the offsets are.
+  if (span && !(best?.exact !== undefined && best.context === 2)) return found(span);
+  return best ? found(best.at, best.exact) : { exact: anchor.exact, ...committed, holds: false };
 }
 
-/** `source` without inline HTML tags and emphasis or code marks, which rendering a part that has only one of a pair keeps. */
-const withoutMarkup = (source: string) => normalizeWhitespace(source.replace(/<[^<>]*>|[*_~`]/g, ''));
+/** `exact` with the characters of `source`, a part of the file, if that renders to it. `at` is where it is in `canonical`. */
+function renderedExact(
+  source: string,
+  canonical: string,
+  at: Span | null,
+  exact: string,
+  rendered: (source: string) => string,
+): string | undefined {
+  const composed = exact.normalize('NFC');
+  const plain = normalizeWhitespace(composed);
+  const text = normalizeWhitespace(rendered(source));
+  if (text.normalize('NFC') === plain) return text;
+  // A part that begins or ends within a link or bold text doesn't render on its own.
+  if (!at || normalizeWhitespace(renderedBetween(canonical, at.start, at.end) ?? '') !== plain) return undefined;
+  return source.normalize('NFC') === source ? composed : composed.normalize('NFD');
+}
+
+/** How many of the anchor's prefix and suffix are around `at` in `canonical`, in the source or as rendered. */
+function contextKept(canonical: string, { start, end }: Span, anchor: Locatable): number {
+  const [prefix, suffix] = [composedText(anchor.prefix), composedText(anchor.suffix)];
+  // Markdown makes the source longer than what it renders to.
+  const reach = (text: string) => text.length * 4 + 64;
+  const before = () => normalizeWhitespace(renderedBetween(canonical, Math.max(0, start - reach(prefix)), start) ?? '');
+  const after = () => normalizeWhitespace(renderedBetween(canonical, end, end + reach(suffix)) ?? '');
+  return Number(canonical.slice(0, start).endsWith(prefix) || before().endsWith(normalizeWhitespace(prefix)))
+    + Number(canonical.startsWith(suffix, end) || after().startsWith(normalizeWhitespace(suffix)));
+}
+
+let renderable: { content: string; yes: boolean } | null = null;
+
+/** The text that [start, end) of `content` renders to. Null if it nests too deeply to parse. */
+function renderedBetween(content: string, start: number, end: number): string | null {
+  if (renderable?.content !== content) renderable = { content, yes: !nestingTooDeep(content) };
+  if (!renderable.yes) return null;
+  let text = '';
+  const visit = (n: MNode) => {
+    if (n.position && (endOf(n) <= start || startOf(n) >= end)) return;
+    if (n.type === 'break') text += ' ';
+    if (n.type === 'text' || n.type === 'inlineCode' || n.type === 'code') {
+      const source = content.slice(startOf(n), endOf(n));
+      const lead = source.indexOf(n.value);
+      if (lead >= 0) {
+        const from = startOf(n) + lead;
+        text += n.value.slice(Math.max(0, start - from), Math.max(0, end - from));
+      } else {
+        // Escapes, entities or quote marks: offsets within it can't be told apart.
+        text += startOf(n) >= start && endOf(n) <= end ? n.value : content.slice(Math.max(start, startOf(n)), Math.min(end, endOf(n)));
+      }
+    }
+    n.children?.forEach(visit);
+    // Blocks are apart in the page.
+    if (BLOCKS.has(n.type)) text += ' ';
+  };
+  visit(parseDoc(content));
+  return text;
+}
+
+const BLOCKS = new Set(['paragraph', 'heading', 'code', 'tableCell']);
 
 /** The anchored span, if `anchor` fits `content` at code point `usv`. */
 function spanAtOffset(content: string, { exact, prefix, suffix }: Locatable, usv: number): { start: number; end: number } | null {

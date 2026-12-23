@@ -92,20 +92,34 @@ export function canonicalSpan(
   return from !== null && to !== null && from < to && to <= canonical.length ? { start: from, end: to } : null;
 }
 
-/** Where offset `at` of the canonical form of `content` is in `content`. */
-function fileOffset({ content, starts, canonicalStarts }: LineMap, at: number): number {
+// A character and what can compose or reorder with it: combining marks, and the
+// letters that Hangul and Kirat Rai compose. Parts split here normalize on their own.
+const CLUSTER = /[\s\S][\p{M}\u1160-\u11FF\u{16D67}]*/gu;
+
+/**
+ * Where offset `at` of the canonical form of `content` is in `content`. If no offset
+ * there has the same text before it, because combining marks were reordered, the start
+ * of that character and its marks, or their end if `isEnd`.
+ */
+function fileOffset({ content, starts, canonicalStarts }: LineMap, at: number, isEnd: boolean): number {
   const line = lineAt(canonicalStarts, at);
   const text = content.slice(starts[line], starts[line + 1]).replace(/[\r\n]+$/, '');
-  const column = at - canonicalStarts[line];
-  // The most of the line that composes to `column` characters, so that a combining
-  // mark stays with its letter.
-  let low = 0;
-  for (let high = text.length + 1; high - low > 1;) {
-    const middle = (low + high) >> 1;
-    if (text.slice(0, middle).normalize('NFC').length <= column) low = middle;
-    else high = middle;
+  let column = at - canonicalStarts[line];
+  if (text.normalize('NFC') === text) return starts[line] + Math.min(column, text.length);
+  for (const { 0: cluster, index } of text.matchAll(CLUSTER)) {
+    const composed = cluster.normalize('NFC');
+    const start = starts[line] + index;
+    if (column === 0) return start;
+    if (column < composed.length) {
+      const before = composed.slice(0, column);
+      for (let length = cluster.length - 1; length > 0; length--) {
+        if (cluster.slice(0, length).normalize('NFC') === before) return start + length;
+      }
+      return isEnd ? start + cluster.length : start;
+    }
+    column -= composed.length;
   }
-  return starts[line] + low;
+  return starts[line] + text.length;
 }
 
 /** Where [start, end) of `canonical`, the canonical form of `content`, is in `content`. */
@@ -116,5 +130,5 @@ export function fileSpan(
 ): { start: number; end: number } {
   if (content === canonical) return { start, end };
   const map = lineMapOf(content);
-  return { start: fileOffset(map, start), end: fileOffset(map, end) };
+  return { start: fileOffset(map, start, false), end: fileOffset(map, end, true) };
 }

@@ -17,12 +17,12 @@ export function locateInDocument(
   sourceIndex?: SourceElementBounds[],
   index?: TextIndex,
 ): Range | null {
-  const { exact, start, end } = spanInFile(content, anchor, plainTextWithDefinitions(definitions));
+  const { exact, start, end, holds } = spanInFile(content, anchor, plainTextWithDefinitions(definitions));
   // Rendered elements have the offsets the Markdown parser reported.
   const skipped = sourceOffset(content, 0);
   // Offsets past the end of the file hold nothing, and say nothing about where the text is.
   const byPosition = start >= end ? null : article.querySelector('pre.source-fallback')
-    ? findInSourceFallback(article, content, exact, start, end)
+    ? findInSourceFallback(article, content, holds ? content.slice(start, end) : exact, start, end)
     : findTextBySourcePosition(article, exact, start - skipped, end - skipped, sourceIndex, definitions, content.slice(skipped));
   return byPosition
     ?? findTextInDom(article, exact, anchor.prefix || undefined, anchor.suffix || undefined, index, definitions);

@@ -7,7 +7,9 @@ import rehypeRaw from 'rehype-raw';
 import rehypeSanitize from 'rehype-sanitize';
 import rehypeStringify from 'rehype-stringify';
 import { canonicalize } from './canon';
+import { markdownToPlainText } from './anchor';
 import { locateInDocument } from './locateInDocument';
+import { spanInFile } from './suggestionPreview';
 import { addSourcePositions, sanitizeSchema } from './markdown';
 import { sourceFallbackHtml } from './renderDocument';
 
@@ -117,6 +119,54 @@ describe('locateInDocument', () => {
         const anchor = { rev: '', exact: 'bold text', prefix: '', suffix, start, end };
         for (const file of [text, crlf(text)]) expect(copyFound(file, anchor), file).toBe(0);
       }
+    }
+  });
+
+  it('finds rendered text whose offsets begin or end within a link', () => {
+    for (const [first, start, end] of [
+      ['[bold](url) text here', 1, 16],
+      ['[bold](url) text here', 0, 16],
+      ['bold [text](url) here', 0, 10],
+      ['[bold][ref] text here', 1, 16],
+    ] as const) {
+      const text = `${first}\n\nplain\n\nbold text here\n\n[ref]: url\n`;
+      for (const suffix of ['', ' here']) {
+        const anchor = { rev: '', exact: 'bold text', prefix: '', suffix, start, end };
+        for (const file of [text, crlf(text)]) expect(copyFound(file, anchor), JSON.stringify([file, start, end])).toBe(0);
+      }
+    }
+  });
+
+  it('prefers the copy with the context to text that only renders the same', () => {
+    const file = 'The bold *text* xxxx\n\nThe *bold* text here\n';
+    const anchor = { rev: '', exact: '*bold* text', prefix: 'The ', suffix: ' here', start: 4, end: 15 };
+    for (const f of [file, crlf(file)]) {
+      for (const context of [{}, { prefix: '', suffix: '' }]) {
+        expect(spanInFile(f, { ...anchor, ...context }, markdownToPlainText).start).toBe(f.indexOf('*bold*'));
+      }
+    }
+    // The same with rendered text in the anchor.
+    const plain = 'The *bold* text xxxx\n\nThe bold text here\n';
+    expect(copyFound(plain, { ...anchor, exact: 'bold text' })).toBe(1);
+  });
+
+  it('prefers the reading of the offsets that keeps more of the context', () => {
+    // 6 * 7 is copy 7 in the committed text and copy 6 in the file.
+    const text = 'Same.\n'.repeat(12).replace(/^((?:Same\.\n){6}Same\.)\n/, '$1!');
+    const file = crlf(text);
+    const start = 42;
+    const anchor = { rev: '', exact: 'Same.', prefix: 'Gone. ', suffix: '!', start, end: start + 5 };
+    expect(file.slice(start, start + 6)).toBe('Same.!');
+    expect(copyFound(file, anchor)).toBe(6);
+  });
+
+  it('finds rendered text in a document shown as its source', () => {
+    const file = '**bold** text here\n\nplain\n\nbold text here\n';
+    const anchor = { rev: '', exact: 'bold text', prefix: '', suffix: ' here', start: 0, end: 13 };
+    for (const f of [file, crlf(file)]) {
+      const article = document.createElement('article');
+      article.innerHTML = sourceFallbackHtml(f);
+      expect(locateInDocument(article, f, anchor, '')?.toString()).toBe('**bold** text');
     }
   });
 
