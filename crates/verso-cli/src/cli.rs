@@ -3812,7 +3812,9 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     }
 
     let mut paths = entries_data.iter().map(|(path, _)| path);
-    if !paths.any(|path| is_store_file(path, "config.toml")) {
+    // In lowercase: a file system that tells `CONFIG.TOML` apart would be left
+    // without a config.
+    if !paths.any(|path| store_path(path) == Path::new("config.toml")) {
         bail!("invalid bundle: it has no config.toml");
     }
 
@@ -3868,11 +3870,20 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // if anything below fails.
     // Windows can't move a directory with an open file in it.
     let old_lock = old_lock.filter(|_| !cfg!(windows));
+    // The new store's lock. Declared before `replaced`, so that it is released
+    // after the old store was put back: whoever waits for it would otherwise
+    // write to the new store just before that is deleted.
+    #[cfg(not(windows))]
+    let _lock_until_restored;
     let replaced = if verso_dir_path.exists() {
         Some(ReplacedStore::move_away(&verso_dir_path)?)
     } else {
         None
     };
+    // Before the old store's lock is released, so that whoever waits for that
+    // finds a store here, whose lock they then wait for.
+    std::fs::create_dir_all(&verso_dir_path)
+        .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
     // Its key is the path, where the new store gets a lock of its own.
     drop(old_lock);
     // On Windows, it wasn't locked just before the move.
@@ -3893,9 +3904,11 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
     // Held until the store is complete and checked: the daemon may already
     // be waiting to sync with it. A bundle's own `lock` is of no use.
-    std::fs::create_dir_all(&verso_dir_path)
-        .with_context(|| format!("failed to create {}", verso_dir_path.display()))?;
     let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
+    #[cfg(not(windows))]
+    {
+        _lock_until_restored = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
+    }
     entries_data.retain(|(path, _)| !is_store_file(path, "lock"));
 
     // Extract all files into .verso.<stem>/ (flat archive layout per spec §22.2).
@@ -4024,12 +4037,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 /// Compared as a path, so that "./comments.jsonl" counts too, and without
 /// case, as some file systems do.
 fn is_store_file(path: &str, name: &str) -> bool {
+    store_path(path).as_os_str().eq_ignore_ascii_case(name)
+}
+
+/// `path`, of an entry in a bundle, without any `.` in it.
+fn store_path(path: &str) -> PathBuf {
     Path::new(path)
         .components()
         .filter(|c| *c != std::path::Component::CurDir)
-        .collect::<PathBuf>()
-        .as_os_str()
-        .eq_ignore_ascii_case(name)
+        .collect()
 }
 
 /// `new`, a config that replaces `old`, with `auto_push = false` for the remote
@@ -11275,6 +11291,61 @@ mod tests {
             email: "alice@example.com".to_string(),
             agent: agent.map(str::to_string),
         }
+    }
+
+    /// A change made while `unpack --force` replaces the store must not go to
+    /// the new store when that is about to be deleted.
+    #[test]
+    fn test_a_change_during_a_failing_forced_unpack_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path(), "doc").unwrap();
+        let bundle = dir.path().join("doc.verso");
+        // Extracted, and only then found to have no HEAD revision.
+        let mut tar = tar::Builder::new(Vec::new());
+        let manifest = br#"{"format":"verso-bundle","format_version":"1.1"}"#;
+        let config = fs::read(store.verso_dir().join("config.toml")).unwrap();
+        for (path, data) in [
+            ("manifest.json", &manifest[..]),
+            ("config.toml", &config),
+            ("HEAD", b"null\n"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, path, data).unwrap();
+        }
+        let packed = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+        fs::write(&bundle, packed).unwrap();
+
+        let is_done = std::sync::atomic::AtomicBool::new(false);
+        let changes = std::thread::scope(|s| {
+            let changing = s.spawn(|| {
+                let (mut last, mut changes) = (None, 0);
+                while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Fails in the moment that there is no store.
+                    let Ok(_guard) = store.lock() else { continue };
+                    let Ok(config) = store.read_config() else {
+                        continue;
+                    };
+                    assert_eq!(config.sync.excluded, last, "after {changes} changes");
+                    let next = Some(last != Some(true));
+                    if store.set_excluded(next == Some(true)).is_ok() {
+                        (last, changes) = (next, changes + 1);
+                    }
+                }
+                changes
+            });
+            for _ in 0..100 {
+                let err = cmd_unpack(bundle.clone(), true, true).unwrap_err();
+                assert!(format!("{err:#}").contains("no HEAD revision"), "{err:#}");
+                if changing.is_finished() {
+                    break;
+                }
+            }
+            is_done.store(true, std::sync::atomic::Ordering::Relaxed);
+            changing.join().unwrap()
+        });
+        assert!(changes > 0);
     }
 
     #[test]

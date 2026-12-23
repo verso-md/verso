@@ -1728,6 +1728,49 @@ async fn a_fetch_is_not_applied_once_the_remote_was_changed() {
     assert_eq!(snapshot(&a), before);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_is_not_applied_once_the_document_was_excluded() {
+    let (_tmp, a, remote) = setup().await;
+    // Something to bring in of each kind, and something to push.
+    let base = remote.head();
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let server = remote.store();
+    let bob = contributor("Bob");
+    for record in [comment("c1", &base, &bob), suggestion("s1", &base, &bob)] {
+        server.append_comment(&record.to_string()).unwrap();
+    }
+    commit(&a, &contributor("Ann"), &BASE.replace("First", "1st"));
+    let (before, remote_before) = (snapshot(&a), snapshot(&server));
+    let lock = tokio::sync::Mutex::new(());
+    let syncer = Syncer::default();
+    let request = || SyncRequest {
+        write_lock: Some(&lock),
+        is_background: true,
+        ..Default::default()
+    };
+    // The sync has fetched, and waits to apply that.
+    let held = lock.lock().await;
+    let exclude = async {
+        while remote.pulls() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        a.set_excluded(true).unwrap();
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(syncer.sync("a", &a, request()), exclude);
+    let err = format!("{:#}", result.err().unwrap());
+    assert!(err.contains("excluded from syncing during"), "{err}");
+    assert_eq!(snapshot(&a), before);
+    assert_eq!((remote.pushes(), snapshot(&server)), (0, remote_before));
+
+    // It was only the exclusion that held all of it back.
+    a.set_excluded(false).unwrap();
+    syncer.sync("a", &a, request()).await.unwrap();
+    assert_eq!(ids(&a), ["c1", "s1"]);
+    assert_eq!(remote.pushes(), 1);
+    assert_eq!(remote.head(), a.read_head().unwrap().unwrap());
+}
+
 /// The remote doesn't have a name that was withheld from it, so the next sync
 /// must not take it for pushed.
 #[tokio::test(flavor = "multi_thread")]
