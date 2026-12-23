@@ -493,7 +493,8 @@ fn has_other_revision(store: &Store, prefix: &str, rev_id: &str) -> Result<bool>
     for entry in entries {
         let name = entry?.file_name();
         let name = name.to_string_lossy();
-        // The directory has content blobs too.
+        // The directory has content blobs too. A revision that can't be read is
+        // skipped like one: the caller then uses `rev_id`, which does match.
         if name.starts_with(prefix) && name != rev_id && store.read_revision(&name).is_ok() {
             return Ok(true);
         }

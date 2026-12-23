@@ -990,6 +990,16 @@ fn share_urls_find_documents_on_this_machine_only() {
         assert_eq!(status["head"], head, "{suffix}");
     }
 
+    // `read` gives the working copy, and says if that isn't the revision.
+    let url = format!("{link}?rev={}", head.as_str().unwrap());
+    assert_eq!(client.ok("read", json!({ "path": url }))["modified"], false);
+    let committed = env.text();
+    env.write(&committed.replace("The end.", "Not committed."));
+    let read = client.ok("read", json!({ "path": url }));
+    assert_eq!((&read["head"], &read["modified"]), (&head, &json!(true)));
+    assert!(read["blocks"].to_string().contains("Not committed."));
+    env.write(&committed);
+
     // Only `?rev=` names a revision. Other ways to are refused, even for HEAD.
     for suffix in [
         format!("?revision={short}"),

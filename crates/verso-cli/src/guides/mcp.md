@@ -30,7 +30,8 @@ All but `guide` take the `path` of a `.md` file, absolute or relative to the
 directory the server was started in. It can also be the document's share URL, if
 there is a copy on this machine; nothing is downloaded. If the URL names a
 revision (`?rev=<id>`, with at least the first 8 characters of the ID), that has
-to be HEAD.
+to be HEAD. `read` returns the file's current text even then: `modified: true`
+means that it has uncommitted changes, which aren't in that revision.
 
 Only `edit` and `accept` change the document's text. These two, `reject` and
 `resolve` are marked as destructive, as they do more than add something, and the
