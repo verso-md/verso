@@ -177,6 +177,8 @@ try:
         ok("a prefix of 8 characters, heading links and #anchor= work on the named revision")
 
         page.locator(".topbar").get_by_role("button", name=re.compile("histor", re.I)).click()
+        # Nobody else can open a local page's address.
+        expect(page.get_by_role("button", name="Copy link to this revision")).to_have_count(0)
         page.locator(".revision-item").filter(has_text="for review").click()
         expect(prose).to_contain_text("REVIEWED text.")
         assert "rev=" not in page.url, page.url
@@ -333,6 +335,69 @@ try:
         expect(prose).to_contain_text("LATEST text.")
         address(url)
         ok("hosted: a refused revision gives the server's reason, and offers the latest")
+
+        refused.clear()
+        copied = re.compile("^Link to revision [0-9a-f]{8} copied$")
+        row = lambda p, message: p.locator(".revision-row").filter(has_text=message)
+        copy_in = lambda r: r.get_by_role("button", name="Copy link to this revision")
+
+        # With the keyboard only, for the latest revision, which gets the focus.
+        toggle = page.locator(".topbar").get_by_role("button", name=re.compile("histor", re.I))
+        toggle.focus()
+        page.keyboard.press("Enter")
+        latest = page.locator(".revision-row").first
+        expect(latest).to_contain_text("current")
+        expect(latest.locator(".revision-item")).to_be_focused()
+        expect(copy_in(page)).to_have_count(len(api("revisions")))
+        page.keyboard.press("Tab")
+        expect(copy_in(latest)).to_be_focused()
+        shot("hosted-copy-focus")
+        page.keyboard.press("Enter")
+        expect(page.get_by_role("status").filter(has_text=copied)).to_have_count(1)
+        shot("hosted-copied")
+        link = page.evaluate("window.copied")
+        assert link == f"{url}?rev={head}", link
+        address(url)
+        expect(strip).to_have_count(0)
+        page.goto(link)
+        expect(prose).to_contain_text("LATEST text.")
+        expect(strip).to_contain_text("This is the latest revision.")
+        ok("hosted: the keyboard copies a link to the latest revision, which opens it")
+
+        toggle.click()
+        page.evaluate("() => { navigator.clipboard.writeText = async () => { throw new Error('denied'); }; }")
+        copy_in(row(page, "first draft")).click()
+        by_hand = page.get_by_label("Link to this revision", exact=True)
+        expect(by_hand).to_have_value(f"{url}?rev={FIRST}")
+        expect(by_hand).to_be_focused()
+        shot("hosted-copy-refused")
+        ok("hosted: a link that can't be copied is shown")
+
+        # On a phone, at an address without a name.
+        phone = browser.new_context(viewport={"width": 375, "height": 667}, has_touch=True, is_mobile=True,
+                                    device_scale_factor=2)
+        phone.add_init_script(WATCH)
+        phone.add_init_script("navigator.clipboard.writeText = async t => { window.copied = t; };")
+        phone.route(f"{HOSTED}/**", answer)
+        phone.route_web_socket(re.compile(r"verso\.test"), lambda ws: None)
+        page = phone.new_page()
+        page.goto(HOSTED + HOSTED_DOC)
+        page.locator(".topbar").get_by_role("button", name=re.compile("histor", re.I)).tap()
+        button = copy_in(row(page, "first draft"))
+        box = button.bounding_box()
+        assert box["width"] >= 44 and box["height"] >= 44, box
+        button.tap()
+        expect(page.get_by_role("status").filter(has_text=copied)).to_have_count(1)
+        expect(page.locator(".sidebar")).to_be_visible()
+        shot("phone-copied")
+        link = page.evaluate("window.copied")
+        assert link == f"{HOSTED}{HOSTED_DOC}?rev={FIRST}", link
+        page.goto(link)
+        expect(page.locator("article.prose")).to_contain_text("FIRST text.")
+        expect(page.locator(".revision-strip")).to_contain_text("There is a newer revision.")
+        assert page.evaluate("window.leaks") == []
+        shot("phone-opened")
+        ok("hosted: a tap on a phone copies a link to an old revision, which opens it")
         browser.close()
 finally:
     if serve:
