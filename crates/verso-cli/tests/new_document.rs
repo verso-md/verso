@@ -45,8 +45,8 @@ fn head_content(md: &Path) -> Vec<u8> {
     store.read_object(&rev.content_hash).unwrap()
 }
 
-/// The `Working copy:` and `Assets:` lines of `verso status`, without a line
-/// for an asset summary it doesn't print.
+/// The `Working copy:` line of `verso status`, and the `Assets:` line if it
+/// prints one.
 fn status(dir: &Path, arg: &str) -> String {
     let out = verso(dir, &["status", arg]);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -239,7 +239,8 @@ fn adopting_a_file_warns_about_images_it_cannot_record() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 }
 
-/// If an image can't be read, nothing is tracked, and the file stays as it was.
+/// If an image can't be read, `verso new` tracks nothing and leaves the file as
+/// it was.
 #[cfg(unix)]
 #[test]
 fn an_unreadable_image_leaves_the_file_untracked() {
@@ -260,6 +261,16 @@ fn an_unreadable_image_leaves_the_file_untracked() {
     assert!(stderr.contains("assets/a.png"), "{stderr}");
     assert!(!dir.path().join(".verso.a").exists());
     assert_eq!(std::fs::read(&md).unwrap(), b"![a](assets/a.png) \r\n");
+
+    // Nor does `status` call a document clean if it can't tell.
+    let readable = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&image, readable).unwrap();
+    new_document(dir.path(), "a.md");
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = verso(dir.path(), &["status", "a.md"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Working copy: unknown\n"), "{stdout}");
 }
 
 /// `verso new` used to leave the images out of the first revision. Such a
@@ -270,7 +281,7 @@ fn a_first_revision_without_its_images_is_kept() {
     let md = dir.path().join("a.md");
     std::fs::write(&md, "![a](assets/a.png)\n").unwrap();
     new_document(dir.path(), "a.md");
-    // It would have looked the same with the image already there.
+    // The old `verso new` made this same revision if the image was there.
     write_asset(dir.path(), "assets/a.png", b"image a");
     let first = head_revision(&md);
     assert_eq!(first.assets, []);

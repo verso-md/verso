@@ -71,12 +71,14 @@ On revision: <rev_id_short>
 Contributor: [<agent> for ]<name> <<email>>
 Message: <last_commit_message>
 
-Working copy: <modified|clean>
+Working copy: <modified|clean|unknown>
 Comments: <N> active, <N> resolved
 Suggestions: <N> pending, <N> applied
 ```
 
-The working copy is `modified` if its canonicalized text differs from HEAD's, or if any asset is **new**, **modified** or **de-referenced** (spec §23.7): then `verso commit` records a new revision. A **missing** asset alone leaves it `clean`, as a commit records nothing for it.
+The working copy is `modified` if its canonicalized text differs from HEAD's, or if any asset is **new**, **modified** or **de-referenced** (spec §23.7): then `verso commit` records a new revision. A **missing** asset alone leaves it `clean`, as a commit records nothing for it. If the text is unchanged but the assets can't be checked, for example because one can't be read, it is `unknown`.
+
+**Errors:** The assets can't be checked → the output above without them, then the reason (exit 1).
 
 ## `verso log [--limit <n>] [--oneline]`
 
@@ -114,7 +116,7 @@ A selected block is printed with the whole lines it is on, so with its list mark
 | Field | Value |
 |-------|-------|
 | `head` | The HEAD revision ID |
-| `modified` | Whether the working copy has uncommitted changes |
+| `modified` | Whether the working copy's text has uncommitted changes. Unlike `verso status`, this doesn't check assets |
 | `total_blocks` | The number of blocks in the document, whatever the options |
 | `matching_blocks` | The number of blocks `--grep` keeps, before `--offset` and `--limit`; without `--grep`, the same as `total_blocks` |
 | `blocks` | The selected blocks, in order |
@@ -505,7 +507,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 |------|-----------|--------|
 | `guide` | `topic?` | The text of `verso guide <topic>`, or the list of topics |
 | `read` | `path`, `offset?`, `limit?`, `max_block_chars?`, `grep?` | As `verso read --json`, with `remaining_blocks` (how many blocks follow) and, if there are any, `next_offset` (the `offset` that continues) |
-| `status` | `path` | `head`, `modified` (whether there are uncommitted changes), `open_comments` (unresolved threads) and `pending_suggestions` |
+| `status` | `path` | `head`, `modified` (whether the text has uncommitted changes, as in `read`), `open_comments` (unresolved threads) and `pending_suggestions` |
 | `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
 | `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
 | `list_annotations` | `path`, `include_closed?` | `head`, `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |

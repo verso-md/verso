@@ -2041,10 +2041,12 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         status.message.as_deref().unwrap_or("(no message)")
     );
     println!();
-    println!(
-        "Working copy: {}",
-        if status.modified { "modified" } else { "clean" }
-    );
+    let working_copy = match &status.assets_error {
+        _ if status.modified => "modified",
+        Some(_) => "unknown",
+        None => "clean",
+    };
+    println!("Working copy: {working_copy}");
     println!(
         "Comments: {} active, {} resolved",
         status.active_comments, status.resolved_comments

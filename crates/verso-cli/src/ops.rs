@@ -681,8 +681,7 @@ pub(crate) struct Status {
     /// The contributor of `head`, as shown to people.
     pub(crate) author: String,
     pub(crate) message: Option<String>,
-    /// Whether the text or the assets have changes that a commit would record.
-    /// If the assets can't be checked, this is about the text only.
+    /// Whether the text differs from `head`, or `assets` has changes to commit.
     pub(crate) modified: bool,
     /// Replies included.
     pub(crate) active_comments: usize,
