@@ -1,12 +1,14 @@
 //! Tests of [`super`] against an in-process remote that keeps its document
 //! in a store of its own and, like the hosted server, refuses pushes that aren't
-//! fast-forwards.
+//! fast-forwards. A refused push changes nothing that it stores (protocol
+//! §3.2). It ignores the file name in every push, so no test covers that.
 
 use super::*;
 use axum::extract::ws::Message;
 use base64::Engine as _;
 use serde_json::json;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use verso_core::annotations::to_storage_json;
 use verso_core::objects::{compute_asset_hash, AssetEntry, Contributor, Revision};
 use verso_core::store::RemoteConfig;
@@ -164,6 +166,24 @@ pub(crate) fn snapshot(store: &Store) -> (Option<String>, String, String) {
         std::fs::read_to_string(store.working_copy_path()).unwrap(),
         comments,
     )
+}
+
+/// Every file in `store`, to check that a refused push changed none.
+fn files(store: &Store) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut dirs = vec![store.verso_dir()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                found.insert(path, bytes);
+            }
+        }
+    }
+    found
 }
 
 pub(crate) const BASE: &str = "# Doc\n\nFirst\n\nSecond line.\n\nThird.\n";
@@ -330,9 +350,11 @@ fn answer(remote: &Remote, req: &Value) -> Value {
         if let Some(why) = &state.refusal {
             return json!({ "data": null, "errors": [{ "message": why }] });
         }
-        let _ = state.events.send(());
         match push(&state.store, input) {
-            Ok(head) => json!({ "data": { "push": { "head": head, "revisionCount": 1 } } }),
+            Ok(head) => {
+                let _ = state.events.send(());
+                json!({ "data": { "push": { "head": head, "revisionCount": 1 } } })
+            }
             Err(e) => {
                 let message = format!("{e:#}");
                 let error = match &state.conflict {
@@ -359,18 +381,19 @@ fn answer(remote: &Remote, req: &Value) -> Value {
     }
 }
 
-fn history(store: &Store, head: &str) -> Vec<Revision> {
+/// `head` and its ancestors, each looked up with `read`.
+fn history(head: &str, read: impl Fn(&str) -> Result<Revision>) -> Result<Vec<Revision>> {
     let mut seen = std::collections::HashSet::new();
     let mut next = vec![head.to_string()];
     let mut found = Vec::new();
     while let Some(id) = next.pop() {
         if seen.insert(id.clone()) {
-            let rev = store.read_revision(&id).unwrap();
+            let rev = read(&id)?;
             next.extend(rev.parents.iter().cloned());
             found.push(rev);
         }
     }
-    found
+    Ok(found)
 }
 
 fn pull(store: &Store, input: &Value) -> Value {
@@ -390,7 +413,7 @@ fn pull(store: &Store, input: &Value) -> Value {
             "assetBlobs": none, "contributors": none,
         });
     };
-    let revisions = history(store, &head);
+    let revisions = history(&head, |id| store.read_revision(id)).unwrap();
     let objects: Vec<Value> = revisions
         .iter()
         .filter(|r| !have.contains(&r.rev_id))
@@ -427,42 +450,47 @@ fn pull(store: &Store, input: &Value) -> Value {
     })
 }
 
+/// Checks all of a push before it stores any of it, so that a refused one
+/// changes nothing.
 fn push(store: &Store, input: &Value) -> Result<String> {
     let new_head = input["newHead"].as_str().context("no newHead")?;
+    let mut revisions = BTreeMap::new();
     for object in input["objects"].as_array().context("no objects")? {
         let rev = Revision::from_storage_format_strict(object["revisionData"].as_str().unwrap())?;
         let content = B64.decode(object["contentBlob"].as_str().unwrap())?;
-        store.store_object(&rev.content_hash, &content)?;
-        store.store_revision(&rev)?;
+        let hash = canon::content_hash(std::str::from_utf8(&content)?);
+        anyhow::ensure!(hash == rev.content_hash, "bad content {hash}");
+        revisions.insert(rev.rev_id.clone(), (rev, content));
     }
+    let history = history(new_head, |id| match revisions.get(id) {
+        Some((rev, _)) => Ok(rev.clone()),
+        None => store.read_revision(id),
+    })?;
     if let Some(head) = store.read_head()? {
         anyhow::ensure!(
-            head == new_head || cli::is_ancestor(store, &head, new_head)?,
+            history.iter().any(|rev| rev.rev_id == head),
             "not a fast-forward: the server's head is {head}"
         );
     }
+    let mut blobs = BTreeMap::new();
     for blob in input["assetBlobs"].as_array().context("no assetBlobs")? {
         let data = B64.decode(blob["content"].as_str().unwrap())?;
         let hash = blob["hash"].as_str().unwrap();
         anyhow::ensure!(compute_asset_hash(&data).0 == hash, "bad blob {hash}");
-        store.store_asset_blob(hash, &data)?;
+        blobs.insert(hash, data);
     }
-    for rev in history(store, new_head) {
-        for asset in rev.assets {
-            anyhow::ensure!(
-                store.asset_blob_exists(&asset.hash),
-                "missing blob {}",
-                asset.hash
-            );
-        }
+    for asset in history.iter().flat_map(|rev| &rev.assets) {
+        anyhow::ensure!(
+            blobs.contains_key(asset.hash.as_str()) || store.asset_blob_exists(&asset.hash),
+            "missing blob {}",
+            asset.hash
+        );
     }
-    let known = store.read_contributors()?;
+    let mut contributors = Vec::new();
     for c in input["contributors"]
         .as_array()
         .context("no contributors")?
     {
-        // Like the hosted server, the incoming record replaces the stored one,
-        // except that a stored `agent` is kept (by `read_contributors`).
         let c: Contributor = serde_json::from_value(c.clone())?;
         let is_valid =
             c.id.len() == 16 && c.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -472,9 +500,21 @@ fn push(store: &Store, input: &Value) -> Result<String> {
             agent.is_none_or(cli::is_valid_agent),
             "invalid agent {agent:?}"
         );
-        if !known.contains(&c) {
-            store.append_contributor(&c)?;
-        }
+        contributors.push(c);
+    }
+
+    for (rev, content) in revisions.values() {
+        store.store_object(&rev.content_hash, content)?;
+        store.store_revision(rev)?;
+    }
+    for (hash, data) in &blobs {
+        store.store_asset_blob(hash, data)?;
+    }
+    let known = store.read_contributors()?;
+    for c in contributors.iter().filter(|c| !known.contains(c)) {
+        // Like the hosted server, the incoming record replaces the stored one,
+        // except that a stored `agent` is kept (by `read_contributors`).
+        store.append_contributor(c)?;
     }
     let incoming = [
         input["comments"].as_array().cloned().unwrap_or_default(),
@@ -1020,6 +1060,42 @@ fn lose_the_next_race(a: &Store, remote: &Remote) {
     });
 }
 
+/// Dan's comment and suggestion on HEAD.
+fn review(store: &Store) {
+    let dan = contributor("Dan");
+    let head = store.read_head().unwrap().unwrap();
+    store.append_contributor(&dan).unwrap();
+    for record in [
+        comment("c1c1c1c1c1c1c1c1", &head, &dan),
+        suggestion("5a5a5a5a5a5a5a5a", &head, &dan),
+    ] {
+        store.append_comment(&to_storage_json(&record)).unwrap();
+    }
+}
+
+/// Commit an image on top of HEAD.
+fn commit_an_image(store: &Store) {
+    std::fs::create_dir_all(store.root.join("assets")).unwrap();
+    std::fs::write(store.root.join(PIC), b"new").unwrap();
+    let text = store.read_working_copy().unwrap();
+    let text = text.replace("# Doc\n", &format!("# Doc\n\n![p]({PIC})\n"));
+    commit_with_assets(store, &contributor("Ann"), &text, vec![pic(store, b"new")]);
+}
+
+/// Check that the remote has `store`'s HEAD, with its images, and Dan's
+/// [`review`].
+fn assert_all_arrived(remote: &Remote, store: &Store) {
+    let server = remote.store();
+    let head = store.read_head().unwrap().unwrap();
+    assert_eq!(remote.head(), head);
+    for asset in server.read_revision(&head).unwrap().assets {
+        assert!(server.asset_blob_exists(&asset.hash), "{}", asset.path);
+    }
+    assert_eq!(ids(&server), ["5a5a5a5a5a5a5a5a", "c1c1c1c1c1c1c1c1"]);
+    let contributors = server.read_contributors().unwrap();
+    assert!(contributors.contains(&contributor("Dan")));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_that_loses_a_race_pulls_merges_and_retries() {
     // The code alone is enough, and so is the old text without a code.
@@ -1033,16 +1109,48 @@ async fn loses_a_race_and_retries(conflict: Option<Value>) {
     let (_tmp, a, remote) = setup().await;
     remote.0.lock().unwrap().conflict = conflict;
     lose_the_next_race(&a, &remote);
+    commit_an_image(&a);
+    review(&a);
 
     let report = sync_document(&a, "origin", None).await.unwrap();
     assert_eq!(report.state, SyncState::Synced);
     assert_eq!(report.change, HeadChange::Merge);
     assert!(report.pushed);
     assert_eq!(remote.pushes(), 2);
-    let head = a.read_head().unwrap().unwrap();
-    assert_eq!(remote.head(), head);
+    // Nothing of the refused push had arrived, so the second one has it all.
+    assert_all_arrived(&remote, &a);
     let text = a.read_working_copy().unwrap();
     assert!(text.contains("1st") && text.contains("3rd."), "{text}");
+}
+
+/// Recovering from a rejected `verso push` by hand, as it says to: `verso
+/// pull`, `verso merge` if that reports diverged histories, `verso push`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_by_hand_after_a_conflict_sends_everything_again() {
+    for diverged in [true, false] {
+        let (_tmp, a, remote) = setup().await;
+        let theirs = push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+        if diverged {
+            commit_an_image(&a);
+        }
+        review(&a);
+
+        let before = files(&remote.store());
+        let err = cli::push_to_remote(&a, "origin").await.unwrap_err();
+        assert!(err.is::<cli::NotFastForward>(), "{err:#}");
+        assert!(files(&remote.store()) == before, "it changed the remote");
+
+        match cli::pull_from_remote(&a, "origin").await.unwrap() {
+            cli::PullOutcome::Diverged { remote, .. } if diverged => {
+                let (file, source) = (a.working_copy_path(), cli::MergeSource::Revision(remote));
+                cli::cmd_merge(file, source, Default::default(), true).unwrap();
+            }
+            cli::PullOutcome::FastForwarded { to, .. } if !diverged => assert_eq!(to, theirs),
+            other => panic!("{other:?}"),
+        }
+        cli::push_to_remote(&a, "origin").await.unwrap();
+        assert_all_arrived(&remote, &a);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

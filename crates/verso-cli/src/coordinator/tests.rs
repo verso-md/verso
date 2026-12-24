@@ -522,6 +522,40 @@ async fn changes_held_back_by_edits_are_merged_after_a_commit() {
     assert_eq!(doc.store.read_working_copy().unwrap(), merged);
 }
 
+/// Nothing of a push refused as not a fast-forward has arrived (protocol
+/// §3.2). Its comment is sent again, even when edits hold back the merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_whose_push_lost_a_race_is_sent_after_the_merge() {
+    let doc = Shared::new().await;
+    let edited = BASE.replace("Third", "3rd");
+    std::fs::write(doc.store.working_copy_path(), &edited).unwrap();
+    doc.remote.before_next_push(|server| {
+        commit(server, &contributor("Bob"), &BASE.replace("First", "1st"));
+    });
+    let coordinator = start(&doc, 50, TIMING);
+    wait_for("the socket", || doc.remote.sockets() > 0).await;
+
+    let ann = contributor("Ann");
+    let note = comment("c1", &doc.remote.head(), &ann).to_string();
+    doc.store.append_comment(&note).unwrap();
+    register(&doc.store);
+    wait_for("the sync", || {
+        let last = coordinator.last(&doc.id);
+        last.is_some_and(|l| l.report.state == SyncState::RemoteAhead)
+    })
+    .await;
+    assert_eq!(doc.remote.pushes(), 1);
+    let on_remote = || doc.remote.store().read_comments().unwrap();
+    assert!(on_remote().is_empty());
+
+    doc.commit(&edited);
+    wait_for("the merge", || doc.is_current()).await;
+    let [record] = &on_remote()[..] else {
+        panic!("{:?}", on_remote());
+    };
+    assert_eq!(record["id"], "c1");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_document_is_not_read_over_and_over() {
     let doc = Shared::new().await;
