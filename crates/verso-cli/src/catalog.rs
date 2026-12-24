@@ -1154,26 +1154,33 @@ impl Catalog {
     /// Record what the document and its remote both have, if they were found
     /// to be the same, or why the remote couldn't be checked. `since` is when the check
     /// began: what a sync found after that is newer. Ignored if the document
-    /// has another remote than `checked` by now.
+    /// has another remote than `checked` by now. Returns whether it was used.
     pub(crate) fn remote_checked(
         &self,
         id: &str,
         since: Instant,
         checked: &SyncTarget,
         found: Result<Option<Matched>, String>,
-    ) {
-        self.update_sync(id, |r| match found {
-            _ if r
-                .remote
-                .target()
-                .is_some_and(|t| t.url != checked.url || t.doc_id != checked.doc_id) => {}
-            _ if r.syncing || r.synced_at.is_some_and(|at| at > since) => {}
-            Ok(matched) => {
-                r.matched = matched;
-                r.sync_error = None;
+    ) -> bool {
+        let mut is_used = false;
+        self.update_sync(id, |r| {
+            let is_other = |t: &SyncTarget| t.url != checked.url || t.doc_id != checked.doc_id;
+            if r.remote.target().is_some_and(is_other)
+                || r.syncing
+                || r.synced_at.is_some_and(|at| at > since)
+            {
+                return;
             }
-            Err(error) => r.sync_error = Some(error),
+            is_used = true;
+            match found {
+                Ok(matched) => {
+                    r.matched = matched;
+                    r.sync_error = None;
+                }
+                Err(error) => r.sync_error = Some(error),
+            }
         });
+        is_used
     }
 
     fn update_sync(&self, id: &str, update: impl FnOnce(&mut Record)) {

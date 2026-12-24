@@ -650,9 +650,7 @@ impl Coordinator {
             let Some(remote) = states.get(&local.target.doc_id) else {
                 let error = "the server doesn't have this document".to_string();
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
-                self.catalog
-                    .remote_checked(id, since, &local.target, Err(error));
-                self.failures.lock().unwrap().remove(id);
+                self.note_checked(id, local, since, Err(error));
                 continue;
             };
             let last = self.syncer.last(id);
@@ -665,10 +663,10 @@ impl Coordinator {
                 }
                 self.request_sync(id, Some(remote.clone()));
             } else {
-                self.failures.lock().unwrap().remove(id);
                 let matched = remote.matches(local).then(|| Matched::of(local));
-                self.catalog
-                    .remote_checked(id, since, &local.target, Ok(matched));
+                if !self.note_checked(id, local, since, Ok(matched)) {
+                    continue;
+                }
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {
@@ -828,6 +826,26 @@ impl Coordinator {
     }
 
     // -- Failures ------------------------------------------------------------
+
+    /// Tell the catalog what a check of `id` that began at `since` found, and
+    /// drop the retry of an earlier failure. Returns false, and does neither,
+    /// if the answer is too old: when a sync has failed since, its error still
+    /// shows, and the retry asks again.
+    fn note_checked(
+        &self,
+        id: &str,
+        local: &LocalState,
+        since: Instant,
+        found: Result<Option<Matched>, String>,
+    ) -> bool {
+        // Held for both, or a sync that fails in between would lose its retry.
+        let mut failures = self.failures.lock().unwrap();
+        let is_used = self.catalog.remote_checked(id, since, &local.target, found);
+        if is_used {
+            failures.remove(id);
+        }
+        is_used
+    }
 
     /// Have `poll` try the document `id` again. A sync that failed, of
     /// `local`, waits longer each time.

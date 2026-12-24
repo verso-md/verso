@@ -6118,6 +6118,10 @@ pub(crate) async fn push_to_remote(store: &Store, remote_name: &str) -> Result<P
 /// look at contributors); a caller that has compared the remote's records
 /// passes `always`. Sends nothing if `may_push` fails, which is called under
 /// the store's lock, just before reading what to send.
+///
+/// If this fails, the server may still have stored the whole push, as when
+/// only the answer was lost (protocol §3.2). Ask for its HEAD again before
+/// another push.
 pub(crate) async fn push_from_server_head(
     store: &Store,
     remote: &verso_core::store::RemoteConfig,

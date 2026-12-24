@@ -9,8 +9,10 @@ use base64::Engine as _;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use verso_core::annotations::to_storage_json;
-use verso_core::objects::{compute_asset_hash, AssetEntry, Contributor, Revision};
+use verso_core::annotations::{same_type, to_storage_json};
+use verso_core::objects::{
+    compute_asset_hash, is_reserved_contributor, AssetEntry, Contributor, Revision,
+};
 use verso_core::store::RemoteConfig;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -168,7 +170,7 @@ pub(crate) fn snapshot(store: &Store) -> (Option<String>, String, String) {
     )
 }
 
-/// Every file in `store`, to check that a refused push changed none.
+/// Every file in `store`, to check later that none has changed.
 fn files(store: &Store) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![store.verso_dir()];
@@ -202,8 +204,12 @@ struct RemoteDoc {
     pulls: usize,
     /// `documentSyncStates` queries.
     checks: usize,
-    /// Why pushes are refused, if they are.
-    refusal: Option<String>,
+    /// The error that pushes are refused with, if they are.
+    refusal: Option<Value>,
+    /// How the next push fails, if it does.
+    failure: Option<Failure>,
+    /// The input of the last push, whatever became of it.
+    last_push: Value,
     /// The error for a push that is not a fast-forward, instead of the old
     /// text without a code.
     conflict: Option<Value>,
@@ -211,6 +217,15 @@ struct RemoteDoc {
     events: tokio::sync::broadcast::Sender<()>,
     /// Whether it accepts WebSockets.
     has_sockets: bool,
+}
+
+/// A push that fails without being refused. The error is the same for both,
+/// so the client doesn't know which one it was (protocol §3.2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Failure {
+    /// The push was stored in full. Only the answer went missing.
+    Stored,
+    NotStored,
 }
 
 #[derive(Clone)]
@@ -243,7 +258,11 @@ impl Remote {
     }
 
     pub(crate) fn refuse_pushes(&self, why: Option<&str>) {
-        self.0.lock().unwrap().refusal = why.map(str::to_string);
+        self.0.lock().unwrap().refusal = why.map(|why| json!({ "message": why }));
+    }
+
+    pub(crate) fn fail_next_push(&self, failure: Failure) {
+        self.0.lock().unwrap().failure = Some(failure);
     }
 
     /// Refuse WebSockets from now on.
@@ -272,6 +291,8 @@ pub(crate) async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
         pulls: 0,
         checks: 0,
         refusal: None,
+        failure: None,
+        last_push: Value::Null,
         conflict: None,
         events: tokio::sync::broadcast::channel(16).0,
         has_sockets: true,
@@ -347,12 +368,21 @@ fn answer(remote: &Remote, req: &Value) -> Value {
             hook(&state.store);
         }
         state.pushes += 1;
-        if let Some(why) = &state.refusal {
-            return json!({ "data": null, "errors": [{ "message": why }] });
+        state.last_push = input.clone();
+        if let Some(error) = &state.refusal {
+            return json!({ "data": null, "errors": [error] });
+        }
+        let failure = state.failure.take();
+        let failed = json!({ "data": null, "errors": [{ "message": "internal error" }] });
+        if failure == Some(Failure::NotStored) {
+            return failed;
         }
         match push(&state.store, input) {
             Ok(head) => {
                 let _ = state.events.send(());
+                if failure == Some(Failure::Stored) {
+                    return failed;
+                }
                 json!({ "data": { "push": { "head": head, "revisionCount": 1 } } })
             }
             Err(e) => {
@@ -502,6 +532,30 @@ fn push(store: &Store, input: &Value) -> Result<String> {
         );
         contributors.push(c);
     }
+    let incoming = [
+        input["comments"].as_array().cloned().unwrap_or_default(),
+        input["suggestions"].as_array().cloned().unwrap_or_default(),
+    ]
+    .concat();
+    let known = store.read_contributors()?;
+    let mut records = store.read_comments()?;
+    for record in &incoming {
+        let id = &record["id"];
+        // Only a record without the field is accepted (spec §4.2.1).
+        if let Some(who) = record.get("contributor") {
+            let mut registered = known.iter().chain(&contributors);
+            let is_known = |who| is_reserved_contributor(who) || registered.any(|c| c.id == who);
+            anyhow::ensure!(
+                who.as_str().is_some_and(is_known),
+                "unknown contributor {who}"
+            );
+        }
+        let mut others = records.iter().chain(&incoming);
+        anyhow::ensure!(
+            others.all(|r| r["id"] != *id || same_type(r, record)),
+            "{id} is both a comment and a suggestion"
+        );
+    }
 
     for (rev, content) in revisions.values() {
         store.store_object(&rev.content_hash, content)?;
@@ -510,18 +564,11 @@ fn push(store: &Store, input: &Value) -> Result<String> {
     for (hash, data) in &blobs {
         store.store_asset_blob(hash, data)?;
     }
-    let known = store.read_contributors()?;
     for c in contributors.iter().filter(|c| !known.contains(c)) {
         // Like the hosted server, the incoming record replaces the stored one,
         // except that a stored `agent` is kept (by `read_contributors`).
         store.append_contributor(c)?;
     }
-    let incoming = [
-        input["comments"].as_array().cloned().unwrap_or_default(),
-        input["suggestions"].as_array().cloned().unwrap_or_default(),
-    ]
-    .concat();
-    let mut records = store.read_comments()?;
     for i in merge_annotations(&mut records, &incoming) {
         store.append_comment(&to_storage_json(&records[i]))?;
     }
@@ -1151,6 +1198,143 @@ async fn a_push_by_hand_after_a_conflict_sends_everything_again() {
         cli::push_to_remote(&a, "origin").await.unwrap();
         assert_all_arrived(&remote, &a);
     }
+}
+
+/// Whatever the remote refuses a push for, it checks before it stores any of
+/// the push.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_refused_for_any_reason_changes_nothing_on_the_remote() {
+    type Break = fn(&mut Value);
+    let refusals: [(&str, Break); 10] = [
+        ("not found", |p| p["newHead"] = "0".repeat(64).into()),
+        ("bad content", |p| {
+            p["objects"][0]["contentBlob"] = B64.encode("other").into();
+        }),
+        ("missing blob", |p| p["assetBlobs"] = json!([])),
+        ("bad blob", |p| {
+            p["assetBlobs"][0]["content"] = B64.encode("other").into();
+        }),
+        ("invalid contributor ID", |p| {
+            p["contributors"][0]["id"] = "verso-merge".into();
+        }),
+        ("invalid agent", |p| {
+            p["contributors"][0]["agent"] = "".into();
+        }),
+        ("unknown contributor", |p| {
+            p["suggestions"][0]["contributor"] = "0123456789abcdef".into();
+        }),
+        ("unknown contributor null", |p| {
+            p["comments"][0]["contributor"] = Value::Null;
+        }),
+        ("unknown contributor 7", |p| {
+            p["suggestions"][0]["contributor"] = 7.into();
+        }),
+        ("both a comment and a suggestion", |p| {
+            p["suggestions"][0]["id"] = p["comments"][0]["id"].clone();
+        }),
+    ];
+    let (_tmp, a, remote) = setup().await;
+    commit_an_image(&a);
+    review(&a);
+    remote.refuse_pushes(Some("not now"));
+    cli::push_to_remote(&a, "origin").await.unwrap_err();
+    let sent = remote.0.lock().unwrap().last_push.clone();
+
+    let server = remote.store();
+    let before = files(&server);
+    for (why, break_it) in refusals {
+        let mut broken = sent.clone();
+        break_it(&mut broken);
+        let err = format!("{:#}", push(&server, &broken).unwrap_err());
+        assert!(err.contains(why), "{why}: {err}");
+        assert!(files(&server) == before, "{why}: it changed the remote");
+    }
+    push(&server, &sent).unwrap();
+    assert_all_arrived(&remote, &a);
+}
+
+/// Push as `verso push` does, or as a background sync does.
+async fn push_from(store: &Store, by_hand: bool) -> Result<()> {
+    if by_hand {
+        cli::push_to_remote(store, "origin").await?;
+    } else {
+        sync_document(store, "origin", None).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_refused_for_any_reason_is_sent_again_in_full() {
+    let coded = |code: &str| json!({ "message": "not now", "extensions": { "code": code } });
+    let refusals = [
+        coded("DOCUMENT_FULL"),
+        coded("STORAGE_FULL"),
+        coded("RATE_LIMITED"),
+        coded("SOMETHING_NEW"),
+        json!({ "message": "not now" }),
+    ];
+    for refusal in refusals {
+        for by_hand in [true, false] {
+            let (_tmp, a, remote) = setup().await;
+            commit_an_image(&a);
+            review(&a);
+            remote.0.lock().unwrap().refusal = Some(refusal.clone());
+            let err = format!("{:#}", push_from(&a, by_hand).await.unwrap_err());
+            assert!(err.contains("not now"), "{refusal}: {err}");
+            assert_eq!(remote.pushes(), 1, "{refusal}");
+
+            remote.refuse_pushes(None);
+            push_from(&a, by_hand).await.unwrap();
+            assert_all_arrived(&remote, &a);
+        }
+    }
+}
+
+/// After an error that isn't a refusal, the push may have been stored or not
+/// (protocol §3.2). The next one looks at the remote again, and works for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_may_have_been_stored_is_followed_by_one_that_works() {
+    for failure in [Failure::Stored, Failure::NotStored] {
+        for by_hand in [true, false] {
+            let (_tmp, a, remote) = setup().await;
+            commit_an_image(&a);
+            review(&a);
+            let local = files(&a);
+            remote.fail_next_push(failure);
+            let err = format!("{:#}", push_from(&a, by_hand).await.unwrap_err());
+            assert!(err.contains("internal error"), "{err}");
+
+            let stored = files(&remote.store());
+            push_from(&a, by_hand).await.unwrap();
+            assert_all_arrived(&remote, &a);
+            assert!(files(&a) == local, "{failure:?}: it changed the replica");
+            if failure == Failure::Stored {
+                assert!(files(&remote.store()) == stored, "it was stored twice");
+                // A sync compares the comments too, so it sends nothing.
+                assert_eq!(remote.pushes(), if by_hand { 2 } else { 1 });
+            }
+        }
+    }
+}
+
+/// As above, but someone builds on the stored push before the next sync, which
+/// must not take the remote's head for a rival of the local one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_push_that_others_built_on_is_fast_forwarded() {
+    let (_tmp, a, remote) = setup().await;
+    let ours = BASE.replace("First", "1st");
+    commit(&a, &contributor("Ann"), &ours);
+    review(&a);
+    remote.fail_next_push(Failure::Stored);
+    sync_document(&a, "origin", None).await.unwrap_err();
+    let theirs = push_from_elsewhere(&remote, &ours.replace("Third.", "3rd."));
+
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!(report.state, SyncState::Synced);
+    assert_eq!(report.change, HeadChange::FastForward);
+    assert_eq!(a.read_head().unwrap(), Some(theirs));
+    assert_eq!(remote.pushes(), 1);
+    assert_all_arrived(&remote, &a);
 }
 
 #[tokio::test(flavor = "multi_thread")]
