@@ -781,7 +781,7 @@ warning: skipping invalid asset path: assets/../chart.png
 
 The second is for a path that spec §23.9 doesn't allow. Both show the path after percent-decoding, with `U+FFFD` in place of control characters.
 
-**Untracked image references.** An image outside every assets directory gets no asset entry. To surface this, both commands SHOULD also warn about each **image** (Markdown images and `<img>`, not links or other media) that spec §23.3 finds to refer to a file of the document, if its path is allowed by spec §23.9, is in no assets directory, has at least one directory component, and exists as a file on disk, e.g.:
+**Untracked image references.** An image that is not in scope (spec §23.3), such as one outside every assets directory, gets no asset entry. To surface this, both commands SHOULD also warn about each **image** (Markdown images and `<img>`, not links or other media) that spec §23.3 finds to refer to a file of the document, if its path is allowed by spec §23.9, is not in scope, has at least one directory component, and exists as a file on disk, e.g.:
 
 ```
 warning: image 'images/screenshot.png' is not in a tracked assets directory

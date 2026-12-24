@@ -23,6 +23,7 @@ use crate::catalog::Stamp;
 use crate::guard::{self, Guard, ServerKind, Sessions};
 use crate::index;
 use crate::watch::{is_store_noise, DirWatch, DirWatcher};
+use verso_core::assets::references;
 use verso_core::canon;
 use verso_core::http_neg::{
     accept_has, base_url, build_api_hint_comment, build_revision_hint_comment,
@@ -4707,26 +4708,16 @@ async fn serve_asset(
 /// must not send the file on disk instead.
 fn revision_asset(store: &Store, uri: &axum::http::Uri, path: &str) -> Option<Result<Response>> {
     let rev = named_revision(uri).transpose()?;
-    // Before v0.1.0, `commit` recorded a path as the text has it: `assets/./a.png`,
-    // and `assets/a%20b.png` for a file with a `%20` in its name. Browsers ask
-    // for the first as `assets/a.png`, and `path` is already decoded.
-    fn segments(path: &str) -> impl Iterator<Item = &str> {
-        path.split('/').filter(|segment| *segment != ".")
-    }
-    let is_undecoded = |recorded: &str| {
-        let decoded = percent_encoding::percent_decode_str(recorded).decode_utf8_lossy();
-        segments(&decoded).eq(segments(path))
-    };
     // No lock, as for files on disk (see `configured_assets_dirs`): revisions and
     // blobs are never changed, only added or removed.
     let read = |rev: String| -> Result<Response> {
         let rev = resolve_revision(store, &rev)?;
         let not_found = |what| NotFoundError(format!("revision {}: {what}: {path}", rev.rev_id));
-        let mut assets = rev.assets.iter();
-        let asset = assets
-            .find(|asset| segments(&asset.path).eq(segments(path)))
-            .or_else(|| rev.assets.iter().find(|asset| is_undecoded(&asset.path)))
-            .ok_or_else(|| not_found("no such file"))?;
+        let entry = match rev.assets.iter().find(|a| is_same_path(&a.path, path)) {
+            None => undecoded_entry(store, &rev, path)?,
+            entry => entry,
+        };
+        let asset = entry.ok_or_else(|| not_found("no such file"))?;
         // Checked, as a blob can be damaged or only half written.
         let is_intact = |bytes: &Vec<u8>| objects::compute_asset_hash(bytes).0 == asset.hash;
         let bytes = store.read_asset_blob(&asset.hash).ok().filter(is_intact);
@@ -4735,6 +4726,38 @@ fn revision_asset(store: &Store, uri: &axum::http::Uri, path: &str) -> Option<Re
         Ok((rev_id, document_file_response(guess_mime(path), bytes)).into_response())
     };
     Some(rev.and_then(|rev| run_blocking_store(|| read(rev))))
+}
+
+/// Whether two paths are the same without `.` segments. Before v0.1.0, `commit`
+/// recorded these as the text had them, and browsers drop them from addresses.
+fn is_same_path(a: &str, b: &str) -> bool {
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|segment| *segment != ".")
+    }
+    segments(a).eq(segments(b))
+}
+
+/// What `rev` recorded for `path` if a `commit` from before v0.1.0 made it. That
+/// didn't decode percent-encoding: for `![](assets/a%20b.png)` it recorded a file
+/// with that very name, and `path` is `assets/a b.png`.
+fn undecoded_entry<'a>(
+    store: &Store,
+    rev: &'a Revision,
+    path: &str,
+) -> Result<Option<&'a objects::AssetEntry>> {
+    let is_undecoded = |entry: &&objects::AssetEntry| {
+        let decoded = percent_encoding::percent_decode_str(&entry.path).decode_utf8();
+        decoded.is_ok_and(|decoded| is_same_path(&decoded, path))
+    };
+    let mut entries = rev.assets.iter().filter(is_undecoded).peekable();
+    if entries.peek().is_none() {
+        return Ok(None);
+    }
+    // Now, `![](assets/a%2520b.png)` records the same path. Then the entry is
+    // for that image, and not for the requested one.
+    let content = store.read_object(&rev.content_hash)?;
+    let shown = references(std::str::from_utf8(&content)?);
+    Ok(entries.find(|entry| !shown.contains(&entry.path)))
 }
 
 async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
@@ -6867,8 +6890,9 @@ mod tests {
         let root = tmp_dir();
         init_named_doc(&root, "readme", "# Readme\n");
         let store = Arc::new(Store::open_for_file(&root.join("readme.md")).unwrap());
-        let content_hash = canon::content_hash("# Readme\n");
-        store.store_object(&content_hash, b"# Readme\n").unwrap();
+        let text = "![](assets/c%20d.png) ![](assets/e%20f.png) ![](assets/e%2520f.png)\n";
+        let content_hash = canon::content_hash(text);
+        store.store_object(&content_hash, text.as_bytes()).unwrap();
         let commit = |files: &[(&str, &str)]| {
             let mut assets = Vec::new();
             for (path, bytes) in files {
@@ -6895,6 +6919,7 @@ mod tests {
             ("assets/a b.svg", "<svg>old</svg>"),
             ("assets/a%20b.svg", "recorded undecoded"),
             ("assets/c%20d.png", "recorded undecoded"),
+            ("assets/e%20f.png", "the file of e%2520f.png"),
             ("assets/lost.png", "lost"),
             ("assets/page.html", "<script>"),
             ("assets/removed.png", "removed"),
@@ -6946,6 +6971,13 @@ mod tests {
                 ("c%20d.png", &old[..], &old, "recorded undecoded", false),
                 ("c%2520d.png", &old[..], &old, "recorded undecoded", false),
                 ("./dot.png", &old[..], &old, "dot", false),
+                (
+                    "e%2520f.png",
+                    &old[..],
+                    &old,
+                    "the file of e%2520f.png",
+                    false,
+                ),
             ] {
                 let uri = format!("{base}/{file}?x=1&rev={rev}");
                 let (status, headers, body) = get(router, uri.clone()).await;
@@ -6960,6 +6992,8 @@ mod tests {
                 ("removed.png", &head[..], StatusCode::NOT_FOUND),
                 ("untracked.png", &old[..], StatusCode::NOT_FOUND),
                 ("lost.png", &old[..], StatusCode::NOT_FOUND),
+                // The text shows this file too, and it wasn't there.
+                ("e%20f.png", &old[..], StatusCode::NOT_FOUND),
                 ("a%20b.svg", "ffffffff", StatusCode::NOT_FOUND),
                 ("a%20b.svg", &content_hash[..], StatusCode::NOT_FOUND),
                 ("a%20b.svg", &old[..7], StatusCode::BAD_REQUEST),

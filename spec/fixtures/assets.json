@@ -160,6 +160,67 @@
       }
     },
     {
+      "id": "image/footnote-in-alt-text",
+      "section": "23.3",
+      "description": "a footnote reference in the alt text",
+      "content": "![Figure 1[^1]](assets/a.png) ![b [^n] b](assets/b.png \"T\") ![c[^1]][c] [![d[^1]](assets/d.png)](u) x[^n]\n\n![e[^1]](assets/e[^1].png) ![f[^2]](assets/f.png)\n\n[c]: assets/c.png\n\n[^1]: note\n[^n]: ![g[^1]](assets/g.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png",
+          "assets/c.png",
+          "assets/d.png",
+          "assets/e[^1].png",
+          "assets/f.png",
+          "assets/g.png"
+        ]
+      }
+    },
+    {
+      "id": "image/footnote-after-exclamation-mark",
+      "section": "23.3",
+      "description": "a footnote reference after a `!` isn't an image",
+      "content": "a![^1]\n\n[^1]: assets/x.png\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "image/many-references",
+      "section": "23.3",
+      "description": "there is no limit on references, here to more than 100 kB of titles",
+      "content": "![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a]![a] ![b]\n\n[a]: assets/a.png \"tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt\"\n[b]: assets/b.png\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png"
+        ]
+      }
+    },
+    {
+      "id": "image/nested-parentheses",
+      "section": "23.3",
+      "description": "parentheses in the destination can be nested 32 deep",
+      "content": "![a](assets/a(((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))) ![b](assets/b(((((((((((((((((((((((((((((((((((((((()))))))))))))))))))))))))))))))))))))))))\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a(((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))"
+        ]
+      }
+    },
+    {
       "id": "image/in-link",
       "section": "23.3",
       "description": "an image as the text of a link",
@@ -466,6 +527,22 @@
       }
     },
     {
+      "id": "html/numeric-references",
+      "section": "23.3",
+      "description": "numeric character references, by the rules of CommonMark",
+      "content": "<img src=\"assets/&#65;&#x42;.png\"> <img src=\"assets/c&#150;.png\"> <img src=\"assets/d&#00000065;.png\">\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/AB.png",
+          "assets/c\u0096.png",
+          "assets/d&"
+        ]
+      }
+    },
+    {
       "id": "html/text-only-elements",
       "section": "23.3",
       "description": "there are no tags in scripts and the like",
@@ -610,6 +687,23 @@
       }
     },
     {
+      "id": "path/empty-segments",
+      "section": "23.3",
+      "description": "empty segments are part of the path, but don't matter for its directory",
+      "content": "![a](assets//x.png) ![b](assets/x.png) ![c](docs//img/y.png)\n",
+      "assetsDirs": [
+        "assets",
+        "docs/img"
+      ],
+      "expected": {
+        "paths": [
+          "assets//x.png",
+          "assets/x.png",
+          "docs//img/y.png"
+        ]
+      }
+    },
+    {
       "id": "path/parent",
       "section": "23.3",
       "description": "`..` is refused, not resolved, also if encoded",
@@ -714,6 +808,29 @@
         "paths": [
           "my images/a.png",
           "my images/b.png"
+        ]
+      }
+    },
+    {
+      "id": "directories/head",
+      "section": "23.3",
+      "description": "the paths and the directories of the HEAD revision's entries",
+      "content": "![a](assets/a.png) ![b](assets/b.png) ![c](c.png) ![d](d.png) ![e](img//sub/e.png) ![f](img/sub/f.png) ![g](img/g.png)\n",
+      "assetsDirs": [
+        "media"
+      ],
+      "headPaths": [
+        "assets/a.png",
+        "c.png",
+        "img//sub/e.png"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png",
+          "c.png",
+          "img//sub/e.png",
+          "img/sub/f.png"
         ]
       }
     }

@@ -18,6 +18,7 @@ mod search;
 mod serve;
 mod state;
 mod sync;
+mod terminal;
 mod time;
 mod watch;
 

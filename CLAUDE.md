@@ -48,6 +48,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/state.rs` — Opens `~/.verso/state.db` (SQLite): schema migrations, `index.jsonl` import, change detection for the daemon
 - `src/error_code.rs` — The sync server error codes the CLI acts on; each must be listed in protocol §3.4
 - `src/remote_api.rs` — Every GraphQL operation the CLI sends to a sync server; tests check them, and the variables sent, against `spec/sync.graphql`
+- `src/terminal.rs` — `printable`, for printing text from documents without the characters a terminal acts on
 - `src/graphql.rs` — The daemon's `/graphql` schema and WebSocket transport
 - `src/licenses.rs` — `verso licenses`: prints `THIRD-PARTY-NOTICES.txt`, which `just notices` generates (`scripts/notices/`)
 - `src/main.rs` — Entry point

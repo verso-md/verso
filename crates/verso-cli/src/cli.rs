@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -12,17 +12,16 @@ use crate::error_code::ErrorCode;
 use crate::heading_links;
 use crate::index;
 use crate::ops::{
-    self, canonicalize_working_copy, collect_commit_assets, format_contributor_display,
-    format_contributor_record, replace_working_copy, resolve_asset_file, tracked_asset_dirs,
-    write_commit_asset_blobs, AnchorState, AnchorTarget, LogEntry, Notice, NoticeKind,
+    self, asset_scope, canonicalize_working_copy, collect_commit_assets,
+    format_contributor_display, format_contributor_record, replace_working_copy,
+    resolve_asset_file, write_commit_asset_blobs, AnchorState, AnchorTarget, LogEntry, Notice,
+    NoticeKind,
 };
 use crate::remote_api::{self, Operation};
-use crate::search::{
-    self,
-    command::{printable, SearchArgs},
-};
+use crate::search::{self, command::SearchArgs};
 use crate::serve;
 use crate::sync::SyncTarget;
+use crate::terminal::printable;
 use verso_core::annotations::to_storage_json;
 use verso_core::assets::references;
 use verso_core::canon;
@@ -2130,10 +2129,12 @@ fn format_asset_changes_log(changes: &[AssetChange]) -> String {
     changes
         .iter()
         .map(|c| match c {
-            AssetChange::Added { path, size } => format!("+{} ({})", path, format_kb(*size)),
-            AssetChange::Removed { path } => format!("-{}", path),
+            AssetChange::Added { path, size } => {
+                format!("+{} ({})", printable(path), format_kb(*size))
+            }
+            AssetChange::Removed { path } => format!("-{}", printable(path)),
             AssetChange::Modified { path, new_size, .. } => {
-                format!("~{} ({})", path, format_kb(*new_size))
+                format!("~{} ({})", printable(path), format_kb(*new_size))
             }
         })
         .collect::<Vec<_>>()
@@ -2207,12 +2208,12 @@ fn format_asset_diff_block(changes: &[AssetChange]) -> String {
     let mut out = String::from("Assets:\n");
     for c in changes {
         if let AssetChange::Added { path, size } = c {
-            out += &format!("  added:    {} ({})\n", path, format_kb(*size));
+            out += &format!("  added:    {} ({})\n", printable(path), format_kb(*size));
         }
     }
     for c in changes {
         if let AssetChange::Removed { path } = c {
-            out += &format!("  removed:  {}\n", path);
+            out += &format!("  removed:  {}\n", printable(path));
         }
     }
     for c in changes {
@@ -2224,7 +2225,7 @@ fn format_asset_diff_block(changes: &[AssetChange]) -> String {
         {
             out += &format!(
                 "  modified: {} ({} → {})\n",
-                path,
+                printable(path),
                 format_kb(*old_size),
                 format_kb(*new_size)
             );
@@ -8114,7 +8115,7 @@ fn check_asset_references(
     markdown: &str,
     head_assets: &[objects::AssetEntry],
 ) -> Result<AssetReferenceReport> {
-    let dirs = tracked_asset_dirs(store, head_assets)?;
+    let scope = asset_scope(store, head_assets)?;
     // A commit scans the canonical text, but canonicalizing the whole document
     // collapses blank lines and so moves line numbers. Canonicalizing line by
     // line spells every path the same way and keeps each line in place.
@@ -8127,14 +8128,22 @@ fn check_asset_references(
     let mut checked = 0;
     let mut absent = 0;
     let mut findings = Vec::new();
-    for (path, reference) in references(&text).within(&dirs) {
+    let recorded: HashMap<&str, &objects::AssetEntry> =
+        head_assets.iter().map(|a| (a.path.as_str(), a)).collect();
+    let refs = references(&text);
+    let mut assets: Vec<_> = refs.within(&scope).collect();
+    assets.sort_by_key(|(_, reference)| reference.offset);
+    let (mut line, mut counted) = (1, 0);
+    for (path, reference) in assets {
+        line += text[counted..reference.offset].matches('\n').count();
+        counted = reference.offset;
         checked += 1;
         if resolve_asset_file(store, path).is_some() {
             continue;
         }
         absent += 1;
         let name = printable(path);
-        let (rule, message) = match head_assets.iter().find(|a| a.path == path) {
+        let (rule, message) = match recorded.get(path) {
             None => (
                 Rule::V01,
                 format!("asset {name} is not on disk and not in the head revision"),
@@ -8151,12 +8160,11 @@ fn check_asset_references(
         findings.push(ValidateFinding {
             rule,
             severity: Severity::Warning,
-            line: Some(text[..reference.offset].matches('\n').count() + 1),
+            line: Some(line),
             message,
             suggestion: None,
         });
     }
-    findings.sort_by_key(|f| f.line);
     Ok(AssetReferenceReport {
         checked,
         absent,

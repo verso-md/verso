@@ -16,6 +16,8 @@ interface Case {
   id: string;
   content: string;
   assetsDirs: string[];
+  /** The paths of the HEAD revision's entries. */
+  headPaths?: string[];
   expected: { paths: string[] };
 }
 const { cases } = JSON.parse(fixtureRaw) as { cases: Case[] };
@@ -29,6 +31,8 @@ const differences: Record<string, string[]> = {
   'html/media': [],
   // The document's address is put before a value as it is, with its spaces.
   'html/value': ['assets/cd.png', 'assets/e.png'],
+  // Browsers read `&#150;` as Windows-1252, and any number of digits.
+  'html/numeric-references': ['assets/AB.png', 'assets/c–.png', 'assets/dA.png'],
   // A footnote is shown only if something refers to it.
   'image/unused-footnote': [],
 
@@ -48,8 +52,8 @@ const processor = unified()
   .use(rewriteRelativeUrls('/d/doc'))
   .use(rehypeSanitize, sanitizeSchema);
 
-/** The files in `dirs` that the page asks for, as the server reads their addresses. */
-function shownImages(markdown: string, dirs: string[]): string[] {
+/** The files of the document that the page asks for, as the server reads their addresses. */
+function shownImages(markdown: string): string[] {
   const paths = new Set<string>();
   const visit = (node: any) => {
     if (node.tagName === 'img' && typeof node.properties.src === 'string') {
@@ -60,8 +64,22 @@ function shownImages(markdown: string, dirs: string[]): string[] {
     node.children?.forEach(visit);
   };
   visit(processor.runSync(processor.parse(markdown)));
-  const within = dirs.map(dir => `${dir.split('/').filter(s => s && s !== '.').join('/')}/`);
-  return [...paths].filter(path => within.some(dir => path.startsWith(dir) && path !== dir));
+  return [...paths];
+}
+
+/** Whether `path` is an asset of the case's document. An absolute one never is. */
+function isAsset(path: string, { assetsDirs, headPaths = [] }: Case): boolean {
+  const withSlashes = (path: string) =>
+    path
+      .split('/')
+      .filter(s => s && s !== '.')
+      .map(s => `${s}/`)
+      .join('');
+  const headDirs = headPaths.filter(p => p.includes('/')).map(p => p.slice(0, p.lastIndexOf('/')));
+  const dirs = [...assetsDirs, ...headDirs].map(withSlashes);
+  const spelled = withSlashes(path);
+  const isInDir = dirs.some(dir => spelled.startsWith(dir) && spelled !== dir);
+  return !path.startsWith('/') && (headPaths.includes(path) || isInDir);
 }
 
 /** `path` percent-decoded once, or null if it isn't UTF-8 then, which the server refuses. */
@@ -80,8 +98,9 @@ describe('shared asset fixture (spec/fixtures/assets.json)', () => {
     expect(ids).toEqual(expect.arrayContaining(Object.keys(differences)));
   });
 
-  it.each(cases)('$id', ({ id, content, assetsDirs, expected }) => {
-    const shown = shownImages(content, assetsDirs);
-    expect(shown.sort()).toEqual([...(differences[id] ?? expected.paths)].sort());
+  it.each(cases)('$id', testCase => {
+    const shown = shownImages(testCase.content).filter(path => isAsset(path, testCase));
+    const expected = differences[testCase.id] ?? testCase.expected.paths;
+    expect(shown.sort()).toEqual([...expected].sort());
   });
 });

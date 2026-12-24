@@ -11,7 +11,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -20,11 +20,11 @@ use std::path::{Path, PathBuf};
 use unicode_normalization::{char::decompose_canonical, UnicodeNormalization};
 
 use crate::index;
-use crate::search::command::printable;
+use crate::terminal::printable;
 use crate::time::now_iso8601;
 use verso_core::anchor::build_anchor;
 use verso_core::annotations::{parse_instant, to_storage_json};
-use verso_core::assets::references;
+use verso_core::assets::{references, Scope};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
 use verso_core::edit::{accept_span, moved_span, occurrences, usv_range_to_bytes, MAX_EDITS};
@@ -3273,24 +3273,9 @@ pub(crate) struct PendingAsset {
     data: Option<Vec<u8>>,
 }
 
-/// The directory portion of a recorded asset path (everything before the
-/// final `/`), used to keep scanning that specific location even if
-/// `assets_dirs` no longer configures it.
-fn asset_dir_prefix(path: &str) -> Option<&str> {
-    path.rfind('/').map(|idx| &path[..idx])
-}
-
-/// The directories a commit scans for asset references: the configured
-/// `assets_dirs`, plus the directory each `head_assets` entry already lives
-/// in (see [`collect_commit_assets`] for why).
-pub(crate) fn tracked_asset_dirs(
-    store: &Store,
-    head_assets: &[objects::AssetEntry],
-) -> Result<Vec<String>> {
-    let mut dirs: BTreeSet<String> = assets_dirs_relative(store)?.into_iter().collect();
-    let tracked = head_assets.iter().filter_map(|a| asset_dir_prefix(&a.path));
-    dirs.extend(tracked.map(str::to_string));
-    Ok(dirs.into_iter().collect())
+/// Which files that the document shows are its assets, given HEAD's.
+pub(crate) fn asset_scope(store: &Store, head_assets: &[objects::AssetEntry]) -> Result<Scope> {
+    Ok(Scope::new(&assets_dirs_relative(store)?, head_assets))
 }
 
 /// Scan `canonical` for asset references and hash each one that exists on
@@ -3300,24 +3285,14 @@ pub(crate) fn tracked_asset_dirs(
 /// missing asset SHOULD warn but MUST NOT fail the commit; entries carried
 /// over from `head_assets` for still-missing paths are kept.
 ///
-/// Scans the union of the currently configured `assets_dirs` and the
-/// directory each `head_assets` entry already lives in — not just the
-/// current config. Scanning only the current config would silently drop a
-/// still-referenced HEAD asset the moment its directory is narrowed out of
-/// `assets_dirs`, producing a revision that no longer records a file the
-/// Markdown still visibly references (the same silent loss that
-/// recording assets prevents, reached through a config edit instead of a code path).
-/// Limiting the reinstated scope to each tracked path's own directory —
-/// rather than reinstating `assets_dirs` wholesale — still lets narrowing
-/// stop new, never-tracked files under a dropped directory from being
-/// picked up; only directories that already contain a tracked asset keep
-/// being scanned.
+/// What HEAD records stays in scope when `assets_dirs` no longer lists its
+/// directory (see [`Scope::new`]).
 pub(crate) fn collect_commit_assets(
     store: &Store,
     canonical: &str,
     head_assets: &[objects::AssetEntry],
 ) -> Result<(Vec<PendingAsset>, Vec<String>)> {
-    let dirs = tracked_asset_dirs(store, head_assets)?;
+    let scope = asset_scope(store, head_assets)?;
 
     let refs = references(canonical);
     let head_by_path: std::collections::HashMap<&str, &objects::AssetEntry> =
@@ -3325,11 +3300,11 @@ pub(crate) fn collect_commit_assets(
 
     let mut assets = Vec::new();
     let mut warnings: Vec<String> = refs
-        .refused_within(&dirs)
+        .refused_within(&scope)
         .map(|path| format!("skipping invalid asset path: {}", printable(path)))
         .collect();
     let mut tracked = HashSet::new();
-    for (path, _) in refs.within(&dirs) {
+    for (path, _) in refs.within(&scope) {
         tracked.insert(path);
         match resolve_asset_file(store, path) {
             Some(full_path) => {
@@ -3368,7 +3343,7 @@ pub(crate) fn collect_commit_assets(
         // itself) has no assets_dirs entry to suggest, so it is out of
         // scope for this warning rather than silently dropped for another
         // reason — see spec §23.3.
-        let Some(dir) = asset_dir_prefix(path) else {
+        let Some((dir, _)) = path.rsplit_once('/') else {
             continue;
         };
         // A nonexistent file gets the missing-asset warning above instead
@@ -3430,7 +3405,7 @@ pub(crate) fn asset_status(
     // Those a commit scans for references that HEAD's list doesn't have yet.
     // Whether an entry in the list is de-referenced or modified doesn't depend
     // on them, so none is reported just because `assets_dirs` changed.
-    let dirs = tracked_asset_dirs(store, head_assets)?;
+    let scope = asset_scope(store, head_assets)?;
     let refs = references(canonical);
     let head_paths: HashSet<&str> = head_assets.iter().map(|a| a.path.as_str()).collect();
 
@@ -3464,7 +3439,7 @@ pub(crate) fn asset_status(
     }
 
     // Candidates not yet in HEAD's list: new (on disk) or missing (not).
-    for (path, _) in refs.within(&dirs) {
+    for (path, _) in refs.within(&scope) {
         if head_paths.contains(path) {
             continue;
         }

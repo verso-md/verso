@@ -1628,7 +1628,7 @@ Asset lines appear after `content-hash:` and before `created-at:`, sorted lexico
 
 ## 23.3 Auto-Detection on Commit
 
-Creating a revision from a working copy MUST scan the **canonicalized** Markdown content (Section 3) that will become the revision's content blob — not the raw working-copy bytes — for references to files that the document shows, as defined below, and record those that are in an assets directory. Scanning before canonicalization can record a path that Unicode-normalizes differently than the committed content (e.g. an NFC/NFD difference introduced by §3.7), producing an asset entry whose `path` does not match the reference the committed Markdown actually contains, which then fails to resolve on restoration or HTTP serving.
+Creating a revision from a working copy MUST scan the **canonicalized** Markdown content (Section 3) that will become the revision's content blob — not the raw working-copy bytes — for references to files that the document shows, as defined below, and record those that are in scope. Scanning before canonicalization can record a path that Unicode-normalizes differently than the committed content (e.g. an NFC/NFD difference introduced by §3.7), producing an asset entry whose `path` does not match the reference the committed Markdown actually contains, which then fails to resolve on restoration or HTTP serving.
 
 The governing principle is **renderability, not intent**: a form is tracked only if it causes the referenced file to be rendered inline as part of the document, since that is what makes a mismatched or missing file break the format's byte-identical-rendering guarantee (Appendix F.11). A bare link merely mentions a path — the document renders identically whether the target exists, is absent, or changes — so it is not tracked.
 
@@ -1640,8 +1640,8 @@ The content is parsed as [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/
 
 These have an address that refers to a file:
 
-- **Images** (`![...](...)`, and the full, collapsed and shortcut reference forms). The address is the link destination, as CommonMark defines it, with backslash escapes and character references decoded. A title makes no difference. Only the text of an image's description is shown, so an image or a tag in it does not count.
-- **The start tags `<img>`, `<video>`, `<audio>` and `<source>`** in raw HTML, if they have a `src` attribute. Each HTML block, and each piece of inline raw HTML, is read by itself, by the rules of HTML: names can be in upper or lower case, a value can be in double quotes, in single quotes or without quotes, and the first of several `src` attributes counts. There are no tags in comments, in the content of `<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>` or `<noframes>`, or after the start of a tag or comment that is not closed. The address is the attribute's value after these steps: decode the character references that end in `;`, remove spaces and control characters (U+0000 to U+0020) from both ends, remove every tab and line break, and replace each `\` with `/`.
+- **Images** (`![...](...)`, and the full, collapsed and shortcut reference forms). The address is the link destination, as CommonMark defines it, with backslash escapes and character references decoded. Outside angle brackets, parentheses in it can be nested up to 32 deep, as on GitHub. A title makes no difference. Only the text of an image's description is shown, so an image or a tag in it does not count. A footnote reference can be in the description, as in `![Figure 1[^1]](...)`. There is no limit on how many references use a definition.
+- **The start tags `<img>`, `<video>`, `<audio>` and `<source>`** in raw HTML, if they have a `src` attribute. Each HTML block, and each piece of inline raw HTML, is read by itself. The rules are those of HTML, except for character references: names can be in upper or lower case, a value can be in double quotes, in single quotes or without quotes, and the first of several `src` attributes counts. There are no tags in comments, in the content of `<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>` or `<noframes>`, or after the start of a tag or comment that is not closed. The address is the attribute's value after these steps: decode character references as CommonMark defines them (so they end in `;`, and `&#150;` is U+0096), remove spaces and control characters (U+0000 to U+0020) from both ends, remove every tab and line break, and replace each `\` with `/`.
 
 It follows that nothing in a code span, a code block or an HTML comment is a reference, nor is text with an escape, such as `\![...](...)`. An image in a footnote counts even if nothing refers to the footnote.
 
@@ -1653,15 +1653,17 @@ It follows that nothing in a code span, a code block or an HTML comment is a ref
 4. Decode percent-encoding, **once**. A `%` without two hexadecimal digits after it stays as it is.
 5. Drop the segments that are `.`.
 
-The result is the path. If it is not valid UTF-8, or Section 23.9 does not allow it, the reference records nothing, and implementations SHOULD warn if the path is in an assets directory. So `assets/%2e%2e/x.png` is refused as `assets/../x.png` is: `..` is never resolved. Nothing else is changed. In particular, a character that was percent-encoded is not normalized to NFC, and `assets//x.png` is not the same path as `assets/x.png`.
+The result is the path. If it is not valid UTF-8, or Section 23.9 does not allow it, the reference records nothing, and implementations SHOULD warn if the path is in scope. So `assets/%2e%2e/x.png` is refused as `assets/../x.png` is: `..` is never resolved. Nothing else is changed. In particular, a character that was percent-encoded is not normalized to NFC, and `assets//x.png` is not the same path as `assets/x.png`.
 
 Since percent-encoding is always decoded, `assets/a%20b.png` refers to the file `a b.png`, whether or not it exists, and never to a file whose name has a literal `%20` in it. A reference to that file is written `assets/a%2520b.png`, which is also what a browser needs.
 
-A path is **in** a directory if it begins with the directory's own path and a `/`, and does not end there. `.` segments and empty segments in the directory's path, as in `./assets/`, are ignored. No path is in a directory that has no other segments, so `.` in `assets_dirs` has no effect here. The assets directories are those in `assets_dirs`, and the directory of each entry in the HEAD revision's asset list, up to the last `/` of its path. The latter keep an asset that is still referenced when `assets_dirs` no longer lists its directory.
+A path is **in** a directory if it begins with the directory's own path and a `/`, and does not end there. This comparison ignores `.` segments and empty segments in both, as in `./assets/`. No path is in a directory that has no other segments, so `.` in `assets_dirs` has no effect here. The **assets directories** are those in `assets_dirs`, and the directory of each entry in the HEAD revision's asset list, up to the last `/` of its path.
+
+A path is **in scope** if it is in an assets directory, or if the HEAD revision's asset list has an entry for it. So an asset that is still referenced stays recorded when `assets_dirs` no longer lists its directory.
 
 ### What Is Recorded
 
-For each distinct referenced path in an assets directory (Section 23.2 — repeats of the same path collapse to one entry):
+For each distinct referenced path in scope (Section 23.2 — repeats of the same path collapse to one entry):
 
 1. If the path exists as a file: compute the SHA256 hash of the file contents, write the blob to `asset-blobs/<hash>` if not already present, and record the path, hash, and size as an asset entry on the new revision.
 2. If the path does not exist on disk: implementations SHOULD warn but MUST NOT fail the commit. If the HEAD revision's asset list already has an entry for this path, that entry MUST be carried forward unchanged into the new revision's asset list — a file that is transiently missing but still referenced is not a de-reference (Section 23.7's **missing** category exists precisely to describe this state without altering history). If HEAD has no entry for this path either (the asset was never successfully tracked), the new revision simply has no entry for it, the same as any other never-committed asset.
@@ -1672,7 +1674,7 @@ This applies when a revision is created. The asset list of an existing revision 
 
 ### Warning on Untracked Image References
 
-A reference outside every assets directory produces no asset entry. The CLI warns about such image references when committing (CLI §15.1). That warning is not part of the document format, and it never changes which asset entries a revision records.
+A reference that is not in scope produces no asset entry. The CLI warns about such image references when committing (CLI §15.1). That warning is not part of the document format, and it never changes which asset entries a revision records.
 
 ### De-referenced Assets
 
@@ -1740,7 +1742,7 @@ Asset state is classified into the following categories, each defined against th
 | **de-referenced** | In the head revision's asset list, no longer referenced by the working copy Markdown |
 | **missing** | Referenced in the working copy Markdown, absent from disk |
 
-References are those that a commit looks at: in the working copy's canonicalized Markdown, to paths in the assets directories (Section 23.3). An entry of the head revision is referenced if the Markdown references its path, whatever directory it is in.
+References are those that a commit looks at: in the working copy's canonicalized Markdown, to paths in scope (Section 23.3). An entry of the head revision is referenced if the Markdown references its path, whatever directory it is in.
 
 Because multiple documents commonly share an assets directory (Section 23.1), a disk-scan definition would attribute one document's files to another; defining every category against the revision's own asset list avoids this. The CLI's `verso status` reports these categories (CLI §15.3).
 
@@ -1750,8 +1752,8 @@ Pruning old asset blobs reclaims disk space, but makes recovery of the pruned hi
 
 ## 23.9 Constraints
 
-- Assets MUST reside under a configured assets directory. Subdirectories are permitted (e.g., `assets/figures/fig1.png`).
-- Implementations MUST NOT allow paths containing `..` segments, absolute paths, the `:` character, the `\` character, or a line break (`LF`, `U+000A`, or `CR`, `U+000D`), on commit, in a sync payload, in a bundle, or on an HTTP request. On commit, this applies to the path after percent-decoding (Section 23.3). `\` separates directories on Windows, so `a\..\b` would lead out of a directory there. The `:` restriction keeps `path` unambiguous as the first field of the `asset:<path>:<hash>:<size>` preimage and storage-format line (Section 4.1.1). The line-break restriction exists for the same reason: both characters are legal in filenames on Unix, but the preimage and storage format are LF-delimited line-oriented text (Section 4.1.1, Section 4.1.2), so an unescaped line break in `path` would inject extra lines into the format or make the revision unparsable. At commit time a reference MUST additionally be in one of the assets directories (Section 23.3); afterward the recorded asset list is the allowlist and no directory test is needed.
+- A commit records only assets in scope: in an assets directory, or already in the HEAD revision's asset list (Section 23.3). Subdirectories are permitted (e.g., `assets/figures/fig1.png`).
+- Implementations MUST NOT allow paths containing `..` segments, absolute paths, the `:` character, the `\` character, or a line break (`LF`, `U+000A`, or `CR`, `U+000D`), on commit, in a sync payload, in a bundle, or on an HTTP request. On commit, this applies to the path after percent-decoding (Section 23.3). `\` separates directories on Windows, so `a\..\b` would lead out of a directory there. The `:` restriction keeps `path` unambiguous as the first field of the `asset:<path>:<hash>:<size>` preimage and storage-format line (Section 4.1.1). The line-break restriction exists for the same reason: both characters are legal in filenames on Unix, but the preimage and storage format are LF-delimited line-oriented text (Section 4.1.1, Section 4.1.2), so an unescaped line break in `path` would inject extra lines into the format or make the revision unparsable. At commit time a reference MUST additionally be in scope (Section 23.3); afterward the recorded asset list is the allowlist and no directory test is needed.
 - Asset hashing operates on bytes. File I/O belongs in the CLI, not in `verso-core`, which is kept free of filesystem access so it continues to compile for `wasm32-unknown-unknown`.
 - There is no maximum individual asset size defined here, but implementations MAY impose limits and SHOULD document them.
 - Asset metadata is part of the revision object. Asset binary content is stored separately, content-addressed by hash, and is NOT included in `.verso.<stem>/objects/`.

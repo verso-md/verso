@@ -335,3 +335,68 @@ fn status_and_commit_look_in_the_same_directories() {
     assert_eq!(paths(&env.head("doc.md")), ["assets/a.png", "assets/b.png"]);
     assert!(!env.is_modified("."));
 }
+
+/// Whatever `assets_dirs` says, an entry of HEAD that the text still references
+/// stays, also if its path has an empty segment or no directory.
+#[test]
+fn a_commit_keeps_the_entries_that_the_text_references() {
+    let env = Env::new();
+    let text = "![a](assets//sub/a.png) ![b](b.png) ![c[^1]](assets/c.png)\n\n[^1]: Note\n";
+    env.write("doc.md", text);
+    let files = ["assets/c.png", "assets/sub/a.png", "b.png"];
+    for file in files {
+        env.write(file, file);
+    }
+    env.ok(".", &["new", "doc.md"]);
+    let recorded = ["assets//sub/a.png", "assets/c.png"];
+    assert_eq!(paths(&env.head("doc.md")), recorded);
+
+    // The entry without a directory comes from another program: a commit makes
+    // one only for a file in an assets directory.
+    let store = Store::open_for_file(&env.path("doc.md")).unwrap();
+    let mut rev = env.head("doc.md");
+    rev.parents = vec![rev.rev_id.clone()];
+    rev.assets.push(entry("b.png", "b.png"));
+    rev.rev_id = Revision::compute_id(
+        &rev.parents,
+        &rev.contributor,
+        rev.message.as_deref(),
+        &rev.content_hash,
+        &rev.assets,
+    );
+    store
+        .store_asset_blob(&entry("b.png", "b.png").hash, b"b.png")
+        .unwrap();
+    store.store_revision(&rev).unwrap();
+    store.write_head(&rev.rev_id).unwrap();
+
+    let mut config = store.read_config().unwrap();
+    config.document.assets_dirs = Some(vec!["media".to_string()]);
+    store.write_config(&config).unwrap();
+    assert!(!env.is_modified("."));
+    env.write("doc.md", format!("{text}\nMore.\n"));
+    env.ok(".", &["commit", "doc.md"]);
+    let recorded = ["assets//sub/a.png", "assets/c.png", "b.png"];
+    assert_eq!(paths(&env.head("doc.md")), recorded);
+}
+
+/// A path can hold any character, percent-encoded.
+#[test]
+fn history_does_not_print_escape_sequences() {
+    let env = Env::new();
+    env.write("doc.md", "Text\n");
+    env.write("assets/a\x1b[31mb.png", "a");
+    env.ok(".", &["new", "doc.md"]);
+    env.write("doc.md", "![a](assets/a%1B%5B31mb.png)\n");
+    env.ok(".", &["commit", "doc.md"]);
+    env.write("assets/a\x1b[31mb.png", "b");
+    env.ok(".", &["commit", "doc.md"]);
+    env.write("doc.md", "Text\n");
+    env.ok(".", &["commit", "doc.md"]);
+    let (log, _) = env.ok(".", &["log", "doc.md"]);
+    for change in ['+', '~', '-'] {
+        let change = format!("{change}assets/a\u{fffd}[31mb.png");
+        assert!(log.contains(&change), "{change}: {log}");
+    }
+    assert!(!log.contains('\x1b'), "{log:?}");
+}

@@ -5,8 +5,9 @@
 
 use proptest::prelude::*;
 use serde_json::Value;
-use verso_core::assets::references;
+use verso_core::assets::{references, Scope};
 use verso_core::canon::canonicalize;
+use verso_core::objects::AssetEntry;
 
 fn strings(value: &Value) -> Vec<String> {
     let values = value.as_array().expect("an array").iter();
@@ -29,11 +30,19 @@ fn references_match_shared_fixture() {
         let content = case["content"].as_str().unwrap();
         assert_eq!(canonicalize(content), content, "{id}: not canonical");
 
-        let refs = references(content);
-        let paths: Vec<&str> = refs
-            .within(&strings(&case["assetsDirs"]))
-            .map(|(path, _)| path)
+        let head: Vec<AssetEntry> = case
+            .get("headPaths")
+            .map_or(Vec::new(), strings)
+            .into_iter()
+            .map(|path| AssetEntry {
+                path,
+                hash: String::new(),
+                size: 0,
+            })
             .collect();
+        let scope = Scope::new(&strings(&case["assetsDirs"]), &head);
+        let refs = references(content);
+        let paths: Vec<&str> = refs.within(&scope).map(|(path, _)| path).collect();
         assert_eq!(paths, strings(&case["expected"]["paths"]), "{id}");
         check_offsets(content);
     }
@@ -58,7 +67,7 @@ proptest! {
             "![a](assets/a.png)", "![b][r]", "[r]: assets/r.png", "<img src=\"assets/b.png\">",
             "<img\n", "src='assets/c.png'>", "<div>", "<!--", "-->", "<script>", "</script>",
             "> ", "- ", "1. ", "\n", "\n\n", "\t", "    ", "---\n", "[^1]: ", "| a |\n|---|\n", "|",
-            "`", "```", "\\", "é", "\0", "&amp;", "x",
+            "`", "```", "\\", "é", "\0", "&amp;", "x", "![c[^1]](assets/f.png)", "[^1]", "[^é\\]]: ",
         ]), 0..14)
     ) {
         check_offsets(&parts.concat());
