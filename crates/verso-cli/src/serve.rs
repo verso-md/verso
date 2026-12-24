@@ -4762,9 +4762,18 @@ fn undecoded_entry<'a>(
     Ok(entries.find(|entry| !shown.contains(&entry.path)))
 }
 
+/// Whether joining `path` to a directory can give a path elsewhere on Windows, as
+/// with `\\host\x.png`. Even looking for that file would contact the other computer.
+fn names_another_place(path: &str) -> bool {
+    cfg!(windows) && path.contains('\\')
+}
+
 async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
     // For `assets//x.png`, which a revision can record. `/x.png` is absolute.
     let path = path.trim_start_matches('/');
+    if names_another_place(path) {
+        return None;
+    }
     let assets_dir = store.assets_dirs().ok()?.into_iter().next()?;
 
     // Verify the configured assets directory is inside the document root.
@@ -5235,7 +5244,7 @@ async fn try_serve_linked_file(store: &Store, rest: &str) -> Option<Response> {
     }
     // Never serve dot-paths (`.verso.<stem>/` stores) or climb out with `..`,
     // even when an assets directory is the document's own directory.
-    if segments(rest).any(|segment| segment.starts_with('.')) {
+    if segments(rest).any(|segment| segment.starts_with('.')) || names_another_place(rest) {
         return None;
     }
     let path = segments(rest).collect::<Vec<_>>().join("/");

@@ -389,7 +389,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
         anyhow::bail!("malformed asset line: size is empty");
     }
     if size != "0" && size.starts_with('0') {
-        anyhow::bail!("malformed asset line: size '{}' has a leading zero", size);
+        anyhow::bail!("malformed asset line: size {:?} has a leading zero", size);
     }
     let size: u64 = size.parse().map_err(|_| {
         anyhow::anyhow!(
