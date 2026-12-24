@@ -1653,8 +1653,8 @@ fn reanchor_from_working_copy(
         record["anchor"]["rev"] = serde_json::Value::String(String::new());
     }
     for (mut updated, _) in verso_core::reanchor::reanchor_all_comments(&records, canonical, head) {
-        // An orphaned comment or stale suggestion keeps the anchor it had,
-        // cleared revision included: give it back.
+        // What is orphaned or stale keeps the anchor it had, cleared revision
+        // included: give it back.
         if updated["anchor"]["rev"] == "" {
             updated["anchor"]["rev"] = head.into();
         }
@@ -14678,6 +14678,13 @@ mod tests {
         store
             .append_comment(&serde_json::to_string(&suggestion).unwrap())
             .unwrap();
+        // And a comment on one word less, which is then too different.
+        let mut stale = comment.clone();
+        stale["id"] = "c-stale".into();
+        stale["anchor"] = edit_anchor(unticked, &head_id, "[ ] shoes", "[ ] shoes");
+        store
+            .append_comment(&serde_json::to_string(&stale).unwrap())
+            .unwrap();
         // And a comment on text HEAD never had.
         let mut orphan = comment.clone();
         orphan["id"] = "c-gone".into();
@@ -14705,7 +14712,13 @@ mod tests {
         assert_eq!(c["anchor_state"], "attached");
         assert_eq!(c["anchor"]["exact"], "socks\n- [x] shoes");
         assert_eq!(c["anchor"]["rev"], head_id.as_str());
-        for (id, state) in [("s-wc", "stale"), ("c-gone", "orphaned")] {
+        let stored = comments.iter().find(|c| c["id"] == "c-stale").unwrap();
+        assert_eq!(stored["anchor"], stale["anchor"]);
+        for (id, state) in [
+            ("s-wc", "stale"),
+            ("c-stale", "stale"),
+            ("c-gone", "orphaned"),
+        ] {
             let c = comments.iter().find(|c| c["id"] == id).unwrap();
             assert_eq!(c["anchor_state"], state, "{id}");
             assert_eq!(c["anchor"]["rev"], head_id.as_str(), "{id}");

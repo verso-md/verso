@@ -995,7 +995,7 @@ verso anchors are not readable by W3C-based tools without such a conversion, and
 
 # 14. Re-Anchoring Algorithm
 
-Given an anchor **A** created at revision **R_old**, to re-anchor to revision **R_new**, implementations MUST execute the following steps in order, stopping at the first step that produces a result.
+Given an anchor **A** created at revision **R_old**, to re-anchor to revision **R_new**, implementations MUST execute the following steps in order, stopping at the first step that produces a result. Section 14.9 says what is then stored: for the next revision, that is **A**.
 
 For comment anchors specifically, re-anchoring operates on thread roots only (see Section 15.1); a reply has no anchor state of its own and is never re-anchored independently (see Section 15.2). Suggestion anchors (Section 16) are unaffected by this scoping.
 
@@ -1241,7 +1241,7 @@ The start or end of the text is never inside a word. A match is **newly inside a
 
 ### Fitting context
 
-Stored context can include text of neighboring blocks, because re-anchoring stores the 64 USVs on each side without regard to blocks. Only the part in the anchored text's own block counts, so that an anchor isn't affected by changes to other blocks. That part is found line by line, without parsing Markdown.
+Stored context can include text of neighboring blocks, because re-anchoring stores the 64 USVs on each side without regard to blocks (Section 14.9). Only the part in the anchored text's own block counts, so that an anchor isn't affected by changes to other blocks. That part is found line by line, without parsing Markdown.
 
 In a line, skip leading whitespace and `>`. The line is **blank** if nothing is left. It is a **one-line block** if what is left:
 
@@ -1366,6 +1366,30 @@ Conformance cases are in `spec/fixtures/reanchor.json`.
 >
 > Some matches can still be wrong, because the text around them doesn't show it. If one of two equal rows next to each other is removed, the other one is taken for it. In a table with few rows, or in rows that are longer than the stored context, another place can have enough of the same context by chance.
 
+## 14.9 Storing the Result
+
+Re-anchoring starts from the stored anchor each time, so what is stored decides how the edits of several revisions are judged. Implementations MUST always store the new anchor state (Section 15.2), and the anchor as follows.
+
+- **STALE** or **ORPHANED**: the stored anchor MUST stay as it is, with its `rev`, offsets, quote and context. The match that made an anchor STALE is not stored.
+- **ATTACHED**, for a pending suggestion: a new anchor MUST be stored.
+- **ATTACHED**, for a comment: a new anchor MUST be stored if any of the following is true. Otherwise, the stored anchor MUST stay as it is, with its `rev`.
+  - The anchor state was not ATTACHED before. (That of a new comment is ATTACHED.)
+  - `start`, `end` or `exact` of the new anchor differs from the stored one.
+  - The prefix or the suffix of the stored anchor doesn't fit at the match (Section 14.7, and in tables Section 14.8), and `prefix` or `suffix` of the new anchor differs from the stored one.
+
+In a **new anchor**, `rev` is **R_new**, and `start` and `end` are the source span of the match. `exact` is the text of that span if the match was found by Step 4, and otherwise stays `A.exact`. `prefix` and `suffix` are the 64 USVs directly before and after the span, or all there are up to the start or end of the document. The capture rule of Section 13.2 MUST NOT be applied: they don't stop at block boundaries.
+
+Re-anchoring MUST NOT change any other field of a comment or suggestion. In particular, `last_modified` MUST stay as it is: records are merged by it (protocol §4.2), so with a newer one, a re-anchored comment could win over one that somebody resolved.
+
+Conformance cases are in `spec/fixtures/reanchor.json`, under `commitCases`.
+
+> **Rationale (storing a new anchor).**
+> A few edits near a comment, each of which leaves enough of its context, can together leave nothing of the context it was made with. If that were kept, the comment would become STALE although its text never changed and each revision only changed a little. Storing the context again when it no longer fits compares each revision with the one before. It isn't stored again for every change nearby, as each comment would then add a record in most revisions.
+>
+> A STALE anchor may be on other text. With the context of that text, it would fit there in the next revision, and be ATTACHED without anybody having looked at it. With its own context, it is only ATTACHED again when its text is found. The price is that after an edit of the text itself, or of both sides of it in one revision, a comment stays STALE until that is undone or the comment is resolved.
+>
+> A suggestion can only be applied if its anchor is for the current revision, so that is always stored.
+
 ---
 
 # 15. Comment Thread Semantics
@@ -1381,10 +1405,10 @@ Replies within a thread MUST be displayed in `created_at` order (ascending). If 
 | State | Meaning |
 |-------|---------|
 | ATTACHED | Anchor reliably placed in current revision |
-| STALE | Anchor placed but the text, or the text on both sides of it, has changed, or it is now part of a longer word or number, or in a table it may be in another cell; flagged for review |
+| STALE | Text found that may not be the anchored text any more: it, or the text on both sides of it, has changed, or it is now part of a longer word or number, or in a table it may be in another cell; flagged for review |
 | ORPHANED | Anchor text removed or unrecoverable |
 
-Threads MUST never be silently deleted. ORPHANED threads retain their original `exact` text for reference.
+Threads MUST never be silently deleted. STALE and ORPHANED threads retain their anchor, with the original `exact` text for reference, and become ATTACHED again if a later revision has that text (Section 14.9). The offsets of such an anchor are for the revision that it names, and not for the current one.
 
 A reply has no anchor state of its own; it inherits its thread root's anchor state.
 
@@ -1419,7 +1443,7 @@ A change of state records who made it (Section 4.3):
 
 - Implementations MUST NOT apply suggestions with STALE anchors, automatically or on request.
 - A suggestion's `anchor.exact` MUST be the source text at `[start, end)` of the revision `anchor.rev` names, not rendered text: its replacement is spliced over that source span. A server accepting a new suggestion against a revision it holds SHOULD reject one whose `exact` differs.
-- A suggestion's replacement is written for its anchored text, so re-anchoring (Section 14) MUST NOT move a pending suggestion onto changed text. When re-anchoring a pending suggestion, if the source span the algorithm selects differs from `A.exact` after both are passed through `normalize_ws` (Section 14.2b; whitespace runs, including leading and trailing ones, collapse to a single space but are not removed), or if the algorithm's result is STALE, the suggestion keeps its original anchor unchanged and its anchor state is **STALE**. It remains `pending`, so restoring the text re-attaches it on a later re-anchor; implementations MUST refuse to apply it while it is STALE. Moving the anchor instead would splice the replacement over an approximate range, leaving part of the edited text behind or silently reverting the edit.
+- A suggestion's replacement is written for its anchored text, so re-anchoring (Section 14) MUST NOT move a pending suggestion onto changed text. When re-anchoring a pending suggestion, if the source span the algorithm selects differs from `A.exact` after both are passed through `normalize_ws` (Section 14.2b; whitespace runs, including leading and trailing ones, collapse to a single space but are not removed), or if the algorithm's result is STALE, the suggestion keeps its original anchor unchanged (Section 14.9) and its anchor state is **STALE**. It remains `pending`, so restoring the text re-attaches it on a later re-anchor; implementations MUST refuse to apply it while it is STALE. Moving the anchor instead would splice the replacement over an approximate range, leaving part of the edited text behind or silently reverting the edit.
 - When applying a suggestion, implementations MUST check all other pending suggestions for anchor overlap. Overlapping suggestions MUST be marked `not_applicable`.
 - Applying a suggestion modifies the working copy but does NOT auto-commit; creating a revision from the result is a separate step (CLI §4, `verso suggest apply`).
 
@@ -2017,6 +2041,15 @@ Base is the 3,000 lines `line 0\n` through `line 2999\n`. Left (revision `aaa`, 
 - First occurrence: the rows above, the cells before (`|x|` instead of `|y|`) and the rows below have changed, and the cells after say nothing. It is doubtful.
 - Second occurrence: the rows above, the cells before and the rows below (none) fit, and the cells after say nothing.
 - Result: ATTACHED at [44, 45)
+
+**Test 9: Edits in several revisions**
+- Old: `The cost is 20 dollars now.\n`
+- Comment anchor: `{start: 12, end: 14, exact: "20", prefix: "The cost is ", suffix: " dollars now."}`
+- `The cost to 20 dollars now.\n`: ATTACHED at [12, 14). The prefix doesn't fit any more, so a new anchor is stored (Section 14.9), with the prefix `The cost to `.
+- Then `The cost to 20 euros now.\n`: ATTACHED at [12, 14), as the new prefix fits. A new anchor is stored again, with the suffix ` euros now.\n`.
+- Then `The cost to 200 euros now.\n`: STALE. The stored anchor doesn't change.
+- Then `The cost to 200 euros now.\n\nMore.\n`: STALE, for the same reason: with the suffix `0 euros now.`, it would be ATTACHED.
+- Then `The cost to 20 euros now.\n\nMore.\n`: ATTACHED at [12, 14).
 
 ## A.5 Comment ID Computation
 

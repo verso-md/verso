@@ -2894,6 +2894,97 @@
       ]
     },
     {
+      "id": "commits/spec-example",
+      "section": "14.9",
+      "description": "Appendix A.4, Test 9",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The cost to 20 dollars now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " dollars now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "The cost to 20 euros now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "The cost to 200 euros now.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "The cost to 200 euros now.\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "The cost to 20 euros now.\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev6",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "commits/text-deleted-after-edits",
       "section": "14.9",
       "description": "edited on both sides, then deleted: the same text in another block is STALE, and stays so. The anchor is the one of the last commit that had the text",
