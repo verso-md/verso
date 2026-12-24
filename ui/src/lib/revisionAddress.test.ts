@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { addressOfLatest, dropRevisionFromAddress, revisionQuery, revisionsInAddress, withoutRevision } from './revisionAddress';
+import { addressOfLatest, addressOfRevision, dropRevisionFromAddress, revisionQuery, revisionsInAddress, withoutRevision } from './revisionAddress';
 
 const at = (url: string) => window.history.replaceState(null, '', url);
 const address = () => window.location.pathname + window.location.search + window.location.hash;
@@ -59,5 +59,29 @@ describe('the address to share', () => {
     const entries = window.history.length;
     dropRevisionFromAddress('push');
     expect(window.history.length).toBe(entries);
+  });
+});
+
+describe('the address of one revision', () => {
+  const id = 'ab'.repeat(32);
+  const link = (address: string) => {
+    at(address);
+    return addressOfRevision('/d/x', id).replace(window.location.origin, '');
+  };
+
+  it('has the name that the page has', () => {
+    expect(link('/d/x')).toBe(`/d/x?rev=${id}`);
+    expect(link('/d/x/')).toBe(`/d/x?rev=${id}`);
+    expect(link('/d/x/my%20plan')).toBe(`/d/x/my%20plan?rev=${id}`);
+    expect(link('/d/x/plan/')).toBe(`/d/x/plan?rev=${id}`);
+  });
+
+  it('has nothing else of the address', () => {
+    expect(link('/d/x/plan?rev=abcdef12&a=1#comment=c1')).toBe(`/d/x/plan?rev=${id}`);
+  });
+
+  it('names the document also where the page has another address', () => {
+    expect(link('/about/plan')).toBe(`/d/x?rev=${id}`);
+    expect(link('/d/xyz/plan')).toBe(`/d/x?rev=${id}`);
   });
 });

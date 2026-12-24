@@ -21,6 +21,17 @@ export function addressOfLatest(): string {
 }
 
 /**
+ * A link to exactly the revision `revId` (its full ID) of the hosted document at `base`,
+ * with the name that the page's own address has, if any. Nothing else of the address
+ * belongs in it: a place in the text may not be in that revision.
+ */
+export function addressOfRevision(base: string, revId: string): string {
+  const { origin, pathname } = window.location;
+  const name = pathname.startsWith(`${base}/`) ? pathname.slice(base.length).match(/^\/[^/]+/)?.[0] ?? '' : '';
+  return `${origin}${base}${name}?rev=${revId}`;
+}
+
+/**
  * Take `rev` out of the address, because what is shown is no longer what it names.
  * With `push`, Back returns to the link.
  */

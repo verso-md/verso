@@ -7,6 +7,8 @@
   import { chronologicalOrder, firstParent } from '../lib/diffOrder';
   import { closeDrawerAfterPick, formatRevisionTime, fullTimestamp, nextComparePicks } from '../lib/revisionList';
   import { panelFocus } from '../lib/panelFocus';
+  import { BASE } from '../lib/api';
+  import { addressOfRevision } from '../lib/revisionAddress';
 
   let diffSelections = $state<string[]>([]);
 
@@ -126,6 +128,34 @@
       }
     }
   }
+
+  // A local page's address can't be shared.
+  const canCopyLinks = BASE !== '';
+  let copiedRev = $state<string | null>(null);
+  let copiedTimeout: ReturnType<typeof setTimeout> | undefined;
+  // Couldn't be put on the clipboard: its link is shown, to copy by hand.
+  let uncopiedRev = $state<string | null>(null);
+  let linkField = $state<HTMLInputElement | null>(null);
+  $effect(() => () => clearTimeout(copiedTimeout));
+
+  async function copyLink(revId: string) {
+    copiedRev = null;
+    uncopiedRev = null;
+    try {
+      await navigator.clipboard.writeText(addressOfRevision(BASE, revId));
+    } catch {
+      // Refused, or not there at all: a page needs https for it.
+      uncopiedRev = revId;
+      // Here rather than when the field appears: it does so again if the list is reloaded.
+      await tick();
+      linkField?.focus();
+      linkField?.select();
+      return;
+    }
+    copiedRev = revId;
+    clearTimeout(copiedTimeout);
+    copiedTimeout = setTimeout(() => { copiedRev = null; }, 2000);
+  }
 </script>
 
 <aside class="sidebar" aria-label="History" use:panelFocus={{ name: 'history', close: () => sidebarOpen.set(false) }}>
@@ -164,32 +194,70 @@
     {#each $revisions as rev (rev.rev_id)}
       {@const author = contributorLabel(rev.contributor, $contributors)}
       {@const tag = $viewMode === 'diff' ? compareTag(rev.rev_id) : null}
-      <button
-        class="revision-item"
+      <div
+        class="revision-row"
         class:selected={$viewMode === 'doc' && $selectedRevision === rev.rev_id}
         class:diff-selected={tag !== null}
-        title={`${rev.message ?? '(no message)'}\n${fullTimestamp(rev.created_at)}`}
-        aria-pressed={$viewMode === 'diff' ? tag !== null : undefined}
-        aria-current={$viewMode === 'doc' && viewedRev === rev.rev_id ? 'true' : undefined}
-        onclick={() => handleClick(rev.rev_id)}
       >
-        <div class="rev-top">
-          <span class="rev-message">{rev.message ?? '(no message)'}</span>
-          <span class="rev-time">{formatRevisionTime(rev.created_at)}</span>
-        </div>
-        <div class="rev-meta">
-          <span class="rev-author" title={author.title}><AuthorName {author} /></span>
-          <code class="rev-hash">{rev.rev_id.slice(0, 8)}</code>
-          {#if rev.rev_id === $doc?.head}
-            <span class="rev-tag rev-tag-current">current</span>
+        <button
+          class="revision-item"
+          title={`${rev.message ?? '(no message)'}\n${fullTimestamp(rev.created_at)}`}
+          aria-pressed={$viewMode === 'diff' ? tag !== null : undefined}
+          aria-current={$viewMode === 'doc' && viewedRev === rev.rev_id ? 'true' : undefined}
+          onclick={() => handleClick(rev.rev_id)}
+        >
+          <div class="rev-top">
+            <span class="rev-message">{rev.message ?? '(no message)'}</span>
+            <span class="rev-time">{formatRevisionTime(rev.created_at)}</span>
+          </div>
+          <div class="rev-meta">
+            <span class="rev-author" title={author.title}><AuthorName {author} /></span>
+            <code class="rev-hash">{rev.rev_id.slice(0, 8)}</code>
+            {#if rev.rev_id === $doc?.head}
+              <span class="rev-tag rev-tag-current">current</span>
+            {/if}
+            {#if tag}
+              <span class="rev-tag rev-tag-pick">{tag}</span>
+            {/if}
+          </div>
+        </button>
+        {#if canCopyLinks}
+          {@const copied = copiedRev === rev.rev_id}
+          <button
+            class="rev-copy"
+            class:copied
+            aria-label={`Copy link to this revision, ${rev.rev_id.slice(0, 8)}`}
+            title={copied ? 'Link copied' : 'Copy link to this revision'}
+            onclick={() => copyLink(rev.rev_id)}
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              {#if copied}
+                <polyline points="3,8 6.5,11.5 13,5"/>
+              {:else}
+                <path d="M6.5 9.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5L7.5 3.5"/><path d="M9.5 6.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 0 0 5 5l1-1"/>
+              {/if}
+            </svg>
+          </button>
+          {#if uncopiedRev === rev.rev_id}
+            <div class="rev-link">
+              <p class="rev-link-error" role="alert">Couldn't copy. Select the link below and copy it.</p>
+              <!-- At a click: one can put a caret in place of a selection made on focus. -->
+              <input
+                class="rev-link-url"
+                aria-label="Link to this revision"
+                readonly
+                value={addressOfRevision(BASE, rev.rev_id)}
+                bind:this={linkField}
+                onclick={e => e.currentTarget.select()}
+              />
+            </div>
           {/if}
-          {#if tag}
-            <span class="rev-tag rev-tag-pick">{tag}</span>
-          {/if}
-        </div>
-      </button>
+        {/if}
+      </div>
     {/each}
   </div>
+  <!-- Always there, so that its change is announced. -->
+  <span class="sr-only" role="status">{copiedRev ? `Link to revision ${copiedRev.slice(0, 8)} copied` : ''}</span>
 </aside>
 
 <style>
@@ -280,13 +348,18 @@
     overflow-y: auto;
   }
 
+  .revision-row {
+    display: flex;
+    flex-wrap: wrap;
+    border-bottom: var(--border);
+  }
+
   .revision-item {
-    display: block;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     text-align: left;
     padding: 10px 16px;
     border: none;
-    border-bottom: var(--border);
     background: none;
     cursor: pointer;
     font-family: inherit;
@@ -295,7 +368,7 @@
   }
 
   @media (hover: hover) {
-    .revision-item:hover {
+    .revision-row:not(.selected, .diff-selected) > .revision-item:hover {
       background: var(--accent-bg);
     }
   }
@@ -306,11 +379,92 @@
     outline-offset: -2px;
   }
 
-  .revision-item.selected,
-  .revision-item.diff-selected {
+  .revision-row.selected,
+  .revision-row.diff-selected {
     background: var(--accent-bg-strong);
     border-left: 3px solid var(--accent);
+  }
+
+  .selected > :is(.revision-item, .rev-link),
+  .diff-selected > :is(.revision-item, .rev-link) {
     padding-left: 11px;
+  }
+
+  /* As tall as the row, in place of its right padding. */
+  .rev-copy {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    border: none;
+    background: none;
+    color: var(--ink-faint);
+    cursor: pointer;
+  }
+
+  .rev-copy svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .rev-copy.copied {
+    color: var(--accent);
+  }
+
+  .revision-item:not(:last-child) {
+    padding-right: 4px;
+  }
+
+  @media (hover: hover) {
+    .rev-copy:hover {
+      background: var(--accent-bg);
+    }
+
+    .rev-copy:hover:not(.copied) {
+      color: var(--ink);
+    }
+  }
+
+  .rev-copy:focus-visible {
+    outline-offset: -2px;
+  }
+
+  .rev-link {
+    flex-basis: 100%;
+    padding: 0 16px 10px;
+  }
+
+  .rev-link-error {
+    margin-bottom: 4px;
+    font-size: var(--font-size-xs);
+    color: var(--ink);
+  }
+
+  .rev-link-url {
+    width: 100%;
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    background: var(--bg);
+    color: var(--ink);
+    border: var(--border-strong);
+    border-radius: 3px;
+    padding: 6px 8px;
+  }
+
+  /* The same ring as buttons (app.css). */
+  .rev-link-url:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .rev-top {
@@ -401,6 +555,10 @@
 
     .revision-item {
       min-height: 44px;
+    }
+
+    .rev-copy {
+      width: 44px;
     }
   }
 </style>
