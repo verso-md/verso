@@ -44,7 +44,7 @@
     unmergeStackedStops,
   } from '../lib/nestedHighlights';
   import type { Anchor, AnchorState, Comment, Suggestion } from '../lib/types';
-  import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
+  import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, rangeInText, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
   import { linkBase, revisionImageBase } from '../lib/api';
   import { addDirAuto, addImageParameter, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
   import { clickedMarker, onTaskBox, renderedMarkers, retargetToNearestBox, syncTaskBoxes } from '../lib/taskBoxes';
@@ -53,6 +53,7 @@
   import { EDIT_BLOCKED_REASON } from '../lib/docControls';
   import { renderDocument } from '../lib/renderDocument';
   import { locateInDocument } from '../lib/locateInDocument';
+  import { placesOfComments } from '../lib/commentPlaces';
   import { handleWorkspaceLinkClick } from '../lib/workspaceLinks';
   import { scrollIntoViewWithOffset } from '../lib/scroll';
   import { brokenImagePlaceholders } from '../lib/brokenImages';
@@ -788,43 +789,25 @@
 
     if (anchoredComments.length === 0 || isViewingFixedRevision()) return;
 
-    // Group comments by source position + exact text so that two comments at the same
-    // anchor location share one mark, while comments at different locations are kept
-    // separate even when their exact text is identical.
-    const groups = new Map<string, Comment[]>();
-    for (const c of anchoredComments) {
-      if (!c.anchor?.exact) continue;
-      const key = `${c.anchor.start}\0${c.anchor.end}\0${c.anchor.exact}`;
-      const group = groups.get(key) || [];
-      group.push(c);
-      groups.set(key, group);
-    }
-
     const article = contentEl.querySelector('.prose');
     if (!article) return;
 
-    // Precompute source-position element bounds once per pass; valid for the entire
-    // loop because wrapRange only splits text nodes, not element attributes.
-    const sourceIndex = buildSourceElementIndex(article);
-    // Build text index once; rebuild only after a successful wrapRange, since that
-    // is the only operation that splits text nodes and invalidates cached offsets.
+    // Rebuilt after each successful wrapRange, which splits text nodes. The offsets of
+    // the places stay valid, because it doesn't change the text.
     let index = buildTextIndex(article);
     // The document body hasn't rendered into the DOM yet — every anchor would
     // (correctly, but noisily) fail to match, so skip the pass entirely.
     if (index.textNodes.length === 0) return;
-    const definitions = docDefinitions();
+    const { places, missing } = placesOfComments(
+      article, get(doc)?.content ?? '', anchoredComments, docDefinitions(), buildSourceElementIndex(article), index,
+    );
+    for (const c of missing) {
+      console.warn('highlightComments: anchor not found in rendered document', c.id, c.anchor?.exact);
+    }
 
-    for (const [, group] of groups) {
-      // One that is stale has the offsets and context it had before. Those of one that is
-      // attached are for the text as it is now.
-      const comment = group.find(c => (c.anchor_state ?? 'attached') === 'attached') ?? group[0];
-      const anchor = comment.anchor!;
-      const exact = anchor.exact;
-      const range = locateAnchor(article, anchor, comment.anchor_state, definitions, sourceIndex, index);
-      if (!range) {
-        console.warn('highlightComments: anchor not found in rendered document', group.map(c => c.id), exact);
-        continue;
-      }
+    for (const { start, end, comments: group } of places) {
+      const range = rangeInText(index, start, end);
+      if (!range) continue;
 
       try {
         const onClick = (mark: HTMLElement) => {

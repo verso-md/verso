@@ -7,7 +7,7 @@
   import AuthorName from './AuthorName.svelte';
   import type { Comment, Suggestion } from '../lib/types';
   import { referenceDefinitionsSource, buildTextIndex, buildSourceElementIndex } from '../lib/anchor';
-  import { locateInDocument } from '../lib/locateInDocument';
+  import { inDocumentOrder, placesOfComments } from '../lib/commentPlaces';
   import { acceptSuggestion, rejectSuggestion, writeErrorMessage } from '../lib/api';
   import { detachedAnchor, focusDropped, watchLeave, keepHeldRows, patchIfUnreplaced, refusalPatch, suggestionActionErrorMessage, undoErrorMessage } from '../lib/suggestionState';
   import { resolveThread } from '../lib/resolve';
@@ -110,14 +110,8 @@
       }
     }
 
-    function sortAndMap(roots: Map<string, Comment>): Thread[] {
+    function threadsOf(roots: Map<string, Comment>): Thread[] {
       return [...roots.values()]
-        .sort((a, b) => {
-          if (!a.anchor && !b.anchor) return 0;
-          if (!a.anchor) return -1;
-          if (!b.anchor) return 1;
-          return a.anchor.start - b.anchor.start;
-        })
         .map(root => ({
           root,
           replies: replyCount.get(root.thread_id) ?? 0,
@@ -128,12 +122,14 @@
         }));
     }
 
-    return { open: sortAndMap(openRootMap), resolved: sortAndMap(resolvedRootMap) };
+    return { open: threadsOf(openRootMap), resolved: threadsOf(resolvedRootMap) };
   }
 
   const threadCollection = $derived(buildThreads($comments));
-  const openThreads = $derived(threadCollection.open);
-  const resolvedThreads = $derived(threadCollection.resolved);
+  // Where the text of each thread begins in the page, by comment ID, once it is known.
+  let threadPlaces = $state.raw<ReadonlyMap<string, number>>(new Map());
+  const openThreads = $derived(inDocumentOrder(threadCollection.open, threadPlaces));
+  const resolvedThreads = $derived(inDocumentOrder(threadCollection.resolved, threadPlaces));
   const commentCount = $derived(openThreads.length);
 
   let staleThreadIds = $state(new Set<string>());
@@ -152,15 +148,15 @@
     // Include resolved threads when visible so stale resolved threads also get detected
     // and don't falsely show a pointer cursor that silently does nothing on click.
     const currentThreads = $showResolvedComments
-      ? [...openThreads, ...resolvedThreads]
-      : openThreads; // capture snapshot before crossing async boundary
+      ? [...threadCollection.open, ...threadCollection.resolved]
+      : threadCollection.open; // capture snapshot before crossing async boundary
     const runId = ++staleCheckRunId;
     tick().then(() => {
       if (runId !== staleCheckRunId) return; // a newer run superseded this one
       const article = document.querySelector<Element>('.prose:not(.prose-diff)');
       if (!article) {
         // No prose visible (e.g. diff view) — treat all anchored threads as stale so
-        // they appear dimmed/disabled rather than falsely clickable.
+        // they appear dimmed/disabled rather than falsely clickable. They keep their order.
         staleThreadIds = new Set(
           currentThreads.filter(t => t.root.anchor).map(t => t.root.id),
         );
@@ -168,16 +164,12 @@
       }
       const sourceIndex = buildSourceElementIndex(article);
       const index = buildTextIndex(article);
-      const newStale = new Set<string>();
-      const definitions = docDefinitions();
       const content = get(doc)?.content ?? '';
-      for (const { root } of currentThreads) {
-        if (!root.anchor) continue;
-        if (!locateInDocument(article, content, root.anchor, root.anchor_state, definitions, sourceIndex, index)) {
-          newStale.add(root.id);
-        }
-      }
-      staleThreadIds = newStale;
+      const roots = currentThreads.map(t => t.root);
+      const { places } = placesOfComments(article, content, roots, docDefinitions(), sourceIndex, index);
+      const newPlaces = new Map(places.flatMap(({ start, comments }) => comments.map(c => [c.id, start] as const)));
+      staleThreadIds = new Set(roots.filter(root => root.anchor && !newPlaces.has(root.id)).map(root => root.id));
+      threadPlaces = newPlaces;
     });
   });
 

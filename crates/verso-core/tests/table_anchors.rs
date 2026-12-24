@@ -2502,10 +2502,10 @@ fn follow_comments(name: &str, is_near: bool, remove: Option<Remove>) -> Course 
 /// had stored 64 characters after it, just up to the line break that ends the table, so what
 /// was stored doesn't say that the table ends there. A new comment has none of that line break.
 const OVER_COMMITS: &str = "\
-| Any other cells edited | 1000 | 10 | 0 | 990 | 10 | 0 | 0 | 3315 |
-| Cells nearby edited | 1000 | 22 | 1 | 979 | 21 | 0 | 0 | 5496 |
-| … and the anchored row removed | 1000 | 15 | 0 | 0 | 358 | 639 | 3 | 3781 |
-| … and the anchored cell edited | 1000 | 14 | 0 | 0 | 277 | 723 | 0 | 3773 |
+| Any other cells edited | 1000 | 10 | 0 | 990 | 10 | 0 | 0 | 3315 | 425 |
+| Cells nearby edited | 1000 | 22 | 1 | 979 | 21 | 0 | 0 | 5496 | 73 |
+| … and the anchored row removed | 1000 | 15 | 0 | 0 | 358 | 639 | 3 | 3781 | 0 |
+| … and the anchored cell edited | 1000 | 14 | 0 | 0 | 277 | 723 | 0 | 3773 | 0 |
 ";
 
 #[test]

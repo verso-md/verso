@@ -1377,20 +1377,22 @@ Re-anchoring starts from the stored anchor each time, so what is stored decides 
   - `start`, `end` or `exact` of the new anchor differs from the stored one.
   - The prefix or the suffix of the stored anchor doesn't fit at the match (Section 14.7, and in tables Section 14.8), and `prefix` or `suffix` of the new anchor differs from the stored one.
 
-In a **new anchor**, `rev` is **R_new**, and `start` and `end` are the source span of the match. `exact` is the text of that span if the match was found by Step 4, and otherwise stays `A.exact`. `prefix` and `suffix` are the 64 USVs directly before and after the span, or all there are up to the start or end of the document. The capture rule of Section 13.2 MUST NOT be applied: they don't stop at block boundaries.
+In a **new anchor**, `rev` is **R_new**, and `start` and `end` are the source span of the match. `exact` is the text of that span if the match was found by Step 4, and otherwise stays `A.exact`. `prefix` and `suffix` are the 64 USVs directly before and after the span, or all there are up to the start or end of the document. The capture rule of Section 13.2 MUST NOT be applied: they don't stop at block boundaries. Only an anchor without text (`A.exact` is empty, which Section 4.2 doesn't permit but older documents may have) keeps its `prefix` and `suffix`.
 
 Re-anchoring MUST NOT change any other field of a comment or suggestion. In particular, `last_modified` MUST stay as it is: records are merged by it (protocol §4.2), so with a newer one, a re-anchored comment could win over one that somebody resolved.
 
 Conformance cases are in `spec/fixtures/reanchor.json`, under `commitCases`.
 
 > **Rationale (storing a new anchor).**
-> A few edits near a comment, each of which leaves enough of its context, can together leave nothing of the context it was made with. If that were kept, the comment would become STALE although its text never changed and each revision only changed a little. Storing the context again when it no longer fits compares each revision with the one before. It isn't stored again for every change nearby, as each comment would then add a record in most revisions.
+> A few edits near a comment, each of which leaves enough of its context, can together leave nothing of the context it was made with. If that were kept, the comment would become STALE although its text never changed and each revision only changed a little. Storing the context again when it no longer fits compares each revision with the one that was re-anchored to before it. It isn't stored again for every change nearby, as each comment would then add a record in most revisions.
 >
 > A STALE anchor may be on other text. With the context of that text, it would fit there in the next revision, and be ATTACHED without anybody having looked at it. With its own, each revision is compared with the one that the anchor names, as if all edits since then were made at once. The price is that after an edit of the text itself, or of both sides of it in one revision, a comment usually stays STALE until that is undone or the comment is resolved.
 >
 > Edits elsewhere can still change its state, as they could in a single revision. If edited text moves out of the search window of Step 4, the anchor becomes ORPHANED. And if nothing in the stored context tells two copies of the text apart, such as two lines `Limit: 10`, and the anchored one is edited and then moves, the anchor becomes ATTACHED to the other.
 >
 > A suggestion can only be applied if its anchor is for the current revision, so that is always stored.
+>
+> The result depends on which revisions a copy of a document was re-anchored to, not only on the last one. A copy that gets several revisions in one pull or merge is re-anchored to the last of them only (protocol §2.2), so it compares all of their edits at once. A comment can then be STALE there, and stay so, while it is ATTACHED in the copy where they were committed one by one. The cases `commits/comment-context-edited-on-both-sides` and `commits/both-sides-edited-at-once` show this for the same two edits. A merge doesn't change that, as each copy keeps its own anchors (protocol §4.1).
 
 ---
 

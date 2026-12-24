@@ -44,12 +44,15 @@ pub fn removed_in(rng: &mut Rng) -> usize {
 #[derive(Default)]
 pub struct Course {
     comments: usize,
-    /// How many weren't attached to their text after a commit, although it was still there.
+    /// How many were stale or orphaned after a commit, although their text was still there.
     flagged: usize,
     /// How many of those a comment made just before that commit would not have been.
     added_up: usize,
     /// How many are on their text, stale, orphaned and on other text after the last commit.
     at_end: [usize; 4],
+    /// How many are on their text after it if they weren't re-anchored to the others, as in
+    /// a copy of the document that gets all of them in one pull.
+    right_at_once: usize,
     /// How many records were written, for all of them.
     records: usize,
 }
@@ -80,16 +83,20 @@ impl Course {
                 record = updated;
                 self.records += 1;
             }
-            if spans[i].is_some() && !is_right(&record, i) && !is_flagged {
+            // One that is attached to another copy isn't flagged: nobody is told.
+            if spans[i].is_some() && state_of(&record) != "attached" && !is_flagged {
                 is_flagged = true;
                 self.flagged += 1;
                 let is_new_right = is_right(&commit(&comment(i - 1), &texts[i], &rev), i);
                 self.added_up += usize::from(is_new_right);
             }
         }
+        let last = texts.len() - 1;
+        let at_once = commit(&comment(0), &texts[last], "at once");
+        self.right_at_once += usize::from(is_right(&at_once, last));
         self.comments += 1;
         let end = match state_of(&record) {
-            "attached" if is_right(&record, texts.len() - 1) => 0,
+            "attached" if is_right(&record, last) => 0,
             "stale" => 1,
             "orphaned" => 2,
             _ => 3,
@@ -98,12 +105,12 @@ impl Course {
     }
 
     /// Comments | flagged | of those, because edits added up | at the end: right, stale,
-    /// orphaned, **wrong** | records.
+    /// orphaned, **wrong** | records | right at the end, if re-anchored only once.
     pub fn row(&self, name: &str) -> String {
         let [right, stale, orphaned, wrong] = self.at_end;
         format!(
-            "| {name} | {} | {} | {} | {right} | {stale} | {orphaned} | {wrong} | {} |\n",
-            self.comments, self.flagged, self.added_up, self.records
+            "| {name} | {} | {} | {} | {right} | {stale} | {orphaned} | {wrong} | {} | {} |\n",
+            self.comments, self.flagged, self.added_up, self.records, self.right_at_once
         )
     }
 }

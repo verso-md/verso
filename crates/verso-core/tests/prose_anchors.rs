@@ -242,25 +242,25 @@ fn follow_lines(name: &str, own_line: OwnLine) -> Course {
 /// single commit, where the line moves and another copy of it is closer to where it was.
 /// One that is stale is also attached to such a copy, once the text moves.
 const OVER_COMMITS: &str = "\
-| Short paragraphs, any words edited | 1000 | 2 | 0 | 998 | 1 | 1 | 0 | 3482 |
-| Short paragraphs, words nearby edited | 1000 | 6 | 0 | 994 | 1 | 5 | 0 | 5923 |
-| Short paragraphs, words nearby edited, anchored text removed | 1000 | 3 | 0 | 0 | 183 | 807 | 10 | 3965 |
-| Short paragraphs, words nearby edited, its paragraph removed | 1000 | 7 | 0 | 0 | 147 | 853 | 0 | 3975 |
-| Long paragraphs, any words edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 2993 |
-| Long paragraphs, words nearby edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 5950 |
-| Long paragraphs, words nearby edited, anchored text removed | 1000 | 0 | 0 | 0 | 148 | 838 | 14 | 4004 |
-| Long paragraphs, words nearby edited, its paragraph removed | 1000 | 0 | 0 | 0 | 152 | 848 | 0 | 3953 |
-| Short paragraphs and moved, any words edited | 1000 | 2 | 0 | 998 | 0 | 2 | 0 | 4961 |
-| Short paragraphs and moved, words nearby edited | 1000 | 17 | 2 | 984 | 0 | 16 | 0 | 5899 |
-| Short paragraphs and moved, words nearby edited, anchored text removed | 1000 | 16 | 2 | 0 | 197 | 789 | 14 | 3999 |
-| Short paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 160 | 839 | 1 | 4004 |
-| Long paragraphs and moved, any words edited | 1000 | 1 | 0 | 999 | 0 | 1 | 0 | 4742 |
-| Long paragraphs and moved, words nearby edited | 1000 | 3 | 0 | 997 | 0 | 3 | 0 | 5957 |
-| Long paragraphs and moved, words nearby edited, anchored text removed | 1000 | 2 | 0 | 0 | 162 | 828 | 10 | 4062 |
-| Long paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 130 | 870 | 0 | 4042 |
-| Repeated lines, others edited and moved | 1000 | 285 | 45 | 733 | 0 | 65 | 202 | 3772 |
-| … and the anchored one extended | 1000 | 232 | 20 | 0 | 456 | 244 | 300 | 3284 |
-| … and the anchored one removed | 1000 | 215 | 15 | 0 | 12 | 403 | 585 | 3238 |
+| Short paragraphs, any words edited | 1000 | 2 | 0 | 998 | 1 | 1 | 0 | 3482 | 836 |
+| Short paragraphs, words nearby edited | 1000 | 6 | 0 | 994 | 1 | 5 | 0 | 5923 | 288 |
+| Short paragraphs, words nearby edited, anchored text removed | 1000 | 3 | 0 | 0 | 183 | 807 | 10 | 3965 | 0 |
+| Short paragraphs, words nearby edited, its paragraph removed | 1000 | 7 | 0 | 0 | 147 | 853 | 0 | 3975 | 0 |
+| Long paragraphs, any words edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 2993 | 950 |
+| Long paragraphs, words nearby edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 5950 | 84 |
+| Long paragraphs, words nearby edited, anchored text removed | 1000 | 0 | 0 | 0 | 148 | 838 | 14 | 4004 | 0 |
+| Long paragraphs, words nearby edited, its paragraph removed | 1000 | 0 | 0 | 0 | 152 | 848 | 0 | 3953 | 0 |
+| Short paragraphs and moved, any words edited | 1000 | 2 | 0 | 998 | 0 | 2 | 0 | 4961 | 887 |
+| Short paragraphs and moved, words nearby edited | 1000 | 17 | 2 | 984 | 0 | 16 | 0 | 5899 | 240 |
+| Short paragraphs and moved, words nearby edited, anchored text removed | 1000 | 16 | 2 | 0 | 197 | 789 | 14 | 3999 | 0 |
+| Short paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 160 | 839 | 1 | 4004 | 0 |
+| Long paragraphs and moved, any words edited | 1000 | 1 | 0 | 999 | 0 | 1 | 0 | 4742 | 962 |
+| Long paragraphs and moved, words nearby edited | 1000 | 3 | 0 | 997 | 0 | 3 | 0 | 5957 | 77 |
+| Long paragraphs and moved, words nearby edited, anchored text removed | 1000 | 2 | 0 | 0 | 162 | 828 | 10 | 4062 | 0 |
+| Long paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 130 | 870 | 0 | 4042 | 0 |
+| Repeated lines, others edited and moved | 1000 | 75 | 70 | 733 | 0 | 65 | 202 | 3772 | 387 |
+| … and the anchored one extended | 1000 | 28 | 26 | 0 | 456 | 244 | 300 | 3284 | 0 |
+| … and the anchored one removed | 1000 | 25 | 19 | 0 | 12 | 403 | 585 | 3238 | 0 |
 ";
 
 #[test]
