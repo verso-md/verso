@@ -140,8 +140,8 @@ pub(crate) struct DocumentSummary {
     upload: Option<UploadState>,
     /// The current revision's ID. Null until the document has been read.
     head: Option<String>,
-    /// Whether the file has uncommitted changes. Null until the document has
-    /// been read.
+    /// Whether the file's text has uncommitted changes. Its assets aren't
+    /// checked. Null until the document has been read.
     dirty: Option<bool>,
     /// When the document was last opened, written by a command, or active, as
     /// far as is known. `documents` is sorted by this, latest first.

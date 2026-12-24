@@ -7,10 +7,13 @@
 //! escapes to a non-local host (e.g. the public default) fails instead of
 //! publishing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use verso_core::store::Store;
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -90,7 +93,8 @@ impl Env {
 }
 
 /// Mock `createDocument` server on an ephemeral port, run on its own thread
-/// so the blocking `Command::output()` calls don't stall it.
+/// so the blocking `Command::output()` calls don't stall it. A `pull` gets what
+/// the last document was created with.
 struct MockServer {
     url: String,
     hits: Arc<AtomicUsize>,
@@ -112,13 +116,20 @@ impl MockServer {
                 .build()
                 .unwrap();
             rt.block_on(async move {
+                let shared = Arc::new(Mutex::new(Value::Null));
                 let app = axum::Router::new().route(
                     "/graphql",
-                    axum::routing::post(move || {
-                        let counter = counter.clone();
+                    axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                        let (counter, shared) = (counter.clone(), shared.clone());
                         async move {
                             counter.fetch_add(1, Ordering::SeqCst);
-                            axum::Json(serde_json::json!({
+                            let mut shared = shared.lock().unwrap();
+                            if req["query"].as_str().unwrap().contains("pull(") {
+                                return axum::Json(json!({ "data": { "pull": *shared } }));
+                            }
+                            *shared = req["variables"]["input"].clone();
+                            shared["head"] = shared["initialHead"].take();
+                            axum::Json(json!({
                                 "data": { "createDocument": { "id": doc_id, "head": "x" } }
                             }))
                         }
@@ -655,4 +666,40 @@ fn remote_add_accepts_a_document_url() {
     assert!(stderr(&out).contains("does not match"), "{}", stderr(&out));
     let config = std::fs::read_to_string(env.work.join(".verso.doc/config.toml")).unwrap();
     assert!(!config.contains("other"), "{}", config);
+}
+
+/// Whoever pulls a shared document gets its images, without a commit after
+/// `verso new`.
+#[test]
+fn images_of_an_existing_file_are_shared_and_pulled() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let image = b"\x89PNG\0image";
+    std::fs::create_dir(env.work.join("assets")).unwrap();
+    std::fs::write(env.work.join("assets/a.png"), image).unwrap();
+    std::fs::write(env.work.join("pics.md"), "# Pics\n\n![a](assets/a.png)\n").unwrap();
+    env.run_ok(&["new", "pics.md"]);
+    env.run_ok(&["share", "pics.md", "--server", &server.url]);
+
+    // Another user, who has never seen the document.
+    let other = tempfile::tempdir().unwrap();
+    let link = format!("{}/d/mockdoc12345/pics", server.url);
+    let out = env
+        .verso(&["pull", &link])
+        .env("HOME", other.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pulled = other.path().join("verso");
+    assert_eq!(std::fs::read(pulled.join("assets/a.png")).unwrap(), image);
+
+    let head_revision = |dir: &Path| {
+        let store = Store::open_for_file(&dir.join("pics.md")).unwrap();
+        let head = store.read_head().unwrap().unwrap();
+        store.read_revision(&head).unwrap()
+    };
+    let (sent, received) = (head_revision(&env.work), head_revision(&pulled));
+    assert_eq!(received.to_storage_format(), sent.to_storage_format());
+    assert!(sent.parents.is_empty());
+    assert_eq!(sent.assets.len(), 1);
 }

@@ -193,7 +193,7 @@ const TOOLS: &[ToolDef] = &[
             Returns at most 50 blocks of at most 2000 characters each unless `limit` and \
             `max_block_chars` say otherwise. If `next_offset` is in the result, there is more: \
             pass it as `offset`. A block with `cut: true` is longer than its `text`. \
-            `modified` says whether there are uncommitted changes.",
+            `modified` says whether the text has uncommitted changes.",
         effect: Effect::Reads,
         schema: schema::<ReadArgs>,
         call: |server, args| server.read(parse(args)?),
@@ -201,8 +201,8 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "status",
         title: "Document status",
-        description: "Get a document's HEAD revision, whether it has uncommitted changes, and \
-            how many open comment threads and pending suggestions it has.",
+        description: "Get a document's HEAD revision, whether its text has uncommitted changes, \
+            and how many open comment threads and pending suggestions it has.",
         effect: Effect::Reads,
         schema: schema::<StatusArgs>,
         call: |server, args| server.status(parse(args)?),

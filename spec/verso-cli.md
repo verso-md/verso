@@ -43,7 +43,7 @@ If no command is given, print usage and exit with code 2.
 
 ## `verso new <stem>`
 
-Create a new verso document, or start tracking an existing Markdown file. Creates `<stem>.md` (if it does not already exist) and `.verso.<stem>/` in the current directory. If `<stem>.md` exists, its content becomes the initial revision, and the file is changed only by canonicalization (spec §3). If the argument ends in `.md`, the extension is stripped before deriving the stem — `verso new notes` and `verso new notes.md` are equivalent.
+Create a new verso document, or start tracking an existing Markdown file. Creates `<stem>.md` (if it does not already exist) and `.verso.<stem>/` in the current directory. If `<stem>.md` exists, its content becomes the initial revision, which records the assets it references as a commit does (spec §23.3), with the same warnings (Section 15.1), and the file is changed only by canonicalization (spec §3). If the argument ends in `.md`, the extension is stripped before deriving the stem — `verso new notes` and `verso new notes.md` are equivalent.
 
 - `verso new notes` → creates `notes.md` + `.verso.notes/`
 - `verso new notes.md` → same as above
@@ -71,10 +71,14 @@ On revision: <rev_id_short>
 Contributor: [<agent> for ]<name> <<email>>
 Message: <last_commit_message>
 
-Working copy: <modified|clean>
+Working copy: <modified|clean|unknown>
 Comments: <N> active, <N> resolved
 Suggestions: <N> pending, <N> applied
 ```
+
+The working copy is `modified` if its canonicalized text differs from HEAD's, or if any asset is **new**, **modified** or **de-referenced** (spec §23.7): then `verso commit` records a new revision. A **missing** asset alone leaves it `clean`, as a commit records nothing for it. If the text is unchanged but the assets can't be checked, for example because one can't be read, it is `unknown`.
+
+**Errors:** The assets can't be checked → the output above without them, then the reason (exit 1).
 
 ## `verso log [--limit <n>] [--oneline]`
 
@@ -112,7 +116,7 @@ A selected block is printed with the whole lines it is on, so with its list mark
 | Field | Value |
 |-------|-------|
 | `head` | The HEAD revision ID |
-| `modified` | Whether the working copy has uncommitted changes |
+| `modified` | Whether the working copy's text has uncommitted changes. Unlike `verso status`, this doesn't check assets |
 | `total_blocks` | The number of blocks in the document, whatever the options |
 | `matching_blocks` | The number of blocks `--grep` keeps, before `--offset` and `--limit`; without `--grep`, the same as `total_blocks` |
 | `blocks` | The selected blocks, in order |
@@ -503,7 +507,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 |------|-----------|--------|
 | `guide` | `topic?` | The text of `verso guide <topic>`, or the list of topics |
 | `read` | `path`, `offset?`, `limit?`, `max_block_chars?`, `grep?` | As `verso read --json`, with `remaining_blocks` (how many blocks follow) and, if there are any, `next_offset` (the `offset` that continues) |
-| `status` | `path` | `head`, `modified` (whether there are uncommitted changes), `open_comments` (unresolved threads) and `pending_suggestions` |
+| `status` | `path` | `head`, `modified` (whether the text has uncommitted changes, as in `read`), `open_comments` (unresolved threads) and `pending_suggestions` |
 | `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
 | `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
 | `list_annotations` | `path`, `include_closed?` | `head`, `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
@@ -764,14 +768,14 @@ Asset handling in the document format (the asset list, scanning, and transfer sc
 
 ## 15.1 Commit and Status Reporting
 
-**Untracked image references.** A reference outside every configured `assets_dirs` produces no asset entry and no signal from the scan in spec §23.3. To surface this, `verso commit` SHOULD additionally scan the canonicalized content for **image** references — `![...](...)` and `<img ... src="...">` only, not the link form — whose target is a relative local path, independent of `assets_dirs`. For each such path that is not already recorded by the scan in spec §23.3, has at least one directory component, is not an absolute URL or data URI (anything with a URI scheme, e.g. `https:`, `mailto:`, `data:`), is not fragment-only (`#heading`), passes the path constraints of spec §23.9, and exists as a file on disk, implementations SHOULD warn, e.g.:
+**Untracked image references.** A reference outside every configured `assets_dirs` produces no asset entry and no signal from the scan in spec §23.3. To surface this, `verso commit`, and `verso new` on an existing file, SHOULD additionally scan the canonicalized content for **image** references — `![...](...)` and `<img ... src="...">` only, not the link form — whose target is a relative local path, independent of `assets_dirs`. For each such path that is not already recorded by the scan in spec §23.3, has at least one directory component, is not an absolute URL or data URI (anything with a URI scheme, e.g. `https:`, `mailto:`, `data:`), is not fragment-only (`#heading`), passes the path constraints of spec §23.9, and exists as a file on disk, implementations SHOULD warn, e.g.:
 
 ```
 warning: image 'images/screenshot.png' is not in a tracked assets directory
   add "images" to [document] assets_dirs to track it
 ```
 
-This warning MUST NOT fail the commit, consistent with the missing-asset warning in spec §23.3. It MUST NOT be produced for a path that also triggers the missing-asset warning (nonexistent files are that warning's concern, not this one) — the two are mutually exclusive per path. It applies only to images: a plain link (`[...](...)`) to a path outside `assets_dirs` is a deliberate cross-reference in a format built for doc-to-doc links (spec Appendix F.9) and MUST NOT produce this warning. A path with no directory component (an image referenced alongside the document itself, e.g. `![x](screenshot.png)`) MUST NOT produce this warning either — there is no directory to name in the suggested fix, so "not in a tracked assets directory" would misdescribe the situation.
+This warning MUST NOT fail the command, consistent with the missing-asset warning in spec §23.3. It MUST NOT be produced for a path that also triggers the missing-asset warning (nonexistent files are that warning's concern, not this one) — the two are mutually exclusive per path. It applies only to images: a plain link (`[...](...)`) to a path outside `assets_dirs` is a deliberate cross-reference in a format built for doc-to-doc links (spec Appendix F.9) and MUST NOT produce this warning. A path with no directory component (an image referenced alongside the document itself, e.g. `![x](screenshot.png)`) MUST NOT produce this warning either — there is no directory to name in the suggested fix, so "not in a tracked assets directory" would misdescribe the situation.
 
 **De-referenced assets.** `verso commit` MUST NOT report that a commit de-referenced an asset (spec §23.3); `verso status` reports it instead (Section 15.3).
 
