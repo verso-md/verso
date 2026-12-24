@@ -650,9 +650,12 @@ impl Coordinator {
             let Some(remote) = states.get(&local.target.doc_id) else {
                 let error = "the server doesn't have this document".to_string();
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
-                self.catalog
+                let is_used = self
+                    .catalog
                     .remote_checked(id, since, &local.target, Err(error));
-                self.failures.lock().unwrap().remove(id);
+                if is_used {
+                    self.failures.lock().unwrap().remove(id);
+                }
                 continue;
             };
             let last = self.syncer.last(id);
@@ -671,9 +674,10 @@ impl Coordinator {
                     .remote_checked(id, since, &local.target, Ok(matched));
                 // If a sync has failed since, its error still shows. Keep the
                 // retry, which asks again.
-                if is_used {
-                    self.failures.lock().unwrap().remove(id);
+                if !is_used {
+                    continue;
                 }
+                self.failures.lock().unwrap().remove(id);
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {
