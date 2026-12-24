@@ -3,7 +3,7 @@ use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
 use crate::tables::{is_evidence, TableContext, Tables};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::cell::{LazyCell, OnceCell};
+use std::cell::{Cell, LazyCell, OnceCell};
 use unicode_normalization::UnicodeNormalization;
 
 /// Anchor state after re-anchoring per spec Sections 14 and 15.2.
@@ -362,6 +362,27 @@ struct StoredContext {
     in_word: (bool, bool),
     /// For matches in a table, if the anchored text can have been in one.
     in_table: Option<TableContext>,
+    /// Whether `before`, and `after`, fit in the new text.
+    last_fit: (LastAnswer, LastAnswer),
+}
+
+/// The last answer about a place in a text, and from where to where it is the answer. An
+/// anchor on whitespace can match everywhere in a long run of it, from start to end, and
+/// all of the run is read to answer for one place.
+#[derive(Default)]
+struct LastAnswer(Cell<(usize, usize, bool)>);
+
+impl LastAnswer {
+    /// `find` returns the answer for `at`, and before which place it is still the same.
+    fn get_or_find(&self, at: usize, find: impl FnOnce() -> (bool, usize)) -> bool {
+        let (from, to, answer) = self.0.get();
+        if (from..to).contains(&at) {
+            return answer;
+        }
+        let (answer, to) = find();
+        self.0.set((at, to, answer));
+        answer
+    }
 }
 
 /// How a match compares with what the anchor's text had around it.
@@ -394,11 +415,13 @@ impl StoredContext {
         text.extend(anchor.exact.chars());
         let end = text.len();
         text.extend(anchor.suffix.chars());
+        let code = CodeLines::new(false);
         StoredContext {
-            before: own_before(&text, start, end).to_vec(),
-            after: own_after(&text, end).to_vec(),
+            before: own_before(&text, start, end, &code).to_vec(),
+            after: own_after(&text, end, &code).to_vec(),
             in_word: (is_in_word(&text, start), is_in_word(&text, end)),
             in_table: TableContext::new(&text, start..end),
+            last_fit: Default::default(),
         }
     }
 
@@ -423,7 +446,7 @@ impl StoredContext {
                 };
             }
         }
-        let (before, after) = self.fits_in_block(new_chars, start, end);
+        let (before, after) = self.fits_in_block(new, start, end);
         Fit {
             cut,
             before,
@@ -433,17 +456,33 @@ impl StoredContext {
     }
 
     /// Whether the prefix and the suffix fit, by the rule for text that isn't in a table.
-    fn fits_in_block(&self, new_chars: &[char], start: usize, end: usize) -> (bool, bool) {
+    fn fits_in_block(&self, new: &NewText, start: usize, end: usize) -> (bool, bool) {
+        let text = &new.chars[..];
+        let is_space = |c: &&char| c.is_whitespace();
         let before = if self.before.is_empty() {
-            begins_block(new_chars, start, end)
+            begins_block(new, start, end)
         } else {
-            begins_with_ignoring_ws(new_chars[..start].iter().rev(), self.before.iter().rev())
+            self.last_fit.0.get_or_find(start, || {
+                let (before, after) = text.split_at(start);
+                let fits = begins_with_ignoring_ws(before.iter().rev(), self.before.iter().rev());
+                // The same up to the end of the whitespace that is before `start`.
+                let is_after_space = before.last().is_some_and(|c| c.is_whitespace());
+                let spaces = after.iter().take_while(|c| is_after_space && is_space(c));
+                (fits, start + spaces.count() + 1)
+            })
         };
-        let after = if self.after.is_empty() {
-            ends_block(new_chars, end)
-        } else {
-            begins_with_ignoring_ws(new_chars[end..].iter(), self.after.iter())
-        };
+        let after = self.last_fit.1.get_or_find(end, || {
+            let rest = text[end..].iter();
+            if self.after.is_empty() {
+                // The same up to the end of the line, or the next text on it.
+                let next = end + rest.take_while(|c| is_space(c) && **c != '\n').count();
+                (ends_block(new, next), next + 1)
+            } else {
+                let spaces = rest.clone().take_while(is_space).count();
+                let fits = begins_with_ignoring_ws(rest, self.after.iter());
+                (fits, end + spaces.max(1))
+            }
+        });
         (before, after)
     }
 
@@ -454,7 +493,7 @@ impl StoredContext {
         let has_evidence = (has_evidence(&self.before), has_evidence(&self.after));
         occurrences(new.text, exact).any(|(_, start)| {
             let end = start + len;
-            let (before, after) = self.fits_in_block(&new.chars, start, end);
+            let (before, after) = self.fits_in_block(new, start, end);
             ((before && has_evidence.0) || (after && has_evidence.1))
                 && !self.is_cut(&new.chars, start, end)
                 && new.tables().locate(&new.chars, start..end).is_none()
@@ -470,6 +509,7 @@ struct NewText<'a> {
     /// [`markdown_plaintext_ws_map`] of the text, for Step 2c.
     plaintext: OnceCell<(String, Vec<PlainTextMapEntry>)>,
     tables: OnceCell<Tables>,
+    code: CodeLines,
 }
 
 impl<'a> NewText<'a> {
@@ -482,6 +522,7 @@ impl<'a> NewText<'a> {
             chars: text.chars().collect(),
             plaintext: OnceCell::new(),
             tables: OnceCell::new(),
+            code: CodeLines::new(true),
         }
     }
 
@@ -528,11 +569,11 @@ pub(crate) fn line_end(text: &[char], at: usize) -> usize {
 
 /// The text before `start..end` in the old text `text` that is in the same block:
 /// back to the line that starts the block, without that line's markers (Section 14.7).
-fn own_before(text: &[char], start: usize, end: usize) -> &[char] {
+fn own_before<'a>(text: &'a [char], start: usize, end: usize, code: &CodeLines) -> &'a [char] {
     let mut begin = line_begin(text, start);
     let mut line_end = first_line_end(text, start, end);
     loop {
-        if let Some(markers) = first_line_markers(text, begin, line_end, false) {
+        if let Some(markers) = first_line_markers(text, begin, line_end, code) {
             begin = (begin + markers).min(start);
             break;
         }
@@ -543,15 +584,16 @@ fn own_before(text: &[char], start: usize, end: usize) -> &[char] {
     &own[quote_markers(own)..]
 }
 
-/// Whether nothing is before `start..end` in its block of the new text `text`: its
-/// own context before is empty. Unlike [`own_before`], this doesn't read the block.
-fn begins_block(text: &[char], start: usize, end: usize) -> bool {
+/// Whether nothing is before `start..end` in its block of the new text: its own
+/// context before is empty. Unlike [`own_before`], this doesn't read the block.
+fn begins_block(new: &NewText, start: usize, end: usize) -> bool {
+    let text = &new.chars[..];
     // Markers aren't this long, and there can be many matches on a long line.
     if start > 64 && !text[start - 65..start].contains(&'\n') {
         return false;
     }
     let begin = line_begin(text, start);
-    first_line_markers(text, begin, first_line_end(text, start, end), true)
+    first_line_markers(text, begin, first_line_end(text, start, end), &new.code)
         .is_some_and(|markers| is_blank(&text[(begin + markers).min(start)..start]))
 }
 
@@ -563,10 +605,10 @@ fn first_line_end(text: &[char], start: usize, end: usize) -> usize {
 
 /// The text after `end`, where a match ends, in the old text `text` that is in the
 /// same block: up to the next line that isn't (Section 14.7).
-fn own_after(text: &[char], end: usize) -> &[char] {
+fn own_after<'a>(text: &'a [char], end: usize, code: &CodeLines) -> &'a [char] {
     let mut begin = line_begin(text, end);
     let mut own_end = line_end(text, end);
-    while !is_last_line(text, begin, own_end, false) {
+    while !is_last_line(text, begin, own_end, code) {
         begin = own_end + 1;
         own_end = line_end(text, begin);
     }
@@ -575,19 +617,20 @@ fn own_after(text: &[char], end: usize) -> &[char] {
     &own[..kept.map_or(0, |i| i + 1)]
 }
 
-/// Whether nothing is after `end`, where a match ends, in its block of the new text
-/// `text`: its own context after is empty.
-fn ends_block(text: &[char], end: usize) -> bool {
+/// Whether nothing is after `end`, where a match ends, in its block of the new text:
+/// its own context after is empty.
+fn ends_block(new: &NewText, end: usize) -> bool {
+    let text = &new.chars[..];
     let rest = text[end..].iter().take_while(|&&c| c != '\n');
     if !rest.clone().all(|c| c.is_whitespace()) {
         return false;
     }
-    is_last_line(text, line_begin(text, end), end + rest.count(), true)
+    is_last_line(text, line_begin(text, end), end + rest.count(), &new.code)
 }
 
 /// If the line `begin..end` of `text` is the first of its block, how many characters
-/// of it are markers. `is_whole` is as in [`is_split`].
-fn first_line_markers(text: &[char], begin: usize, end: usize, is_whole: bool) -> Option<usize> {
+/// of it are markers.
+fn first_line_markers(text: &[char], begin: usize, end: usize, code: &CodeLines) -> Option<usize> {
     let line = &text[begin..end];
     if let Some(markers) = block_start(line) {
         return Some(markers);
@@ -596,49 +639,79 @@ fn first_line_markers(text: &[char], begin: usize, end: usize, is_whole: bool) -
         return Some(0);
     }
     let previous = &text[line_begin(text, begin - 1)..begin - 1];
-    let is_first = is_closed(previous) || is_split(text, begin, line, is_whole);
+    let is_first = is_closed(previous) || is_split(text, begin, line, code);
     is_first.then_some(0)
 }
 
 /// Whether the line `begin..end` of `text` is the last of its block.
-fn is_last_line(text: &[char], begin: usize, end: usize, is_whole: bool) -> bool {
+fn is_last_line(text: &[char], begin: usize, end: usize, code: &CodeLines) -> bool {
     if end == text.len() || is_closed(&text[begin..end]) {
         return true;
     }
     let next = &text[end + 1..line_end(text, end + 1)];
-    is_blank(next) || block_start(next).is_some() || is_split(text, end + 1, next, is_whole)
+    is_blank(next) || block_start(next).is_some() || is_split(text, end + 1, next, code)
 }
 
 /// Whether `line`, which begins at `begin` in `text`, is in another block than the
 /// line before it because a block quote opens or indented code ends there, or at the end of its quote.
-///
-/// Unless `is_whole`, `text` is an anchor's stored text. Its first line may lack its
-/// beginning, with the quote markers and indentation, so it never shows a split.
-fn is_split(text: &[char], begin: usize, line: &[char], is_whole: bool) -> bool {
-    let mut previous_begin = line_begin(text, begin - 1);
-    let mut previous = &text[previous_begin..begin - 1];
-    if (is_whole || previous_begin > 0) && quote_depth(line) > quote_depth(previous) {
+fn is_split(text: &[char], begin: usize, line: &[char], code: &CodeLines) -> bool {
+    let previous_begin = line_begin(text, begin - 1);
+    let previous = &text[previous_begin..begin - 1];
+    if (code.is_whole || previous_begin > 0) && quote_depth(line) > quote_depth(previous) {
         return true;
     }
     if is_indented(line) && quote_depth(line) == quote_depth(previous) {
         return false;
     }
-    // Indented lines are code unless they continue a paragraph.
-    while is_indented(previous) {
-        if previous_begin == 0 {
-            return is_whole;
+    is_indented(previous) && code.contains(text, previous_begin)
+}
+
+/// The lines of one text that are indented code. They are found once, when they are first
+/// needed: that can depend on all lines above, and each line can have a match.
+struct CodeLines {
+    /// If not, the text is what an anchor stored. Its first line may lack its beginning,
+    /// with the quote markers and indentation, so it never shows a split.
+    is_whole: bool,
+    /// Where they begin.
+    begins: OnceCell<Vec<usize>>,
+}
+
+impl CodeLines {
+    fn new(is_whole: bool) -> Self {
+        CodeLines {
+            is_whole,
+            begins: OnceCell::new(),
         }
-        let above_begin = line_begin(text, previous_begin - 1);
-        let above = &text[above_begin..previous_begin - 1];
-        if is_closed(above)
-            || ((is_whole || above_begin > 0) && quote_depth(previous) > quote_depth(above))
-        {
-            return true;
-        }
-        previous_begin = above_begin;
-        previous = above;
     }
-    false
+
+    /// Whether the line of `text` that begins at `begin` is code. `text` is always the same.
+    fn contains(&self, text: &[char], begin: usize) -> bool {
+        let begins = self.begins.get_or_init(|| self.find(text));
+        begins.binary_search(&begin).is_ok()
+    }
+
+    fn find(&self, text: &[char]) -> Vec<usize> {
+        let mut begins = Vec::new();
+        let mut begin = 0;
+        let mut above: Option<&[char]> = None;
+        let mut is_code = false;
+        for line in text.split(|&c| c == '\n') {
+            // Indented lines are code unless they continue a paragraph.
+            is_code = is_indented(line)
+                && above.map_or(self.is_whole, |above| {
+                    let is_above_known = self.is_whole || begin > above.len() + 1;
+                    is_code
+                        || is_closed(above)
+                        || (is_above_known && quote_depth(line) > quote_depth(above))
+                });
+            if is_code {
+                begins.push(begin);
+            }
+            begin += line.len() + 1;
+            above = Some(line);
+        }
+        begins
+    }
 }
 
 /// How many block quotes the markers at the beginning of `line` are for.
@@ -675,31 +748,40 @@ pub(crate) fn is_blank(line: &[char]) -> bool {
     quote_markers(line) == line.len()
 }
 
-/// Whether `line` is a block, or the edge of one, on its own: a heading, a code
-/// fence, a line of HTML, a thematic break or a setext underline.
-fn is_one_line_block(line: &[char]) -> bool {
-    let line = &line[quote_markers(line)..];
-    heading_marker(line).is_some()
-        || line.starts_with(&['`'; 3])
-        || line.starts_with(&['~'; 3])
-        || line.starts_with(&['<'])
-        || line.first().is_some_and(|&first| {
-            // From the end: a line can have many list markers, and each is tried.
-            matches!(first, '-' | '=' | '*' | '_')
-                && line.iter().rev().all(|&c| c == first || c.is_whitespace())
-        })
+/// Whether `rest`, a line without the markers it begins with, is a block, or the edge of
+/// one, on its own: a heading, a code fence, a line of HTML, a thematic break or a setext
+/// underline. `is_uniform` is whether it begins at the line's [`uniform_begin`] or after.
+fn is_one_line_block(rest: &[char], is_uniform: bool) -> bool {
+    heading_marker(rest).is_some()
+        || rest.starts_with(&['`'; 3])
+        || rest.starts_with(&['~'; 3])
+        || rest.starts_with(&['<'])
+        || (is_uniform && matches!(rest.first(), Some('-' | '=' | '*' | '_')))
+}
+
+/// From where on `line` has only one character, repeated, and whitespace. This is looked up
+/// once per line: it can have many list markers, and what is after each may be a rule.
+fn uniform_begin(line: &[char]) -> usize {
+    let Some(last) = line.iter().rfind(|c| !c.is_whitespace()) else {
+        return 0;
+    };
+    line.iter()
+        .rposition(|c| c != last && !c.is_whitespace())
+        .map_or(0, |i| i + 1)
 }
 
 /// Whether no block goes on from `line` to the next one: apart from the markers of
 /// list items, footnotes and link definitions, it is blank or a one-line block.
 pub(crate) fn is_closed(line: &[char]) -> bool {
-    let mut rest = &line[quote_markers(line)..];
-    while !is_one_line_block(rest) {
+    let uniform_begin = uniform_begin(line);
+    let mut at = quote_markers(line);
+    while !is_one_line_block(&line[at..], at >= uniform_begin) {
+        let rest = &line[at..];
         let Some(len) = list_marker(rest).or_else(|| label_marker(rest)) else {
             return rest.is_empty();
         };
-        rest = &rest[len..];
-        rest = &rest[quote_markers(rest)..];
+        at += len;
+        at += quote_markers(&line[at..]);
     }
     true
 }
@@ -707,6 +789,7 @@ pub(crate) fn is_closed(line: &[char]) -> bool {
 /// If `line` starts a block, how many characters of it are markers: of quotes, list
 /// items, tasks, headings, footnotes and link definitions.
 pub(crate) fn block_start(line: &[char]) -> Option<usize> {
+    let uniform_begin = uniform_begin(line);
     let mut at = quote_markers(line);
     let mut starts = false;
     loop {
@@ -714,7 +797,7 @@ pub(crate) fn block_start(line: &[char]) -> Option<usize> {
         let marker = heading_marker(rest)
             .or_else(|| list_marker(rest))
             .or_else(|| label_marker(rest));
-        if is_one_line_block(rest) && heading_marker(rest).is_none() {
+        if is_one_line_block(rest, at >= uniform_begin) && heading_marker(rest).is_none() {
             return Some(at);
         }
         let Some(len) = marker else {
@@ -2907,22 +2990,130 @@ mod tests {
         }
     }
 
+    /// Whether `check` succeeds, and in less than a minute. If the work is linear it takes
+    /// about a second, and otherwise much longer than a minute.
+    fn succeeds_fast(check: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(check()));
+        let result = receive.recv_timeout(std::time::Duration::from_secs(60));
+        result == Ok(true)
+    }
+
     /// Comparing the text at each of the 500,000 positions would take minutes.
     #[test]
     fn finding_every_match_of_repetitive_text_is_fast() {
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        assert!(succeeds_fast(|| {
             let content = "-".repeat(1_000_000);
             let half = &content[..500_000];
             let last = 500_000;
             assert_eq!(find_all_exact(&content, half).len(), last + 1);
             assert_eq!(find_ws_insensitive_matches(&content, half).len(), last + 1);
             let a = spot(&content, half, 2_000_000, ("-", ""));
-            let found = find_anchor_in_content(&content, &a);
-            send.send(found == Some((last, 2 * last)))
-        });
-        let found = receive.recv_timeout(std::time::Duration::from_secs(60));
-        assert_eq!(found, Ok(true));
+            find_anchor_in_content(&content, &a) == Some((last, 2 * last))
+        }));
+    }
+
+    /// Reading the rest of the line after each of its markers would take minutes.
+    #[test]
+    fn a_long_line_of_markers_is_read_once() {
+        let n = 500_000;
+        for (markers, rest) in [
+            ("- ".repeat(n), "x".to_string()),
+            ("- ".repeat(n), format!("x{}", " -".repeat(n))),
+            ("- * ".repeat(n / 2), format!("x{}", " ".repeat(n))),
+            ("> - [ ] ".repeat(n), format!("x{}", " -".repeat(n))),
+            ("[^1]: * ".repeat(n), format!("x{}", " *".repeat(n))),
+        ] {
+            assert!(succeeds_fast(move || {
+                let line: Vec<char> = markers.chars().chain(rest.chars()).collect();
+                assert!(!is_closed(&line));
+                assert_eq!(block_start(&line), Some(markers.len()));
+                // The line above decides where the block of the text begins.
+                let text = format!("{markers}{rest}\nSome text.\n");
+                let start = markers.len() + rest.len() + 1;
+                let a = spot(&text, "Some", start, ("", " text."));
+                let result = reanchor(&a, &format!("New.\n\n{text}"), "s");
+                result.state == AnchorState::Attached && result.anchor.start == start + 6
+            }));
+        }
+    }
+
+    /// Reading all of the whitespace, or all lines above, at each match would take minutes.
+    #[test]
+    fn re_anchoring_whitespace_in_a_lot_of_it_is_fast() {
+        let n = 400_000;
+        let spaces = " ".repeat(n);
+        let padded = ("c    ", "    c");
+        for (text, context) in [
+            (format!("a{spaces}b"), padded),
+            (format!("a{}b", "         \n".repeat(n / 10)), padded),
+            (format!("a{spaces}b"), ("", "")),
+            (format!("a{spaces}\nb"), ("", "")),
+            // These lines aren't code, as they continue a paragraph.
+            (format!("a\n{}", "    b\n".repeat(n / 4)), ("", "")),
+        ] {
+            assert!(succeeds_fast(move || {
+                let at = text.len();
+                let a = make_anchor("r", at, at + 1, " ", context.0, context.1);
+                // No match fits, so all of them were tried.
+                reanchor(&a, &text, "s").state == AnchorState::Stale
+            }));
+        }
+    }
+
+    /// All lines of up to 6 of these characters.
+    #[test]
+    fn the_uniform_end_of_a_line_is_where_only_one_character_is_left() {
+        let mut lines = vec![String::new()];
+        for _ in 0..6 {
+            let longer = lines
+                .iter()
+                .flat_map(|l| "-* >x".chars().map(move |c| format!("{l}{c}")));
+            lines = longer.chain([String::new()]).collect();
+        }
+        for line in lines {
+            let chars: Vec<char> = line.chars().collect();
+            for at in 0..=chars.len() {
+                let mut rest: Vec<char> = chars[at..].to_vec();
+                rest.retain(|c| !c.is_whitespace());
+                rest.dedup();
+                assert_eq!(
+                    at >= uniform_begin(&chars),
+                    rest.len() <= 1,
+                    "{line:?} {at}"
+                );
+            }
+        }
+    }
+
+    /// What is remembered from one match to the next doesn't change the result.
+    #[test]
+    fn the_context_fits_the_same_after_other_matches() {
+        let mut texts = vec![String::new()];
+        for _ in 0..7 {
+            let longer = |t: &String| [' ', '\n', 'x', '>'].map(|c| format!("{t}{c}"));
+            texts = texts.iter().flat_map(longer).collect();
+        }
+        let contexts = [
+            ("", ""),
+            ("x", "x"),
+            ("x ", " x"),
+            ("x\n", "\nx"),
+            (" x ", "  x"),
+        ];
+        for text in texts {
+            let new = NewText::new(&text);
+            for (prefix, suffix) in contexts {
+                let a = make_anchor("r", 0, 1, " ", prefix, suffix);
+                let context = StoredContext::new(&a);
+                for start in find_all_exact(&text, " ") {
+                    let got = context.fits_in_block(&new, start, start + 1);
+                    let fresh = StoredContext::new(&a);
+                    let want = fresh.fits_in_block(&NewText::new(&text), start, start + 1);
+                    assert_eq!(got, want, "{a:?} at {start} in {text:?}");
+                }
+            }
+        }
     }
 
     #[test]
