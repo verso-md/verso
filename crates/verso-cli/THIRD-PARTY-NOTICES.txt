@@ -2207,7 +2207,8 @@ Code from elsewhere in
 
 The function `mul_high_u128` is adapted from an answer by craigster0 on Stack
 Overflow, under the Creative Commons Attribution-ShareAlike 4.0 International
-license (CC BY-SA 4.0). fastrand translated it to Rust, and to larger numbers.
+license (CC BY-SA 4.0). fastrand translated it to Rust, and to larger numbers. The
+adapted function stays under that license. verso's MIT license doesn't cover it.
 
   https://stackoverflow.com/a/28904636
   https://creativecommons.org/licenses/by-sa/4.0/
@@ -12327,10 +12328,17 @@ Code from elsewhere in
 The function that calculates rounded corners is adapted from an answer by
 Blindman67 on Stack Overflow, under the Creative Commons Attribution-ShareAlike
 4.0 International license (CC BY-SA 4.0). cytoscape changed it to calculate one
-corner instead of drawing a polygon.
+corner instead of drawing a polygon. The adapted function stays under that license.
+verso's MIT license doesn't cover it.
 
   https://stackoverflow.com/a/44856925
   https://creativecommons.org/licenses/by-sa/4.0/
+
+The formulas that convert HSL colors to RGB are from a blog post of 2008 by Michael
+Jackson, who later published them as a gist too. Neither states a license.
+
+  https://web.archive.org/web/20100731052314/http://mjijackson.com/2008/02/rgb-to-hsl-and-rgb-to-hsv-color-model-conversion-algorithms-in-javascript
+  https://gist.github.com/mjackson/5311256
 
 The shader function `ellipseSD` is from "Ellipse - distance 2D II", at
 https://www.shadertoy.com/view/4lsXDN:
@@ -13918,6 +13926,11 @@ Code from elsewhere in
   khroma 2.1.0
 --------------------------------------------------------------------------------
 
+The formulas that convert between RGB and HSL colors are from a gist by Michael
+Jackson, which states no license:
+
+  https://gist.github.com/mjackson/5311256
+
 The function `mix` is adapted from Dart Sass, whose file for it also says
 "Copyright 2019 Google Inc.":
 
@@ -14031,7 +14044,8 @@ Code from elsewhere in
 
 The function `RandomSeed.nextDouble` is adapted from an answer by Antti Kissaniemi
 on Stack Overflow, under the Creative Commons Attribution-ShareAlike 4.0
-International license (CC BY-SA 4.0).
+International license (CC BY-SA 4.0). The adapted function stays under that license.
+verso's MIT license doesn't cover it.
 
   https://stackoverflow.com/a/19303725
   https://creativecommons.org/licenses/by-sa/4.0/
@@ -14525,7 +14539,8 @@ Code from elsewhere in
 
 The function `checkUnique`, for Gantt charts, is adapted from an answer by Justin
 Johnson on Stack Overflow, under the Creative Commons Attribution-ShareAlike 2.5
-Generic license (CC BY-SA 2.5).
+Generic license (CC BY-SA 2.5). The adapted function stays under that license.
+verso's MIT license doesn't cover it.
 
   https://stackoverflow.com/a/1890233
   https://creativecommons.org/licenses/by-sa/2.5/

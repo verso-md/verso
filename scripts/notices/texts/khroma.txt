@@ -1,3 +1,8 @@
+The formulas that convert between RGB and HSL colors are from a gist by Michael
+Jackson, which states no license:
+
+  https://gist.github.com/mjackson/5311256
+
 The function `mix` is adapted from Dart Sass, whose file for it also says
 "Copyright 2019 Google Inc.":
 

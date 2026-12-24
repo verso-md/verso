@@ -1,10 +1,17 @@
 The function that calculates rounded corners is adapted from an answer by
 Blindman67 on Stack Overflow, under the Creative Commons Attribution-ShareAlike
 4.0 International license (CC BY-SA 4.0). cytoscape changed it to calculate one
-corner instead of drawing a polygon.
+corner instead of drawing a polygon. The adapted function stays under that license.
+verso's MIT license doesn't cover it.
 
   https://stackoverflow.com/a/44856925
   https://creativecommons.org/licenses/by-sa/4.0/
+
+The formulas that convert HSL colors to RGB are from a blog post of 2008 by Michael
+Jackson, who later published them as a gist too. Neither states a license.
+
+  https://web.archive.org/web/20100731052314/http://mjijackson.com/2008/02/rgb-to-hsl-and-rgb-to-hsv-color-model-conversion-algorithms-in-javascript
+  https://gist.github.com/mjackson/5311256
 
 The shader function `ellipseSD` is from "Ellipse - distance 2D II", at
 https://www.shadertoy.com/view/4lsXDN:

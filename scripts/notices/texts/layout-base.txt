@@ -1,6 +1,7 @@
 The function `RandomSeed.nextDouble` is adapted from an answer by Antti Kissaniemi
 on Stack Overflow, under the Creative Commons Attribution-ShareAlike 4.0
-International license (CC BY-SA 4.0).
+International license (CC BY-SA 4.0). The adapted function stays under that license.
+verso's MIT license doesn't cover it.
 
   https://stackoverflow.com/a/19303725
   https://creativecommons.org/licenses/by-sa/4.0/

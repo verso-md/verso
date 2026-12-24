@@ -1,6 +1,7 @@
 The function `mul_high_u128` is adapted from an answer by craigster0 on Stack
 Overflow, under the Creative Commons Attribution-ShareAlike 4.0 International
-license (CC BY-SA 4.0). fastrand translated it to Rust, and to larger numbers.
+license (CC BY-SA 4.0). fastrand translated it to Rust, and to larger numbers. The
+adapted function stays under that license. verso's MIT license doesn't cover it.
 
   https://stackoverflow.com/a/28904636
   https://creativecommons.org/licenses/by-sa/4.0/

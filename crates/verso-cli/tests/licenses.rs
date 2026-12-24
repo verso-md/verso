@@ -33,6 +33,9 @@ fn prints_versos_license_and_the_notices_of_everything_in_the_binary() {
         "\n  langium 4.",
         // EPL-2.0 asks to say where the source code is.
         "https://github.com/kieler/elkjs/tree/",
+        // Code under CC BY-SA, and code that has no license.
+        "verso's MIT license doesn't cover it.",
+        "https://gist.github.com/mjackson/5311256",
     ] {
         assert!(text.contains(expected), "no {expected:?}");
     }
