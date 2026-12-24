@@ -362,7 +362,8 @@ struct StoredContext {
     in_word: (bool, bool),
     /// For matches in a table, if the anchored text can have been in one.
     in_table: Option<TableContext>,
-    /// Whether `before`, and `after`, fit in the new text.
+    /// Whether `before`, and `after`, fit in the new text. This is remembered by position
+    /// alone, so a `StoredContext` must only be used with one new text.
     last_fit: (LastAnswer, LastAnswer),
 }
 
