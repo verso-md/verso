@@ -24,6 +24,8 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/tables.rs` — Finds tables, and compares what is around a match in a table with what was around the anchored text (for `reanchor.rs`)
 - `src/blocks.rs` — Splits a document into leaf blocks, with a content-based token for each (`verso read`)
 - `src/anchor.rs` — Creates anchors for new comments and suggestions
+- `src/assets.rs` — Which images and other media a document shows, and the paths a revision records for them (spec §23.3); the only place that decides this
+- `src/html.rs` — Reads the tags of raw HTML in Markdown
 - `src/annotations.rs` — Sync rules for comments and suggestions: which record wins, and the comments digest
 - `src/graph.rs` — Ancestry and merge bases
 - `src/save.rs`, `src/edit.rs` — Saving an edit made against an older revision, and targeted edits

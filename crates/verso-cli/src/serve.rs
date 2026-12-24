@@ -1781,7 +1781,6 @@ fn commit_merge_save(
         .context("HEAD content is not valid UTF-8")?;
 
     let auto_resolve = store.read_config()?.merge.auto_resolve;
-    let assets_dirs = crate::ops::assets_dirs_relative(store)?;
     let merge = |created_at: &str| {
         verso_core::save::merge_save(
             verso_core::save::RevisionContent {
@@ -1802,7 +1801,6 @@ fn commit_merge_save(
             },
             &base.assets,
             auto_resolve,
-            &assets_dirs,
         )
     };
     let mut out = merge(&crate::time::now_iso8601());
@@ -4273,8 +4271,7 @@ pub(crate) fn prepare_auto_merge(
 
     let mut parents = vec![local_head.to_string(), remote_head.to_string()];
     parents.sort();
-    let (assets, asset_stats) = crate::cli::merge_revision_assets(
-        store,
+    let (assets, asset_stats) = merge::merge_revision_assets(
         &canonical,
         &base_rev.assets,
         &head_rev.assets,
@@ -4283,7 +4280,7 @@ pub(crate) fn prepare_auto_merge(
         remote_head,
         &head_rev.created_at,
         &remote_rev.created_at,
-    )?;
+    );
     let rev_id = Revision::compute_id(
         &parents,
         "verso-merge",
@@ -4710,19 +4707,26 @@ async fn serve_asset(
 /// must not send the file on disk instead.
 fn revision_asset(store: &Store, uri: &axum::http::Uri, path: &str) -> Option<Result<Response>> {
     let rev = named_revision(uri).transpose()?;
-    // `commit` records `assets/./a.png` as it is written, and browsers ask for
-    // `assets/a.png`, which is the same file.
+    // Before v0.1.0, `commit` recorded a path as the text has it: `assets/./a.png`,
+    // and `assets/a%20b.png` for a file with a `%20` in its name. Browsers ask
+    // for the first as `assets/a.png`, and `path` is already decoded.
     fn segments(path: &str) -> impl Iterator<Item = &str> {
         path.split('/').filter(|segment| *segment != ".")
     }
+    let is_undecoded = |recorded: &str| {
+        let decoded = percent_encoding::percent_decode_str(recorded).decode_utf8_lossy();
+        segments(&decoded).eq(segments(path))
+    };
     // No lock, as for files on disk (see `configured_assets_dirs`): revisions and
     // blobs are never changed, only added or removed.
     let read = |rev: String| -> Result<Response> {
         let rev = resolve_revision(store, &rev)?;
         let not_found = |what| NotFoundError(format!("revision {}: {what}: {path}", rev.rev_id));
         let mut assets = rev.assets.iter();
-        let asset = assets.find(|asset| segments(&asset.path).eq(segments(path)));
-        let asset = asset.ok_or_else(|| not_found("no such file"))?;
+        let asset = assets
+            .find(|asset| segments(&asset.path).eq(segments(path)))
+            .or_else(|| rev.assets.iter().find(|asset| is_undecoded(&asset.path)))
+            .ok_or_else(|| not_found("no such file"))?;
         // Checked, as a blob can be damaged or only half written.
         let is_intact = |bytes: &Vec<u8>| objects::compute_asset_hash(bytes).0 == asset.hash;
         let bytes = store.read_asset_blob(&asset.hash).ok().filter(is_intact);
@@ -4983,6 +4987,7 @@ fn same_dir_ignoring_case(a: &Path, b: &Path) -> bool {
 /// since it makes the requests that are checked against these.
 fn linked_paths(markdown: &str, dir: &[&str]) -> HashSet<String> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
+    use verso_core::html::start_tags;
 
     // The UI renders footnotes. Without the option, one holding only an image
     // reads as a link definition, and an indented one as a code block.
@@ -4999,7 +5004,13 @@ fn linked_paths(markdown: &str, dir: &[&str]) -> HashSet<String> {
             _ => {}
         }
     }
-    urls.extend(html_urls(&html));
+    for tag in start_tags(&html) {
+        urls.extend(
+            ["src", "href"]
+                .iter()
+                .filter_map(|name| tag.attribute(name)),
+        );
+    }
     urls.iter()
         .filter_map(|url| resolve_url(url, dir))
         .collect()
@@ -5028,95 +5039,6 @@ fn resolve_url(url: &str, dir: &[&str]) -> Option<String> {
         }
     }
     Some(resolved.join("/"))
-}
-
-/// The values of the `src` and `href` attributes in `html`. Comments, and tags
-/// that are never closed, have none.
-fn html_urls(html: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut rest = html;
-    while let Some(start) = rest.find('<') {
-        rest = &rest[start + 1..];
-        if let Some(comment) = rest.strip_prefix("!--") {
-            let Some(end) = comment.find("-->") else {
-                break;
-            };
-            rest = &comment[end + 3..];
-        } else if rest.starts_with(['!', '?', '/']) {
-            let Some(end) = rest.find('>') else { break };
-            rest = &rest[end + 1..];
-        } else if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            let Some((attributes, after)) = tag_attributes(rest) else {
-                break;
-            };
-            for name in ["src", "href"] {
-                // Browsers use the first of two attributes with one name.
-                let found = attributes
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(name));
-                urls.extend(found.map(|(_, value)| decode_character_references(value)));
-            }
-            rest = after;
-        }
-    }
-    urls
-}
-
-/// The names and undecoded values of the attributes of the tag that `rest`
-/// starts with, just after its `<`, and what follows the tag. `None` if the
-/// tag isn't closed.
-#[allow(clippy::type_complexity)]
-fn tag_attributes(rest: &str) -> Option<(Vec<(&str, &str)>, &str)> {
-    let ends_name = |c: char| c.is_ascii_whitespace() || c == '/' || c == '>';
-    let mut attributes = Vec::new();
-    let mut rest = &rest[rest.find(ends_name)?..];
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-        if let Some(after) = rest.strip_prefix('>') {
-            return Some((attributes, after));
-        }
-        // A `=` that comes first is part of the name.
-        let first = rest.chars().next()?.len_utf8();
-        let end = first + rest[first..].find(|c| ends_name(c) || c == '=')?;
-        let (name, after) = rest.split_at(end);
-        let Some(value) = after.trim_ascii_start().strip_prefix('=') else {
-            rest = after;
-            continue;
-        };
-        let value = value.trim_ascii_start();
-        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
-        let (value, after) = match quote {
-            Some(quote) => value[1..].split_once(quote)?,
-            None => value.split_at(value.find(|c: char| c.is_ascii_whitespace() || c == '>')?),
-        };
-        attributes.push((name, value));
-        rest = after;
-    }
-}
-
-/// Decode `&amp;`, `&#38;` and the like in an attribute value. The Markdown
-/// parser knows them all, and decodes them in a link destination. A URL it
-/// can't take as one (it has a line break) is dropped.
-fn decode_character_references(value: &str) -> String {
-    use pulldown_cmark::{Event, Parser, Tag};
-
-    if !value.contains('&') {
-        return value.to_string();
-    }
-    let mut link = String::from("![](<");
-    for c in value.chars() {
-        if matches!(c, '\\' | '<' | '>') {
-            link.push('\\');
-        }
-        link.push(c);
-    }
-    link.push_str(">)");
-    Parser::new(&link)
-        .find_map(|event| match event {
-            Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url.into_string()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 /// Find `path`, relative to `root`, in an assets directory that has no
@@ -6971,6 +6893,8 @@ mod tests {
         let old = commit(&[
             ("assets/./dot.png", "dot"),
             ("assets/a b.svg", "<svg>old</svg>"),
+            ("assets/a%20b.svg", "recorded undecoded"),
+            ("assets/c%20d.png", "recorded undecoded"),
             ("assets/lost.png", "lost"),
             ("assets/page.html", "<script>"),
             ("assets/removed.png", "removed"),
@@ -7018,6 +6942,9 @@ mod tests {
                 ("removed.png", &old[..], &old, "removed", false),
                 // Recorded as `assets/./dot.png`. Browsers drop the `.`.
                 ("dot.png", &old[..], &old, "dot", false),
+                // Recorded as `assets/c%20d.png`, as the text has it.
+                ("c%20d.png", &old[..], &old, "recorded undecoded", false),
+                ("c%2520d.png", &old[..], &old, "recorded undecoded", false),
                 ("./dot.png", &old[..], &old, "dot", false),
             ] {
                 let uri = format!("{base}/{file}?x=1&rev={rev}");

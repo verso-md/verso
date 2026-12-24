@@ -379,7 +379,7 @@ fn is_terminal_control(c: char) -> bool {
 }
 
 /// `text` without characters that a terminal would act on.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.replace(is_terminal_control, "\u{fffd}")
 }
 

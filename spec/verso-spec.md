@@ -1603,7 +1603,7 @@ Each revision object includes an `assets` field: a list of asset entries describ
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `path` | string | Yes | Path from the document root, including its directory prefix (e.g., `"assets/diagram.png"`). MUST NOT contain `..` segments, an absolute path, a `:` character, or a line break (`LF`/`CR`) — see Section 23.9. |
+| `path` | string | Yes | Path from the document root, including its directory prefix (e.g., `"assets/diagram.png"`). MUST NOT contain `..` segments, an absolute path, a `:` or `\` character, or a line break (`LF`/`CR`) — see Section 23.9. |
 | `hash` | string | Yes | Lowercase hex SHA256 of the file contents |
 | `size` | integer | Yes | File size in bytes, serialized as unsigned base-10 with no leading zeros (`0` for an empty file) wherever the entry is rendered as text — the preimage and storage-format lines (Section 4.1.1, Section 4.1.2) share this encoding, so `24` and `024` MUST NOT both be accepted as representing the same value. |
 
@@ -1628,25 +1628,51 @@ Asset lines appear after `content-hash:` and before `created-at:`, sorted lexico
 
 ## 23.3 Auto-Detection on Commit
 
-Creating a revision from a working copy MUST scan the **canonicalized** Markdown content (Section 3) that will become the revision's content blob — not the raw working-copy bytes — for inline media references pointing to paths under the configured `assets_dirs`. Scanning before canonicalization can record a path that Unicode-normalizes differently than the committed content (e.g. an NFC/NFD difference introduced by §3.7), producing an asset entry whose `path` does not byte-match the reference the committed Markdown actually contains, which then fails to resolve on restoration or HTTP serving.
+Creating a revision from a working copy MUST scan the **canonicalized** Markdown content (Section 3) that will become the revision's content blob — not the raw working-copy bytes — for references to files that the document shows, as defined below, and record those that are in an assets directory. Scanning before canonicalization can record a path that Unicode-normalizes differently than the committed content (e.g. an NFC/NFD difference introduced by §3.7), producing an asset entry whose `path` does not match the reference the committed Markdown actually contains, which then fails to resolve on restoration or HTTP serving.
 
-The governing principle is **renderability, not intent**: a form is tracked only if it causes the referenced file to be rendered inline as part of the document, since that is what makes a mismatched or missing file break the format's byte-identical-rendering guarantee (Appendix F.11). A bare link merely mentions a path — the document renders identically whether the target exists, is absent, or changes — so it is not tracked. The following forms are recognized, each with an optional `./` prefix, and the set is extensible by this rule rather than by an exhaustive list:
+The governing principle is **renderability, not intent**: a form is tracked only if it causes the referenced file to be rendered inline as part of the document, since that is what makes a mismatched or missing file break the format's byte-identical-rendering guarantee (Appendix F.11). A bare link merely mentions a path — the document renders identically whether the target exists, is absent, or changes — so it is not tracked.
 
-- Markdown image syntax: `![...](<dir>/...)`
-- HTML media tags: `<img>`, `<video>`, `<audio>`, `<source>`, via `src="<dir>/...">`, single or double quotes
+Asset lists are part of revision IDs, so all implementations have to find the same paths. Wherever this document says that Markdown references a path, it means this definition. Conformance cases are in `spec/fixtures/assets.json`.
 
-where `<dir>` ranges over the configured `assets_dirs` list, not a hardcoded literal. Markdown link syntax (`[...](<dir>/...)`) is deliberately excluded: it does not render the target inline.
+### Which References Count
 
-For each distinct referenced path (Section 23.2 — repeats of the same path collapse to one entry):
+The content is parsed as [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/), with tables, strikethrough and task list items as in [GitHub Flavored Markdown](https://github.github.com/gfm/), and with GitHub's footnotes. No other extension is on; in particular, URLs in plain text are not links. If the first line of the content is `---` or `+++`, and a later line is the same, the lines up to and including the next such line are front matter and are not parsed. Whitespace at the end of these lines is ignored.
 
-1. If the path exists as a file under a configured assets directory: compute the SHA256 hash of the file contents, write the blob to `asset-blobs/<hash>` if not already present, and record the path, hash, and size as an asset entry on the new revision.
+These have an address that refers to a file:
+
+- **Images** (`![...](...)`, and the full, collapsed and shortcut reference forms). The address is the link destination, as CommonMark defines it, with backslash escapes and character references decoded. A title makes no difference. Only the text of an image's description is shown, so an image or a tag in it does not count.
+- **The start tags `<img>`, `<video>`, `<audio>` and `<source>`** in raw HTML, if they have a `src` attribute. Each HTML block, and each piece of inline raw HTML, is read by itself, by the rules of HTML: names can be in upper or lower case, a value can be in double quotes, in single quotes or without quotes, and the first of several `src` attributes counts. There are no tags in comments, in the content of `<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>` or `<noframes>`, or after the start of a tag or comment that is not closed. The address is the attribute's value after these steps: decode the character references that end in `;`, remove spaces and control characters (U+0000 to U+0020) from both ends, remove every tab and line break, and replace each `\` with `/`.
+
+It follows that nothing in a code span, a code block or an HTML comment is a reference, nor is text with an escape, such as `\![...](...)`. An image in a footnote counts even if nothing refers to the footnote.
+
+### From an Address to a Path
+
+1. Drop everything from the first `?` or `#` on.
+2. If the rest is empty, begins with `//`, or begins with a scheme (an ASCII letter, then any number of ASCII letters, digits, `+`, `-` and `.`, then `:`), it is not a reference to a file of the document.
+3. Drop one `/` from the start, if there is one. The document's directory is the root.
+4. Decode percent-encoding, **once**. A `%` without two hexadecimal digits after it stays as it is.
+5. Drop the segments that are `.`.
+
+The result is the path. If it is not valid UTF-8, or Section 23.9 does not allow it, the reference records nothing, and implementations SHOULD warn if the path is in an assets directory. So `assets/%2e%2e/x.png` is refused as `assets/../x.png` is: `..` is never resolved. Nothing else is changed. In particular, a character that was percent-encoded is not normalized to NFC, and `assets//x.png` is not the same path as `assets/x.png`.
+
+Since percent-encoding is always decoded, `assets/a%20b.png` refers to the file `a b.png`, whether or not it exists, and never to a file whose name has a literal `%20` in it. A reference to that file is written `assets/a%2520b.png`, which is also what a browser needs.
+
+A path is **in** a directory if it begins with the directory's own path and a `/`, and does not end there. `.` segments and empty segments in the directory's path, as in `./assets/`, are ignored. No path is in a directory that has no other segments, so `.` in `assets_dirs` has no effect here. The assets directories are those in `assets_dirs`, and the directory of each entry in the HEAD revision's asset list, up to the last `/` of its path. The latter keep an asset that is still referenced when `assets_dirs` no longer lists its directory.
+
+### What Is Recorded
+
+For each distinct referenced path in an assets directory (Section 23.2 — repeats of the same path collapse to one entry):
+
+1. If the path exists as a file: compute the SHA256 hash of the file contents, write the blob to `asset-blobs/<hash>` if not already present, and record the path, hash, and size as an asset entry on the new revision.
 2. If the path does not exist on disk: implementations SHOULD warn but MUST NOT fail the commit. If the HEAD revision's asset list already has an entry for this path, that entry MUST be carried forward unchanged into the new revision's asset list — a file that is transiently missing but still referenced is not a de-reference (Section 23.7's **missing** category exists precisely to describe this state without altering history). If HEAD has no entry for this path either (the asset was never successfully tracked), the new revision simply has no entry for it, the same as any other never-committed asset.
 
 The asset list is **derived** from the references in the committed content. It is not a manifest the user curates; there is no separate operation to add or remove an asset entry.
 
+This applies when a revision is created. The asset list of an existing revision is what it says, and is never derived again: implementations MUST NOT reject or change a revision because a scan of its content gives other paths. Files that were missing at the commit are one reason for that, and revisions from before these rules are another.
+
 ### Warning on Untracked Image References
 
-A reference outside every configured `assets_dirs` produces no asset entry and no signal from the scan above: it is invisible, since the recognized-forms patterns are anchored on `<dir>` and never match a path outside the configured list. The CLI warns about such image references when committing (CLI §15.1). That warning is not part of the document format, and it never changes which asset entries a revision records.
+A reference outside every assets directory produces no asset entry. The CLI warns about such image references when committing (CLI §15.1). That warning is not part of the document format, and it never changes which asset entries a revision records.
 
 ### De-referenced Assets
 
@@ -1691,7 +1717,7 @@ Verification of received asset blobs is defined in protocol §5.3 (sync) and Sec
 - One side removed a path, the other didn't change it: accept the removal, unless the merged Markdown still references the path. Then the entry is kept unchanged, and this is not a conflict. (For example, the text that dropped the reference lost under Section 8.2.1 or 8.3.5, or the other side added a second reference.)
 - One side removed a path, the other modified it: conflict. Report to the user; default to keeping the modified version.
 
-The *set of paths* in a merge revision's asset list comes from scanning the merged Markdown, exactly as for an ordinary commit (Section 23.3) — derivation is authoritative for membership. The list-merge rules above resolve only which *hash* a path takes when both sides changed it. A path that survives list merge but is absent from the merged text is not carried forward.
+The *set of paths* in a merge revision's asset list comes from scanning the merged Markdown for references, as defined in Section 23.3 — derivation is authoritative for membership. An entry of either parent is kept if the merged Markdown references its path, whatever directory it is in: `assets_dirs` is not synced, so a merge MUST NOT depend on it. A referenced path that neither parent has an entry for gets none. The list-merge rules above resolve only which *hash* a path takes when both sides changed it. A path that survives list merge but is absent from the merged text is not carried forward.
 
 Sync order, pull-side negotiation (`haveAssetHashes`), the GraphQL fields that carry blobs, and HTTP serving of hosted assets are defined in protocol §5.
 
@@ -1714,6 +1740,8 @@ Asset state is classified into the following categories, each defined against th
 | **de-referenced** | In the head revision's asset list, no longer referenced by the working copy Markdown |
 | **missing** | Referenced in the working copy Markdown, absent from disk |
 
+References are those that a commit looks at: in the working copy's canonicalized Markdown, to paths in the assets directories (Section 23.3). An entry of the head revision is referenced if the Markdown references its path, whatever directory it is in.
+
 Because multiple documents commonly share an assets directory (Section 23.1), a disk-scan definition would attribute one document's files to another; defining every category against the revision's own asset list avoids this. The CLI's `verso status` reports these categories (CLI §15.3).
 
 ## 23.8 Garbage Collection
@@ -1723,7 +1751,7 @@ Pruning old asset blobs reclaims disk space, but makes recovery of the pruned hi
 ## 23.9 Constraints
 
 - Assets MUST reside under a configured assets directory. Subdirectories are permitted (e.g., `assets/figures/fig1.png`).
-- Implementations MUST NOT allow paths containing `..` segments, absolute paths, the `:` character, or a line break (`LF`, `U+000A`, or `CR`, `U+000D`), on commit, in a sync payload, in a bundle, or on an HTTP request. The `:` restriction keeps `path` unambiguous as the first field of the `asset:<path>:<hash>:<size>` preimage and storage-format line (Section 4.1.1). The line-break restriction exists for the same reason: both characters are legal in filenames on Unix, but the preimage and storage format are LF-delimited line-oriented text (Section 4.1.1, Section 4.1.2), so an unescaped line break in `path` would inject extra lines into the format or make the revision unparsable. At commit time a reference MUST additionally resolve inside one of the configured `assets_dirs`; afterward the recorded asset list is the allowlist and no directory test is needed.
+- Implementations MUST NOT allow paths containing `..` segments, absolute paths, the `:` character, the `\` character, or a line break (`LF`, `U+000A`, or `CR`, `U+000D`), on commit, in a sync payload, in a bundle, or on an HTTP request. On commit, this applies to the path after percent-decoding (Section 23.3). `\` separates directories on Windows, so `a\..\b` would lead out of a directory there. The `:` restriction keeps `path` unambiguous as the first field of the `asset:<path>:<hash>:<size>` preimage and storage-format line (Section 4.1.1). The line-break restriction exists for the same reason: both characters are legal in filenames on Unix, but the preimage and storage format are LF-delimited line-oriented text (Section 4.1.1, Section 4.1.2), so an unescaped line break in `path` would inject extra lines into the format or make the revision unparsable. At commit time a reference MUST additionally be in one of the assets directories (Section 23.3); afterward the recorded asset list is the allowlist and no directory test is needed.
 - Asset hashing operates on bytes. File I/O belongs in the CLI, not in `verso-core`, which is kept free of filesystem access so it continues to compile for `wasm32-unknown-unknown`.
 - There is no maximum individual asset size defined here, but implementations MAY impose limits and SHOULD document them.
 - Asset metadata is part of the revision object. Asset binary content is stored separately, content-addressed by hash, and is NOT included in `.verso.<stem>/objects/`.

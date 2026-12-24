@@ -342,7 +342,7 @@ Check the document. Integrity checks cover the store: structure, config, objects
 - **V-02, dead in-document heading links.** Every Markdown link whose destination is a fragment only (`[text](#some-heading)`, or a reference definition whose destination is `#some-heading`) should match the anchor ID of a heading in the same document; one that doesn't is a warning naming the line and the fragment, with the closest heading ID when one is a likely typo: `line 42: link #instalation matches no heading (did you mean #installation?)`. Heading IDs are the ones the reader assigns: [github-slugger](https://github.com/Flet/github-slugger) applied to each heading's text content (image alt text and line breaks contribute nothing), in document order, with `-1`, `-2`, … appended to repeats. Headings written as raw HTML blocks count: an explicit `id` attribute is used as-is and doesn't advance the repeat counter, and one without an `id` is slugged from its text. Character references in raw HTML headings decode as in HTML (the full HTML5 named-entity table), except that legacy references written without a semicolon (`&copy`) MAY be left undecoded. Raw HTML headings inside a paragraph, and raw HTML `<a href>` links, are not checked. Links with anything before the `#` (`other.md#x`, URLs), a bare `#`, and `#top` are not checked, nor are links inside code spans or code blocks. The fragment is percent-decoded before matching.
 - **V-03, asset missing but recoverable.** A referenced asset that is not on disk, but is in the HEAD revision's asset list with its blob in `asset-blobs/`, is a warning naming the blob to copy back.
 
-V-01 and V-03 look only at the asset paths a commit of the working copy would track (spec §23.3), each reported once, at the line of its first reference. As in a commit, and unlike V-02, references inside code spans and code blocks count. An asset that is on disk is never reported, committed or not. One that is in HEAD's list with its blob missing gets the integrity error above and neither warning. Implementations MUST NOT derive these warnings from a listing of `asset-blobs/`, which keeps superseded blobs, or of an assets directory, which several documents can share.
+V-01 and V-03 look only at the asset paths a commit of the working copy would track (spec §23.3), each reported once, at the line of its first reference. References are found as in a commit, so there are none in code, HTML comments or front matter, and the message has the path after percent-decoding. An asset that is on disk is never reported, committed or not. One that is in HEAD's list with its blob missing gets the integrity error above and neither warning. Implementations MUST NOT derive these warnings from a listing of `asset-blobs/`, which keeps superseded blobs, or of an assets directory, which several documents can share.
 
 `--strict` exits 1 when there are warnings; without it, warnings are printed and only integrity errors set the exit code. `--json` replaces the human-readable report on stdout with a JSON array holding one object per finding: `rule` (`"V-01"`, `"V-02"`, `"V-03"`, or `"store"` / `"content"` for integrity and working-copy findings), `severity` (`"error"`, `"warning"` or `"info"`; `info` never affects the exit code), `line` (1-based, or `null`), `message`, and `suggestion` (for example `"#installation"`) when there is one. The two flags combine. A non-zero exit still writes a one-line reason to stderr under `--json`, so read findings from stdout and don't expect stderr to be empty.
 
@@ -768,7 +768,20 @@ Asset handling in the document format (the asset list, scanning, and transfer sc
 
 ## 15.1 Commit and Status Reporting
 
-**Untracked image references.** A reference outside every configured `assets_dirs` produces no asset entry and no signal from the scan in spec §23.3. To surface this, `verso commit`, and `verso new` on an existing file, SHOULD additionally scan the canonicalized content for **image** references — `![...](...)` and `<img ... src="...">` only, not the link form — whose target is a relative local path, independent of `assets_dirs`. For each such path that is not already recorded by the scan in spec §23.3, has at least one directory component, is not an absolute URL or data URI (anything with a URI scheme, e.g. `https:`, `mailto:`, `data:`), is not fragment-only (`#heading`), passes the path constraints of spec §23.9, and exists as a file on disk, implementations SHOULD warn, e.g.:
+**Images.** `verso commit`, and `verso new` on an existing file, record the images and other media that the document shows from its assets directories, as defined in spec §23.3: Markdown images in every form, and `<img>`, `<video>`, `<audio>` and `<source>` with a `src`. Images in code, HTML comments and front matter, and escaped ones (`\![a](assets/a.png)`), aren't shown and aren't recorded.
+
+Percent-encoding in an address is decoded once, as a browser does: `![a](assets/my%20chart.png)` is the file `my chart.png`. If the name of a file itself has a `%20` in it, write `%2520`. Otherwise the image isn't recorded, and the command warns that the file with the space is missing.
+
+These warnings don't fail the command:
+
+```
+warning: referenced asset not found on disk: assets/my chart.png
+warning: skipping invalid asset path: assets/../chart.png
+```
+
+The second is for a path that spec §23.9 doesn't allow. Both show the path after percent-decoding, with `U+FFFD` in place of control characters.
+
+**Untracked image references.** An image outside every assets directory gets no asset entry. To surface this, both commands SHOULD also warn about each **image** (Markdown images and `<img>`, not links or other media) that spec §23.3 finds to refer to a file of the document, if its path is allowed by spec §23.9, is in no assets directory, has at least one directory component, and exists as a file on disk, e.g.:
 
 ```
 warning: image 'images/screenshot.png' is not in a tracked assets directory

@@ -863,12 +863,12 @@ pub fn merge_asset_lists(
 }
 
 /// Asset list for a merge revision: [`merge_asset_lists`], then keep only the
-/// paths `canonical` (the merged text) references (Section 23.3). References
-/// are scanned under `assets_dirs` (the document's configured asset
-/// directories, relative to its root) plus the directory of every candidate
-/// path. An entry one side removed and the other left unchanged is kept if the
-/// merged text still references it. Returns the sorted asset list and the
-/// stats, with conflicts limited to paths that survived the text filter.
+/// paths that `canonical` (the merged text) shows (Section 23.3). An entry one
+/// side removed and the other left unchanged is kept if the merged text still
+/// shows it. No configuration is involved: it isn't synced, so two replicas
+/// could otherwise merge the same parents to different revisions. Returns the
+/// sorted asset list and the stats, with conflicts limited to paths that
+/// survived the text filter.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_revision_assets(
     canonical: &str,
@@ -879,9 +879,8 @@ pub fn merge_revision_assets(
     right_rev: &str,
     left_created_at: &str,
     right_created_at: &str,
-    assets_dirs: &[String],
 ) -> (Vec<crate::objects::AssetEntry>, AssetMergeStats) {
-    let (mut candidates, mut stats) = merge_asset_lists(
+    let (mut assets, mut stats) = merge_asset_lists(
         base_assets,
         left_assets,
         right_assets,
@@ -894,126 +893,29 @@ pub fn merge_revision_assets(
     // The list merge accepts a removal when the other side left the entry
     // alone, but the text that dropped the reference may have lost to LWW.
     // Membership comes from the merged text (§23.5), so put such entries back
-    // and let the text filter below decide.
+    // and let the text decide.
     let paths = |assets: &[crate::objects::AssetEntry]| -> HashSet<String> {
         assets.iter().map(|a| a.path.clone()).collect()
     };
-    let (kept, left, right) = (paths(&candidates), paths(left_assets), paths(right_assets));
-    let removed: Vec<&crate::objects::AssetEntry> = base_assets
+    let (kept, left, right) = (paths(&assets), paths(left_assets), paths(right_assets));
+    let removed = base_assets
         .iter()
         .filter(|a| !kept.contains(&a.path))
-        .filter(|a| left.contains(&a.path) || right.contains(&a.path))
-        .collect();
-    candidates.extend(
-        at_reference_targets(canonical, removed)
-            .into_iter()
-            .cloned(),
-    );
+        .filter(|a| left.contains(&a.path) || right.contains(&a.path));
+    assets.extend(removed.cloned());
 
-    let refs = referenced_asset_paths(canonical, &candidates, assets_dirs);
+    let refs = crate::assets::references(canonical);
+    assets.retain(|a| refs.contains(&a.path));
+    assets.sort_by(|a, b| a.path.cmp(&b.path));
 
-    // A conflict whose path doesn't survive the text-membership filter below
-    // never lands in the revision, so it shouldn't count as a reported
-    // conflict either — otherwise the reported count wouldn't match what
-    // `verso show` displays for the merge revision's asset list.
+    // A conflict whose path didn't survive that never lands in the revision, so
+    // it shouldn't count as a reported conflict either — otherwise the reported
+    // count wouldn't match what `verso show` displays for the merge revision's
+    // asset list.
     stats.conflicted_paths.retain(|p| refs.contains(p));
     stats.conflicts = stats.conflicted_paths.len();
 
-    let mut assets: Vec<crate::objects::AssetEntry> = candidates
-        .into_iter()
-        .filter(|a| refs.contains(&a.path))
-        .collect();
-    assets.sort_by(|a, b| a.path.cmp(&b.path));
-
     (assets, stats)
-}
-
-/// The `entries` whose path appears in `canonical` where an asset reference puts
-/// its target: after `](` or `="` / `='`, with an optional `.`, `/` or `./`.
-///
-/// A cheap superset of what [`referenced_asset_paths`] finds for these entries.
-/// That scan runs over the whole text once per asset directory, so a merge that
-/// removes thousands of assets must not hand it every removed directory.
-fn at_reference_targets<'a>(
-    canonical: &str,
-    mut entries: Vec<&'a crate::objects::AssetEntry>,
-) -> Vec<&'a crate::objects::AssetEntry> {
-    if entries.is_empty() {
-        return entries;
-    }
-    // Where a target starts, any number of paths can match, each a prefix of
-    // the next. In sorted order they are the last path not after the text, or
-    // paths that one extends, so link each path to the longest one it extends.
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let paths: Vec<&[u8]> = entries.iter().map(|a| a.path.as_bytes()).collect();
-    let mut extends: Vec<Option<usize>> = Vec::with_capacity(paths.len());
-    for (i, path) in paths.iter().enumerate() {
-        let mut link = i.checked_sub(1);
-        while let Some(j) = link.filter(|&j| !path.starts_with(paths[j])) {
-            link = extends[j];
-        }
-        extends.push(link);
-    }
-
-    let mut found = vec![false; paths.len()];
-    let text = canonical.as_bytes();
-    for (i, pair) in text.windows(2).enumerate() {
-        if !matches!(pair, b"](" | b"=\"" | b"='") {
-            continue;
-        }
-        let target = &text[i + 2..];
-        for prefix in [&b""[..], b".", b"/", b"./"] {
-            let Some(rest) = target.strip_prefix(prefix) else {
-                continue;
-            };
-            let Some(last) = paths.partition_point(|p| *p <= rest).checked_sub(1) else {
-                continue;
-            };
-            let shared = paths[last]
-                .iter()
-                .zip(rest)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let mut link = Some(last);
-            while let Some(j) = link {
-                if paths[j].len() <= shared {
-                    if found[j] {
-                        break; // and so is everything it extends
-                    }
-                    found[j] = true;
-                }
-                link = extends[j];
-            }
-        }
-    }
-    entries
-        .into_iter()
-        .zip(found)
-        .filter_map(|(entry, found)| found.then_some(entry))
-        .collect()
-}
-
-/// The paths `canonical` references under `assets_dirs` plus the directory of
-/// each entry in `assets`, so a path tracked under a directory since narrowed
-/// out of config is still recognized.
-pub(crate) fn referenced_asset_paths(
-    canonical: &str,
-    assets: &[crate::objects::AssetEntry],
-    assets_dirs: &[String],
-) -> std::collections::HashSet<String> {
-    let mut dirs = assets_dirs.to_vec();
-    let mut seen: HashSet<&str> = assets_dirs.iter().map(String::as_str).collect();
-    for entry in assets {
-        if let Some(idx) = entry.path.rfind('/') {
-            let prefix = &entry.path[..idx];
-            if seen.insert(prefix) {
-                dirs.push(prefix.to_string());
-            }
-        }
-    }
-    crate::objects::scan_asset_references(canonical, &dirs)
-        .into_iter()
-        .collect()
 }
 
 /// Return a deterministic merge timestamp: max(parent timestamps) + 1ms.
@@ -2715,7 +2617,6 @@ mod tests {
                 "bbb",
                 deleted_ts,
                 kept_ts,
-                &["assets".to_string()],
             );
             assert_eq!(assets, expected);
             assert_eq!(asset_stats.conflicts, 0);
@@ -2750,94 +2651,75 @@ mod tests {
                 "bbb",
                 EARLIER,
                 LATER,
-                &["assets".to_string()],
             );
             assert_eq!(assets, base_assets);
             assert_eq!(asset_stats.conflicts, 0);
         }
     }
 
-    /// Every reference form the exact scan accepts must get through the
-    /// prefilter, or a removed entry the text still references would be lost.
+    /// One side removed the reference and the entry, the other changed the file:
+    /// a conflict in the lists. The merged text has no reference, so there is
+    /// nothing to report, or the count wouldn't match what `verso show` displays.
     #[test]
-    fn test_at_reference_targets_covers_every_reference_form() {
-        for path in ["assets/a.png", "my images/a.png", ".img/é/it's.png"] {
-            let entry = asset(path, "hash");
-            for text in [
-                format!("é![x]({path})\n"),
-                format!("![x](./{path})"),
-                format!("![x](/{path})"),
-                format!("![x](.{path})"),
-                format!("<img src=\"{path}\">"),
-                format!("<VIDEO controls src='./{path}'></VIDEO>"),
-            ] {
-                let entries = std::slice::from_ref(&entry);
-                let exact = referenced_asset_paths(&text, entries, &[]).contains(path);
-                let found = at_reference_targets(&text, vec![&entry]).len() == 1;
-                // The HTML form can't hold a path containing a quote.
-                assert!(exact || path.contains('\''), "{text}");
-                assert!(found, "{text}");
-            }
-        }
-        let entry = asset("assets/a.png", "hash");
-        for text in ["", "assets/a.png", "![x](assets/b.png)", "![x](", "src=\""] {
-            assert!(at_reference_targets(text, vec![&entry]).is_empty());
+    fn test_merge_revision_assets_excludes_conflict_dropped_by_the_text() {
+        let base = [asset("assets/a.png", "old")];
+        let changed = [asset("assets/a.png", "new")];
+        let text = "# Doc\n\nno reference here\n";
+        let (assets, stats) =
+            merge_revision_assets(text, &base, &[], &changed, "aaa", "bbb", EARLIER, EARLIER);
+        assert_eq!(assets, []);
+        assert_eq!(stats, AssetMergeStats::default());
+    }
+
+    /// Old entries, whose path no reference has any more, go; new ones stay,
+    /// however the image is written and whatever directory it is in.
+    #[test]
+    fn test_merge_revision_assets_finds_every_reference_form() {
+        let entries = [
+            "assets/a b.png",
+            "assets/a%20b.png",
+            "media/b.png",
+            "x/c.png",
+        ];
+        let entries = entries.map(|path| asset(path, "hash"));
+        let text = "![a](assets/a%20b.png \"T\") ![b]\n\n`![c](x/c.png)`\n\n[b]: <media/b.png>\n";
+        for (left, right) in [(&entries[..], &[][..]), (&[][..], &entries[..])] {
+            let (assets, _) =
+                merge_revision_assets(text, &[], left, right, "aaa", "bbb", EARLIER, LATER);
+            assert_eq!(assets, [entries[0].clone(), entries[2].clone()]);
         }
     }
 
-    /// Paths that extend one another, against a plain substring check: every
-    /// set of paths and every target over a small alphabet.
+    /// The text is read once, not once per asset or directory.
     #[test]
-    fn test_at_reference_targets_with_nested_paths() {
-        let all: Vec<_> = ["/", "a", "a/", "a/a", "a/ab", "a/b", "ab", "b"]
-            .map(|path| asset(path, "hash"))
-            .into();
-        for mask in 0u32..1 << all.len() {
-            let entries: Vec<_> = (0..all.len())
-                .filter(|i| mask >> i & 1 == 1)
-                .map(|i| &all[i])
-                .collect();
-            for target in [
-                "", "a", "a/", "a/a", "a/ab", "a/abb", "a/b", "ab", "b", "./a/b", "/", "c",
-            ] {
-                let text = format!("![x]({target}");
-                let expected: Vec<_> = entries
-                    .iter()
-                    .copied()
-                    .filter(|e| {
-                        ["", ".", "/", "./"]
-                            .iter()
-                            .any(|p| text.starts_with(&format!("![x]({p}{}", e.path)))
-                    })
-                    .collect();
-                assert_eq!(at_reference_targets(&text, entries.clone()), expected);
-            }
-        }
-    }
-
-    /// Thousands of removed directories the text no longer mentions must not
-    /// reach the per-directory scan; the one it still references must.
-    #[test]
-    fn test_merge_removing_many_asset_dirs_scans_only_referenced() {
-        let base_assets: Vec<_> = (0..4000)
+    fn test_merge_revision_assets_with_many_assets() {
+        let base_assets: Vec<_> = (0..20_000)
             .map(|i| asset(&format!("assets/{i}/a.png"), "hash"))
             .collect();
-        let text = "![x](assets/17/a.png)\n";
-        let targets = at_reference_targets(text, base_assets.iter().collect());
-        assert_eq!(targets, [&base_assets[17]]);
-
-        let (assets, stats) = merge_revision_assets(
-            text,
-            &base_assets,
-            &[],
-            &base_assets,
-            "aaa",
-            "bbb",
-            EARLIER,
-            LATER,
-            &["assets".to_string()],
-        );
-        assert_eq!(assets, [base_assets[17].clone()]);
-        assert_eq!(stats.conflicts, 0);
+        let mut sorted = base_assets.clone();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        let text: String = (0..20_000)
+            .map(|i| format!("![x](assets/{i}/a.png)\n"))
+            .collect();
+        for (text, expected) in [
+            (&text[..], sorted),
+            ("![x](assets/17/a.png)\n", vec![base_assets[17].clone()]),
+        ] {
+            let started = std::time::Instant::now();
+            let (assets, stats) = merge_revision_assets(
+                text,
+                &base_assets,
+                &[],
+                &base_assets,
+                "aaa",
+                "bbb",
+                EARLIER,
+                LATER,
+            );
+            assert_eq!(assets, expected);
+            assert_eq!(stats.conflicts, 0);
+            // Far more than it takes, and far less than a scan per asset would.
+            assert!(started.elapsed().as_secs() < 20);
+        }
     }
 }

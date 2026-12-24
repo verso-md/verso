@@ -1,0 +1,721 @@
+{
+  "specVersion": "1.0",
+  "fixtureSetVersion": 1,
+  "cases": [
+    {
+      "id": "image/inline",
+      "section": "23.3",
+      "description": "an inline image",
+      "content": "![a](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/title",
+      "section": "23.3",
+      "description": "each kind of title, also on the next line",
+      "content": "![a](assets/a.png \"T\")\n![b](assets/b.png 'T')\n![c](assets/c.png (T))\n![d](assets/d.png\n\"T\")\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png",
+          "assets/c.png",
+          "assets/d.png"
+        ]
+      }
+    },
+    {
+      "id": "image/reference",
+      "section": "23.3",
+      "description": "full, collapsed and shortcut references",
+      "content": "![a][One] ![two][] ![three]\n\n[one]: assets/a.png \"T\"\n[two]: <assets/b.png>\n[three]: ./assets/c.png\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png",
+          "assets/c.png"
+        ]
+      }
+    },
+    {
+      "id": "image/reference-first-definition",
+      "section": "23.3",
+      "description": "the first of two definitions counts",
+      "content": "![a]\n\n[a]: assets/x.png\n[a]: assets/y.png\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/definition-only",
+      "section": "23.3",
+      "description": "a definition without an image shows nothing",
+      "content": "[a]: assets/x.png\n\n[a]\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "image/angle-brackets",
+      "section": "23.3",
+      "description": "a destination in angle brackets can have spaces",
+      "content": "![a](<assets/x.png>) ![b](<assets/a b.png>)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a b.png",
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/space",
+      "section": "23.3",
+      "description": "without them, a space means that it isn't an image",
+      "content": "![a](assets/a b.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "image/parentheses",
+      "section": "23.3",
+      "description": "balanced and escaped parentheses belong to the destination",
+      "content": "![a](assets/x(1).png) ![b](assets/y\\(2.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x(1).png",
+          "assets/y(2.png"
+        ]
+      }
+    },
+    {
+      "id": "image/brackets-in-alt-text",
+      "section": "23.3",
+      "description": "brackets and a link in the alt text",
+      "content": "![a [b] [c](u)](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/alt-text-over-lines",
+      "section": "23.3",
+      "description": "the alt text can go over a line break",
+      "content": "![a\nb](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/in-alt-text",
+      "section": "23.3",
+      "description": "only the outer of two nested images is shown",
+      "content": "![a ![b](assets/y.png) <img src=\"assets/z.png\">](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/in-link",
+      "section": "23.3",
+      "description": "an image as the text of a link",
+      "content": "[![a](assets/x.png)](https://example.com)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/character-reference",
+      "section": "23.3",
+      "description": "character references in a destination are decoded",
+      "content": "![a](assets/a&amp;b.png) ![b](assets/&eacute;.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a&b.png",
+          "assets/\u00e9.png"
+        ]
+      }
+    },
+    {
+      "id": "image/in-blocks",
+      "section": "23.3",
+      "description": "images in headings, quotes, lists, tables and footnotes",
+      "content": "# ![a](assets/a.png)\n\n> ![b](assets/b.png\n> \"T\")\n\n- [ ] ![c](assets/c.png)\n\n| h |\n|---|\n| ![d\\|d](assets/d.png) |\n\nx[^1]\n\n[^1]: ![e](assets/e.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png",
+          "assets/c.png",
+          "assets/d.png",
+          "assets/e.png"
+        ]
+      }
+    },
+    {
+      "id": "image/table-extra-cell",
+      "section": "23.3",
+      "description": "GFM drops cells beyond the header's",
+      "content": "| h |\n|---|\n| a | ![b](assets/x.png) |\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "image/unused-footnote",
+      "section": "23.3",
+      "description": "a footnote counts even if nothing refers to it",
+      "content": "[^1]: ![a](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "image/repeated",
+      "section": "23.3",
+      "description": "one entry for a path, however it is written",
+      "content": "![a](assets/x.png) ![b](./assets/x.png \"T\") ![c](assets/%78.png)\n\n<img src=\"assets/x.png\">\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "link",
+      "section": "23.3",
+      "description": "a link shows nothing",
+      "content": "[a](assets/x.png) <a href=\"assets/x.png\">b</a>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "hidden/code",
+      "section": "23.3",
+      "description": "code spans and code blocks",
+      "content": "`![a](assets/x.png)` ``<img src=\"assets/x.png\">``\n\n```\n![a](assets/x.png)\n```\n\n~~~html\n<img src=\"assets/x.png\">\n~~~\n\n    ![a](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "hidden/comment",
+      "section": "23.3",
+      "description": "HTML comments, as a block and in a line",
+      "content": "<!-- ![a](assets/x.png) -->\n\n<!--\n\n<img src=\"assets/x.png\">\n\n-->\n\nb <!-- <img src=\"assets/x.png\"> --> c\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "hidden/escaped",
+      "section": "23.3",
+      "description": "`\\!` makes it a link, and `\\[` and `\\<` make it text",
+      "content": "\\![a](assets/x.png) !\\[a](assets/x.png) \\<img src=\"assets/x.png\">\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "hidden/front-matter",
+      "section": "23.3",
+      "description": "YAML front matter at the start is not Markdown",
+      "content": "---\ncover: \"![a](assets/y.png)\"\n\nb: 1\n---\n![a](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "hidden/toml-front-matter",
+      "section": "23.3",
+      "description": "the same with TOML",
+      "content": "+++\ncover = \"![a](assets/y.png)\"\n+++\n![a](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "hidden/no-front-matter",
+      "section": "23.3",
+      "description": "`---` without another is a thematic break",
+      "content": "---\n![a](assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/quotes",
+      "section": "23.3",
+      "description": "double and single quotes",
+      "content": "<img src=\"assets/a.png\" alt=\"a > b\"> <img alt='' src='assets/b.png'/>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png"
+        ]
+      }
+    },
+    {
+      "id": "html/unquoted",
+      "section": "23.3",
+      "description": "a value without quotes",
+      "content": "a <img src=assets/x.png> b\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/unquoted-in-block",
+      "section": "23.3",
+      "description": "the same in an HTML block",
+      "content": "<div>\n<img src=assets/x.png width=10>\n</div>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/case-and-spacing",
+      "section": "23.3",
+      "description": "names in any case, spaces around `=`, and line breaks",
+      "content": "<p>\n<IMG\n  alt = \"a\"\n  SRC = \"assets/x.png\">\n</p>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/in-quote",
+      "section": "23.3",
+      "description": "a tag over two lines of a block quote",
+      "content": "> a <img\n> src=\"assets/x.png\">\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/media",
+      "section": "23.3",
+      "description": "`<video>`, `<audio>` and `<source>`",
+      "content": "<video src=\"assets/a.mp4\"></video>\n\n<audio><source src=\"assets/b.ogg\"></audio>\n\n<audio src=\"assets/c.mp3\"></audio>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.mp4",
+          "assets/b.ogg",
+          "assets/c.mp3"
+        ]
+      }
+    },
+    {
+      "id": "html/other-names",
+      "section": "23.3",
+      "description": "other attributes and elements",
+      "content": "<img data-src=\"assets/x.png\" alt=\"src='assets/x.png'\">\n\n<audio-player src=\"assets/x.png\"></audio-player>\n\n<img srcset=\"assets/x.png 2x\">\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "html/first-src",
+      "section": "23.3",
+      "description": "the first of two `src` attributes counts, even if it is empty",
+      "content": "<img src=\"assets/x.png\" src=\"assets/y.png\">\n\n<div>\n<img src src=\"assets/z.png\">\n</div>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/value",
+      "section": "23.3",
+      "description": "character references are decoded, and what browsers ignore or change in an address",
+      "content": "<img src=\" assets/a&amp;b.png \">\n\n<div>\n<img src=\"assets/c\nd.png\">\n<img src=\"assets\\e.png\">\n</div>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a&b.png",
+          "assets/cd.png",
+          "assets/e.png"
+        ]
+      }
+    },
+    {
+      "id": "html/text-only-elements",
+      "section": "23.3",
+      "description": "there are no tags in scripts and the like",
+      "content": "<script>\nlet a = '<img src=\"assets/y.png\">';\n</script>\n\n<div>\n<textarea><img src=\"assets/z.png\"></textarea>\n<img src=\"assets/x.png\">\n</div>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/short-comments",
+      "section": "23.3",
+      "description": "`<!-->` is a whole comment",
+      "content": "<!--> <img src=\"assets/x.png\"> -->\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "html/markdown-inside",
+      "section": "23.3",
+      "description": "Markdown between HTML blocks",
+      "content": "<details>\n<summary>a</summary>\n\n![a](assets/x.png \"T\")\n\n</details>\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "path/percent-encoded",
+      "section": "23.3",
+      "description": "percent-encoding is decoded",
+      "content": "![a](assets/with%20space.png) ![b](%61ssets%2Fb%C3%A9.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/b\u00e9.png",
+          "assets/with space.png"
+        ]
+      }
+    },
+    {
+      "id": "path/percent-encoded-html",
+      "section": "23.3",
+      "description": "in HTML too",
+      "content": "<img src=\"assets/with%20space.png\">\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/with space.png"
+        ]
+      }
+    },
+    {
+      "id": "path/decoded-once",
+      "section": "23.3",
+      "description": "`%2520` stands for a file that has `%20` in its name",
+      "content": "![a](assets/a%2520b.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a%20b.png"
+        ]
+      }
+    },
+    {
+      "id": "path/not-an-encoding",
+      "section": "23.3",
+      "description": "a `%` without two hex digits stays",
+      "content": "![a](assets/100%.png) ![b](assets/%zz.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/%zz.png",
+          "assets/100%.png"
+        ]
+      }
+    },
+    {
+      "id": "path/not-utf-8",
+      "section": "23.3",
+      "description": "bytes that aren't UTF-8 are no path",
+      "content": "![a](assets/%ff.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "path/query-and-fragment",
+      "section": "23.3",
+      "description": "`?` and `#` end the path, unless they are encoded",
+      "content": "![a](assets/a.png?v=1#t) ![b](assets/b.png#t?v) ![c](assets/c%3F%23.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png",
+          "assets/c?#.png"
+        ]
+      }
+    },
+    {
+      "id": "path/dot-segments",
+      "section": "23.3",
+      "description": "`.` segments are dropped, also encoded ones",
+      "content": "![a](./assets/a.png) ![b](././assets/./b.png) ![c](assets/%2e/c.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png",
+          "assets/c.png"
+        ]
+      }
+    },
+    {
+      "id": "path/parent",
+      "section": "23.3",
+      "description": "`..` is refused, not resolved, also if encoded",
+      "content": "![a](assets/../x.png) ![b](assets/%2e%2e/x.png) ![c](assets/..%2Fx.png) ![d](assets/a/../x.png) ![e](../assets/x.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "path/root",
+      "section": "23.3",
+      "description": "one `/` at the start is the document's directory",
+      "content": "![a](/assets/x.png) ![b](%2Fassets/y.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/x.png"
+        ]
+      }
+    },
+    {
+      "id": "path/other-places",
+      "section": "23.3",
+      "description": "addresses with a scheme or a host",
+      "content": "![a](https://example.com/assets/x.png) ![b](//assets/x.png) ![c](data:image/png;base64,AAAA) ![d](assets:assets/x.png) <img src=\"\\\\assets\\x.png\">\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "path/forbidden-characters",
+      "section": "23.3",
+      "description": "`:`, `\\` and line breaks, also if encoded",
+      "content": "![a](assets/a:b.png) ![b](assets/a%3Ab.png) ![c](assets/a%0Ab.png) ![d](assets\\\\x.png) ![e](assets/a%5Cb.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "path/unicode-form",
+      "section": "23.3",
+      "description": "a decoded path isn't normalized to NFC",
+      "content": "![a](assets/e%CC%81.png) ![b](assets/\u00e9.png)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/e\u0301.png",
+          "assets/\u00e9.png"
+        ]
+      }
+    },
+    {
+      "id": "directories/other",
+      "section": "23.3",
+      "description": "only paths in the assets directories",
+      "content": "![a](x.png) ![b](images/x.png) ![c](my-assets/x.png) ![d](assetsx.png) ![e](docs/assets/x.png) ![f](assets) ![g](assets/)\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": []
+      }
+    },
+    {
+      "id": "directories/several",
+      "section": "23.3",
+      "description": "several directories, and what is below them",
+      "content": "![a](media/a.png) ![b](docs/img/b/c.png) ![c](docs/d.png) ![d](assets/x.png)\n",
+      "assetsDirs": [
+        "media",
+        "./docs/img/"
+      ],
+      "expected": {
+        "paths": [
+          "docs/img/b/c.png",
+          "media/a.png"
+        ]
+      }
+    },
+    {
+      "id": "directories/with-space",
+      "section": "23.3",
+      "description": "a directory with a space in its name",
+      "content": "![a](my%20images/a.png) ![b](<my images/b.png>)\n",
+      "assetsDirs": [
+        "my images"
+      ],
+      "expected": {
+        "paths": [
+          "my images/a.png",
+          "my images/b.png"
+        ]
+      }
+    }
+  ]
+}

@@ -338,7 +338,7 @@ enum Container {
 /// This is the SPA's rule (remark-frontmatter): from a first line of `---` or
 /// `+++` to the next line like it, whatever is between. pulldown-cmark differs
 /// on blank and missing lines, and on where front matter can be.
-fn front_matter_end(content: &str) -> usize {
+pub(crate) fn front_matter_end(content: &str) -> usize {
     let mut lines = content.split_inclusive('\n');
     let first = lines.next().unwrap_or_default();
     let fence = first.trim_end();

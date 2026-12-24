@@ -12,16 +12,19 @@ use crate::error_code::ErrorCode;
 use crate::heading_links;
 use crate::index;
 use crate::ops::{
-    self, assets_dirs_relative, canonicalize_working_copy, collect_commit_assets,
-    format_contributor_display, format_contributor_record, replace_working_copy,
-    resolve_asset_file, tracked_asset_dirs, write_commit_asset_blobs, AnchorState, AnchorTarget,
-    LogEntry, Notice, NoticeKind,
+    self, canonicalize_working_copy, collect_commit_assets, format_contributor_display,
+    format_contributor_record, replace_working_copy, resolve_asset_file, tracked_asset_dirs,
+    write_commit_asset_blobs, AnchorState, AnchorTarget, LogEntry, Notice, NoticeKind,
 };
 use crate::remote_api::{self, Operation};
-use crate::search::{self, command::SearchArgs};
+use crate::search::{
+    self,
+    command::{printable, SearchArgs},
+};
 use crate::serve;
 use crate::sync::SyncTarget;
 use verso_core::annotations::to_storage_json;
+use verso_core::assets::references;
 use verso_core::canon;
 use verso_core::graph;
 use verso_core::merge;
@@ -1896,40 +1899,6 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
     Ok(md_path)
 }
 
-/// Derive the asset list for a merge revision (Section 23.5 "Merge"):
-/// resolve which hash each contested path takes via [`merge::merge_asset_lists`],
-/// then keep only the paths still referenced in the merged Markdown text —
-/// membership comes from the text (Section 23.3), same as for an ordinary
-/// commit, not from the list merge itself. As with `collect_commit_assets`,
-/// the scan covers both the currently configured `assets_dirs` and the
-/// directory of every candidate path, so a path tracked under a directory
-/// since narrowed out of config is still recognized.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn merge_revision_assets(
-    store: &Store,
-    canonical: &str,
-    base_assets: &[objects::AssetEntry],
-    left_assets: &[objects::AssetEntry],
-    right_assets: &[objects::AssetEntry],
-    left_rev: &str,
-    right_rev: &str,
-    left_created_at: &str,
-    right_created_at: &str,
-) -> Result<(Vec<objects::AssetEntry>, merge::AssetMergeStats)> {
-    let dirs = assets_dirs_relative(store)?;
-    Ok(merge::merge_revision_assets(
-        canonical,
-        base_assets,
-        left_assets,
-        right_assets,
-        left_rev,
-        right_rev,
-        left_created_at,
-        right_created_at,
-        &dirs,
-    ))
-}
-
 /// Asset list for a new single-parent revision of `canonical` on a HEAD
 /// carrying `head_assets`, the same list `verso commit` records. Writes the
 /// blobs of freshly read assets, so call it only once the commit will
@@ -2077,16 +2046,16 @@ fn cmd_status(file: PathBuf) -> Result<()> {
             assets.missing.len()
         );
         for f in &assets.new {
-            println!("  new: {}", f);
+            println!("  new: {}", printable(f));
         }
         for f in &assets.modified {
-            println!("  modified: {}", f);
+            println!("  modified: {}", printable(f));
         }
         for f in &assets.dereferenced {
-            println!("  de-referenced: {}", f);
+            println!("  de-referenced: {}", printable(f));
         }
         for f in &assets.missing {
-            println!("  missing: {}", f);
+            println!("  missing: {}", printable(f));
         }
     }
 
@@ -3430,8 +3399,7 @@ pub(crate) fn cmd_merge(
     let mut parents = vec![head.clone(), other.clone()];
     parents.sort();
 
-    let (assets, asset_stats) = merge_revision_assets(
-        &store,
+    let (assets, asset_stats) = merge::merge_revision_assets(
         &canonical,
         &base_assets,
         &head_rev.assets,
@@ -3440,7 +3408,7 @@ pub(crate) fn cmd_merge(
         &other,
         &head_rev.created_at,
         &other_rev.created_at,
-    )?;
+    );
 
     // Per spec Section 12.1: message MUST be "auto-merge" for determinism.
     let id = Revision::compute_id(
@@ -8159,26 +8127,22 @@ fn check_asset_references(
     let mut checked = 0;
     let mut absent = 0;
     let mut findings = Vec::new();
-    for (path, offset) in objects::scan_asset_reference_offsets(&text, &dirs) {
-        // A commit never tracks these.
-        if objects::validate_asset_path(&path).is_err() {
-            continue;
-        }
+    for (path, reference) in references(&text).within(&dirs) {
         checked += 1;
-        if resolve_asset_file(store, &path).is_some() {
+        if resolve_asset_file(store, path).is_some() {
             continue;
         }
         absent += 1;
+        let name = printable(path);
         let (rule, message) = match head_assets.iter().find(|a| a.path == path) {
             None => (
                 Rule::V01,
-                format!("asset {} is not on disk and not in the head revision", path),
+                format!("asset {name} is not on disk and not in the head revision"),
             ),
             Some(entry) if store.asset_blob_exists(&entry.hash) => (
                 Rule::V03,
                 format!(
-                    "asset {} is not on disk; to restore it, copy it from {}",
-                    path,
+                    "asset {name} is not on disk; to restore it, copy it from {}",
                     store.asset_blob_path(&entry.hash).display()
                 ),
             ),
@@ -8187,7 +8151,7 @@ fn check_asset_references(
         findings.push(ValidateFinding {
             rule,
             severity: Severity::Warning,
-            line: Some(text[..offset].matches('\n').count() + 1),
+            line: Some(text[..reference.offset].matches('\n').count() + 1),
             message,
             suggestion: None,
         });
@@ -9352,65 +9316,6 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_revision_assets_excludes_conflict_dropped_by_membership_filter() {
-        // A path can be a genuine list-level conflict (removed on one side,
-        // modified on the other) while the merged text ends up not
-        // referencing it at all — e.g. the side that removed the reference
-        // also "wins" that region of the text merge. The reported conflict
-        // count must reflect the final asset list, not the pre-filter
-        // candidate list, or it won't match what `verso show` displays.
-        let dir = tmp_dir();
-        std::env::set_var("VERSO_AUTHOR_NAME", "Test");
-        std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
-        init_in_dir(&dir);
-        let store = Store::open_for_file(&dir.join("document.md")).unwrap();
-
-        let base_assets = vec![objects::AssetEntry {
-            path: "assets/a.png".to_string(),
-            hash: "a".repeat(64),
-            size: 1,
-        }];
-        // Left removed the reference (and the asset entry); right modified
-        // the asset's hash but left its own copy of the reference untouched.
-        let left_assets: Vec<objects::AssetEntry> = vec![];
-        let right_assets = vec![objects::AssetEntry {
-            path: "assets/a.png".to_string(),
-            hash: "b".repeat(64),
-            size: 2,
-        }];
-        // The merged text (as the real 3-way text merge would produce when
-        // left deletes the reference line and right leaves it untouched
-        // relative to base) no longer references the path.
-        let merged_text = "# Doc\n\nno reference here\n";
-
-        let (assets, stats) = merge_revision_assets(
-            &store,
-            merged_text,
-            &base_assets,
-            &left_assets,
-            &right_assets,
-            "left-rev",
-            "right-rev",
-            "2026-01-01T00:00:00.000Z",
-            "2026-01-01T00:00:00.000Z",
-        )
-        .unwrap();
-
-        assert!(
-            assets.is_empty(),
-            "path absent from merged text must not survive: {:?}",
-            assets
-        );
-        assert_eq!(
-            stats.conflicts, 0,
-            "a conflict whose path was dropped by the membership filter must not be counted"
-        );
-        assert!(stats.conflicted_paths.is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn test_commit_without_message() {
         let dir = tmp_dir();
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
@@ -10132,34 +10037,34 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An entry whose path is no longer allowed. A commit drops it, so `status`
+    /// has to show a change, and none after the commit.
     #[test]
-    fn test_asset_status_does_not_misreport_invalid_head_path_as_dereferenced() {
+    fn test_status_and_commit_agree_on_invalid_head_path() {
         let dir = tmp_dir();
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
         init_in_dir(&dir);
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
-
-        // Simulate a HEAD asset entry whose path would fail today's
-        // validate_asset_path (e.g. from a pre-validation revision), while
-        // the working copy still literally references that same path.
-        let bad_path = "assets/../escape.png";
-        store
-            .overwrite_working_copy(&format!("# Doc\n\n![x]({})\n", bad_path))
-            .unwrap();
-        let canonical = canon::canonicalize(&store.read_working_copy().unwrap());
+        let canonical = "# Doc\n\n![x](assets/../escape.png)\n";
         let head_assets = vec![objects::AssetEntry {
-            path: bad_path.to_string(),
+            path: "assets/../escape.png".to_string(),
             hash: "0".repeat(64),
             size: 1,
         }];
 
-        let status = asset_status(&store, &canonical, &head_assets).unwrap();
-        assert!(
-            status.dereferenced.is_empty(),
-            "an invalid-but-still-referenced path must not be reported as de-referenced: {:?}",
-            status.dereferenced
+        let status = asset_status(&store, canonical, &head_assets).unwrap();
+        assert_eq!(status.dereferenced, ["assets/../escape.png"]);
+        assert!(status.new.is_empty() && status.missing.is_empty());
+
+        let (assets, warnings) = collect_commit_assets(&store, canonical, &head_assets).unwrap();
+        assert!(assets.is_empty());
+        assert_eq!(
+            warnings,
+            ["skipping invalid asset path: assets/../escape.png"]
         );
+        let status = asset_status(&store, canonical, &[]).unwrap();
+        assert_eq!(status, ops::AssetStatus::default());
 
         fs::remove_dir_all(&dir).unwrap();
     }
