@@ -407,12 +407,13 @@ static AGENT: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new
 enum Command {
     /// Create a new verso document, or start tracking an existing Markdown file
     ///
-    /// If the file exists, its text is kept and becomes the first revision.
-    /// Only a byte order mark, line endings (including the final newline),
-    /// trailing whitespace, extra blank lines, and Unicode form are normalized,
-    /// as on every commit. If it doesn't exist, an empty one is created. Fails
-    /// if the document already has a verso store (`.verso.<stem>/`), leaving
-    /// the file and the store untouched.
+    /// If the file exists, its text is kept and becomes the first revision,
+    /// with the images it uses from `assets/`. Only a byte order mark, line
+    /// endings (including the final newline), trailing whitespace, extra blank
+    /// lines, and Unicode form are normalized, as on every commit. If it
+    /// doesn't exist, an empty one is created. Fails if the document already
+    /// has a verso store (`.verso.<stem>/`), leaving the file and the store
+    /// untouched.
     New {
         /// Document stem or .md path (e.g. `notes` or `notes.md`)
         file: PathBuf,
@@ -1799,6 +1800,8 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
     // Follows symlinks, unlike `md_existed`: a dangling link has no text to adopt.
     let adopting = md_path.exists();
 
+    let mut notices = Vec::new();
+
     // Roll back the half-initialized store (and the empty working copy we
     // created) if any later step fails, so a retry doesn't hit "already exists".
     let result = (|| -> Result<(String, bool)> {
@@ -1818,16 +1821,22 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
         let content = store.read_working_copy()?;
         let canonical = canon::canonicalize(&content);
         let content_hash = canon::content_hash(&canonical);
+        // By the rules a commit follows (spec §23.3).
+        let (pending_assets, warnings) = collect_commit_assets(&store, &canonical, &[])?;
+        let warnings = warnings.into_iter();
+        notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
         let (contributor_id, _, _) = ensure_contributor_in_config(&store)?;
 
+        write_commit_asset_blobs(&store, &pending_assets)?;
         store.store_object(&content_hash, canonical.as_bytes())?;
 
+        let assets: Vec<_> = pending_assets.into_iter().map(|p| p.entry).collect();
         let rev_id = Revision::compute_id(
             &[],
             &contributor_id,
             Some("Initial revision"),
             &content_hash,
-            &[],
+            &assets,
         );
         let rev = Revision {
             rev_id: rev_id.clone(),
@@ -1835,7 +1844,7 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
             contributor: contributor_id,
             message: Some("Initial revision".to_string()),
             content_hash,
-            assets: vec![],
+            assets,
             created_at: now_iso8601(),
             session: None,
         };
@@ -1845,6 +1854,7 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
         store.write_head(&rev_id)?;
         Ok((rev_id, undisturbed))
     })();
+    show_notices(&notices, quiet);
     let (rev_id, undisturbed) = match result {
         Ok(created) => created,
         Err(e) => {

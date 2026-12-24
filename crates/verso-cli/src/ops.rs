@@ -76,7 +76,7 @@ pub(crate) enum NoticeKind {
 }
 
 impl Notice {
-    fn new(kind: NoticeKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: NoticeKind, message: impl Into<String>) -> Self {
         let message = message.into();
         Notice { kind, message }
     }
@@ -681,7 +681,8 @@ pub(crate) struct Status {
     /// The contributor of `head`, as shown to people.
     pub(crate) author: String,
     pub(crate) message: Option<String>,
-    /// Whether the text differs from `head`.
+    /// Whether the text or the assets have changes that a commit would record.
+    /// If the assets can't be checked, this is about the text only.
     pub(crate) modified: bool,
     /// Replies included.
     pub(crate) active_comments: usize,
@@ -714,7 +715,7 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
 
         let content = store.read_working_copy()?;
         let canonical = canon::canonicalize(&content);
-        let modified = head_rev.content_hash != canon::content_hash(&canonical);
+        let text_modified = head_rev.content_hash != canon::content_hash(&canonical);
 
         let comments = store.read_comments()?;
         let count = |obj_type: &str, status: &str| {
@@ -729,6 +730,7 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             Ok(assets) => (Some(assets), None),
             Err(e) => (None, Some(e)),
         };
+        let modified = text_modified || assets.as_ref().is_some_and(AssetStatus::has_changes);
 
         Ok(Status {
             head,
@@ -3406,6 +3408,14 @@ pub(crate) struct AssetStatus {
     pub(crate) modified: Vec<String>,
     pub(crate) dereferenced: Vec<String>,
     pub(crate) missing: Vec<String>,
+}
+
+impl AssetStatus {
+    /// Whether a commit would record an asset list other than `HEAD`'s. A
+    /// missing asset doesn't count: a commit keeps its entry, if it has one.
+    fn has_changes(&self) -> bool {
+        !(self.new.is_empty() && self.modified.is_empty() && self.dereferenced.is_empty())
+    }
 }
 
 /// Classify working-copy asset references against the head revision's own

@@ -43,7 +43,7 @@ If no command is given, print usage and exit with code 2.
 
 ## `verso new <stem>`
 
-Create a new verso document, or start tracking an existing Markdown file. Creates `<stem>.md` (if it does not already exist) and `.verso.<stem>/` in the current directory. If `<stem>.md` exists, its content becomes the initial revision, and the file is changed only by canonicalization (spec §3). If the argument ends in `.md`, the extension is stripped before deriving the stem — `verso new notes` and `verso new notes.md` are equivalent.
+Create a new verso document, or start tracking an existing Markdown file. Creates `<stem>.md` (if it does not already exist) and `.verso.<stem>/` in the current directory. If `<stem>.md` exists, its content becomes the initial revision, which records the assets it references as a commit does (spec §23.3), with the same warnings (Section 15.1), and the file is changed only by canonicalization (spec §3). If the argument ends in `.md`, the extension is stripped before deriving the stem — `verso new notes` and `verso new notes.md` are equivalent.
 
 - `verso new notes` → creates `notes.md` + `.verso.notes/`
 - `verso new notes.md` → same as above
@@ -75,6 +75,8 @@ Working copy: <modified|clean>
 Comments: <N> active, <N> resolved
 Suggestions: <N> pending, <N> applied
 ```
+
+The working copy is `modified` if its canonicalized text differs from HEAD's, or if any asset is **new**, **modified** or **de-referenced** (spec §23.7): then `verso commit` records a new revision. A **missing** asset alone leaves it `clean`, as a commit records nothing for it.
 
 ## `verso log [--limit <n>] [--oneline]`
 
@@ -760,14 +762,14 @@ Asset handling in the document format (the asset list, scanning, and transfer sc
 
 ## 15.1 Commit and Status Reporting
 
-**Untracked image references.** A reference outside every configured `assets_dirs` produces no asset entry and no signal from the scan in spec §23.3. To surface this, `verso commit` SHOULD additionally scan the canonicalized content for **image** references — `![...](...)` and `<img ... src="...">` only, not the link form — whose target is a relative local path, independent of `assets_dirs`. For each such path that is not already recorded by the scan in spec §23.3, has at least one directory component, is not an absolute URL or data URI (anything with a URI scheme, e.g. `https:`, `mailto:`, `data:`), is not fragment-only (`#heading`), passes the path constraints of spec §23.9, and exists as a file on disk, implementations SHOULD warn, e.g.:
+**Untracked image references.** A reference outside every configured `assets_dirs` produces no asset entry and no signal from the scan in spec §23.3. To surface this, `verso commit`, and `verso new` on an existing file, SHOULD additionally scan the canonicalized content for **image** references — `![...](...)` and `<img ... src="...">` only, not the link form — whose target is a relative local path, independent of `assets_dirs`. For each such path that is not already recorded by the scan in spec §23.3, has at least one directory component, is not an absolute URL or data URI (anything with a URI scheme, e.g. `https:`, `mailto:`, `data:`), is not fragment-only (`#heading`), passes the path constraints of spec §23.9, and exists as a file on disk, implementations SHOULD warn, e.g.:
 
 ```
 warning: image 'images/screenshot.png' is not in a tracked assets directory
   add "images" to [document] assets_dirs to track it
 ```
 
-This warning MUST NOT fail the commit, consistent with the missing-asset warning in spec §23.3. It MUST NOT be produced for a path that also triggers the missing-asset warning (nonexistent files are that warning's concern, not this one) — the two are mutually exclusive per path. It applies only to images: a plain link (`[...](...)`) to a path outside `assets_dirs` is a deliberate cross-reference in a format built for doc-to-doc links (spec Appendix F.9) and MUST NOT produce this warning. A path with no directory component (an image referenced alongside the document itself, e.g. `![x](screenshot.png)`) MUST NOT produce this warning either — there is no directory to name in the suggested fix, so "not in a tracked assets directory" would misdescribe the situation.
+This warning MUST NOT fail the command, consistent with the missing-asset warning in spec §23.3. It MUST NOT be produced for a path that also triggers the missing-asset warning (nonexistent files are that warning's concern, not this one) — the two are mutually exclusive per path. It applies only to images: a plain link (`[...](...)`) to a path outside `assets_dirs` is a deliberate cross-reference in a format built for doc-to-doc links (spec Appendix F.9) and MUST NOT produce this warning. A path with no directory component (an image referenced alongside the document itself, e.g. `![x](screenshot.png)`) MUST NOT produce this warning either — there is no directory to name in the suggested fix, so "not in a tracked assets directory" would misdescribe the situation.
 
 **De-referenced assets.** `verso commit` MUST NOT report that a commit de-referenced an asset (spec §23.3); `verso status` reports it instead (Section 15.3).
 
