@@ -27,6 +27,8 @@ This builds the UI if it changed, then runs `ui-check` (svelte-check), `ui-test`
 
 The local git hooks are a fast subset, not a full gate: the pre-commit hook runs `just fmt-check`, and the pre-push hook runs `just fmt-check && just lint`. Tests and the UI build only run in the full `just check` and in CI, so run `just check` before pushing anything you want to be confident about.
 
+If you add, update or remove a dependency in `Cargo.lock` or `ui/package-lock.json`, also run `just notices` and commit the result. It rewrites `crates/verso-cli/THIRD-PARTY-NOTICES.txt`, the licenses that ship with the binary, and needs `cargo install --locked cargo-about@0.9.3 --features cli`. It fails if a dependency's license isn't on the allowed list; [Third-party notices](docs/dev/releasing.md#third-party-notices) says what to do then.
+
 ## Workspace layout
 
 verso is a Cargo workspace with two Rust crates plus a Svelte SPA:
@@ -78,7 +80,7 @@ Svelte conventions: use Svelte 5 runes (`$state`, `$derived`, `$effect`). Do not
 - Open a PR from a topic branch. PRs are squash-merged, so the PR title becomes the commit message on `main`.
 - Use a PR title in the form used by recent history, e.g. `Fixes #123: Short description of the change`. Bare descriptions without an issue number are fine for small changes that don't track to an issue.
 - Keep PRs focused. Unrelated cleanups belong in their own PR.
-- CI runs everything in `just check` on every PR, plus a WASM check and a crates.io dry run; all of it must pass before merge.
+- CI runs everything in `just check` on every PR, plus a WASM check, a crates.io dry run and a check of the third-party notices; all of it must pass before merge.
 
 ## Scope of acceptable contributions
 

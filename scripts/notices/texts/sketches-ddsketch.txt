@@ -1,0 +1,17 @@
+It is a port of sketches-go, and its src/encoding.rs of a part of sketches-java,
+both under the Apache License 2.0. The text of that license is elsewhere in this
+file. Their notices are:
+
+  https://github.com/DataDog/sketches-go
+
+Datadog sketches-go
+Copyright 2021 Datadog, Inc.
+
+This product includes software developed at Datadog (https://www.datadoghq.com/).
+
+  https://github.com/DataDog/sketches-java
+
+Datadog sketches-java
+Copyright 2021 Datadog, Inc.
+
+This product includes software developed at Datadog (https://www.datadoghq.com/).

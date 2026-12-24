@@ -80,6 +80,7 @@ class Verso < Formula
 
   def install
     bin.install "verso"
+    prefix.install "THIRD-PARTY-NOTICES.txt"
   end
 
   test do

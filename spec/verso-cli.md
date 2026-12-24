@@ -548,6 +548,10 @@ Results are given as structured content, and as the same JSON in a text block; `
 
 Comments, suggestions, revisions, and decisions on comments and suggestions are by the contributor that Section 8 resolves, with the agent of `--agent` or `VERSO_AGENT` (Section 8.1). `--author` names another person instead. That author is recorded as a contributor of the document, but MUST NOT be written to its `config.toml`. If `--author` or the agent name is malformed, the server doesn't start (exit 1).
 
+## `verso licenses`
+
+Print verso's own license, then the licenses and copyright notices of the other projects' code that the program contains. The text is part of the program, so this works offline and wherever `verso` was installed from. It is for the dependency versions in verso's `Cargo.lock`. A program built with others, which `cargo install` does without `--locked`, can contain code that the text doesn't cover.
+
 # 5. Exit Codes
 
 | Code | Meaning |

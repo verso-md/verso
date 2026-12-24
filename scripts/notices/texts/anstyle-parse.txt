@@ -1,0 +1,5 @@
+It is a fork of the crate vte of the Alacritty project, Copyright (c) 2016 Joe
+Wilm, used here under the Apache License 2.0. The text of that license is
+elsewhere in this file.
+
+  https://github.com/alacritty/vte

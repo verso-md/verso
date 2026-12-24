@@ -17,6 +17,7 @@ categories.workspace = true
 include = [
     "/Cargo.toml",
     "/LICENSE",
+    "/THIRD-PARTY-NOTICES.txt",
     "/build.rs",
     "/src/**",
     "/tests/**",

@@ -1,0 +1,31 @@
+elkjs is distributed here under the Eclipse Public License 2.0, not under the
+MIT license of verso. Its source code is available under that license:
+
+  elkjs 0.12.1   https://github.com/kieler/elkjs/tree/0.12.1
+                 https://registry.npmjs.org/elkjs/-/elkjs-0.12.1.tgz
+  ELK 0.12.1     https://github.com/eclipse-elk/elk/tree/v0.12.1
+
+verso's build bundles and minifies it, and changes nothing else. verso's own
+license doesn't limit your rights to that source code. Where its terms differ
+from those of the EPL, verso alone offers them, not the authors of elkjs.
+
+elkjs is compiled from Java, and also contains parts of:
+
+  Eclipse Modeling Framework (EMF) for GWT 2.12.4
+    Copyright (c) 2002-2012 IBM Corporation, Ed Merks, TIBCO Software Inc. and
+    others. Published under the Eclipse Public License 1.0, and distributed
+    here under version 2.0, as section 7 of version 1.0 allows.
+    https://github.com/Axellience/emfgwt
+    https://repo1.maven.org/maven2/com/genmymodel/emf/gwt/
+  Xtext and Xtend runtime libraries 2.36.0
+    Copyright (c) itemis AG and others. Eclipse Public License 2.0.
+    https://github.com/eclipse-xtext/xtext/tree/v2.36.0
+  Guava 31.1
+    Copyright (C) The Guava Authors. Apache License 2.0.
+    https://github.com/google/guava/tree/v31.1
+  GWT 2.13.0, with its emulation of the Java runtime
+    Copyright Google Inc. and the GWT Project Authors, and for the parts from
+    Apache Harmony, the Apache Software Foundation. Apache License 2.0.
+    https://github.com/gwtproject/gwt/tree/2.13.0
+
+The text of the Apache License 2.0 is elsewhere in this file.

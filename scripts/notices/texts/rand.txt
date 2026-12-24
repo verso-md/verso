@@ -1,0 +1,5 @@
+The macro `wmul_impl_large` is a translation of the function `__mulddi3` in
+LLVM's compiler-rt, under the Apache License 2.0 with the LLVM exceptions. The
+text of that license is elsewhere in this file, under "Rust standard library".
+
+  https://llvm.org/

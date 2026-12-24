@@ -1,0 +1,5 @@
+Its file src/stream.rs is copied from the crate hyper-tls, Copyright (c) 2017 Sean
+McArthur, used here under the Apache License 2.0. The text of that license is
+elsewhere in this file.
+
+  https://github.com/hyperium/hyper-tls

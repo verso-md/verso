@@ -1,0 +1,9 @@
+Its patience algorithm is based on that of Pijul, by Pierre-Étienne Meunier, who
+published it as the crate diffs. Its Myers algorithm is based on the
+implementation by Brandon Williams, the author of the crate diffy. Both crates are
+offered under the Apache License 2.0, among others. The text of that license is
+elsewhere in this file.
+
+  https://pijul.org/
+  https://crates.io/crates/diffs
+  https://github.com/bmwill/diffy

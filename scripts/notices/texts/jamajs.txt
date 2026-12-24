@@ -1,0 +1,6 @@
+The functions `SVD.svd` and `SVD.hypot` are adapted from JamaJS, a JavaScript
+version of JAMA by MathWorks and NIST, under the Apache License 2.0. layout-base
+changed them to take arrays instead of JAMA's matrices, and its source code lists
+the changes. The text of that license is elsewhere in this file.
+
+  https://github.com/dragonfly-ai/JamaJS

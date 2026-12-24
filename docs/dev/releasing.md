@@ -9,8 +9,8 @@ Each GitHub Release contains:
 - `verso-<version>-<target>.tar.gz` for `aarch64-apple-darwin`,
   `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`. Each archive holds a
-  `verso-<version>-<target>/` directory with the `verso` binary, `LICENSE`
-  and `README.md`. The Linux builds are statically linked against musl, so
+  `verso-<version>-<target>/` directory with the `verso` binary, `LICENSE`,
+  `README.md` and [`THIRD-PARTY-NOTICES.txt`](#third-party-notices). The Linux builds are statically linked against musl, so
   they run on any distribution.
 - `SHA256SUMS`, with one line per archive in `sha256sum` format.
 - Release notes generated from the pull requests merged since the previous
@@ -57,6 +57,96 @@ versions that are already published. So after either crate is published,
 ship a fix as a new version: bump it, merge, and tag that. Re-running jobs
 on the unchanged tagged commit is still fine.
 
+## Third-party notices
+
+The binary contains other projects' code: Rust crates and the C code in some of
+them, Rust's standard library, musl in the Linux builds, and the web UI's npm
+packages. Their licenses ask for their notices to come with it.
+`crates/verso-cli/THIRD-PARTY-NOTICES.txt` has them. It is generated, and checked
+in, so that every way to get `verso` has the same file:
+
+- The release archives have it next to `LICENSE`, and Homebrew installs it.
+- `verso licenses` prints it, for `install.sh` and `cargo install`, which install
+  only the binary.
+- The `verso-cli` package on crates.io, which contains the built UI, has it too.
+
+The file is for the versions in `Cargo.lock` and `ui/package-lock.json`, which the
+releases are built with. `cargo install` ignores the `Cargo.lock` in a package
+unless it gets `--locked`, and no package can change that. A binary built without it
+can contain other versions of crates than the file says, and the file says so at the
+top. So tell people to use `cargo install --locked verso-cli`.
+
+A release needs no step for it. CI's "Third-party notices" job runs
+`just notices-check` on every pull request and on `main`, and fails if the file
+is out of date. After changing a dependency, run `just notices` and commit the
+result. That needs cargo-about, in the version CI uses:
+
+```sh
+cargo install --locked cargo-about@0.9.3 --features cli
+just notices
+```
+
+`scripts/notices/generate.mjs` puts the file together:
+
+- **Rust crates:** from [cargo-about](https://github.com/EmbarkStudios/cargo-about),
+  for all release targets, and for Linux with glibc and 64-bit Windows with MSVC,
+  for which people can build `verso` with cargo. Crates used only for building or testing are left
+  out.
+- **npm packages:** from Vite's own license report on the built UI. Some packages
+  contain others that they were built with, such as `langium` in Mermaid's
+  parser. The script finds those by the comments their bundler leaves, or in its
+  list `BUNDLED_IN`, and gets their licenses from the npm registry.
+- **Code from elsewhere inside a package:** from its other license files, and from
+  the copyright notices in its source code. Where those don't say it, such as for
+  a crate that is a port of a C library, from `scripts/notices/texts/`. The lists
+  `PORTS`, for crates, and `BUNDLED_IN` say which packages those are.
+- **The rest:** SQLite, Rust's standard library, musl, and packages without a
+  usable license text, from `scripts/notices/texts/`.
+
+It fails, and says what to do, if something needs a decision:
+
+- **A license isn't allowed, or a package has none.** The allowed licenses are
+  `accepted` in `scripts/notices/about.toml` for crates, and `NPM_ALLOWED` in
+  `generate.mjs` for npm packages. Adding one is up to a maintainer: check that
+  it allows giving out the binary under MIT, and do what it asks for. The lists
+  cover what is in the binary, and crates that run in the compiler. They don't
+  cover packages used only for building or testing, which aren't given out.
+- **A license text is missing,** or is a template without the copyright line.
+  Find it in the project's repository, and add it to `about.toml` or `texts/`.
+- **Nobody has read a license text.** A package can declare the MIT license and
+  still have other terms in its files. So the license files of a package, and notices
+  and other licenses next to them, have to be texts that are in the list
+  `READ_TEXTS`, by checksum. The usual texts are in it, and lines with only a title
+  or a copyright don't count. Read a new one to the end before adding it. Two things
+  aren't checked like this: files for a license that a package offers but that isn't
+  the one used, which are left out, and license texts and comments in source code,
+  which are only searched for the names of licenses that aren't permissive. All that
+  goes into the file shows up in its diff.
+- **A crate in `about.toml` declares another license.** cargo-about uses the license
+  that a `clarify` entry has, whatever the crate declares. The list `CLARIFIED` has
+  what each crate declared when its entry was written. Check both.
+- **A package contains something else:** another license file, a mention of a
+  license like the GPL, C code, or other packages. Check whether it is in the
+  binary, add its notice if so, and then add it to the list the message names,
+  with the reason.
+- **A package in `BUNDLED_IN` or `PORTS` has a new version.** What such a package
+  contains can change without a sign that the script can see. Look at what the
+  comment above the list says, and then update the entry. Do the same for a new
+  crate, and for a new npm package that is one large file: the script can't tell
+  that a crate is a port, and only asks about some of those files.
+- **The UI has a new font or image.** If it isn't verso's own, add its notice.
+- **The UI has a web worker, or a stylesheet that imports a package.**
+  Vite's license report leaves out the packages in those. Import the stylesheet in
+  a script instead. For a worker, the script has to be changed first.
+- **Rust's standard library has a new part.** A new Rust release can cause this
+  without any change in this repository. Changed texts, or a new version of
+  musl, aren't noticed; `texts/rust.txt` and `texts/linux.txt` say which versions
+  they are from.
+- **`elkjs` has a new version.** Mermaid uses it to lay out diagrams. It is under
+  EPL-2.0, which asks to say where its source code can be found.
+  `texts/elkjs.txt` says so for one version, and for the projects it is compiled
+  from, so update the text, and the version in both places in `generate.mjs`.
+
 ## Homebrew
 
 After a full release is published, the `homebrew` job writes
@@ -65,7 +155,9 @@ After a full release is published, the `homebrew` job writes
 repository, so `brew install verso-md/tap/verso` installs the new version.
 `.github/scripts/homebrew-formula.sh` renders the formula from the release's
 `SHA256SUMS`, with a URL and SHA256 for each macOS and Linux archive. The
-formula's test runs `verso --version`. Pre-releases leave the tap alone.
+formula's test runs `verso --version`. Homebrew installs the archive's
+`LICENSE` and `README.md` by itself, and the formula adds
+`THIRD-PARTY-NOTICES.txt`. Pre-releases leave the tap alone.
 
 The job pushes to the tap over SSH with a deploy key. The tap repository has
 a read-write deploy key, and its private half is stored as the
@@ -92,8 +184,9 @@ gh release download v0.2.0-rc.1 --pattern SHA256SUMS --dir /tmp/sums
 ## crates.io
 
 After the GitHub Release is published, the `crates` job publishes
-`verso-core` and then `verso-cli`, so `cargo install verso-cli` installs the
-same version.
+`verso-core` and then `verso-cli`, so `cargo install --locked verso-cli` installs
+the same version. Without `--locked`, cargo uses the newest compatible version of
+each dependency.
 
 It needs a crates.io API token with the `publish-new` and `publish-update`
 scopes, stored as the `CARGO_REGISTRY_TOKEN` secret of the `crates-io`
@@ -171,7 +264,8 @@ modified.
 the root `LICENSE`, so both packages ship it. On a checkout with
 `core.symlinks=false` (the Git for Windows default), each becomes a text
 file containing `../../LICENSE`, and a package built there would ship that
-instead. Package and publish from macOS or Linux.
+instead. Package and publish from macOS or Linux. `verso licenses` works in such a
+checkout too, since `crates/verso-cli/build.rs` uses the root `LICENSE` in the repo.
 
 CI runs `just publish-check` on every PR, which stages the UI and runs
 `cargo publish --dry-run` for both crates. `--dry-run` doesn't apply

@@ -1,0 +1,5 @@
+Its functions `hyphenate` and `escape` are adapted from React, Copyright
+2013-2014 Facebook, Inc., under the Apache License 2.0. The text of that license
+is elsewhere in this file.
+
+  https://github.com/facebook/react/tree/v0.11.2

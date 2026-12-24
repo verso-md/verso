@@ -316,6 +316,7 @@ The changes are recorded as yours. Use `"args": ["mcp", "--agent", "claude"]` to
 | `verso search <QUERY> [--dir <PATH>] [--json]` | Search the text of the documents you've used on this machine, or of those under a directory. Tolerates typos and shows the matching section and line. Quote phrases: `verso search '"token refresh"'` |
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |
 | `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge`, `mcp` |
+| `verso licenses` | Print verso's license, and those of the other projects' code in it |
 | `verso mcp [--author "<NAME> <<EMAIL>>"]` | Run an [MCP server](#use-verso-from-an-ai-app) for AI apps |
 | `verso gc --assets` | Permanently delete attachment blobs that HEAD doesn't reference, including ones older revisions still use. Asks for confirmation first; `--keep-recent <N>` also keeps blobs used by the N revisions nearest HEAD |
 | `verso migrate <FILE>` | Convert a `.verso/` store from an early pre-release build to the per-file format |
@@ -358,4 +359,4 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup,
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). The `verso` program contains code from other projects, under the licenses in [THIRD-PARTY-NOTICES.txt](crates/verso-cli/THIRD-PARTY-NOTICES.txt); `verso licenses` prints them.
