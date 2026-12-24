@@ -541,10 +541,12 @@ fn push(store: &Store, input: &Value) -> Result<String> {
     let mut records = store.read_comments()?;
     for record in &incoming {
         let id = &record["id"];
-        if let Some(who) = record["contributor"].as_str() {
+        // Only a record without the field is accepted (spec §4.2.1).
+        if let Some(who) = record.get("contributor") {
             let mut registered = known.iter().chain(&contributors);
+            let is_known = |who| is_reserved_contributor(who) || registered.any(|c| c.id == who);
             anyhow::ensure!(
-                is_reserved_contributor(who) || registered.any(|c| c.id == who),
+                who.as_str().is_some_and(is_known),
                 "unknown contributor {who}"
             );
         }
@@ -1203,7 +1205,7 @@ async fn a_push_by_hand_after_a_conflict_sends_everything_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_refused_for_any_reason_changes_nothing_on_the_remote() {
     type Break = fn(&mut Value);
-    let refusals: [(&str, Break); 8] = [
+    let refusals: [(&str, Break); 10] = [
         ("not found", |p| p["newHead"] = "0".repeat(64).into()),
         ("bad content", |p| {
             p["objects"][0]["contentBlob"] = B64.encode("other").into();
@@ -1220,6 +1222,12 @@ async fn a_push_refused_for_any_reason_changes_nothing_on_the_remote() {
         }),
         ("unknown contributor", |p| {
             p["suggestions"][0]["contributor"] = "0123456789abcdef".into();
+        }),
+        ("unknown contributor null", |p| {
+            p["comments"][0]["contributor"] = Value::Null;
+        }),
+        ("unknown contributor 7", |p| {
+            p["suggestions"][0]["contributor"] = 7.into();
         }),
         ("both a comment and a suggestion", |p| {
             p["suggestions"][0]["id"] = p["comments"][0]["id"].clone();

@@ -574,33 +574,103 @@ async fn a_push_that_was_stored_though_it_failed_is_not_repeated() {
     assert!(coordinator.failures.lock().unwrap().is_empty());
 }
 
+/// A document whose sync has just failed, for calling `check_batch` by hand.
+struct Failed {
+    doc: Shared,
+    coordinator: Arc<Coordinator>,
+    docs: Vec<(String, LocalState)>,
+}
+
+impl Failed {
+    /// With `is_missing`, the server doesn't have the document.
+    async fn new(is_missing: bool) -> Self {
+        let doc = Shared::new().await;
+        let mut local = read_local(&doc.store).unwrap().unwrap();
+        if is_missing {
+            local.target.doc_id = "another00000".into();
+            let mut config = doc.store.read_config().unwrap();
+            config.remotes.get_mut("origin").unwrap().doc_id = local.target.doc_id.clone();
+            doc.store.write_config(&config).unwrap();
+        }
+        let registry = doc.registry();
+        let catalog = Catalog::new(registry.clone());
+        let coordinator = Arc::new(Coordinator::new(catalog.clone(), registry, TIMING));
+        catalog.refresh().unwrap();
+        let docs = vec![(doc.id.clone(), local)];
+        let failed = Failed {
+            doc,
+            coordinator,
+            docs,
+        };
+        failed.fail();
+        failed
+    }
+
+    fn fail(&self) {
+        let (id, local) = &self.docs[0];
+        let error = "internal error".to_string();
+        self.coordinator.catalog.sync_failed(id, error);
+        self.coordinator.note_failure(id, Some(local.clone()), None);
+    }
+
+    async fn check(&self, since: Instant) {
+        let server = &self.docs[0].1.target.url;
+        let coordinator = &self.coordinator;
+        coordinator
+            .check_batch(server, &self.docs, since, false)
+            .await;
+    }
+
+    fn shows_failure(&self) -> bool {
+        let summary = self.coordinator.catalog.summary(&self.doc.id).unwrap();
+        format!("{summary:?}").contains("internal error")
+    }
+
+    fn has_retry(&self) -> bool {
+        let failures = self.coordinator.failures.lock().unwrap();
+        failures.contains_key(&self.doc.id)
+    }
+}
+
 /// As above, when a check began before the push failed, and is answered after.
 /// That is too old to clear the error, so the daemon has to ask again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_from_before_a_failure_does_not_cancel_the_retry() {
-    let doc = Shared::new().await;
-    let registry = doc.registry();
-    let catalog = Catalog::new(registry.clone());
-    let coordinator = Arc::new(Coordinator::new(catalog.clone(), registry, TIMING));
-    catalog.refresh().unwrap();
-    let local = read_local(&doc.store).unwrap().unwrap();
-    let server = local.target.url.clone();
-    let docs = [(doc.id.clone(), local.clone())];
-    let has_error = || {
-        let summary = format!("{:?}", catalog.summary(&doc.id).unwrap());
-        !summary.contains("sync_error: None")
-    };
-    let has_retry = || coordinator.failures.lock().unwrap().contains_key(&doc.id);
+    for is_missing in [false, true] {
+        let begun = Instant::now();
+        let failed = Failed::new(is_missing).await;
+        failed.check(begun).await;
+        assert!(failed.shows_failure() && failed.has_retry());
 
-    let begun = Instant::now();
-    catalog.sync_failed(&doc.id, "internal error".into());
-    coordinator.note_failure(&doc.id, Some(local), None);
-    coordinator.check_batch(&server, &docs, begun, false).await;
-    assert!(has_error() && has_retry());
+        failed.check(Instant::now()).await;
+        assert!(!failed.shows_failure() && !failed.has_retry());
+    }
+}
 
-    let begun = Instant::now();
-    coordinator.check_batch(&server, &docs, begun, false).await;
-    assert!(!has_error() && !has_retry());
+/// Between clearing the error and dropping the retry, a newer sync could fail
+/// and lose its retry. So a check does neither without the lock on retries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_clears_the_error_only_together_with_the_retry() {
+    for is_missing in [false, true] {
+        let failed = Arc::new(Failed::new(is_missing).await);
+        let check = {
+            let _retries = failed.coordinator.failures.lock().unwrap();
+            let checks = failed.doc.remote.checks();
+            let checked = failed.clone();
+            let check = tokio::spawn(async move { checked.check(Instant::now()).await });
+            let deadline = Instant::now() + ARRIVES;
+            while failed.doc.remote.checks() == checks {
+                assert!(Instant::now() < deadline, "the remote wasn't asked");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Time for the answer to arrive.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(failed.shows_failure(), "cleared without the lock");
+            check
+        };
+        check.await.unwrap();
+        assert!(!failed.shows_failure() && !failed.has_retry());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
