@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::{Freshness, IndexStatus, SearchOptions, SearchResult, SectionHit};
 use crate::index::{self, IndexEntry};
+use crate::terminal::{is_control, printable};
 use crate::{cli, home, serve};
 
 const NO_DOCUMENTS: &str =
@@ -307,7 +308,7 @@ fn render_json<'a>(results: &'a [SearchResult], entries: &[IndexEntry]) -> Resul
 fn escape_controls(json: &str) -> String {
     let mut escaped = String::with_capacity(json.len());
     for c in json.chars() {
-        if c >= ' ' && is_terminal_control(c) {
+        if c >= ' ' && is_control(c) {
             escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
         } else {
             escaped.push(c);
@@ -367,20 +368,6 @@ fn render_snippet(hit: &SectionHit, color: bool) -> String {
     }
     text.push_str(&printable(&hit.snippet[at..]));
     text
-}
-
-/// Whether a terminal would act on `c`, because it can start an escape sequence
-/// or changes the direction of the text after it.
-fn is_terminal_control(c: char) -> bool {
-    // All characters with the Unicode property Bidi_Control.
-    let is_bidi_control = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    c.is_control() || is_bidi_control
-}
-
-/// `text` without characters that a terminal would act on.
-fn printable(text: &str) -> String {
-    text.replace(is_terminal_control, "\u{fffd}")
 }
 
 /// Shortens paths for people to read.
@@ -506,21 +493,11 @@ mod tests {
     }
 
     #[test]
-    fn all_direction_controls_are_replaced() {
-        let marks = ['\u{61c}', '\u{200e}', '\u{200f}'];
-        let ranges = ('\u{202a}'..='\u{202e}').chain('\u{2066}'..='\u{2069}');
-        for control in marks.into_iter().chain(ranges) {
-            assert_eq!(printable(&format!("a{control}b")), "a\u{fffd}b");
-        }
-        assert_eq!(printable("שלום é"), "שלום é");
-    }
-
-    #[test]
     fn json_escapes_controls_and_keeps_the_values() {
         let text = "\x1b\n\x7f\u{80}\u{9b}2J\u{9f}\u{61c}\u{202e}\u{2069} \\ \u{a0}é שלום 😀";
         let result = result("/a\u{85}.md", hit("H\u{200f}", text));
         let json = render_json(&[result], &[]).unwrap();
-        assert!(!json.contains(|c| c != '\n' && is_terminal_control(c)));
+        assert!(!json.contains(|c| c != '\n' && is_control(c)));
         assert!(json.contains(r"\u007f\u0080\u009b2J\u009f\u061c\u202e\u2069"));
         assert!(json.contains("\u{a0}é שלום 😀"), "others stay as they are");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();

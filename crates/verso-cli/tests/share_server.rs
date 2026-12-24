@@ -676,8 +676,13 @@ fn images_of_an_existing_file_are_shared_and_pulled() {
     let server = MockServer::start();
     let image = b"\x89PNG\0image";
     std::fs::create_dir(env.work.join("assets")).unwrap();
-    std::fs::write(env.work.join("assets/a.png"), image).unwrap();
-    std::fs::write(env.work.join("pics.md"), "# Pics\n\n![a](assets/a.png)\n").unwrap();
+    let names = ["a.png", "b c.png", "d.png", "e.png"];
+    for name in names {
+        std::fs::write(env.work.join("assets").join(name), image).unwrap();
+    }
+    // Plain, percent-encoded, with a title and by reference.
+    let text = "![a](assets/a.png) ![b](assets/b%20c.png) ![d](assets/d.png 'D') ![e]\n\n[e]: assets/e.png\n";
+    std::fs::write(env.work.join("pics.md"), text).unwrap();
     env.run_ok(&["new", "pics.md"]);
     env.run_ok(&["share", "pics.md", "--server", &server.url]);
 
@@ -691,7 +696,10 @@ fn images_of_an_existing_file_are_shared_and_pulled() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let pulled = other.path().join("verso");
-    assert_eq!(std::fs::read(pulled.join("assets/a.png")).unwrap(), image);
+    for name in names {
+        let file = std::fs::read(pulled.join("assets").join(name));
+        assert_eq!(file.unwrap(), image, "{name}");
+    }
 
     let head_revision = |dir: &Path| {
         let store = Store::open_for_file(&dir.join("pics.md")).unwrap();
@@ -701,5 +709,5 @@ fn images_of_an_existing_file_are_shared_and_pulled() {
     let (sent, received) = (head_revision(&env.work), head_revision(&pulled));
     assert_eq!(received.to_storage_format(), sent.to_storage_format());
     assert!(sent.parents.is_empty());
-    assert_eq!(sent.assets.len(), 1);
+    assert_eq!(sent.assets.len(), names.len());
 }

@@ -17,6 +17,7 @@
 //! it, its revision ID matches what `verso merge` produces from the same
 //! inputs.
 
+use crate::assets;
 use crate::canon;
 use crate::merge::{self, AutoResolveStats};
 use crate::objects::{AssetEntry, Revision};
@@ -85,9 +86,8 @@ impl SaveMerge {
 ///
 /// `merge_base` is the merge base of HEAD and `client.base_rev` (see
 /// [`crate::graph::merge_base_with`]); when `base_rev` is an ancestor of HEAD
-/// that is `base_rev` itself. `auto_resolve` and `assets_dirs` must match what
-/// `verso merge` would use for the document (`merge.auto_resolve` and the
-/// configured `assets_dirs`) for M's ID to match.
+/// that is `base_rev` itself. `auto_resolve` must match what `verso merge` would
+/// use for the document (`merge.auto_resolve`) for M's ID to match.
 ///
 /// R carries the assets of `base_rev` (`base_assets`) that its text still
 /// references; the servers can't receive new asset blobs with a text save.
@@ -99,10 +99,11 @@ pub fn merge_save(
     client: &ClientSave<'_>,
     base_assets: &[AssetEntry],
     auto_resolve: bool,
-    assets_dirs: &[String],
 ) -> SaveMerge {
     let client_parents = vec![client.base_rev.to_string()];
-    let client_assets = referenced_assets(client.canonical, base_assets, assets_dirs);
+    let shown = assets::references(client.canonical);
+    let mut client_assets = assets::without_dot_segments(base_assets);
+    client_assets.retain(|a| shown.contains(&a.path));
     let client_rev = Revision {
         rev_id: Revision::compute_id(
             &client_parents,
@@ -145,7 +146,6 @@ pub fn merge_save(
         &client_rev.rev_id,
         &head.rev.created_at,
         &client_rev.created_at,
-        assets_dirs,
     );
 
     // Per spec Section 12.1: contributor and message are fixed for determinism.
@@ -172,20 +172,6 @@ pub fn merge_save(
         merged_content,
         stats,
     }
-}
-
-/// The entries of `assets` whose paths `canonical` references (Section 23.3).
-fn referenced_assets(
-    canonical: &str,
-    assets: &[AssetEntry],
-    assets_dirs: &[String],
-) -> Vec<AssetEntry> {
-    let refs = merge::referenced_asset_paths(canonical, assets, assets_dirs);
-    assets
-        .iter()
-        .filter(|a| refs.contains(&a.path))
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]
@@ -239,7 +225,6 @@ mod tests {
             &client(&base.rev_id, &client_c, &client_hash),
             &[],
             true,
-            &[],
         );
 
         assert_eq!(out.merged_content, "# T\n\nALPHA\n\nbeta\n\nGAMMA\n");
@@ -290,7 +275,6 @@ mod tests {
             &client(&base.rev_id, &client_c, &client_hash),
             &[],
             true,
-            &[],
         );
 
         assert_eq!(out.merged_content, client_c);
@@ -322,7 +306,6 @@ mod tests {
             &client(&base.rev_id, &client_c, &client_hash),
             &[],
             true,
-            &[],
         );
 
         assert!(out.merged_content == client_c);
@@ -354,7 +337,6 @@ mod tests {
             &client(&base.rev_id, &client_c, &client_hash),
             &[],
             true,
-            &[],
         );
 
         assert_eq!(out.merged_content, head_c);
@@ -373,14 +355,15 @@ mod tests {
             hash: "a".repeat(64),
             size: 3,
         };
-        let base_c = canon::canonicalize("![a](assets/a.png)\n\n![b](assets/b.png)\n");
+        let base_c = canon::canonicalize("![a](assets/a.png \"A\")\n\n![b](assets/b.png)\n");
         let mut base = rev(&[], "a", &base_c, "2026-01-01T00:00:00.000Z");
         base.assets = vec![asset("assets/a.png"), asset("assets/b.png")];
-        let head_c = canon::canonicalize("![a](assets/a.png)\n\n![b](assets/b.png)\n\nmore\n");
+        let head_c =
+            canon::canonicalize("![a](assets/a.png \"A\")\n\n![b](assets/b.png)\n\nmore\n");
         let mut head = rev(&[&base.rev_id], "a", &head_c, "2026-01-02T00:00:00.000Z");
         head.assets = base.assets.clone();
         // The client removed the reference to b.png.
-        let client_c = canon::canonicalize("![a](assets/a.png)\n");
+        let client_c = canon::canonicalize("![a](assets/a.png \"A\")\n");
         let client_hash = canon::content_hash(&client_c);
 
         let out = merge_save(
@@ -395,11 +378,10 @@ mod tests {
             &client(&base.rev_id, &client_c, &client_hash),
             &base.assets,
             true,
-            &[],
         );
 
         assert_eq!(out.client_rev.assets, vec![asset("assets/a.png")]);
-        assert_eq!(out.merged_content, "![a](assets/a.png)\n\nmore\n");
+        assert_eq!(out.merged_content, "![a](assets/a.png \"A\")\n\nmore\n");
         assert_eq!(out.merge_rev.assets, vec![asset("assets/a.png")]);
     }
 }

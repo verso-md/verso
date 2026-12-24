@@ -1,4 +1,3 @@
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::{is_nfc, UnicodeNormalization};
@@ -290,10 +289,10 @@ impl Revision {
                 if let Some(last) = assets.last().map(|a: &AssetEntry| &a.path) {
                     match entry.path.cmp(last) {
                         std::cmp::Ordering::Equal => {
-                            anyhow::bail!("malformed asset line: duplicate path '{}'", entry.path)
+                            anyhow::bail!("malformed asset line: duplicate path {:?}", entry.path)
                         }
                         std::cmp::Ordering::Less => anyhow::bail!(
-                            "malformed asset line: '{}' is out of lexicographic order (after '{}')",
+                            "malformed asset line: {:?} is out of lexicographic order (after {:?})",
                             entry.path,
                             last
                         ),
@@ -364,7 +363,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
     let fields: Vec<&str> = val.split(':').collect();
     if fields.len() != 3 {
         anyhow::bail!(
-            "malformed asset line: expected 'path:hash:size', found {} field(s) in '{}'",
+            "malformed asset line: expected 'path:hash:size', found {} field(s) in {:?}",
             fields.len(),
             val
         );
@@ -372,7 +371,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
     let (path, hash, size) = (fields[0], fields[1], fields[2]);
 
     if path.is_empty() || path.starts_with('/') || path.split('/').any(|segment| segment == "..") {
-        anyhow::bail!("malformed asset line: invalid path '{}'", path);
+        anyhow::bail!("malformed asset line: invalid path {path:?}");
     }
 
     if hash.len() != 64
@@ -381,7 +380,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
     {
         anyhow::bail!(
-            "malformed asset line: hash '{}' is not a lowercase SHA256 hex digest",
+            "malformed asset line: hash {:?} is not a lowercase SHA256 hex digest",
             hash
         );
     }
@@ -390,11 +389,11 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
         anyhow::bail!("malformed asset line: size is empty");
     }
     if size != "0" && size.starts_with('0') {
-        anyhow::bail!("malformed asset line: size '{}' has a leading zero", size);
+        anyhow::bail!("malformed asset line: size {:?} has a leading zero", size);
     }
     let size: u64 = size.parse().map_err(|_| {
         anyhow::anyhow!(
-            "malformed asset line: size '{}' is not a valid integer",
+            "malformed asset line: size {:?} is not a valid integer",
             size
         )
     })?;
@@ -575,141 +574,33 @@ pub struct AssetEntry {
     pub size: u64,
 }
 
-/// Scan Markdown content for references to files under any of the configured
-/// asset directories.
-///
-/// Recognises, for each `<dir>` in `dirs`, only forms that render the asset
-/// inline — never a bare link:
-/// - Markdown image syntax: `![...](<dir>/...)` and `![...](./<dir>/...)`
-/// - HTML media tags: `<img>`, `<video>`, `<audio>`, `<source>` with
-///   `src="<dir>/...">` (single or double quotes)
-///
-/// Returns a sorted, deduplicated list of relative paths (with the directory prefix).
-pub fn scan_asset_references(markdown: &str, dirs: &[String]) -> Vec<String> {
-    scan_asset_reference_offsets(markdown, dirs)
-        .into_keys()
-        .collect()
-}
-
-/// Like [`scan_asset_references`], but maps each path to the byte offset in
-/// `markdown` where its first reference (the `![` or `<`) begins.
-pub fn scan_asset_reference_offsets(
-    markdown: &str,
-    dirs: &[String],
-) -> std::collections::BTreeMap<String, usize> {
-    let mut refs = std::collections::BTreeMap::new();
-
-    for dir in dirs {
-        let escaped_dir = regex::escape(dir);
-        let md_re = Regex::new(&format!(r#"!\[[^\]]*\]\(\.?/?({}/[^)\s]+)\)"#, escaped_dir))
-            .expect("valid regex");
-        let html_re = Regex::new(&format!(
-            r#"(?i:<(?:img|video|audio|source)\s(?:[^>]*\s)?src=)["']\.?/?({}/[^"']+)["']"#,
-            escaped_dir
-        ))
-        .expect("valid regex");
-
-        for cap in md_re
-            .captures_iter(markdown)
-            .chain(html_re.captures_iter(markdown))
-        {
-            let start = cap.get(0).expect("group 0 always matches").start();
-            refs.entry(cap[1].to_string())
-                .and_modify(|first: &mut usize| *first = start.min(*first))
-                .or_insert(start);
-        }
-    }
-
-    refs
-}
-
-/// Scan Markdown content for image references (`![...](...)` and
-/// `<img ... src="...">`) whose target is a relative local path, independent
-/// of any configured `assets_dirs` list.
-///
-/// Used to find images that `scan_asset_references` cannot see because they
-/// fall outside every configured directory. Excludes absolute URLs and data
-/// URIs (anything with a URI scheme, e.g. `https:`, `mailto:`, `data:`) and
-/// fragment-only references (`#heading`). A leading `./` is stripped so the
-/// result is comparable with `scan_asset_references`' output. Every returned
-/// path passes `validate_asset_path` — a leading `/` or a `..` segment is
-/// filtered out here rather than left for callers to re-check, so the
-/// "relative" in the function's name is an actual guarantee, not just a
-/// naming convention.
-///
-/// Returns a sorted, deduplicated list of relative paths.
-pub fn scan_relative_image_references(markdown: &str) -> Vec<String> {
-    let md_re = Regex::new(r#"!\[[^\]]*\]\(([^)\s]+)\)"#).expect("valid regex");
-    let html_re = Regex::new(r#"<img\s[^>]*src=["']([^"']+)["']"#).expect("valid regex");
-    let scheme_re = Regex::new(r#"^[a-zA-Z][a-zA-Z0-9+.-]*:"#).expect("valid regex");
-
-    let mut refs = std::collections::BTreeSet::new();
-    for cap in md_re
-        .captures_iter(markdown)
-        .chain(html_re.captures_iter(markdown))
-    {
-        let raw = &cap[1];
-        if raw.is_empty() || raw.starts_with('#') || scheme_re.is_match(raw) {
-            continue;
-        }
-        let normalized = raw.strip_prefix("./").unwrap_or(raw);
-        if validate_asset_path(normalized).is_err() {
-            continue;
-        }
-        refs.insert(normalized.to_string());
-    }
-    refs.into_iter().collect()
-}
-
-/// Check whether `path` — a specific, already-known asset path including
-/// its directory prefix — is referenced by `markdown` in any of the
-/// recognized inline-rendered forms, independent of any configured
-/// `assets_dirs` list.
-///
-/// `scan_asset_references` is scoped to the *currently* configured
-/// directories, which is correct for discovering new references but wrong
-/// for checking whether an already-recorded HEAD asset is still referenced:
-/// per Section 23.1, a revision's recorded path is authoritative once
-/// committed, so status must keep recognizing it even if `assets_dirs`
-/// later changes to no longer cover its directory.
-pub fn is_asset_referenced(markdown: &str, path: &str) -> bool {
-    let escaped = regex::escape(path);
-    let pattern = format!(
-        r#"(?:!\[[^\]]*\]\(\.?/?{esc}\)|(?i:<(?:img|video|audio|source)\s(?:[^>]*\s)?src=)["']\.?/?{esc}["'])"#,
-        esc = escaped
-    );
-    match Regex::new(&pattern) {
-        Ok(re) => re.is_match(markdown),
-        Err(_) => false,
-    }
-}
-
 /// Validate that an asset path is safe: relative, no `..` segments, no `:`
-/// or `\` character, and no embedded line break (Section 23.9).
+/// or `\` character, and no embedded line break (Section 23.9). That is for a
+/// path to record or to write to: old revisions can have paths with a `\`.
 pub fn validate_asset_path(path: &str) -> anyhow::Result<()> {
     if path.is_empty() {
         anyhow::bail!("asset path is empty");
     }
     if path.contains(':') {
-        anyhow::bail!("asset path must not contain ':': {}", path);
+        anyhow::bail!("asset path must not contain ':': {path:?}");
     }
     if path.contains('\n') || path.contains('\r') {
-        anyhow::bail!("asset path must not contain a line break: {}", path);
+        anyhow::bail!("asset path must not contain a line break: {path:?}");
     }
     // `\` is a separator on Windows but an ordinary character in
     // `std::path` on Unix, so `a\..\b` and `\\host\share` would pass the
     // component walk below on a Unix server yet traverse or root on a
     // Windows client. Asset paths use `/` only.
     if path.contains('\\') {
-        anyhow::bail!("asset path must not contain a backslash: {}", path);
+        anyhow::bail!("asset path must not contain a backslash: {path:?}");
     }
     for component in std::path::Path::new(path).components() {
         match component {
             std::path::Component::ParentDir => {
-                anyhow::bail!("asset path contains '..', which is not allowed: {}", path);
+                anyhow::bail!("asset path contains '..', which is not allowed: {path:?}");
             }
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                anyhow::bail!("asset path must be relative: {}", path);
+                anyhow::bail!("asset path must be relative: {path:?}");
             }
             _ => {}
         }
@@ -1233,213 +1124,6 @@ mod tests {
         let id2 =
             compute_suggestion_id(&contributor_id, "2026-03-06T15:00:00Z", "new text", &anchor);
         assert_eq!(id, id2);
-    }
-
-    #[test]
-    fn test_scan_asset_references_markdown_images() {
-        let md =
-            "# Doc\n\n![diagram](assets/diagram.png)\n\nSome text.\n\n![photo](assets/photo.jpg)\n";
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(refs, vec!["assets/diagram.png", "assets/photo.jpg"]);
-    }
-
-    #[test]
-    fn test_scan_asset_references_with_dot_slash() {
-        let md = "![img](./assets/test.png)\n";
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(refs, vec!["assets/test.png"]);
-    }
-
-    #[test]
-    fn test_scan_asset_references_ignores_markdown_links() {
-        let md = "See [the chart](assets/chart.pdf) for details.\n";
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert!(refs.is_empty());
-    }
-
-    #[test]
-    fn test_scan_asset_references_html_video_audio_source() {
-        let md = r#"<video src="assets/demo.mp4"></video><audio src='assets/clip.mp3'></audio><source src="assets/track.ogg">"#;
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(
-            refs,
-            vec!["assets/clip.mp3", "assets/demo.mp4", "assets/track.ogg"]
-        );
-    }
-
-    #[test]
-    fn test_scan_asset_references_html_img() {
-        let md = r#"<img src="assets/logo.svg" alt="logo">"#;
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(refs, vec!["assets/logo.svg"]);
-    }
-
-    #[test]
-    fn test_scan_asset_references_html_img_single_quotes() {
-        let md = "<img src='assets/icon.png' alt='icon'>";
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(refs, vec!["assets/icon.png"]);
-    }
-
-    #[test]
-    fn test_scan_asset_references_ignores_data_src() {
-        let md = r#"<img data-src="assets/lazy.png" class="lazy">"#;
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert!(refs.is_empty());
-    }
-
-    #[test]
-    fn test_scan_asset_references_ignores_custom_element() {
-        let md = r#"<audio-player src="assets/x.mp3"></audio-player>"#;
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert!(refs.is_empty());
-    }
-
-    #[test]
-    fn test_scan_asset_references_html_img_uppercase() {
-        let md = r#"<IMG SRC="assets/logo.svg">"#;
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(refs, vec!["assets/logo.svg"]);
-    }
-
-    #[test]
-    fn test_scan_asset_references_dedup() {
-        let md = "![a](assets/same.png)\n![b](assets/same.png)\n";
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(refs, vec!["assets/same.png"]);
-    }
-
-    #[test]
-    fn test_scan_asset_reference_offsets_gives_first_occurrence() {
-        // The HTML form comes first in the text but is scanned second.
-        let md = "é <img src=\"assets/a.png\">\n![a](assets/a.png)\n![b](./assets/b.png)\n";
-        let refs = scan_asset_reference_offsets(md, &["assets".to_string()]);
-        assert_eq!(refs.len(), 2);
-        assert_eq!(refs["assets/a.png"], md.find("<img").unwrap());
-        assert_eq!(refs["assets/b.png"], md.find("![b]").unwrap());
-    }
-
-    #[test]
-    fn test_scan_asset_references_no_refs() {
-        let md = "# Hello\n\nNo images here.\n![external](https://example.com/img.png)\n";
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert!(refs.is_empty());
-    }
-
-    #[test]
-    fn test_scan_asset_references_mixed() {
-        let md = r#"# Doc
-
-![diagram](assets/arch.png)
-
-See [data](assets/data.csv) and <img src="assets/logo.svg">.
-
-![external](https://example.com/img.png)
-"#;
-        let refs = scan_asset_references(md, &["assets".to_string()]);
-        assert_eq!(refs, vec!["assets/arch.png", "assets/logo.svg"]);
-    }
-
-    #[test]
-    fn test_is_asset_referenced_matches_image_and_media() {
-        assert!(is_asset_referenced(
-            "![diagram](assets/arch.png)",
-            "assets/arch.png"
-        ));
-        assert!(is_asset_referenced(
-            r#"<video src="assets/demo.mp4"></video>"#,
-            "assets/demo.mp4"
-        ));
-        assert!(is_asset_referenced(
-            r#"<IMG SRC="assets/logo.svg">"#,
-            "assets/logo.svg"
-        ));
-    }
-
-    #[test]
-    fn test_is_asset_referenced_ignores_link_and_data_src() {
-        assert!(!is_asset_referenced(
-            "See [the chart](assets/chart.pdf) for details.",
-            "assets/chart.pdf"
-        ));
-        assert!(!is_asset_referenced(
-            r#"<img data-src="assets/lazy.png">"#,
-            "assets/lazy.png"
-        ));
-        assert!(!is_asset_referenced(
-            r#"<audio-player src="assets/x.mp3"></audio-player>"#,
-            "assets/x.mp3"
-        ));
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_basic() {
-        let md = "![shot](images/screenshot.png)\n";
-        let refs = scan_relative_image_references(md);
-        assert_eq!(refs, vec!["images/screenshot.png"]);
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_dot_slash() {
-        let md = "![shot](./images/screenshot.png)\n";
-        let refs = scan_relative_image_references(md);
-        assert_eq!(refs, vec!["images/screenshot.png"]);
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_html_img() {
-        let md = r#"<img src="images/screenshot.png" alt="shot">"#;
-        let refs = scan_relative_image_references(md);
-        assert_eq!(refs, vec!["images/screenshot.png"]);
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_excludes_absolute_url() {
-        let md = "![x](https://example.com/x.png)\n";
-        assert!(scan_relative_image_references(md).is_empty());
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_excludes_data_uri() {
-        let md = "![x](data:image/png;base64,AAAA)\n";
-        assert!(scan_relative_image_references(md).is_empty());
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_excludes_mailto() {
-        let md = "![x](mailto:someone@example.com)\n";
-        assert!(scan_relative_image_references(md).is_empty());
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_excludes_fragment() {
-        let md = "![x](#heading)\n";
-        assert!(scan_relative_image_references(md).is_empty());
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_excludes_links() {
-        let md = "[see also](notes.md)\n";
-        assert!(scan_relative_image_references(md).is_empty());
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_dedup() {
-        let md = "![a](images/x.png)\n![b](images/x.png)\n";
-        let refs = scan_relative_image_references(md);
-        assert_eq!(refs, vec!["images/x.png"]);
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_excludes_absolute_path() {
-        let md = "![x](/etc/passwd)\n";
-        assert!(scan_relative_image_references(md).is_empty());
-    }
-
-    #[test]
-    fn test_scan_relative_image_references_excludes_parent_dir_traversal() {
-        let md = "![x](../../etc/passwd)\n";
-        assert!(scan_relative_image_references(md).is_empty());
     }
 
     #[test]

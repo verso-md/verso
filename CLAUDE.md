@@ -24,6 +24,8 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/tables.rs` — Finds tables, and compares what is around a match in a table with what was around the anchored text (for `reanchor.rs`)
 - `src/blocks.rs` — Splits a document into leaf blocks, with a content-based token for each (`verso read`)
 - `src/anchor.rs` — Creates anchors for new comments and suggestions
+- `src/assets.rs` — Which images and other media a document shows, and the paths a revision records for them (spec §23.3); the only place that decides this
+- `src/html.rs` — Reads the tags of raw HTML in Markdown
 - `src/annotations.rs` — Sync rules for comments and suggestions: which record wins, and the comments digest
 - `src/graph.rs` — Ancestry and merge bases
 - `src/save.rs`, `src/edit.rs` — Saving an edit made against an older revision, and targeted edits
@@ -46,6 +48,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/state.rs` — Opens `~/.verso/state.db` (SQLite): schema migrations, `index.jsonl` import, change detection for the daemon
 - `src/error_code.rs` — The sync server error codes the CLI acts on; each must be listed in protocol §3.4
 - `src/remote_api.rs` — Every GraphQL operation the CLI sends to a sync server; tests check them, and the variables sent, against `spec/sync.graphql`
+- `src/terminal.rs` — `printable`, for printing text from documents without the characters a terminal acts on
 - `src/graphql.rs` — The daemon's `/graphql` schema and WebSocket transport
 - `src/licenses.rs` — `verso licenses`: prints `THIRD-PARTY-NOTICES.txt`, which `just notices` generates (`scripts/notices/`)
 - `src/main.rs` — Entry point

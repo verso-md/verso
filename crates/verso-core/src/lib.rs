@@ -1,9 +1,11 @@
 pub mod anchor;
 pub mod annotations;
+pub mod assets;
 pub mod blocks;
 pub mod canon;
 pub mod edit;
 pub mod graph;
+pub mod html;
 pub mod http_neg;
 pub mod identity;
 pub mod merge;
