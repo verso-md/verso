@@ -43,8 +43,8 @@
     stackedStop,
     unmergeStackedStops,
   } from '../lib/nestedHighlights';
-  import type { Anchor, Comment, Suggestion } from '../lib/types';
-  import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
+  import type { Anchor, AnchorState, Comment, Suggestion } from '../lib/types';
+  import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, rangeInText, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
   import { linkBase, revisionImageBase } from '../lib/api';
   import { addDirAuto, addImageParameter, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
   import { clickedMarker, onTaskBox, renderedMarkers, retargetToNearestBox, syncTaskBoxes } from '../lib/taskBoxes';
@@ -53,6 +53,7 @@
   import { EDIT_BLOCKED_REASON } from '../lib/docControls';
   import { renderDocument } from '../lib/renderDocument';
   import { locateInDocument } from '../lib/locateInDocument';
+  import { placesOfComments } from '../lib/commentPlaces';
   import { handleWorkspaceLinkClick } from '../lib/workspaceLinks';
   import { scrollIntoViewWithOffset } from '../lib/scroll';
   import { brokenImagePlaceholders } from '../lib/brokenImages';
@@ -77,11 +78,12 @@
   function locateAnchor(
     article: Element,
     anchor: Anchor,
+    state: AnchorState | undefined,
     definitions: string,
     sourceIndex?: SourceElementBounds[],
     index?: TextIndex,
   ): Range | null {
-    return locateInDocument(article, get(doc)?.content ?? '', anchor, definitions, sourceIndex, index);
+    return locateInDocument(article, get(doc)?.content ?? '', anchor, state, definitions, sourceIndex, index);
   }
 
   // Comments and suggestions are anchored to the latest text. Drawn over an
@@ -787,40 +789,25 @@
 
     if (anchoredComments.length === 0 || isViewingFixedRevision()) return;
 
-    // Group comments by source position + exact text so that two comments at the same
-    // anchor location share one mark, while comments at different locations are kept
-    // separate even when their exact text is identical.
-    const groups = new Map<string, Comment[]>();
-    for (const c of anchoredComments) {
-      if (!c.anchor?.exact) continue;
-      const key = `${c.anchor.start}\0${c.anchor.end}\0${c.anchor.exact}`;
-      const group = groups.get(key) || [];
-      group.push(c);
-      groups.set(key, group);
-    }
-
     const article = contentEl.querySelector('.prose');
     if (!article) return;
 
-    // Precompute source-position element bounds once per pass; valid for the entire
-    // loop because wrapRange only splits text nodes, not element attributes.
-    const sourceIndex = buildSourceElementIndex(article);
-    // Build text index once; rebuild only after a successful wrapRange, since that
-    // is the only operation that splits text nodes and invalidates cached offsets.
+    // Rebuilt after each successful wrapRange, which splits text nodes. The offsets of
+    // the places stay valid, because it doesn't change the text.
     let index = buildTextIndex(article);
     // The document body hasn't rendered into the DOM yet — every anchor would
     // (correctly, but noisily) fail to match, so skip the pass entirely.
     if (index.textNodes.length === 0) return;
-    const definitions = docDefinitions();
+    const { places, missing } = placesOfComments(
+      article, get(doc)?.content ?? '', anchoredComments, docDefinitions(), buildSourceElementIndex(article), index,
+    );
+    for (const c of missing) {
+      console.warn('highlightComments: anchor not found in rendered document', c.id, c.anchor?.exact);
+    }
 
-    for (const [, group] of groups) {
-      const anchor = group[0].anchor!;
-      const exact = anchor.exact;
-      const range = locateAnchor(article, anchor, definitions, sourceIndex, index);
-      if (!range) {
-        console.warn('highlightComments: anchor not found in rendered document', group.map(c => c.id), exact);
-        continue;
-      }
+    for (const { start, end, comments: group } of places) {
+      const range = rangeInText(index, start, end);
+      if (!range) continue;
 
       try {
         const onClick = (mark: HTMLElement) => {
@@ -887,7 +874,7 @@
 
     for (const s of visible) {
       const exact = s.anchor.exact;
-      const range = locateAnchor(article, s.anchor, definitions, sourceIndex, index);
+      const range = locateAnchor(article, s.anchor, s.anchor_state, definitions, sourceIndex, index);
       if (!range) {
         console.warn('highlightSuggestions: anchor not found in rendered document', s.id, exact);
         continue;
@@ -1031,7 +1018,7 @@
     if (seq !== threadOpenSeq || isViewingFixedRevision()) return;
     const findMark = () => contentEl?.querySelector<HTMLElement>(`mark.suggestion-hl[data-suggestion-id="${CSS.escape(id)}"]`);
     const article = contentEl?.querySelector('.prose');
-    const range = findMark() && article ? locateAnchor(article, suggestion.anchor, docDefinitions()) : null;
+    const range = findMark() && article ? locateAnchor(article, suggestion.anchor, suggestion.anchor_state, docDefinitions()) : null;
     if (!range) {
       reviewPanelOpen.set(true);
       reviewPanelScrollToSuggestion.set(id);
@@ -1096,7 +1083,7 @@
     if (!article) return;
 
     const definitions = docDefinitions();
-    const range = locateAnchor(article, root.anchor, definitions);
+    const range = locateAnchor(article, root.anchor, root.anchor_state, definitions);
 
     if (!range) {
       // Anchor text no longer exists in HEAD — open the review panel so the user
@@ -1735,13 +1722,13 @@
   });
 
   $effect(() => {
-    const anchor = $scrollToAnchorRequest;
-    if (!anchor) return;
+    const suggestion = $scrollToAnchorRequest;
+    if (!suggestion) return;
     scrollToAnchorRequest.set(null);
     const article = contentEl?.querySelector('.prose');
     if (!article) return;
     const definitions = docDefinitions();
-    const range = locateAnchor(article, anchor, definitions);
+    const range = locateAnchor(article, suggestion.anchor, suggestion.anchor_state, definitions);
     if (range) scrollToAndHighlight(range);
   });
 </script>

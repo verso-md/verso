@@ -1,5 +1,5 @@
 import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
-import type { Doc, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem, Anchor } from './types';
+import type { Doc, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem } from './types';
 import { latestWins } from './latestWins';
 import type { RevisionLinkError } from './revisionLink';
 import type { ModeSwitchAnchor } from './modeSwitchAnchor';
@@ -160,10 +160,10 @@ export const showSuggestionHistory = writable(false);
 export const showResolvedComments = writable(false);
 
 /**
- * Set to an Anchor to request DocumentView to scroll to and highlight that anchor.
+ * Set to a suggestion to request DocumentView to scroll to and highlight its anchor.
  * DocumentView resets this to null after handling the request.
  */
-export const scrollToAnchorRequest = writable<Anchor | null>(null);
+export const scrollToAnchorRequest = writable<Suggestion | null>(null);
 
 /**
  * Set to a comment ID to request DocumentView to scroll to its passage and open

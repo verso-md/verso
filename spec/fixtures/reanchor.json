@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 3,
+  "fixtureSetVersion": 4,
   "cases": [
     {
       "id": "empty-both/nearest-occurrence",
@@ -2432,6 +2432,1182 @@
         "prefix": "| Size | Note |\n> | --- | --- | --- |\n> | new | 1 | x |\n> | b | ",
         "suffix": " | not measured yet |\n> | c | needs a new review by May | d | mo"
       }
+    }
+  ],
+  "commitCases": [
+    {
+      "id": "commits/comment-context-edited-on-both-sides",
+      "section": "14.9",
+      "description": "one side is edited in each commit. A new anchor is stored each time, so that the edits don't add up",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The cost was 20 dollars now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " dollars now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "The cost was 20 euros now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "A price was 20 euros now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "A price was ",
+              "suffix": " euros now.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/suggestion-context-edited-on-both-sides",
+      "section": "14.9",
+      "description": "one side is edited in each commit. A new anchor is stored each time, so that the edits don't add up",
+      "type": "suggestion",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The cost was 20 dollars now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " dollars now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "The cost was 20 euros now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "A price was 20 euros now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "A price was ",
+              "suffix": " euros now.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/both-sides-edited-at-once",
+      "section": "14.9",
+      "description": "the first commit of these edits leaves nothing of the context: STALE",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The cost was 20 euros now.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost is ",
+              "suffix": " dollars now."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "The cost was 20 euros now.\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost is ",
+              "suffix": " dollars now."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/comment-stays-as-it-is",
+      "section": "14.9",
+      "description": "only other blocks are edited. The context fits, so the anchor isn't replaced, and `rev` stays too",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 18,
+        "end": 20,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "Uno.\n\nThe cost is 20 dollars now.\n\nTwo.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 18,
+              "end": 20,
+              "exact": "20",
+              "prefix": "The cost is ",
+              "suffix": " dollars now."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "Uno.\n\nThe cost is 20 dollars now.\n\nThree.\n\nFour.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 18,
+              "end": 20,
+              "exact": "20",
+              "prefix": "The cost is ",
+              "suffix": " dollars now."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/suggestion-is-always-stored",
+      "section": "14.9",
+      "description": "only other blocks are edited, but a suggestion needs an anchor on the new revision to be applied",
+      "type": "suggestion",
+      "anchor": {
+        "rev": "rev1",
+        "start": 18,
+        "end": 20,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "Uno.\n\nThe cost is 20 dollars now.\n\nTwo.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 18,
+              "end": 20,
+              "exact": "20",
+              "prefix": "Uno.\n\nThe cost is ",
+              "suffix": " dollars now.\n\nTwo.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "Uno.\n\nThe cost is 20 dollars now.\n\nThree.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 18,
+              "end": 20,
+              "exact": "20",
+              "prefix": "Uno.\n\nThe cost is ",
+              "suffix": " dollars now.\n\nThree.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/moved",
+      "section": "14.9",
+      "description": "the text moves: the 64 USVs on each side are stored, without regard to blocks. Then only one of those other blocks is edited",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 18,
+        "end": 20,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "New.\n\nOne.\n\nThe cost is 20 dollars now.\n\nTwo.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 24,
+              "end": 26,
+              "exact": "20",
+              "prefix": "New.\n\nOne.\n\nThe cost is ",
+              "suffix": " dollars now.\n\nTwo.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New.\n\nUno.\n\nThe cost is 20 dollars now.\n\nTwo.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 24,
+              "end": 26,
+              "exact": "20",
+              "prefix": "New.\n\nOne.\n\nThe cost is ",
+              "suffix": " dollars now.\n\nTwo.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/comment-stale-until-restored",
+      "section": "14.9",
+      "description": "part of a longer number: the anchor stays as it is, so it isn't attached there by the next commits. It is when its text is back",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 9,
+        "exact": "10",
+        "prefix": "Cost: $",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "Cost: $100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 7,
+              "end": 9,
+              "exact": "10",
+              "prefix": "Cost: $",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "Cost: $100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 7,
+              "end": 9,
+              "exact": "10",
+              "prefix": "Cost: $",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New.\n\nCost: $100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 7,
+              "end": 9,
+              "exact": "10",
+              "prefix": "Cost: $",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "New.\n\nCost: $10\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev5",
+              "start": 13,
+              "end": 15,
+              "exact": "10",
+              "prefix": "New.\n\nCost: $",
+              "suffix": "\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/suggestion-stale-until-restored",
+      "section": "14.9",
+      "description": "part of a longer number: the anchor stays as it is, so it isn't attached there by the next commits. It is when its text is back",
+      "type": "suggestion",
+      "anchor": {
+        "rev": "rev1",
+        "start": 7,
+        "end": 9,
+        "exact": "10",
+        "prefix": "Cost: $",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "Cost: $100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 7,
+              "end": 9,
+              "exact": "10",
+              "prefix": "Cost: $",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "Cost: $100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 7,
+              "end": 9,
+              "exact": "10",
+              "prefix": "Cost: $",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New.\n\nCost: $100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 7,
+              "end": 9,
+              "exact": "10",
+              "prefix": "Cost: $",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "New.\n\nCost: $10\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev5",
+              "start": 13,
+              "end": 15,
+              "exact": "10",
+              "prefix": "New.\n\nCost: $",
+              "suffix": "\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/spec-example",
+      "section": "14.9",
+      "description": "Appendix A.4, Test 9",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The cost to 20 dollars now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " dollars now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "The cost to 20 euros now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "The cost to 200 euros now.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "The cost to 200 euros now.\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "The cost to 20 euros now.\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev6",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost to ",
+              "suffix": " euros now.\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/text-deleted-after-edits",
+      "section": "14.9",
+      "description": "edited on both sides, then deleted: the same text in another block is STALE, and stays so. The anchor is the one of the last commit that had the text",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The cost was 20 dollars now.\n\nThe other one costs 20 pounds.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " dollars now.\n\nThe other one costs 20 pounds.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "The cost was 20 euros now.\n\nThe other one costs 20 pounds.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " euros now.\n\nThe other one costs 20 pounds.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "The cost was high.\n\nThe other one costs 20 pounds.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " euros now.\n\nThe other one costs 20 pounds.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "The cost was too high.\n\nThe other one costs 20 pounds.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " euros now.\n\nThe other one costs 20 pounds.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "New.\n\nThe cost was too high.\n\nThe other one costs 20 pounds.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 13,
+              "end": 15,
+              "exact": "20",
+              "prefix": "The cost was ",
+              "suffix": " euros now.\n\nThe other one costs 20 pounds.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/orphaned-until-restored",
+      "section": "14.9",
+      "description": "the text is gone, and later back at another place",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "It costs much.\n",
+          "expected": {
+            "state": "ORPHANED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost is ",
+              "suffix": " dollars now."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "It costs too much.\n",
+          "expected": {
+            "state": "ORPHANED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 12,
+              "end": 14,
+              "exact": "20",
+              "prefix": "The cost is ",
+              "suffix": " dollars now."
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New.\n\nThe cost is 20 dollars now.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 18,
+              "end": 20,
+              "exact": "20",
+              "prefix": "New.\n\nThe cost is ",
+              "suffix": " dollars now.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/fuzzy-match-attached",
+      "section": "14.9",
+      "description": "similarity 0.93 (Section 14.4): the matched text is stored as `exact`, so the next commit finds it as it is",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 18,
+        "exact": "implementation",
+        "prefix": "The ",
+        "suffix": " works."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The implementatian works.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 4,
+              "end": 18,
+              "exact": "implementatian",
+              "prefix": "The ",
+              "suffix": " works.\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New.\n\nThe implementatian works.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 10,
+              "end": 24,
+              "exact": "implementatian",
+              "prefix": "New.\n\nThe ",
+              "suffix": " works.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/fuzzy-match-stale",
+      "section": "14.9",
+      "description": "similarity 0.86: the original quote is kept, and compared again with the text of each commit",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 18,
+        "exact": "implementation",
+        "prefix": "The ",
+        "suffix": " works."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The implementaiton works.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "The implementaiton works.\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "The implementation works.\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works.\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/other-whitespace",
+      "section": "14.9",
+      "description": "found by Step 2b at the same offsets, with the same context: nothing is stored. Then one side of the context changes. The quote stays as it is",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 9,
+        "end": 19,
+        "exact": "old manual",
+        "prefix": "Read the ",
+        "suffix": " first."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "Read the old\nmanual first.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 9,
+              "end": 19,
+              "exact": "old manual",
+              "prefix": "Read the ",
+              "suffix": " first."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "Read the old\nmanual twice.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 9,
+              "end": 19,
+              "exact": "old manual",
+              "prefix": "Read the ",
+              "suffix": " twice.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-then-another-copy",
+      "section": "14.9",
+      "description": "one of two equal lines is edited: STALE. Then it moves, and as nothing tells the two apart, the anchor is attached to the other",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 39,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 21,
+              "end": 30,
+              "exact": "Limit: 10",
+              "prefix": "New intro.\n\n# Login\n\n",
+              "suffix": "\n\n# Search\n\nLimit: 100\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-then-out-of-reach",
+      "section": "14.9",
+      "description": "the edited text moves out of the search window of Step 4, and back",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 18,
+        "exact": "implementation",
+        "prefix": "The ",
+        "suffix": " works."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The implementaiton works.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text.\n\nThe implementaiton works.\n",
+          "expected": {
+            "state": "ORPHANED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "The implementaiton works.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/context-that-never-fits",
+      "section": "14.9",
+      "description": "after more than 64 spaces on its line, the stored prefix can't fit (Section 14.7). As the context to store is the same, the anchor stays as it is",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 79,
+        "end": 82,
+        "exact": "Two",
+        "prefix": "                                                                ",
+        "suffix": "."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "One                                                                      Two.\n\nThis paragraph has all that is stored after the text, and a bit more.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 73,
+              "end": 76,
+              "exact": "Two",
+              "prefix": "                                                                ",
+              "suffix": ".\n\nThis paragraph has all that is stored after the text, and a b"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "One                                                                      Two.\n\nThis paragraph has all that is stored after the text, and a bit more.\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 73,
+              "end": 76,
+              "exact": "Two",
+              "prefix": "                                                                ",
+              "suffix": ".\n\nThis paragraph has all that is stored after the text, and a b"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/table-cells-edited",
+      "section": "14.9",
+      "description": "a cell below and one after the anchored one are edited. Together, that would be too much (Section 14.8)",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 101,
+        "end": 104,
+        "exact": "Bob",
+        "prefix": "-- | --- | --- | --- |\n| Login | Ann | open | none |\n| Search | ",
+        "suffix": " | open | none |\n| Export | Cat | open | none |"
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "| Task | Owner | Status | Notes |\n| --- | --- | --- | --- |\n| Login | Ann | open | none |\n| Search | Bob | open | none |\n| Export | Cat | done | none |\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 101,
+              "end": 104,
+              "exact": "Bob",
+              "prefix": "-- | --- | --- | --- |\n| Login | Ann | open | none |\n| Search | ",
+              "suffix": " | open | none |\n| Export | Cat | done | none |\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "| Task | Owner | Status | Notes |\n| --- | --- | --- | --- |\n| Login | Ann | open | none |\n| Search | Bob | done | none |\n| Export | Cat | done | none |\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 101,
+              "end": 104,
+              "exact": "Bob",
+              "prefix": "-- | --- | --- | --- |\n| Login | Ann | open | none |\n| Search | ",
+              "suffix": " | done | none |\n| Export | Cat | done | none |\n"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "| Task | Owner | Status | Notes |\n| --- | --- | --- | --- |\n| Login | Ann | done | none |\n| Search | Bob | done | none |\n| Export | Cat | done | none |\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 101,
+              "end": 104,
+              "exact": "Bob",
+              "prefix": "-- | --- | --- | --- |\n| Login | Ann | done | none |\n| Search | ",
+              "suffix": " | done | none |\n| Export | Cat | done | none |\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/table-row-removed-after-edits",
+      "section": "14.9",
+      "description": "the row below and a cell of the row are edited, then the row is removed: STALE, and not attached to the row that took its place. Then the row is back",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 86,
+        "end": 89,
+        "exact": "Yes",
+        "prefix": "ady |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Cho | ",
+        "suffix": " |\n| export | Dee | Yes |\n| import | Eli | No |"
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "| Service | Owner | Ready |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Cho | Yes |\n| export | Fay | Yes |\n| import | Eli | No |\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev2",
+              "start": 86,
+              "end": 89,
+              "exact": "Yes",
+              "prefix": "ady |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Cho | ",
+              "suffix": " |\n| export | Fay | Yes |\n| import | Eli | No |\n"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "| Service | Owner | Ready |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Gus | Yes |\n| export | Fay | Yes |\n| import | Eli | No |\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 86,
+              "end": 89,
+              "exact": "Yes",
+              "prefix": "ady |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Gus | ",
+              "suffix": " |\n| export | Fay | Yes |\n| import | Eli | No |\n"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "| Service | Owner | Ready |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| export | Fay | Yes |\n| import | Eli | No |\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 86,
+              "end": 89,
+              "exact": "Yes",
+              "prefix": "ady |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Gus | ",
+              "suffix": " |\n| export | Fay | Yes |\n| import | Eli | No |\n"
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "| Service | Owner | Ready |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| export | Fay | Yes |\n| import | Eli | No |\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev3",
+              "start": 86,
+              "end": 89,
+              "exact": "Yes",
+              "prefix": "ady |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Gus | ",
+              "suffix": " |\n| export | Fay | Yes |\n| import | Eli | No |\n"
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "| Service | Owner | Ready |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Gus | Yes |\n| export | Fay | Yes |\n| import | Eli | No |\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev6",
+              "start": 86,
+              "end": 89,
+              "exact": "Yes",
+              "prefix": "ady |\n| --- | --- | --- |\n| auth | Ann | Yes |\n| search | Gus | ",
+              "suffix": " |\n| export | Fay | Yes |\n| import | Eli | No |\n"
+            }
+          }
+        }
+      ]
     }
   ]
 }

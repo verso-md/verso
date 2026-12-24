@@ -1938,8 +1938,21 @@ fn is_better_fuzzy_tiebreak_chars(
     candidate_text < best_text
 }
 
+/// Whether the context of `stored` no longer fits where its text still is, so that `now`,
+/// the anchor made there, has to replace it (Section 14.9). Otherwise, edits near a comment
+/// would add up over commits, until nothing that is stored fits.
+fn is_context_outdated(stored: &Anchor, now: &Anchor, new: &NewText) -> bool {
+    // The same context again wouldn't fit any better.
+    (&stored.prefix, &stored.suffix) != (&now.prefix, &now.suffix)
+        && !StoredContext::new(stored)
+            .fit(new, now.start, now.end)
+            .is_unchanged()
+}
+
 /// Re-anchor all comments and suggestions in the store against new content.
-/// Returns a list of JSON lines to append to comments.jsonl for any anchors that changed.
+/// Returns the records to append to comments.jsonl for those whose stored anchor or
+/// state changes (Section 14.9). Nothing else in a record does, `last_modified` included:
+/// a newer one could win over someone's edit in a sync.
 pub fn reanchor_all_comments(
     comments: &[serde_json::Value],
     new_content: &str,
@@ -2005,27 +2018,26 @@ pub fn reanchor_all_comments(
         // (step 4) or a Markdown-normalized one (step 2c) lands on a span whose
         // text differs, and applying the replacement there would splice it over
         // an approximate range, leaving part of the edited text behind or
-        // reverting the edit. Keep the original anchor, as for an
-        // orphaned one, and flag it STALE (spec §16.2: never applied). It stays
-        // pending, so restoring the text re-attaches it on a later pass.
+        // reverting the edit. So it is STALE (spec §16.2: never applied).
         // Whitespace-only differences (re-wrapping, found by step 2b) don't
         // count as a text change.
-        // Nor can it follow a match that may be other text, which is STALE already:
-        // moving there would make it ATTACHED again on the next commit.
-        if obj_type == "suggestion"
+        let is_on_changed_text = obj_type == "suggestion"
             && result.state != AnchorState::Orphaned
-            && (result.state == AnchorState::Stale
-                || !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact))
-        {
+            && !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact);
+        // What is STALE keeps its original anchor, as if ORPHANED (spec §14.9). The match
+        // may be other text: with the context there, it would be ATTACHED to that on
+        // the next commit. With its own, it is only when its text is found again.
+        if is_on_changed_text || result.state == AnchorState::Stale {
             result = ReanchorResult {
                 state: AnchorState::Stale,
                 anchor: anchor.clone(),
             };
         }
 
-        // Skip writing a comment if its anchor position/text is unchanged and its state
-        // is still ATTACHED. Trade-off: the anchor's `rev` field stays at the old
-        // revision, so it will be re-processed on every subsequent commit. This avoids
+        // Skip writing a comment if its anchor position/text is unchanged, its state
+        // is still ATTACHED, and its context still fits (spec §14.9). Trade-off: the
+        // anchor's `rev` field stays at the old revision, so it will be re-processed
+        // on every subsequent commit. This avoids
         // unbounded comments.jsonl growth (O(commits × active_comments) records) at the
         // cost of O(comments) re-anchoring work per commit when nothing moved.
         //
@@ -2045,6 +2057,7 @@ pub fn reanchor_all_comments(
             && result.state == AnchorState::Attached
             && position_unchanged
             && prev_state == "attached"
+            && !is_context_outdated(&anchor, &result.anchor, &new)
         {
             continue;
         }
@@ -3085,8 +3098,12 @@ mod tests {
                 let comment = serde_json::json!({
                     "id": "c", "type": "comment", "status": "active", "anchor": anchor,
                 });
-                // They stay where they are, so there is nothing to update.
-                reanchor_all_comments(&vec![comment; 50_000], &text, "s").is_empty()
+                // They stay where they are, but the text after them has changed.
+                let updates = reanchor_all_comments(&vec![comment; 50_000], &text, "s");
+                let is_kept = |(record, state): &(serde_json::Value, AnchorState)| {
+                    *state == AnchorState::Attached && record["anchor"]["start"] == start
+                };
+                updates.len() == 50_000 && updates.iter().all(is_kept)
             }));
         }
     }
@@ -3671,19 +3688,25 @@ mod tests {
         assert_eq!(updates[0].0["anchor"], sug["anchor"]);
     }
 
-    /// A bigger rewrite lands in the 0.80–0.92 fuzzy band, which was already
-    /// STALE; the suggestion must still keep its original anchor.
+    /// A bigger rewrite lands in the 0.80–0.92 fuzzy band, which is STALE for a
+    /// comment too. Both keep their original anchor.
     #[test]
-    fn test_reanchor_suggestion_in_stale_band_keeps_original_anchor() {
+    fn test_reanchor_in_stale_band_keeps_original_anchor() {
         let exact = "try leaving a comment or a suggestion of your own.";
         let old = format!("Intro.\n\n{exact}\n");
-        let sug = pending_suggestion(exact, old.find(exact).unwrap());
+        let start = old.find(exact).unwrap();
         let new_content = old.replace("a comment or a", "one note or a");
 
-        let updates = reanchor_all_comments(std::slice::from_ref(&sug), &new_content, "new_rev");
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].1, AnchorState::Stale);
-        assert_eq!(updates[0].0["anchor"], sug["anchor"]);
+        for record in [
+            pending_suggestion(exact, start),
+            active_comment(exact, start),
+        ] {
+            let updates =
+                reanchor_all_comments(std::slice::from_ref(&record), &new_content, "new_rev");
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].1, AnchorState::Stale);
+            assert_eq!(updates[0].0["anchor"], record["anchor"]);
+        }
     }
 
     /// Restoring the edited text re-attaches a STALE suggestion.
@@ -3793,7 +3816,8 @@ mod tests {
         assert_eq!(updates[0].0["anchor"]["rev"], "new_rev");
     }
 
-    /// Comments are unaffected: they still follow a fuzzy-matched span.
+    /// Comments still follow a fuzzy-matched span, if it changed so little that they
+    /// are ATTACHED.
     #[test]
     fn test_reanchor_comment_still_follows_changed_text() {
         let exact = "try leaving a comment or a suggestion of your own.";
@@ -4124,8 +4148,10 @@ mod tests {
         assert!(reanchor_all_comments(&stored, "unrelated\n", "newer_rev").is_empty());
     }
 
+    /// A comment is only rewritten if its context doesn't fit any more, and a suggestion
+    /// always, as it can only be applied to the revision its anchor names.
     #[test]
-    fn test_reanchor_unchanged_position_advances_suggestion_but_not_comment() {
+    fn test_reanchor_unchanged_position_advances_suggestion_and_outdated_comment() {
         let comments = vec![
             serde_json::json!({
                 "id": "c1", "type": "comment", "status": "active",
@@ -4154,6 +4180,35 @@ mod tests {
         // Re-running against the same revision is a no-op.
         let advanced = vec![comments[0].clone(), updates[0].0.clone()];
         assert!(reanchor_all_comments(&advanced, "hello world\nMore.\n", "new_rev").is_empty());
+
+        // The text after the comment changes: it stays where it is, with the new context.
+        let text = "hello there\nMore.\n";
+        let updates = reanchor_all_comments(&comments[..1], text, "new_rev");
+        let mut expected = comments[0].clone();
+        expected["anchor"]["rev"] = "new_rev".into();
+        expected["anchor"]["suffix"] = " there\nMore.\n".into();
+        // `last_modified` too is as it was.
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0], (expected.clone(), AnchorState::Attached));
+
+        // From then on, it is again left alone until that changes.
+        for text in [text, "hello there\nMore.\n\n# Other\n"] {
+            assert!(reanchor_all_comments(&[expected.clone()], text, "newer").is_empty());
+        }
+    }
+
+    /// What is stored can never fit after more than 64 spaces, as it doesn't show that
+    /// there is text before them. Storing the same again for each commit is of no use.
+    #[test]
+    fn context_that_would_not_fit_either_is_not_stored() {
+        let text = format!("One{}Two.\n", " ".repeat(70));
+        let mut comment = active_comment("Two", 73);
+        comment["anchor"]["prefix"] = " ".repeat(64).into();
+        comment["anchor"]["suffix"] = ".\n".into();
+        let anchor: Anchor = serde_json::from_value(comment["anchor"].clone()).unwrap();
+        let fit = StoredContext::new(&anchor).fit(&NewText::new(&text), 73, 76);
+        assert!(fit.after && !fit.before);
+        assert!(reanchor_all_comments(&[comment], &text, "new_rev").is_empty());
     }
 
     #[test]
@@ -5478,24 +5533,6 @@ mod tests {
         }
     }
 
-    /// Unlike a suggestion, a stale comment moves to its match, so the next commit
-    /// compares it with the text there.
-    #[test]
-    fn a_stale_comment_is_attached_again_after_another_commit() {
-        let text = "Cost: $10\n";
-        let mut record = active_comment("10", 7);
-        record["anchor"] =
-            serde_json::to_value(crate::anchor::build_anchor(text, "rev1", 7, 9)).unwrap();
-        for (text, rev, state) in [
-            ("Cost: $100\n", "rev2", "stale"),
-            ("Cost: $100\n\nMore.\n", "rev3", "attached"),
-        ] {
-            let (new, _) = reanchor_all_comments(&[record], text, rev).pop().unwrap();
-            assert_eq!(new["anchor_state"], state);
-            record = new;
-        }
-    }
-
     /// Every line of a real document, and words in it, as whole or partial anchors:
     /// moving it doesn't change any of their states.
     #[test]
@@ -5535,26 +5572,97 @@ mod tests {
         assert!(checked > 100, "{checked}");
     }
 
-    #[test]
-    fn a_stale_suggestion_stays_stale_until_its_text_is_back() {
-        let text = "Cost: $10\n";
-        let mut record = pending_suggestion("10", 7);
-        record["anchor"] =
-            serde_json::to_value(crate::anchor::build_anchor(text, "rev1", 7, 9)).unwrap();
-        let commit = |record: &mut serde_json::Value, text: &str, rev: &str| {
-            if let Some((new, _)) =
-                reanchor_all_comments(std::slice::from_ref(record), text, rev).pop()
-            {
+    /// Commits each of `texts` in turn, and returns the state of `record` after each.
+    fn commit_all(record: &mut serde_json::Value, texts: &[&str]) -> Vec<String> {
+        let mut states = Vec::new();
+        for text in texts {
+            let records = std::slice::from_ref(record);
+            if let Some((new, _)) = reanchor_all_comments(records, text, "later").pop() {
                 *record = new;
+                // Each text is a new revision.
+                if record["anchor"]["rev"] == "later" {
+                    record["anchor"]["rev"] = "now".into();
+                }
             }
-            record["anchor_state"].as_str().unwrap().to_string()
-        };
-        assert_eq!(commit(&mut record, "Cost: $100\n", "rev2"), "stale");
-        assert_eq!(
-            commit(&mut record, "Cost: $100\n\nMore.\n", "rev3"),
-            "stale"
-        );
-        assert_eq!(record["anchor"]["rev"], "rev1");
-        assert_eq!(commit(&mut record, text, "rev4"), "attached");
+            let state = record["anchor_state"].as_str().unwrap_or("attached");
+            states.push(state.to_string());
+        }
+        states
+    }
+
+    /// A comment and a suggestion on the first `exact` in `text`.
+    fn made_on(text: &str, exact: &str) -> [serde_json::Value; 2] {
+        let start = text[..text.find(exact).unwrap()].chars().count();
+        let end = start + exact.chars().count();
+        let anchor = crate::anchor::build_anchor(text, "made", start, end);
+        [
+            active_comment(exact, start),
+            pending_suggestion(exact, start),
+        ]
+        .map(|mut record| {
+            record["anchor"] = serde_json::to_value(&anchor).unwrap();
+            record
+        })
+    }
+
+    /// Nothing near the match changes after the commit that made it stale. If its context
+    /// were stored then, the next commit would attach it there.
+    #[test]
+    fn what_is_stale_stays_so_until_its_text_is_back() {
+        for made in made_on("Cost: $10\n", "10") {
+            let mut record = made.clone();
+            let texts = [
+                "Cost: $100\n",
+                "Cost: $100\n\nMore.\n",
+                "New.\n\nCost: $100\n\nMore.\n",
+            ];
+            assert_eq!(commit_all(&mut record, &texts), ["stale"; 3]);
+            assert_eq!(record["anchor"], made["anchor"]);
+            let restored = "New.\n\nCost: $10\n";
+            assert_eq!(commit_all(&mut record, &[restored]), ["attached"]);
+            assert_eq!(record["anchor"]["start"], 13);
+            assert_eq!(record["last_modified"], made["last_modified"]);
+        }
+    }
+
+    /// Each side of the text changes in a commit of its own. Together, that would leave
+    /// nothing of the context the comment was made with.
+    #[test]
+    fn edits_on_both_sides_in_two_commits_leave_a_comment_attached() {
+        let texts = [
+            "The cost was 20 dollars now.\n",
+            "The cost was 20 euros now.\n",
+            "The cost was 20 euros then.\n",
+            "A price was 20 euros then.\n",
+        ];
+        for made in made_on("The cost is 20 dollars now.\n", "20") {
+            let mut record = made.clone();
+            assert_eq!(commit_all(&mut record, &texts), ["attached"; 4]);
+            assert_eq!(record["last_modified"], made["last_modified"]);
+            // In one commit, it may be other text.
+            assert_eq!(commit_all(&mut made.clone(), &[texts[1]]), ["stale"]);
+        }
+    }
+
+    /// After such edits, the text is deleted, and there is other text like it.
+    #[test]
+    fn text_deleted_after_several_commits_is_not_found_elsewhere() {
+        let with_other = |text: &str| format!("{text}\n\nThe other one costs 20 pounds.\n");
+        let texts = [
+            "The cost was 20 dollars now.",
+            "The cost was 20 euros now.",
+            "The cost was high.",
+            "The cost was too high.",
+            "New.\n\nThe cost was too high.",
+        ]
+        .map(with_other);
+        let texts = texts.each_ref().map(|text| &text[..]);
+        for mut record in made_on(&with_other("The cost is 20 dollars now."), "20") {
+            let states = commit_all(&mut record, &texts);
+            assert_eq!(states, ["attached", "attached", "stale", "stale", "stale"]);
+            // The anchor is that of the last text that had it.
+            let suffix = record["anchor"]["suffix"].as_str().unwrap();
+            assert!(suffix.starts_with(" euros now."), "{suffix:?}");
+        }
     }
 }

@@ -244,7 +244,7 @@ const TOOLS: &[ToolDef] = &[
             `token` is that of the block it starts in, as in `read`, and `line` its line, both \
             in the committed text (`head`); they are left out if it isn't known where it is now. \
             `anchor_state` is `attached`, `stale` (the text has changed since) or `orphaned` (it \
-            can't be found any more).",
+            can't be found any more). For those two, `exact` is the text as it was before that.",
         effect: Effect::Reads,
         schema: schema::<ListAnnotationsArgs>,
         call: |server, args| server.list_annotations(parse(args)?),

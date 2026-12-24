@@ -1116,6 +1116,22 @@ export function findTextInDom(
   return collapsedResult ?? rawResult;
 }
 
+/** Where `range`, which begins and ends in text of `index`, is in its `fullText`. */
+export function offsetsInText(index: TextIndex, range: Range): { start: number; end: number } | null {
+  const offset = (container: Node, at: number) => {
+    const found = index.textNodes.find(({ node }) => node === container);
+    return found && found.start + at;
+  };
+  const start = offset(range.startContainer, range.startOffset);
+  const end = offset(range.endContainer, range.endOffset);
+  return start === undefined || end === undefined ? null : { start, end };
+}
+
+/** The range of `[start, end)` in the `fullText` of `index`: the reverse of `offsetsInText`. */
+export function rangeInText(index: TextIndex, start: number, end: number): Range | null {
+  return buildRange(index.textNodes, start, end);
+}
+
 function buildRange(
   textNodes: { node: Text; start: number }[],
   rangeStart: number,

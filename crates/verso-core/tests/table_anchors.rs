@@ -9,11 +9,15 @@
 //!   that still end up on a wrong cell are in `wrong_today_*`.
 //! - Tables in quotes and lists, and text with a `|` that isn't a table.
 //! - `counts_on_random_tables`: the same edits on random tables with a fixed seed. To
-//!   see its counts, and the smallest wrong example of each edit, run:
+//!   see its counts, and the smallest wrong example of each edit, run the command below.
+//! - `counts_over_several_commits`: the same for comments on tables that are edited again and
+//!   again. `prose_anchors.rs` has that for paragraphs.
 //!
 //!   ```text
 //!   cargo test -p verso-core --test table_anchors counts -- --nocapture
 //!   ```
+
+mod anchoring;
 
 use std::fmt::Write;
 use std::ops::Range;
@@ -22,7 +26,9 @@ use serde_json::{json, Value};
 use verso_core::anchor::build_anchor;
 use verso_core::canon::canonicalize;
 use verso_core::objects::Anchor;
-use verso_core::reanchor::{anchor_holds_exact, reanchor, reanchor_all_comments, AnchorState};
+use verso_core::reanchor::{anchor_holds_exact, reanchor, AnchorState};
+
+use anchoring::{anchor_of, commit, removed_in, state_of, Course, Rng, COMMITS, FOLLOWED};
 
 // ---------------------------------------------------------------------------
 // Tables whose rows and columns can be followed through an edit
@@ -292,13 +298,14 @@ impl Rendered {
 
 /// Where a re-anchored record is. This goes by the cells whose text its span has some of.
 /// So the span can still be shorter than the target, as after a fuzzy match for a row, or
-/// begin in the line of dashes.
+/// begin in the line of dashes. A stale record keeps its original anchor, so for a comment,
+/// this goes by the span that made it stale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
     /// Attached to the anchored cell or row, and to no other cell.
     Right,
     /// Stale, with some text of the anchored cell or row, and maybe of other cells.
-    /// Or a stale suggestion, which isn't moved.
+    /// Or a stale suggestion.
     Stale,
     /// Stale, with no text of the anchored cell or row. Only comments.
     StaleElsewhere,
@@ -308,23 +315,6 @@ enum Outcome {
 }
 
 use Outcome::{Orphaned, Right, Stale, StaleElsewhere, Wrong};
-
-/// Re-anchor `record` to `text`, as a commit does. A record that needs no change
-/// is attached where it was.
-fn commit(record: &Value, text: &str, rev: &str) -> Value {
-    let updates = reanchor_all_comments(std::slice::from_ref(record), text, rev);
-    updates.into_iter().next().map_or_else(
-        || record.clone(),
-        |(updated, _)| {
-            assert!(updated["anchor_state"].is_string());
-            updated
-        },
-    )
-}
-
-fn anchor_of(record: &Value) -> Anchor {
-    serde_json::from_value(record["anchor"].clone()).unwrap()
-}
 
 /// A comment and a suggestion on `target`, with the anchor that the CLI makes, or the
 /// browser. The browser has its own code for that, which `spec/fixtures/anchors.json`
@@ -341,13 +331,16 @@ fn records(old: &Rendered, target: Target) -> [Value; 2] {
 }
 
 fn outcome(after: &Value, new: &Rendered, target: Target) -> Outcome {
-    let anchor = anchor_of(after);
+    let mut anchor = anchor_of(after);
+    let state = state_of(after);
+    if state == "stale" {
+        anchor = reanchor(&anchor, &new.text, "new").anchor;
+    }
     let touched = new.touched(&(anchor.start..anchor.end), target);
     let is_on_target = touched.contains(&true);
-    match after["anchor_state"].as_str().unwrap_or("attached") {
+    match state {
         "attached" if is_on_target && !touched.contains(&false) => Right,
         "attached" => Wrong,
-        // Not moved, so its offsets are for the old text.
         "stale" if is_on_target || after["type"] == "suggestion" => Stale,
         "stale" => StaleElsewhere,
         "orphaned" => Orphaned,
@@ -854,37 +847,67 @@ fn another_cell_of_the_row_edited() {
     );
 }
 
-/// A comment that doesn't move isn't rewritten, so it keeps the context of the revision that
-/// it was made for, and edits after it add up over several commits. A suggestion is
-/// rewritten by each commit.
+/// The outcomes for `target` after each of `tables`, committed one after another: for a
+/// comment, then a suggestion.
+fn over_commits(old: &Table, tables: &[&Table], target: Target) -> [Vec<Outcome>; 2] {
+    records(&old.render(), target).map(|mut record| {
+        let mut outcomes = Vec::new();
+        for (i, table) in tables.iter().enumerate() {
+            let new = table.render();
+            record = commit(&record, &new.text, &format!("rev{}", i + 2));
+            outcomes.push(outcome(&record, &new, target));
+        }
+        outcomes
+    })
+}
+
+/// A comment is rewritten when what is around it changes, even if it stays where it is. So
+/// each edit is compared with the table before it, and not with the one that the comment was
+/// made on.
 #[test]
-fn edits_after_a_comment_add_up_over_commits() {
-    let mut table = Table::parse(&[
+fn edits_after_a_comment_do_not_add_up_over_commits() {
+    let old = Table::parse(&[
         "Task | Owner | Status | Notes",
         "Login | Ann | open | none",
         "Search | Bob | open | none",
         "Export | Cat | open | none",
     ]);
-    let old = table.render();
-    *table.cell(3, 2) = "done".to_string();
-    let second = table.render();
-    *table.cell(2, 2) = "done".to_string();
-    let third = table.render();
+    let mut second = old.clone();
+    *second.cell(3, 2) = "done".to_string();
+    let mut third = second.clone();
+    *third.cell(2, 2) = "done".to_string();
+    let mut fourth = third.clone();
+    *fourth.cell(1, 2) = "done".to_string();
     for col in [0, 1] {
         let target = Target::Cell(2, col);
-        let outcomes = records(&old, target).map(|record| {
-            let next = commit(&record, &second.text, "rev2");
-            let last = commit(&next, &third.text, "rev3");
-            [
-                outcome(&next, &second, target),
-                outcome(&last, &third, target),
-            ]
-        });
-        assert_eq!(outcomes, [[Right, Stale], [Right, Right]]);
-        // The same as with one commit for both edits.
-        let outcomes = reanchor_rendered(&old, &third, target);
-        assert_eq!(outcomes, [Stale, Stale]);
+        let outcomes = over_commits(&old, &[&second, &third, &fourth], target);
+        assert_eq!(outcomes, [[Right; 3], [Right; 3]]);
+        // One commit with the first two edits is still too much.
+        assert_eq!(reanchor_both(&old, &third, target), [Stale, Stale]);
     }
+}
+
+/// If the row is removed after such edits, the comment doesn't go to another one with the
+/// same value. It is attached again when the row is back.
+#[test]
+fn row_removed_after_edits_over_several_commits() {
+    let old = services();
+    let mut second = old.clone();
+    *second.cell(4, LIMIT) = "15".to_string();
+    let mut third = second.clone();
+    *third.cell(3, OWNER) = "Gus".to_string();
+    let mut removed = third.clone();
+    removed.remove_row(3);
+    let mut later = removed.clone();
+    *later.cell(4, LIMIT) = "25".to_string();
+    let outcomes = over_commits(&old, &[&second, &third, &removed, &later, &third], REPEATED);
+    assert_eq!(
+        outcomes,
+        [
+            [Right, Right, StaleElsewhere, StaleElsewhere, Right],
+            [Right, Right, Stale, Stale, Right],
+        ]
+    );
 }
 
 #[test]
@@ -1270,27 +1293,20 @@ fn wrong_today_two_columns_with_the_same_value_are_swapped() {
     check_small(rows, edit, Target::Cell(2, 1), [Wrong; 2]);
 }
 
-/// A comment that is stale on another cell gets that cell's context. So it is attached
-/// there by the next commit that leaves the cell and what is around it as they are. A
-/// suggestion stays stale.
+/// A comment that is stale because of another cell keeps its own context. So the next commit
+/// doesn't attach it there, however often that cell and what is around it stay as they are.
 #[test]
-fn wrong_today_stale_comment_on_another_cell_is_attached_by_the_next_commit() {
-    let mut table = services();
-    let old = table.render();
-    table.remove_row(REPEATED.row());
-    let second = table.render();
-    table.after.push_str("\nOne more line.\n");
-    let third = table.render();
+fn stale_comment_is_not_attached_to_another_cell_by_the_next_commit() {
+    let old = services();
+    let mut removed = old.clone();
+    removed.remove_row(REPEATED.row());
+    let mut third = removed.clone();
+    third.after.push_str("\nOne more line.\n");
+    let mut fourth = third.clone();
+    fourth.before.push_str("One more line.\n\n");
 
-    let outcomes = records(&old, REPEATED).map(|record| {
-        let stale = commit(&record, &second.text, "rev2");
-        let next = commit(&stale, &third.text, "rev3");
-        (
-            outcome(&stale, &second, REPEATED),
-            outcome(&next, &third, REPEATED),
-        )
-    });
-    assert_eq!(outcomes, [(StaleElsewhere, Wrong), (Stale, Stale)]);
+    let outcomes = over_commits(&old, &[&removed, &third, &fourth], REPEATED);
+    assert_eq!(outcomes, [[StaleElsewhere; 3], [Stale; 3]]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,7 +1323,8 @@ fn marked(text: &str) -> (String, Range<usize>) {
 }
 
 /// Re-anchor a comment and a suggestion from the text between `[[` and `]]` in `old`.
-/// Assert that they get `state`, and that the comment is then on that text in `new`.
+/// Assert that they get `state`, and that the text between `[[` and `]]` in `new` is what
+/// the comment is on then, or was found for it if it is stale.
 #[track_caller]
 fn check_marked(old: &str, new: &str, state: &str) {
     let ((old, from), (new, to)) = (marked(old), marked(new));
@@ -1322,16 +1339,16 @@ fn check_marked(old: &str, new: &str, state: &str) {
         };
         let record = json!({ "id": "x", "type": kind, "status": status, "anchor": anchor });
         let after = commit(&record, &new, "rev2");
-        let actual = after["anchor_state"].as_str().unwrap_or("attached");
-        assert_eq!(actual, state, "{kind}:\n{old}\n=>\n{new}");
-        // A stale suggestion isn't moved.
-        let at = if kind == "comment" || state == "attached" {
-            &to
-        } else {
-            &from
-        };
-        let anchor = anchor_of(&after);
-        assert_eq!(anchor.start..anchor.end, *at, "{kind}:\n{old}\n=>\n{new}");
+        assert_eq!(state_of(&after), state, "{kind}:\n{old}\n=>\n{new}");
+        let mut now = anchor_of(&after);
+        if state == "stale" {
+            assert_eq!(after["anchor"], record["anchor"], "it was moved");
+            if kind == "suggestion" {
+                continue;
+            }
+            now = reanchor(&now, &new, "rev2").anchor;
+        }
+        assert_eq!(now.start..now.end, to, "{kind}:\n{old}\n=>\n{new}");
     }
 }
 
@@ -1801,39 +1818,6 @@ fn text_directly_after_a_quoted_table() {
 // ---------------------------------------------------------------------------
 // Counts on random tables
 // ---------------------------------------------------------------------------
-
-/// SplitMix64: a fixed sequence for a seed, whatever the version of a dependency.
-struct Rng(u64);
-
-impl Rng {
-    /// The sequence for `name`, so that adding an edit doesn't change the others.
-    fn new(name: &str) -> Rng {
-        let seed = 74; // The issue that asked for these counts.
-        Rng(name.bytes().fold(seed, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        }))
-    }
-
-    /// A number in `range`, which must not be empty.
-    fn pick(&mut self, range: Range<usize>) -> usize {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        range.start + (z % range.len() as u64) as usize
-    }
-
-    fn of<T: Copy>(&mut self, items: &[T]) -> Option<T> {
-        (!items.is_empty()).then(|| items[self.pick(0..items.len())])
-    }
-
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            items.swap(i, self.pick(0..i + 1));
-        }
-    }
-}
 
 /// Names for the column with ID 0, usually the first, where no two rows are the same.
 const KEYS: &[&str] = &[
@@ -2429,4 +2413,112 @@ fn counts_on_random_tables() {
     assert_eq!(all, OUTCOMES, "the outcomes changed:\n{all}");
     assert_eq!(by_kind, BY_KIND, "the outcomes by kind changed:\n{by_kind}");
     assert_eq!(by_place, WRONG_BY_PLACE, "the places changed:\n{by_place}");
+}
+
+// ---------------------------------------------------------------------------
+// Counts over several commits
+// ---------------------------------------------------------------------------
+
+/// Edit a cell in one of the rows at the indexes `rows`, but not the anchored one.
+fn edit_other_cell(
+    sample: &mut Sample,
+    table: &mut Table,
+    rows: Range<usize>,
+    target: Target,
+    rng: &mut Rng,
+) {
+    let cells: Vec<(usize, usize)> = table.rows[rows]
+        .iter()
+        .flat_map(|row| table.cols.iter().map(|&col| (row.id, col)))
+        .filter(|&cell| target.cell() != Some(cell))
+        .collect();
+    let (row, col) = rng.of(&cells).unwrap();
+    sample.edit_cell(table, row, col, rng);
+}
+
+/// Something that removes the text a comment is on.
+type Remove = fn(&mut Sample, &mut Table, Target, &mut Rng);
+
+const ROW_REMOVED: Remove = |_, table, target, _| table.remove_row(target.row());
+const CELL_EDITED: Remove = |sample, table, target, rng| {
+    let (row, col) = target.cell().unwrap();
+    sample.edit_cell(table, row, col, rng);
+};
+
+/// Commits that each edit another cell than a commented one: any, or one that is in its row
+/// or next to that. If there is a [`Remove`], one of the commits does that instead.
+const COURSES: &[(&str, bool, Option<Remove>)] = &[
+    ("Any other cells edited", false, None),
+    ("Cells nearby edited", true, None),
+    ("… and the anchored row removed", true, Some(ROW_REMOVED)),
+    ("… and the anchored cell edited", true, Some(CELL_EDITED)),
+];
+
+fn follow_comments(name: &str, is_near: bool, remove: Option<Remove>) -> Course {
+    let mut rng = Rng::new(name);
+    let mut course = Course::default();
+    while course.comments() < FOLLOWED {
+        let mut sample = Sample::new(&mut rng);
+        let kind = [Kind::Repeated, Kind::Once][course.comments() % 2];
+        let Some(target) = kind.pick(&sample.table, &mut rng) else {
+            continue;
+        };
+        let mut table = sample.table.clone();
+        let at = table.row_index(target.row());
+        let removal = remove.map(|remove| (removed_in(&mut rng), remove));
+        let first = table.render();
+        let mut spans = vec![first.span(target)];
+        let mut texts = vec![first.text];
+        for i in 0..COMMITS {
+            match removal {
+                Some((removed_in, remove)) if i == removed_in => {
+                    remove(&mut sample, &mut table, target, &mut rng);
+                }
+                _ => {
+                    let all = 1..table.rows.len();
+                    let rows = if is_near {
+                        // The row may be gone, and may have been the last one.
+                        let at = at.min(all.end - 1);
+                        (at - 1).max(all.start)..(at + 2).min(all.end)
+                    } else {
+                        all
+                    };
+                    edit_other_cell(&mut sample, &mut table, rows, target, &mut rng);
+                }
+            }
+            let new = table.render();
+            let is_there = removal.is_none_or(|(removed_in, _)| i < removed_in);
+            spans.push(new.span(target).filter(|_| is_there));
+            texts.push(new.text);
+        }
+        course.follow(&texts, &spans);
+    }
+    course
+}
+
+/// The columns are those of [`Course::row`].
+///
+/// The one comment that was flagged because edits added up is on the last row. Re-anchoring
+/// had stored 64 characters after it, just up to the line break that ends the table, so what
+/// was stored doesn't say that the table ends there. A new comment has none of that line break.
+const OVER_COMMITS: &str = "\
+| Any other cells edited | 1000 | 10 | 0 | 990 | 10 | 0 | 0 | 3315 | 425 |
+| Cells nearby edited | 1000 | 22 | 1 | 979 | 21 | 0 | 0 | 5496 | 73 |
+| … and the anchored row removed | 1000 | 15 | 0 | 0 | 358 | 639 | 3 | 3781 | 0 |
+| … and the anchored cell edited | 1000 | 14 | 0 | 0 | 277 | 723 | 0 | 3773 | 0 |
+";
+
+#[test]
+fn counts_over_several_commits() {
+    let all: String = std::thread::scope(|scope| {
+        let threads: Vec<_> = COURSES
+            .iter()
+            .map(|&(name, is_near, remove)| {
+                scope.spawn(move || follow_comments(name, is_near, remove).row(name))
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    println!("{all}");
+    assert_eq!(all, OVER_COMMITS, "the outcomes changed:\n{all}");
 }

@@ -1179,7 +1179,14 @@ pub(crate) fn list_annotations(store: &Store, all: bool) -> OpResult<Annotations
             .collect();
 
         let comments = threads.iter().map(|t| (&t.comment.id, &t.comment.anchor));
-        let anchors = comments.chain(suggestions.iter().map(|s| (&s.id, &s.anchor)));
+        // The offsets of what isn't attached are for the text before that, whatever its
+        // `rev`: those made on an uncommitted text have that of HEAD.
+        let attached: HashSet<String> = (records.iter())
+            .filter(|obj| AnchorState::stored(obj) == AnchorState::Attached)
+            .filter_map(|obj| text(obj, "id"))
+            .collect();
+        let anchors = (comments.chain(suggestions.iter().map(|s| (&s.id, &s.anchor))))
+            .filter(|(id, _)| attached.contains(*id));
         let locations = locate(&head, &content, anchors);
         Ok(Annotations {
             head,
@@ -4622,6 +4629,15 @@ pub(crate) mod tests {
         assert_eq!(at(&item), (Some(tokens[2].clone()), 5));
         assert_eq!(at(&rule), (None, 7));
         assert_eq!(at(&last), (Some(tokens[3].clone()), 9));
+
+        // Stale, with the offsets that it had in a text that wasn't committed.
+        let mut record = store.read_comments().unwrap();
+        record.retain(|obj| obj["id"] == second.as_str());
+        record[0]["anchor_state"] = json!("stale");
+        store.append_comment(&record[0].to_string()).unwrap();
+        let found = list_annotations(&store, false).unwrap().value;
+        assert!(!found.locations.contains_key(&second));
+        assert!(found.locations.contains_key(&first));
 
         // Moved by a commit, and gone by it.
         commit_text(&store, "New\n\nCafé é\n\nLast one\n");

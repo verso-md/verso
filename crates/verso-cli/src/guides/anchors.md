@@ -103,8 +103,16 @@ columns keeps annotations attached. So do most changes to one other row or cell.
 An annotation usually becomes stale if its row is moved away from the rows next
 to it, or if a column is added, removed or moved.
 
-A stale comment moves to the text that was found, so it can lose its `[STALE]`
-tag on the next commit. Check for the tag after each commit.
+A stale annotation keeps the quote it had when it was last attached, as an
+orphaned one does. Each commit is compared with that quote and the text around
+it, so it usually stays stale until the edit is undone. Two things can still
+happen to it when other text is edited: it becomes orphaned if its text moves far
+away, and if the same line is in the document twice, it can be attached to the
+other one. If a stale comment still applies, make a new one on the current text,
+or leave it. Resolve it once it is dealt with. Reject a stale or orphaned
+suggestion, and make a new one.
 
-A stale or orphaned suggestion stays pending. Restoring the original text
-and committing can re-attach it; otherwise reject it and make a new one.
+Each copy of a document keeps its own anchors. A pull or merge that brings
+several revisions compares only the last one with the anchors, so small edits on
+both sides of a text count together. An annotation can then be stale in that
+copy, but attached in the one where the edits were committed one by one.
