@@ -4,7 +4,7 @@ use super::*;
 use crate::consent;
 use crate::serve::ARRIVES;
 use crate::sync::tests::{
-    clone, comment, commit, contributor, register, serve_remote, Remote, BASE,
+    clone, comment, commit, contributor, register, serve_remote, Failure, Remote, BASE,
 };
 
 const TIMING: Timing = Timing {
@@ -554,6 +554,24 @@ async fn a_comment_whose_push_lost_a_race_is_sent_after_the_merge() {
         panic!("{:?}", on_remote());
     };
     assert_eq!(record["id"], "c1");
+}
+
+/// A push that failed may still have been stored (protocol §3.2). The daemon
+/// finds that out by asking, without pushing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_was_stored_though_it_failed_is_not_repeated() {
+    let doc = Shared::new().await;
+    let coordinator = start(&doc, 50, TIMING);
+    wait_for("the socket", || doc.remote.sockets() > 0).await;
+    doc.remote.fail_next_push(Failure::Stored);
+    let head = doc.commit(&BASE.replace("Third", "3rd"));
+    wait_for("the push", || doc.remote.head() == head).await;
+
+    settled("syncing", || (doc.remote.checks(), doc.remote.pushes())).await;
+    assert_eq!(doc.remote.pushes(), 1);
+    let summary = format!("{:?}", coordinator.catalog.summary(&doc.id).unwrap());
+    assert!(summary.contains("sync_error: None"), "{summary}");
+    assert!(coordinator.failures.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
