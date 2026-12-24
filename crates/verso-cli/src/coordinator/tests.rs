@@ -574,6 +574,35 @@ async fn a_push_that_was_stored_though_it_failed_is_not_repeated() {
     assert!(coordinator.failures.lock().unwrap().is_empty());
 }
 
+/// As above, when a check began before the push failed, and is answered after.
+/// That is too old to clear the error, so the daemon has to ask again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_from_before_a_failure_does_not_cancel_the_retry() {
+    let doc = Shared::new().await;
+    let registry = doc.registry();
+    let catalog = Catalog::new(registry.clone());
+    let coordinator = Arc::new(Coordinator::new(catalog.clone(), registry, TIMING));
+    catalog.refresh().unwrap();
+    let local = read_local(&doc.store).unwrap().unwrap();
+    let server = local.target.url.clone();
+    let docs = [(doc.id.clone(), local.clone())];
+    let has_error = || {
+        let summary = format!("{:?}", catalog.summary(&doc.id).unwrap());
+        !summary.contains("sync_error: None")
+    };
+    let has_retry = || coordinator.failures.lock().unwrap().contains_key(&doc.id);
+
+    let begun = Instant::now();
+    catalog.sync_failed(&doc.id, "internal error".into());
+    coordinator.note_failure(&doc.id, Some(local), None);
+    coordinator.check_batch(&server, &docs, begun, false).await;
+    assert!(has_error() && has_retry());
+
+    let begun = Instant::now();
+    coordinator.check_batch(&server, &docs, begun, false).await;
+    assert!(!has_error() && !has_retry());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_document_is_not_read_over_and_over() {
     let doc = Shared::new().await;

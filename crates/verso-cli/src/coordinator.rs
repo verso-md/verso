@@ -665,10 +665,15 @@ impl Coordinator {
                 }
                 self.request_sync(id, Some(remote.clone()));
             } else {
-                self.failures.lock().unwrap().remove(id);
                 let matched = remote.matches(local).then(|| Matched::of(local));
-                self.catalog
+                let is_used = self
+                    .catalog
                     .remote_checked(id, since, &local.target, Ok(matched));
+                // If a sync has failed since, its error still shows. Keep the
+                // retry, which asks again.
+                if is_used {
+                    self.failures.lock().unwrap().remove(id);
+                }
                 let doc = self.registry.get(id);
                 if !remote.matches(local) {
                     if let (Some(doc), Some(last)) = (doc, last) {

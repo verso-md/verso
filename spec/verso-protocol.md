@@ -295,7 +295,7 @@ A client therefore has to assume that nothing from a rejected push has arrived, 
 
 The rule is for one `push`. If a GraphQL request has several `push` fields, some can succeed and others be rejected. A comment or suggestion that loses to the stored one (Section 4.2) was merged, not rejected.
 
-A storage or internal failure is not a rejection, and neither is a lost response. The push may then have been stored in full, but MUST NOT be stored in part, except that asset blobs can be left over as above. The client MUST check the server's state, for example by pulling, before it assumes that the push was stored, or that it wasn't. An error with the code `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT` is always a rejection (Section 3.4). Any other error can be either, so a client that gets one has to check too.
+A storage or internal failure is not a rejection, and neither is a lost response. The push may then have been stored in full, but MUST NOT be stored in part, except that asset blobs can be left over as above. The client MUST check the server's state, for example by pulling, before it assumes that the push was stored, or that it wasn't. An error with the code `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT` always means a rejection (Section 3.4), so a server can't use one if it may have stored the push. Any other error can mean either. Sending the same push again, as Section 3.3 allows after some failures, assumes neither.
 
 If `newHead` equals the current head, `objects` MAY be empty, and the server MUST still merge the comments, suggestions and contributors. This is how a client sends new comments without a new revision. A revision the server already has MUST be accepted and changes nothing.
 
@@ -372,7 +372,7 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 ```
 
 1. Limits are optional. A server that enforces one of these SHOULD use its code. For `PULL_TOO_LARGE` and `TOO_MANY_IDS`, Sections 5.2 and 3.2 require it. `CONFLICT` is not a limit, and Section 3.2 requires it. A `RATE_LIMITED` error SHOULD carry `retryAfter`; without it, the client chooses how long to wait.
-2. When a server rejects a `push` or `createDocument` with `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT`, it MUST store nothing from it. The only exception is for `push`: Section 3.2 allows leftover asset blobs that are not part of the document.
+2. When a server rejects a `push` or `createDocument` with `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT`, it MUST store nothing from that mutation. The only exception is for `push`: Section 3.2 allows leftover asset blobs that are not part of the document.
 3. The message of a `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED` error SHOULD tell the user what to do next, since `verso push`, `verso pull` and `verso share` show it unchanged. It SHOULD be short: the daemon shows errors on one line, cut to 500 characters, and puts `push failed: ` before the message when a push fails.
 4. The message of an error with a code from this table SHOULD NOT contain `documentSyncStates`. The daemon takes any error that names it to mean that the server doesn't have the query (see "What a server needs" in Known gaps), and then asks for each recently used document in full.
 5. Errors with a code SHOULD be returned as HTTP 200 with an `errors` array. The CLI reads codes only from successful responses (Section 3.3).
@@ -507,7 +507,7 @@ Clients MUST NOT send a record whose `agent` is `null` or a string that breaks t
 - The server MUST reject a request with a record whose `id`, `name` or `email` is missing or not a string, or whose `agent` is present and neither a string nor `null`. The CLI fails every pull that returns such a record.
 - The server MUST reject a request with a record whose `id` is not 16 lowercase hex characters (spec §5.1.1). That includes the reserved identities (spec §5.5), which are never registered. Clients MUST NOT send a record for a reserved identity.
 - The server MUST NOT reject a record because its `id`, if it has that form, differs from the one computed from its `email` and `agent` (spec §5.1.1). An existing ID is used as stored.
-- When the server rejects a `push` or `createDocument`, it MUST NOT store any of its contributor records. A storage or internal failure is not a rejection: the records may then have been stored, but only along with everything else in the `push` or `createDocument` (Section 3.2).
+- When the server rejects a `push` or `createDocument`, it MUST NOT store any of its contributor records. A storage or internal failure is not a rejection. After one, the records of a `push` may have been stored, but only along with everything else in it (Section 3.2).
 
 `pull` SHOULD return every stored record, not only those that comments and suggestions name. Revisions name contributors too, and when the server's `contributors` lack a record the CLI has, its background sync pushes again, possibly on every sync.
 

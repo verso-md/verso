@@ -10,7 +10,9 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use verso_core::annotations::{same_type, to_storage_json};
-use verso_core::objects::{compute_asset_hash, AssetEntry, Contributor, Revision};
+use verso_core::objects::{
+    compute_asset_hash, is_reserved_contributor, AssetEntry, Contributor, Revision,
+};
 use verso_core::store::RemoteConfig;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -168,7 +170,7 @@ pub(crate) fn snapshot(store: &Store) -> (Option<String>, String, String) {
     )
 }
 
-/// Every file in `store`, to check that a refused push changed none.
+/// Every file in `store`, to check later that none has changed.
 fn files(store: &Store) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![store.verso_dir()];
@@ -538,11 +540,14 @@ fn push(store: &Store, input: &Value) -> Result<String> {
     let known = store.read_contributors()?;
     let mut records = store.read_comments()?;
     for record in &incoming {
-        let (id, who) = (&record["id"], &record["contributor"]);
-        anyhow::ensure!(
-            known.iter().chain(&contributors).any(|c| *who == *c.id),
-            "unknown contributor {who}"
-        );
+        let id = &record["id"];
+        if let Some(who) = record["contributor"].as_str() {
+            let mut registered = known.iter().chain(&contributors);
+            anyhow::ensure!(
+                is_reserved_contributor(who) || registered.any(|c| c.id == who),
+                "unknown contributor {who}"
+            );
+        }
         let mut others = records.iter().chain(&incoming);
         anyhow::ensure!(
             others.all(|r| r["id"] != *id || same_type(r, record)),
