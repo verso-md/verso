@@ -367,8 +367,9 @@ struct StoredContext {
 }
 
 /// The last answer about a place in a text, and from where to where it is the answer. An
-/// anchor on whitespace can match everywhere in a long run of it, from start to end, and
-/// all of the run is read to answer for one place.
+/// anchor on whitespace can match everywhere in a long run of it, and all of the run is read
+/// to answer for one place. So matches are to be tried from first to last: the answer is
+/// remembered from the place asked about to the end of the run.
 #[derive(Default)]
 struct LastAnswer(Cell<(usize, usize, bool)>);
 
@@ -694,6 +695,7 @@ impl CodeLines {
         let mut begins = Vec::new();
         let mut begin = 0;
         let mut above: Option<&[char]> = None;
+        // Whether the line above is code, until it is set for `line`.
         let mut is_code = false;
         for line in text.split(|&c| c == '\n') {
             // Indented lines are code unless they continue a paragraph.
@@ -3055,15 +3057,16 @@ mod tests {
             assert!(succeeds_fast(move || {
                 let at = text.len();
                 let a = make_anchor("r", at, at + 1, " ", context.0, context.1);
-                // No match fits, so all of them were tried.
+                // The closest match doesn't fit, so all others that score enough were tried.
                 reanchor(&a, &text, "s").state == AnchorState::Stale
             }));
         }
     }
 
-    /// All lines of up to 6 of these characters.
+    /// Compares all lines of up to 6 of these characters with reading the rest of the line
+    /// after each marker.
     #[test]
-    fn the_uniform_end_of_a_line_is_where_only_one_character_is_left() {
+    fn looking_up_where_a_rule_can_begin_changes_nothing() {
         let mut lines = vec![String::new()];
         for _ in 0..6 {
             let longer = lines
@@ -3073,15 +3076,62 @@ mod tests {
         }
         for line in lines {
             let chars: Vec<char> = line.chars().collect();
-            for at in 0..=chars.len() {
-                let mut rest: Vec<char> = chars[at..].to_vec();
-                rest.retain(|c| !c.is_whitespace());
-                rest.dedup();
-                assert_eq!(
-                    at >= uniform_begin(&chars),
-                    rest.len() <= 1,
-                    "{line:?} {at}"
-                );
+            let mut at = quote_markers(&chars);
+            let mut starts = false;
+            let expected = loop {
+                let rest = &chars[at..];
+                let is_rule = matches!(rest.first(), Some('-' | '*'))
+                    && rest.iter().all(|&c| c == rest[0] || c.is_whitespace());
+                if is_rule {
+                    break (true, Some(at));
+                }
+                let Some(len) = list_marker(rest) else {
+                    break (rest.is_empty(), starts.then_some(at));
+                };
+                starts = true;
+                at += len;
+                at += quote_markers(&chars[at..]);
+            };
+            let got = (is_closed(&chars), block_start(&chars));
+            assert_eq!(got, expected, "{line:?}");
+        }
+    }
+
+    /// Compares all texts of up to 5 of these lines with the definition in Section 14.7.
+    #[test]
+    fn code_lines_are_found_as_defined() {
+        fn is_code(lines: &[Vec<char>], is_whole: bool) -> bool {
+            let (line, above) = lines.split_last().unwrap();
+            let Some(previous) = above.last() else {
+                return is_whole && is_indented(line);
+            };
+            // The first line of a stored text may have had more quote markers.
+            let is_known = is_whole || above.len() > 1;
+            is_indented(line)
+                && (is_closed(previous)
+                    || (is_known && quote_depth(line) > quote_depth(previous))
+                    || is_code(above, is_whole))
+        }
+        let mut texts: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..5 {
+            let longer = texts.iter().flat_map(|text| {
+                ["a", "    a", "", "> a", ">     a", "---"]
+                    .map(|line| [&text[..], &[line]].concat())
+            });
+            texts = longer.chain([vec![]]).collect();
+        }
+        for text in texts.iter().filter(|text| !text.is_empty()) {
+            let lines: Vec<Vec<char>> = text.iter().map(|line| line.chars().collect()).collect();
+            let chars: Vec<char> = text.join("\n").chars().collect();
+            for is_whole in [true, false] {
+                let code = CodeLines::new(is_whole);
+                let mut begin = 0;
+                for (i, line) in lines.iter().enumerate() {
+                    let expected = is_code(&lines[..=i], is_whole);
+                    let got = code.contains(&chars, begin);
+                    assert_eq!(got, expected, "line {i} of {text:?}, whole: {is_whole}");
+                    begin += line.len() + 1;
+                }
             }
         }
     }
@@ -3103,13 +3153,16 @@ mod tests {
         ];
         for text in texts {
             let new = NewText::new(&text);
-            for (prefix, suffix) in contexts {
-                let a = make_anchor("r", 0, 1, " ", prefix, suffix);
+            for (exact, (prefix, suffix)) in [" ", "\n", "x"]
+                .into_iter()
+                .flat_map(|exact| contexts.map(|context| (exact, context)))
+            {
+                let a = make_anchor("r", 0, 1, exact, prefix, suffix);
                 let context = StoredContext::new(&a);
-                for start in find_all_exact(&text, " ") {
+                for start in find_all_exact(&text, exact) {
                     let got = context.fits_in_block(&new, start, start + 1);
                     let fresh = StoredContext::new(&a);
-                    let want = fresh.fits_in_block(&NewText::new(&text), start, start + 1);
+                    let want = fresh.fits_in_block(&new, start, start + 1);
                     assert_eq!(got, want, "{a:?} at {start} in {text:?}");
                 }
             }
