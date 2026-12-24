@@ -815,11 +815,12 @@
     const definitions = docDefinitions();
 
     for (const [, group] of groups) {
-      // They can differ in state: one that is stale has the offsets it had before.
-      const { anchor_state } = group.find(c => (c.anchor_state ?? 'attached') === 'attached') ?? group[0];
-      const anchor = group[0].anchor!;
+      // One that is stale has the offsets and context it had before. Those of one that is
+      // attached are for the text as it is now.
+      const comment = group.find(c => (c.anchor_state ?? 'attached') === 'attached') ?? group[0];
+      const anchor = comment.anchor!;
       const exact = anchor.exact;
-      const range = locateAnchor(article, anchor, anchor_state, definitions, sourceIndex, index);
+      const range = locateAnchor(article, anchor, comment.anchor_state, definitions, sourceIndex, index);
       if (!range) {
         console.warn('highlightComments: anchor not found in rendered document', group.map(c => c.id), exact);
         continue;

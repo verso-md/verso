@@ -157,13 +157,16 @@ fn follow_comments(name: &str, words: &Range<usize>, edited: Edited, is_moved: b
 #[derive(Clone, Copy, PartialEq)]
 enum OwnLine {
     Kept,
-    Edited,
+    /// The old text is still a part of it. Otherwise, a commit is enough to attach the
+    /// comment to another copy, or to lose it.
+    Extended,
     Removed,
 }
 
-/// Follow comments on a whole line, in a text that has the same line several times. So
-/// there is no context, and only the offsets tell which one it is. Each commit changes
-/// another line, or adds one above, which moves the text.
+/// Follow comments on a whole line, in a text that has the same line at least twice. A new
+/// comment then has no context, and only its offsets tell which line it is on. Once it has
+/// moved, the lines around it are stored too. Each commit changes another line, or adds one
+/// above, which moves the text.
 fn follow_lines(name: &str, own_line: OwnLine) -> Course {
     const LINES: &[&str] = &[
         "Limit: 10",
@@ -187,7 +190,11 @@ fn follow_lines(name: &str, own_line: OwnLine) -> Course {
         let others: Vec<usize> = (0..lines.len())
             .filter(|&i| LINES.contains(&lines[i].0.as_str()))
             .collect();
-        lines[rng.of(&others).unwrap()].1 = true;
+        let own = rng.of(&others).unwrap();
+        let others: Vec<usize> = others.into_iter().filter(|&i| i != own).collect();
+        let copy = rng.of(&others).unwrap();
+        lines[copy].0 = lines[own].0.clone();
+        lines[own].1 = true;
 
         let removed_in = removed_in(&mut rng);
         let (mut texts, mut spans) = (Vec::new(), Vec::new());
@@ -197,7 +204,7 @@ fn follow_lines(name: &str, own_line: OwnLine) -> Course {
             if i > 0 && i - 1 == removed_in && own_line != OwnLine::Kept {
                 let own = own.unwrap();
                 match own_line {
-                    OwnLine::Edited => lines[own] = (format!("{}0 or so", lines[own].0), false),
+                    OwnLine::Extended => lines[own] = (format!("{}0 or so", lines[own].0), false),
                     _ => _ = lines.remove(own),
                 }
             } else if i > 0 {
@@ -251,9 +258,9 @@ const OVER_COMMITS: &str = "\
 | Long paragraphs and moved, words nearby edited | 1000 | 3 | 0 | 997 | 0 | 3 | 0 | 5957 |
 | Long paragraphs and moved, words nearby edited, anchored text removed | 1000 | 2 | 0 | 0 | 162 | 828 | 10 | 4062 |
 | Long paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 130 | 870 | 0 | 4042 |
-| Repeated lines, others edited and moved | 1000 | 229 | 29 | 799 | 0 | 58 | 143 | 3806 |
-| … and the anchored one edited | 1000 | 165 | 13 | 0 | 576 | 169 | 255 | 3169 |
-| … and the anchored one removed | 1000 | 166 | 12 | 0 | 72 | 347 | 581 | 3343 |
+| Repeated lines, others edited and moved | 1000 | 285 | 45 | 733 | 0 | 65 | 202 | 3772 |
+| … and the anchored one extended | 1000 | 232 | 20 | 0 | 456 | 244 | 300 | 3284 |
+| … and the anchored one removed | 1000 | 215 | 15 | 0 | 12 | 403 | 585 | 3238 |
 ";
 
 #[test]
@@ -272,7 +279,7 @@ fn counts_over_several_commits() {
     }
     for (name, own_line) in [
         ("Repeated lines, others edited and moved", OwnLine::Kept),
-        ("… and the anchored one edited", OwnLine::Edited),
+        ("… and the anchored one extended", OwnLine::Extended),
         ("… and the anchored one removed", OwnLine::Removed),
     ] {
         courses.push(Box::new(move || follow_lines(name, own_line).row(name)));

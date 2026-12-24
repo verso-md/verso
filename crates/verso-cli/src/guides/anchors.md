@@ -109,4 +109,5 @@ it, so it usually stays stale until the edit is undone. Two things can still
 happen to it when other text is edited: it becomes orphaned if its text moves far
 away, and if the same line is in the document twice, it can be attached to the
 other one. If a stale comment still applies, make a new one on the current text,
-or leave it. Resolve it once it is dealt with. Reject a stale or orphaned suggestion, and make a new one.
+or leave it. Resolve it once it is dealt with. Reject a stale or orphaned
+suggestion, and make a new one.
