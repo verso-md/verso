@@ -43,7 +43,7 @@
     stackedStop,
     unmergeStackedStops,
   } from '../lib/nestedHighlights';
-  import type { Anchor, Comment, Suggestion } from '../lib/types';
+  import type { Anchor, AnchorState, Comment, Suggestion } from '../lib/types';
   import { parseAnchorFragment, parseCommentFragment, parseSuggestionFragment, findTextInDom, referenceDefinitionsSource, buildSourceElementIndex, buildTextIndex, scrollToAndHighlight, releaseKeptMarks, wrapRange, type SourceElementBounds, type TextIndex } from '../lib/anchor';
   import { linkBase, revisionImageBase } from '../lib/api';
   import { addDirAuto, addImageParameter, addSourcePositions, headingAnchorOptions, headingAnchorsOutOfTabOrder, rewriteRelativeUrls, sanitizeSchema, wrapTables, wrapTaskCheckboxes } from '../lib/markdown';
@@ -77,11 +77,12 @@
   function locateAnchor(
     article: Element,
     anchor: Anchor,
+    state: AnchorState | undefined,
     definitions: string,
     sourceIndex?: SourceElementBounds[],
     index?: TextIndex,
   ): Range | null {
-    return locateInDocument(article, get(doc)?.content ?? '', anchor, definitions, sourceIndex, index);
+    return locateInDocument(article, get(doc)?.content ?? '', anchor, state, definitions, sourceIndex, index);
   }
 
   // Comments and suggestions are anchored to the latest text. Drawn over an
@@ -814,9 +815,11 @@
     const definitions = docDefinitions();
 
     for (const [, group] of groups) {
+      // They can differ in state: one that is stale has the offsets it had before.
+      const { anchor_state } = group.find(c => (c.anchor_state ?? 'attached') === 'attached') ?? group[0];
       const anchor = group[0].anchor!;
       const exact = anchor.exact;
-      const range = locateAnchor(article, anchor, definitions, sourceIndex, index);
+      const range = locateAnchor(article, anchor, anchor_state, definitions, sourceIndex, index);
       if (!range) {
         console.warn('highlightComments: anchor not found in rendered document', group.map(c => c.id), exact);
         continue;
@@ -887,7 +890,7 @@
 
     for (const s of visible) {
       const exact = s.anchor.exact;
-      const range = locateAnchor(article, s.anchor, definitions, sourceIndex, index);
+      const range = locateAnchor(article, s.anchor, s.anchor_state, definitions, sourceIndex, index);
       if (!range) {
         console.warn('highlightSuggestions: anchor not found in rendered document', s.id, exact);
         continue;
@@ -1031,7 +1034,7 @@
     if (seq !== threadOpenSeq || isViewingFixedRevision()) return;
     const findMark = () => contentEl?.querySelector<HTMLElement>(`mark.suggestion-hl[data-suggestion-id="${CSS.escape(id)}"]`);
     const article = contentEl?.querySelector('.prose');
-    const range = findMark() && article ? locateAnchor(article, suggestion.anchor, docDefinitions()) : null;
+    const range = findMark() && article ? locateAnchor(article, suggestion.anchor, suggestion.anchor_state, docDefinitions()) : null;
     if (!range) {
       reviewPanelOpen.set(true);
       reviewPanelScrollToSuggestion.set(id);
@@ -1096,7 +1099,7 @@
     if (!article) return;
 
     const definitions = docDefinitions();
-    const range = locateAnchor(article, root.anchor, definitions);
+    const range = locateAnchor(article, root.anchor, root.anchor_state, definitions);
 
     if (!range) {
       // Anchor text no longer exists in HEAD — open the review panel so the user
@@ -1735,13 +1738,13 @@
   });
 
   $effect(() => {
-    const anchor = $scrollToAnchorRequest;
-    if (!anchor) return;
+    const suggestion = $scrollToAnchorRequest;
+    if (!suggestion) return;
     scrollToAnchorRequest.set(null);
     const article = contentEl?.querySelector('.prose');
     if (!article) return;
     const definitions = docDefinitions();
-    const range = locateAnchor(article, anchor, definitions);
+    const range = locateAnchor(article, suggestion.anchor, suggestion.anchor_state, definitions);
     if (range) scrollToAndHighlight(range);
   });
 </script>

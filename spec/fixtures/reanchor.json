@@ -3290,6 +3290,128 @@
       ]
     },
     {
+      "id": "commits/stale-then-another-copy",
+      "section": "14.9",
+      "description": "one of two equal lines is edited: STALE. Then it moves, and as nothing tells the two apart, the anchor is attached to the other",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 39,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 21,
+              "end": 30,
+              "exact": "Limit: 10",
+              "prefix": "New intro.\n\n# Login\n\n",
+              "suffix": "\n\n# Search\n\nLimit: 100\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-then-out-of-reach",
+      "section": "14.9",
+      "description": "the edited text moves out of the search window of Step 4, and back",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 18,
+        "exact": "implementation",
+        "prefix": "The ",
+        "suffix": " works."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "The implementaiton works.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text. New text.\n\nThe implementaiton works.\n",
+          "expected": {
+            "state": "ORPHANED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "The implementaiton works.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 18,
+              "exact": "implementation",
+              "prefix": "The ",
+              "suffix": " works."
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "commits/context-that-never-fits",
       "section": "14.9",
       "description": "after more than 64 spaces on its line, the stored prefix can't fit (Section 14.7). As the context to store is the same, the anchor stays as it is",

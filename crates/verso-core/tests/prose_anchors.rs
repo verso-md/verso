@@ -84,46 +84,33 @@ enum Edited {
 const SHORT: Range<usize> = 8..16;
 const LONG: Range<usize> = 40..80;
 
-/// What each commit edits, by the number of words in a paragraph.
-const COURSES: &[(&str, Range<usize>, Edited)] = &[
-    ("Short paragraphs, any words edited", SHORT, Edited::Any),
-    ("Short paragraphs, words nearby edited", SHORT, Edited::Near),
+const EDITS: [(&str, Edited); 4] = [
+    ("any words edited", Edited::Any),
+    ("words nearby edited", Edited::Near),
     (
-        "… and the anchored text removed",
-        SHORT,
+        "words nearby edited, anchored text removed",
         Edited::NearAndTextRemoved,
     ),
     (
-        "… and its paragraph removed",
-        SHORT,
-        Edited::NearAndParagraphRemoved,
-    ),
-    ("Long paragraphs, any words edited", LONG, Edited::Any),
-    ("Long paragraphs, words nearby edited", LONG, Edited::Near),
-    (
-        "… and the anchored text removed",
-        LONG,
-        Edited::NearAndTextRemoved,
-    ),
-    (
-        "… and its paragraph removed",
-        LONG,
+        "words nearby edited, its paragraph removed",
         Edited::NearAndParagraphRemoved,
     ),
 ];
 
-/// Follow comments on one to three words.
-fn follow_comments(name: &str, words: &Range<usize>, edited: Edited) -> Course {
-    let mut rng = Rng::new(&format!("{name} {words:?}"));
+/// Follow comments on one to three words, in paragraphs with so many `words`. If `is_moved`,
+/// half of the commits add a paragraph at the top as well.
+fn follow_comments(name: &str, words: &Range<usize>, edited: Edited, is_moved: bool) -> Course {
+    let mut rng = Rng::new(name);
     let mut course = Course::default();
     while course.comments() < FOLLOWED {
+        let new_paragraph = |rng: &mut Rng| -> Vec<Word> {
+            let words = 0..rng.pick(words.clone());
+            words.map(|_| (rng.of(WORDS).unwrap(), false)).collect()
+        };
         let mut paragraphs: Vec<Vec<Word>> = (0..rng.pick(3..7))
-            .map(|_| {
-                let words = 0..rng.pick(words.clone());
-                words.map(|_| (rng.of(WORDS).unwrap(), false)).collect()
-            })
+            .map(|_| new_paragraph(&mut rng))
             .collect();
-        let own = rng.pick(0..paragraphs.len());
+        let mut own = rng.pick(0..paragraphs.len());
         let len = rng.pick(1..4);
         let mut at = rng.pick(0..paragraphs[own].len() - len);
         let anchored = &mut paragraphs[own][at..at + len];
@@ -154,6 +141,10 @@ fn follow_comments(name: &str, words: &Range<usize>, edited: Edited) -> Course {
                     edit(paragraph, near, &anchored, &mut rng);
                 }
             }
+            if is_moved && rng.pick(0..2) == 0 {
+                paragraphs.insert(0, new_paragraph(&mut rng));
+                own += 1;
+            }
             let (text, span) = render(&paragraphs);
             texts.push(text);
             spans.push(span);
@@ -163,27 +154,131 @@ fn follow_comments(name: &str, words: &Range<usize>, edited: Edited) -> Course {
     course
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum OwnLine {
+    Kept,
+    Edited,
+    Removed,
+}
+
+/// Follow comments on a whole line, in a text that has the same line several times. So
+/// there is no context, and only the offsets tell which one it is. Each commit changes
+/// another line, or adds one above, which moves the text.
+fn follow_lines(name: &str, own_line: OwnLine) -> Course {
+    const LINES: &[&str] = &[
+        "Limit: 10",
+        "Limit: 20",
+        "Owner: Ann",
+        "Owner: Bob",
+        "Status: open",
+        "Status: done",
+    ];
+    let mut rng = Rng::new(name);
+    let mut course = Course::default();
+    while course.comments() < FOLLOWED {
+        // Each line, and whether it is the anchored one.
+        let mut lines: Vec<(String, bool)> = Vec::new();
+        for part in 0..rng.pick(3..7) {
+            lines.push((format!("## Part {part}"), false));
+            for _ in 0..rng.pick(1..4) {
+                lines.push((rng.of(LINES).unwrap().to_string(), false));
+            }
+        }
+        let others: Vec<usize> = (0..lines.len())
+            .filter(|&i| LINES.contains(&lines[i].0.as_str()))
+            .collect();
+        lines[rng.of(&others).unwrap()].1 = true;
+
+        let removed_in = removed_in(&mut rng);
+        let (mut texts, mut spans) = (Vec::new(), Vec::new());
+        for i in 0..=COMMITS {
+            let own = lines.iter().position(|line| line.1);
+            // The first text is the one that the comment is made on.
+            if i > 0 && i - 1 == removed_in && own_line != OwnLine::Kept {
+                let own = own.unwrap();
+                match own_line {
+                    OwnLine::Edited => lines[own] = (format!("{}0 or so", lines[own].0), false),
+                    _ => _ = lines.remove(own),
+                }
+            } else if i > 0 {
+                let line = (rng.of(LINES).unwrap().to_string(), false);
+                if rng.pick(0..2) == 0 {
+                    lines.insert(rng.pick(0..own.unwrap_or(lines.len() - 1) + 1), line);
+                } else {
+                    let at = rng.pick(0..lines.len());
+                    if !lines[at].1 {
+                        lines[at] = line;
+                    }
+                }
+            }
+            let mut text = String::new();
+            let mut span = None;
+            for (line, is_own) in &lines {
+                if *is_own {
+                    span = Some(text.len()..text.len() + line.len());
+                }
+                text.push_str(line);
+                text.push_str("\n\n");
+            }
+            text.pop();
+            texts.push(text);
+            spans.push(span);
+        }
+        course.follow(&texts, &spans);
+    }
+    course
+}
+
 /// The columns are those of [`Course::row`].
+///
+/// What ends on other text is mostly a comment on a whole line. That often happens in a
+/// single commit, where the line moves and another copy of it is closer to where it was.
+/// One that is stale is also attached to such a copy, once the text moves.
 const OVER_COMMITS: &str = "\
-| Short paragraphs, any words edited | 1000 | 2 | 0 | 998 | 0 | 2 | 0 | 3512 |
-| Short paragraphs, words nearby edited | 1000 | 4 | 0 | 996 | 0 | 4 | 0 | 5924 |
-| … and the anchored text removed | 1000 | 2 | 0 | 0 | 160 | 830 | 10 | 4020 |
-| … and its paragraph removed | 1000 | 3 | 0 | 0 | 154 | 845 | 1 | 3993 |
-| Long paragraphs, any words edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 3000 |
-| Long paragraphs, words nearby edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 5941 |
-| … and the anchored text removed | 1000 | 1 | 0 | 0 | 147 | 846 | 7 | 3993 |
-| … and its paragraph removed | 1000 | 1 | 0 | 0 | 146 | 853 | 1 | 3996 |
+| Short paragraphs, any words edited | 1000 | 2 | 0 | 998 | 1 | 1 | 0 | 3482 |
+| Short paragraphs, words nearby edited | 1000 | 6 | 0 | 994 | 1 | 5 | 0 | 5923 |
+| Short paragraphs, words nearby edited, anchored text removed | 1000 | 3 | 0 | 0 | 183 | 807 | 10 | 3965 |
+| Short paragraphs, words nearby edited, its paragraph removed | 1000 | 7 | 0 | 0 | 147 | 853 | 0 | 3975 |
+| Long paragraphs, any words edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 2993 |
+| Long paragraphs, words nearby edited | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 5950 |
+| Long paragraphs, words nearby edited, anchored text removed | 1000 | 0 | 0 | 0 | 148 | 838 | 14 | 4004 |
+| Long paragraphs, words nearby edited, its paragraph removed | 1000 | 0 | 0 | 0 | 152 | 848 | 0 | 3953 |
+| Short paragraphs and moved, any words edited | 1000 | 2 | 0 | 998 | 0 | 2 | 0 | 4961 |
+| Short paragraphs and moved, words nearby edited | 1000 | 17 | 2 | 984 | 0 | 16 | 0 | 5899 |
+| Short paragraphs and moved, words nearby edited, anchored text removed | 1000 | 16 | 2 | 0 | 197 | 789 | 14 | 3999 |
+| Short paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 160 | 839 | 1 | 4004 |
+| Long paragraphs and moved, any words edited | 1000 | 1 | 0 | 999 | 0 | 1 | 0 | 4742 |
+| Long paragraphs and moved, words nearby edited | 1000 | 3 | 0 | 997 | 0 | 3 | 0 | 5957 |
+| Long paragraphs and moved, words nearby edited, anchored text removed | 1000 | 2 | 0 | 0 | 162 | 828 | 10 | 4062 |
+| Long paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 130 | 870 | 0 | 4042 |
+| Repeated lines, others edited and moved | 1000 | 229 | 29 | 799 | 0 | 58 | 143 | 3806 |
+| … and the anchored one edited | 1000 | 165 | 13 | 0 | 576 | 169 | 255 | 3169 |
+| … and the anchored one removed | 1000 | 166 | 12 | 0 | 72 | 347 | 581 | 3343 |
 ";
 
 #[test]
 fn counts_over_several_commits() {
+    let mut courses: Vec<Box<dyn Fn() -> String + Send>> = Vec::new();
+    for is_moved in [false, true] {
+        for (paragraphs, words) in [("Short paragraphs", SHORT), ("Long paragraphs", LONG)] {
+            for (edits, edited) in EDITS {
+                let moved = if is_moved { " and moved" } else { "" };
+                let (name, words) = (format!("{paragraphs}{moved}, {edits}"), words.clone());
+                courses.push(Box::new(move || {
+                    follow_comments(&name, &words, edited, is_moved).row(&name)
+                }));
+            }
+        }
+    }
+    for (name, own_line) in [
+        ("Repeated lines, others edited and moved", OwnLine::Kept),
+        ("… and the anchored one edited", OwnLine::Edited),
+        ("… and the anchored one removed", OwnLine::Removed),
+    ] {
+        courses.push(Box::new(move || follow_lines(name, own_line).row(name)));
+    }
     let all: String = std::thread::scope(|scope| {
-        let threads: Vec<_> = COURSES
-            .iter()
-            .map(|(name, words, edited)| {
-                scope.spawn(move || follow_comments(name, words, *edited).row(name))
-            })
-            .collect();
+        let threads: Vec<_> = courses.into_iter().map(|c| scope.spawn(c)).collect();
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
     println!("{all}");

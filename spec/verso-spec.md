@@ -268,9 +268,9 @@ Field definitions:
 | `anchor.rev` | string | REQUIRED | Revision ID the anchor was created against. Lowercase hex. |
 | `anchor.start` | integer | REQUIRED | Zero-based USV offset of selection start (see Section 9.1). |
 | `anchor.end` | integer | REQUIRED | Zero-based USV offset of selection end (exclusive). MUST be >= `start`. |
-| `anchor.exact` | string | REQUIRED | The exact selected text at comment creation time. |
-| `anchor.prefix` | string | REQUIRED | Up to 64 USVs of context before the selection, within block boundaries. |
-| `anchor.suffix` | string | REQUIRED | Up to 64 USVs of context after the selection, within block boundaries. |
+| `anchor.exact` | string | REQUIRED | The exact selected text at comment creation time. Re-anchoring can replace it with the text it found (Section 14.9). |
+| `anchor.prefix` | string | REQUIRED | Up to 64 USVs of context before the selection, within block boundaries (Section 13.2). Those that re-anchoring stores don't stop at them (Section 14.9). |
+| `anchor.suffix` | string | REQUIRED | Up to 64 USVs of context after the selection, as for `anchor.prefix`. |
 | `status` | string | REQUIRED | One of: `"active"`, `"resolved"`, `"deleted"`. |
 | `resolved_at` | string/null | REQUIRED | ISO 8601 UTC timestamp when resolved, or `null`. |
 | `resolved_by` | string/null | REQUIRED | Contributor ID of the resolver, or `null`. |
@@ -986,7 +986,7 @@ verso differs from the W3C model in four ways:
 
 1. **Source space.** Offsets and quotes are over the canonicalized Markdown source, markup included, with HTML entities kept as authored (§3). The document is the Markdown file, and suggestions are spliced over that source span (§16). W3C's advice to strip tags and decode entities is aimed at HTML/XML.
 2. **One match.** When several candidates match, verso picks one using context and position scoring (§14.3), or orphans the anchor. W3C's treatment of an ambiguous quote as matching all candidates is aimed at consumers that have only the quote. A verso thread belongs on one span, and every replica must pick the same one.
-3. **Bounded context.** `prefix` and `suffix` are capped at 64 USVs and stop at block boundaries (§13.2). W3C sets no length limit, so the cap is a verso restriction; it bounds storage and keeps edits to neighboring blocks from weakening the match.
+3. **Bounded context.** `prefix` and `suffix` are capped at 64 USVs, and those of a new comment or suggestion stop at block boundaries (§13.2; those stored by re-anchoring don't, §14.9, but what is outside of the block doesn't make an anchor STALE, §14.7). W3C sets no length limit, so the cap is a verso restriction; it bounds storage and keeps edits to neighboring blocks from weakening the match.
 4. **Storage shape.** An anchor is one object carrying `rev`, with no `type`, so it is not W3C JSON. A W3C export would be a mapping, not a format change.
 
 verso anchors are not readable by W3C-based tools without such a conversion, and this subsection makes no interoperability claim.
@@ -1386,7 +1386,9 @@ Conformance cases are in `spec/fixtures/reanchor.json`, under `commitCases`.
 > **Rationale (storing a new anchor).**
 > A few edits near a comment, each of which leaves enough of its context, can together leave nothing of the context it was made with. If that were kept, the comment would become STALE although its text never changed and each revision only changed a little. Storing the context again when it no longer fits compares each revision with the one before. It isn't stored again for every change nearby, as each comment would then add a record in most revisions.
 >
-> A STALE anchor may be on other text. With the context of that text, it would fit there in the next revision, and be ATTACHED without anybody having looked at it. With its own context, it is only ATTACHED again when its text is found. The price is that after an edit of the text itself, or of both sides of it in one revision, a comment stays STALE until that is undone or the comment is resolved.
+> A STALE anchor may be on other text. With the context of that text, it would fit there in the next revision, and be ATTACHED without anybody having looked at it. With its own, each revision is compared with the one in which it was last ATTACHED, as if all edits since then were made at once. The price is that after an edit of the text itself, or of both sides of it in one revision, a comment usually stays STALE until that is undone or the comment is resolved.
+>
+> Edits elsewhere can still change its state, as they could in a single revision. If edited text moves out of the search window of Step 4, the anchor becomes ORPHANED. And if nothing in the stored context tells two copies of the text apart, such as two lines `Limit: 10`, and the anchored one is edited and then moves, the anchor becomes ATTACHED to the other.
 >
 > A suggestion can only be applied if its anchor is for the current revision, so that is always stored.
 
@@ -1408,7 +1410,7 @@ Replies within a thread MUST be displayed in `created_at` order (ascending). If 
 | STALE | Text found that may not be the anchored text any more: it, or the text on both sides of it, has changed, or it is now part of a longer word or number, or in a table it may be in another cell; flagged for review |
 | ORPHANED | Anchor text removed or unrecoverable |
 
-Threads MUST never be silently deleted. STALE and ORPHANED threads retain their anchor, with the original `exact` text for reference, and become ATTACHED again if a later revision has that text (Section 14.9). The offsets of such an anchor are for the revision that it names, and not for the current one.
+Threads MUST never be silently deleted. STALE and ORPHANED threads retain their anchor, with the original `exact` text for reference, and become ATTACHED again if that is the result of re-anchoring them to a later revision (Section 14.9). The offsets of such an anchor are for the revision that it names, and not for the current one.
 
 A reply has no anchor state of its own; it inherits its thread root's anchor state.
 

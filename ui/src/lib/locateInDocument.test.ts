@@ -11,6 +11,7 @@ import { markdownToPlainText } from './anchor';
 import { locateInDocument } from './locateInDocument';
 import { spanInFile } from './suggestionPreview';
 import { addSourcePositions, sanitizeSchema } from './markdown';
+import type { AnchorState } from './types';
 import { sourceFallbackHtml } from './renderDocument';
 
 // As in DocumentView, minus what doesn't touch source positions.
@@ -27,10 +28,15 @@ function anchorFor(text: string, exact: string, n: number) {
 }
 
 /** Which copy of `exact` in the page is found, or null. */
-function copyFound(file: string, anchor: ReturnType<typeof anchorFor>, html = String(processor.processSync(file))): number | null {
+function copyFound(
+  file: string,
+  anchor: ReturnType<typeof anchorFor>,
+  html = String(processor.processSync(file)),
+  state?: AnchorState,
+): number | null {
   const article = document.createElement('article');
   article.innerHTML = html;
-  const range = locateInDocument(article, file, anchor, '');
+  const range = locateInDocument(article, file, anchor, state, '');
   if (!range) return null;
   const before = document.createRange();
   before.setStart(article, 0);
@@ -166,7 +172,7 @@ describe('locateInDocument', () => {
     for (const f of [file, crlf(file)]) {
       const article = document.createElement('article');
       article.innerHTML = sourceFallbackHtml(f);
-      expect(locateInDocument(article, f, anchor, '')?.toString()).toBe('**bold** text');
+      expect(locateInDocument(article, f, anchor, undefined, '')?.toString()).toBe('**bold** text');
     }
   });
 
@@ -193,6 +199,34 @@ describe('locateInDocument', () => {
     const file = 'Same. x\n\nThe Same. y\n';
     const anchor = { ...anchorFor(file, 'Same.', 1), prefix: 'x The ', suffix: ' y', start: 2, end: 7 };
     expect(copyFound(file, anchor, sourceFallbackHtml(file))).toBe(1);
+  });
+
+  describe('with the offsets that an anchor had before it was stale or orphaned', () => {
+    const found = (file: string, anchor: ReturnType<typeof anchorFor>, state?: AnchorState) =>
+      copyFound(file, anchor, undefined, state);
+    const detached = ['stale', 'orphaned'] as const;
+
+    it('does not take text near them for that of the anchor', () => {
+      const anchor = { ...anchorFor('The cost is 20 dollars now.\n', '20', 0), prefix: 'The cost is ', suffix: ' dollars now.' };
+      const file = 'We shipped 20 boxes this week.\n\nThe price was 20 euros then.\n';
+      for (const state of detached) expect(found(file, anchor, state)).toBeNull();
+      // One that is attached is only a bit off, by an edit that isn't committed.
+      for (const state of ['attached', undefined] as const) expect(found(file, anchor, state)).toBe(0);
+    });
+
+    it('finds text that is still at them, not a copy before it', () => {
+      const old = 'Limit: 10\n\n---\n\nLimit: 10\n';
+      const file = 'Limit: 10\n\n---\n\nLimit: 100\n';
+      for (const state of detached) {
+        expect(found(file, anchorFor(old, 'Limit: 10', 1), state)).toBe(1);
+        expect(found(crlf(file), anchorFor(old, 'Limit: 10', 1), state)).toBe(1);
+      }
+    });
+
+    it('goes by the text around it when it has moved', () => {
+      const anchor = { ...anchorFor('Cost: $10\n', '10', 0), prefix: 'Cost: $' };
+      for (const state of detached) expect(found('We have 10 now.\n\nCost: $100\n', anchor, state)).toBe(1);
+    });
   });
 
   it('is null when the text is gone', () => {

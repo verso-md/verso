@@ -46,6 +46,10 @@ export interface Anchor {
   suffix: string;
 }
 
+/** Set by re-anchoring (spec §15.2). Absent means that hasn't changed anything yet, which
+ *  counts as attached. */
+export type AnchorState = 'attached' | 'stale' | 'orphaned';
+
 export interface Comment {
   id: string;
   thread_id: string;
@@ -57,6 +61,7 @@ export interface Comment {
   created_at: string;
   last_modified: string;
   anchor: Anchor | null;
+  anchor_state?: AnchorState;
   status: string;
 }
 
@@ -83,7 +88,7 @@ export interface Suggestion {
   status: 'pending' | 'accepted' | 'rejected' | 'not_applicable';
   /** Set by re-anchoring (spec §16.2). Only an attached suggestion can be
    *  accepted; absent means it hasn't been re-anchored and counts as attached. */
-  anchor_state?: 'attached' | 'stale' | 'orphaned';
+  anchor_state?: AnchorState;
   applied_at: string | null;
   applied_in_rev: string | null;
   /** Contributor IDs of who accepted or rejected it, and why it was rejected.

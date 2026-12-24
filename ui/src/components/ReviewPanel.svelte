@@ -173,7 +173,7 @@
       const content = get(doc)?.content ?? '';
       for (const { root } of currentThreads) {
         if (!root.anchor) continue;
-        if (!locateInDocument(article, content, root.anchor, definitions, sourceIndex, index)) {
+        if (!locateInDocument(article, content, root.anchor, root.anchor_state, definitions, sourceIndex, index)) {
           newStale.add(root.id);
         }
       }
@@ -282,7 +282,7 @@
     const docId = get(currentDocId);
     if (!(await showLatest())) return;
     if (!documentShown() || get(currentDocId) !== docId) return;
-    scrollToAnchorRequest.set(s.anchor);
+    scrollToAnchorRequest.set(s);
   }
 
   // A click on the card's preview jumps like its button, unless it was on a control
