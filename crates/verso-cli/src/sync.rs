@@ -40,6 +40,7 @@ use crate::cli::{self, AssetsMode};
 use crate::consent::{self, Consent};
 use crate::ops;
 use crate::serve::{self, PreparedMerge};
+use crate::terminal::printable;
 
 /// How many times a sync is tried when its push loses a race with another.
 const MAX_ATTEMPTS: usize = 3;
@@ -726,7 +727,7 @@ fn uncommitted_edits(
     if !changed.is_empty() {
         return Ok(Some(format!(
             "asset file(s) have uncommitted changes ({}); commit them to merge",
-            changed.join(", ")
+            printable(&changed.join(", "))
         )));
     }
     Ok(None)

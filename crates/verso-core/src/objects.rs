@@ -289,10 +289,10 @@ impl Revision {
                 if let Some(last) = assets.last().map(|a: &AssetEntry| &a.path) {
                     match entry.path.cmp(last) {
                         std::cmp::Ordering::Equal => {
-                            anyhow::bail!("malformed asset line: duplicate path '{}'", entry.path)
+                            anyhow::bail!("malformed asset line: duplicate path {:?}", entry.path)
                         }
                         std::cmp::Ordering::Less => anyhow::bail!(
-                            "malformed asset line: '{}' is out of lexicographic order (after '{}')",
+                            "malformed asset line: {:?} is out of lexicographic order (after {:?})",
                             entry.path,
                             last
                         ),
@@ -363,7 +363,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
     let fields: Vec<&str> = val.split(':').collect();
     if fields.len() != 3 {
         anyhow::bail!(
-            "malformed asset line: expected 'path:hash:size', found {} field(s) in '{}'",
+            "malformed asset line: expected 'path:hash:size', found {} field(s) in {:?}",
             fields.len(),
             val
         );
@@ -371,7 +371,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
     let (path, hash, size) = (fields[0], fields[1], fields[2]);
 
     if path.is_empty() || path.starts_with('/') || path.split('/').any(|segment| segment == "..") {
-        anyhow::bail!("malformed asset line: invalid path '{}'", path);
+        anyhow::bail!("malformed asset line: invalid path {path:?}");
     }
 
     if hash.len() != 64
@@ -380,7 +380,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
     {
         anyhow::bail!(
-            "malformed asset line: hash '{}' is not a lowercase SHA256 hex digest",
+            "malformed asset line: hash {:?} is not a lowercase SHA256 hex digest",
             hash
         );
     }
@@ -393,7 +393,7 @@ fn parse_asset_line(val: &str) -> anyhow::Result<AssetEntry> {
     }
     let size: u64 = size.parse().map_err(|_| {
         anyhow::anyhow!(
-            "malformed asset line: size '{}' is not a valid integer",
+            "malformed asset line: size {:?} is not a valid integer",
             size
         )
     })?;
@@ -575,31 +575,32 @@ pub struct AssetEntry {
 }
 
 /// Validate that an asset path is safe: relative, no `..` segments, no `:`
-/// or `\` character, and no embedded line break (Section 23.9).
+/// or `\` character, and no embedded line break (Section 23.9). That is for a
+/// path to record or to write to: old revisions can have paths with a `\`.
 pub fn validate_asset_path(path: &str) -> anyhow::Result<()> {
     if path.is_empty() {
         anyhow::bail!("asset path is empty");
     }
     if path.contains(':') {
-        anyhow::bail!("asset path must not contain ':': {}", path);
+        anyhow::bail!("asset path must not contain ':': {path:?}");
     }
     if path.contains('\n') || path.contains('\r') {
-        anyhow::bail!("asset path must not contain a line break: {}", path);
+        anyhow::bail!("asset path must not contain a line break: {path:?}");
     }
     // `\` is a separator on Windows but an ordinary character in
     // `std::path` on Unix, so `a\..\b` and `\\host\share` would pass the
     // component walk below on a Unix server yet traverse or root on a
     // Windows client. Asset paths use `/` only.
     if path.contains('\\') {
-        anyhow::bail!("asset path must not contain a backslash: {}", path);
+        anyhow::bail!("asset path must not contain a backslash: {path:?}");
     }
     for component in std::path::Path::new(path).components() {
         match component {
             std::path::Component::ParentDir => {
-                anyhow::bail!("asset path contains '..', which is not allowed: {}", path);
+                anyhow::bail!("asset path contains '..', which is not allowed: {path:?}");
             }
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                anyhow::bail!("asset path must be relative: {}", path);
+                anyhow::bail!("asset path must be relative: {path:?}");
             }
             _ => {}
         }

@@ -24,7 +24,7 @@ use crate::terminal::printable;
 use crate::time::now_iso8601;
 use verso_core::anchor::build_anchor;
 use verso_core::annotations::{parse_instant, to_storage_json};
-use verso_core::assets::{references, Scope};
+use verso_core::assets::{references, without_dot_segments, Scope};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
 use verso_core::edit::{accept_span, moved_span, occurrences, usv_range_to_bytes, MAX_EDITS};
@@ -2545,7 +2545,8 @@ fn check_assets_committed(
     head_assets: &[objects::AssetEntry],
 ) -> Result<()> {
     let (assets, _) = collect_commit_assets(store, content, head_assets)?;
-    if !assets.iter().map(|asset| &asset.entry).eq(head_assets) {
+    let committed = without_dot_segments(head_assets);
+    if !assets.iter().map(|asset| &asset.entry).eq(&committed) {
         return Err(uncommitted_assets());
     }
     Ok(())
@@ -2573,7 +2574,7 @@ fn commit_edited(
 ) -> Result<Commit> {
     let head = store.read_head()?;
     let head_assets = match &head {
-        Some(head) => store.read_revision(head)?.assets,
+        Some(head) => without_dot_segments(&store.read_revision(head)?.assets),
         None => Vec::new(),
     };
     // The very files that are committed, as they may have changed since the
@@ -2853,7 +2854,10 @@ fn commit_text(
             .map(|w| Notice::new(NoticeKind::Asset, w)),
     );
 
-    if head_rev.content_hash == content_hash && head_rev.assets == assets {
+    // An old revision whose paths only have `.` segments that a new one doesn't
+    // have needs no new one.
+    let is_unchanged = without_dot_segments(&head_rev.assets) == assets;
+    if head_rev.content_hash == content_hash && is_unchanged {
         return Ok(Commit {
             committed: false,
             rev_id: head,
@@ -3222,8 +3226,11 @@ fn register_contributor(
 /// file, canonicalized (which resolves the leaf if it's a symlink itself,
 /// e.g. `assets/leak -> ../.verso.<stem>/config.toml`), must be inside that
 /// canonicalized containing directory. Returns `None` if the path doesn't
-/// exist, isn't a file, or fails either check.
+/// exist, isn't a file, or fails either check. Also if it isn't one that a commit
+/// may record, before anything looks for it: on Windows, `\\host\x.png` is on
+/// another computer.
 pub(crate) fn resolve_asset_file(store: &Store, path: &str) -> Option<PathBuf> {
+    objects::validate_asset_path(path).ok()?;
     let full_path = store.root.join(path);
     if !full_path.is_file() {
         return None;
@@ -3242,7 +3249,7 @@ pub(crate) fn resolve_asset_file(store: &Store, path: &str) -> Option<PathBuf> {
 }
 
 /// Resolve configured `assets_dirs` as paths relative to `store.root`, as
-/// [`References::within`] takes them. Errors if a configured
+/// [`Scope::new`] takes them. Errors if a configured
 /// directory does not resolve to a location under the document root (e.g.
 /// an absolute path, which `PathBuf::join` treats as a full replacement
 /// rather than a suffix) — `verso validate` exists to catch this ahead of
@@ -3286,13 +3293,17 @@ pub(crate) fn asset_scope(store: &Store, head_assets: &[objects::AssetEntry]) ->
 /// over from `head_assets` for still-missing paths are kept.
 ///
 /// What HEAD records stays in scope when `assets_dirs` no longer lists its
-/// directory (see [`Scope::new`]).
+/// directory (see [`Scope::new`]). HEAD can come from someone else, so recording
+/// new contents of such a file gives a warning: the user may not know that the
+/// document has it.
 pub(crate) fn collect_commit_assets(
     store: &Store,
     canonical: &str,
     head_assets: &[objects::AssetEntry],
 ) -> Result<(Vec<PendingAsset>, Vec<String>)> {
+    let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
+    let configured = asset_scope(store, &[])?;
 
     let refs = references(canonical);
     let head_by_path: std::collections::HashMap<&str, &objects::AssetEntry> =
@@ -3309,8 +3320,17 @@ pub(crate) fn collect_commit_assets(
         match resolve_asset_file(store, path) {
             Some(full_path) => {
                 let data = fs::read(&full_path)
-                    .with_context(|| format!("failed to read asset: {}", path))?;
+                    .with_context(|| format!("failed to read asset: {}", printable(path)))?;
                 let (hash, size) = objects::compute_asset_hash(&data);
+                let is_new = head_by_path.get(path).is_none_or(|head| head.hash != hash);
+                if is_new && !configured.contains(path) {
+                    warnings.push(format!(
+                        "'{}' is not in a tracked assets directory, but the new contents of \
+                         this file are recorded, because the last revision has it or a file in \
+                         its directory\n  verso push, share and pack will send them",
+                        printable(path)
+                    ));
+                }
                 assets.push(PendingAsset {
                     entry: objects::AssetEntry {
                         path: path.to_string(),
@@ -3405,6 +3425,7 @@ pub(crate) fn asset_status(
     // Those a commit scans for references that HEAD's list doesn't have yet.
     // Whether an entry in the list is de-referenced or modified doesn't depend
     // on them, so none is reported just because `assets_dirs` changed.
+    let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
     let refs = references(canonical);
     let head_paths: HashSet<&str> = head_assets.iter().map(|a| a.path.as_str()).collect();
@@ -3421,7 +3442,7 @@ pub(crate) fn asset_status(
         match resolve_asset_file(store, &entry.path) {
             Some(full_path) => {
                 let data = fs::read(&full_path)
-                    .with_context(|| format!("failed to read asset: {}", entry.path))?;
+                    .with_context(|| format!("failed to read asset: {}", printable(&entry.path)))?;
                 let (hash, _) = objects::compute_asset_hash(&data);
                 if hash != entry.hash {
                     status.modified.push(entry.path.clone());

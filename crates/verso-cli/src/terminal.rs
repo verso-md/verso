@@ -1,5 +1,7 @@
 //! Printing text that comes from documents, which someone else may have written.
 
+use std::path::Path;
+
 /// Whether a terminal would act on `c`, because it can start an escape sequence
 /// or changes the direction of the text after it.
 pub fn is_control(c: char) -> bool {
@@ -12,6 +14,11 @@ pub fn is_control(c: char) -> bool {
 /// `text` without characters that a terminal would act on.
 pub fn printable(text: &str) -> String {
     text.replace(is_control, "\u{fffd}")
+}
+
+/// [`printable`], for a path on disk that a document's asset has.
+pub fn printable_path(path: &Path) -> String {
+    printable(&path.to_string_lossy())
 }
 
 #[cfg(test)]

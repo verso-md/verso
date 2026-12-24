@@ -78,10 +78,11 @@ function isAsset(path: string, { assetsDirs, headPaths = [] }: Case): boolean {
       .map(s => `${s}/`)
       .join('');
   const headDirs = headPaths.filter(p => p.includes('/')).map(p => p.slice(0, p.lastIndexOf('/')));
-  const dirs = [...assetsDirs, ...headDirs].map(withSlashes);
+  const dirs = [...assetsDirs, ...headDirs].map(withSlashes).filter(dir => dir !== '');
   const spelled = withSlashes(path);
   const isInDir = dirs.some(dir => spelled.startsWith(dir) && spelled !== dir);
-  return !path.startsWith('/') && (headPaths.includes(path) || isInDir);
+  const isInHead = headPaths.some(p => withSlashes(p) === spelled);
+  return !path.startsWith('/') && (isInHead || isInDir);
 }
 
 /** `path` percent-decoded once, or null if it isn't UTF-8 then, which the server refuses. */

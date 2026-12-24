@@ -21,9 +21,9 @@ use crate::remote_api::{self, Operation};
 use crate::search::{self, command::SearchArgs};
 use crate::serve;
 use crate::sync::SyncTarget;
-use crate::terminal::printable;
+use crate::terminal::{printable, printable_path};
 use verso_core::annotations::to_storage_json;
-use verso_core::assets::references;
+use verso_core::assets::{references, without_dot_segments};
 use verso_core::canon;
 use verso_core::graph;
 use verso_core::merge;
@@ -2082,6 +2082,7 @@ enum AssetChange {
 /// per §23.4: `+` added, `-` removed, `~` modified (same path, different hash).
 /// Returned sorted by path.
 fn diff_asset_lists(old: &[objects::AssetEntry], new: &[objects::AssetEntry]) -> Vec<AssetChange> {
+    let (old, new) = (without_dot_segments(old), without_dot_segments(new));
     let old_by_path: std::collections::HashMap<&str, &objects::AssetEntry> =
         old.iter().map(|a| (a.path.as_str(), a)).collect();
     let new_by_path: std::collections::HashMap<&str, &objects::AssetEntry> =
@@ -2665,8 +2666,8 @@ fn cmd_show(file: PathBuf, rev_id: String) -> Result<()> {
 
 /// Extract a revision's recorded assets from the blob cache into `out` (a
 /// fresh temporary directory if not given), reconstructing each entry's
-/// recorded path relative to that directory. The recorded path is
-/// authoritative per §23.1 — it is used as-is, not remapped through the
+/// recorded path relative to that directory, without `.` segments (§23.3). The
+/// recorded path is authoritative per §23.1 — it is used as-is, not remapped through the
 /// currently configured `assets_dirs` — but it is untrusted input (a bundle
 /// from another party can carry an arbitrary asset list), so each path is
 /// validated and then resolved with a containment check against `out`
@@ -2702,7 +2703,7 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
     let mut missing = Vec::new();
     let mut invalid = Vec::new();
 
-    for asset in &rev.assets {
+    for asset in &without_dot_segments(&rev.assets) {
         if objects::validate_asset_path(&asset.path).is_err() {
             invalid.push(asset.path.clone());
             continue;
@@ -2720,25 +2721,26 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
         }
         let data = store
             .read_asset_blob(&asset.hash)
-            .with_context(|| format!("failed to read asset blob for {}", asset.path))?;
+            .with_context(|| format!("failed to read asset blob for {}", printable(&asset.path)))?;
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory: {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create directory: {}", printable_path(parent))
+            })?;
             // `safe_join` only checked containment lexically, since `dest`
             // didn't exist yet. A user-supplied `--out` can already contain
             // a symlink (e.g. `assets/` pointing outside it); re-check
             // containment now that `parent` is guaranteed to exist and can
             // be canonicalized, closing that gap before the write below.
-            let canonical_parent = parent
-                .canonicalize()
-                .with_context(|| format!("failed to resolve directory: {}", parent.display()))?;
+            let canonical_parent = parent.canonicalize().with_context(|| {
+                format!("failed to resolve directory: {}", printable_path(parent))
+            })?;
             if !canonical_parent.starts_with(&canonical_out) {
                 invalid.push(asset.path.clone());
                 continue;
             }
         }
         fs::write(&dest, &data)
-            .with_context(|| format!("failed to write asset: {}", dest.display()))?;
+            .with_context(|| format!("failed to write asset: {}", printable_path(&dest)))?;
         extracted.push(asset.path.clone());
     }
 
@@ -2764,7 +2766,7 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
         eprintln!(
             "warning: skipping unsafe asset path recorded in revision {}: {}",
             abbreviate(&resolved),
-            path
+            printable(path)
         );
     }
     if !missing.is_empty() {
@@ -2774,7 +2776,7 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
             abbreviate(&resolved)
         );
         for path in &missing {
-            eprintln!("  {}", path);
+            eprintln!("  {}", printable(path));
         }
     }
 
@@ -4497,9 +4499,10 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         }
 
         // Restore asset working copies from HEAD's asset list (§22.6 step 7).
-        for entry in &head_rev.assets {
-            let wrote_file = restore_asset_working_copy(&store, entry, quiet, &mut created_dirs)?;
-            if wrote_file {
+        for entry in &without_dot_segments(&head_rev.assets) {
+            if is_restorable(entry, quiet)
+                && restore_asset_working_copy(&store, entry, quiet, &mut created_dirs)?
+            {
                 written_paths.push(store.root.join(&entry.path));
             }
         }
@@ -4821,18 +4824,19 @@ fn create_asset_dirs_no_symlink(root: &Path, relative: &Path) -> Result<Vec<Path
                 if !meta.is_dir() {
                     bail!(
                         "asset path component is not a plain directory (possibly a symlink): {}",
-                        current.display()
+                        printable_path(&current)
                     );
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&current).with_context(|| {
-                    format!("failed to create directory: {}", current.display())
+                    format!("failed to create directory: {}", printable_path(&current))
                 })?;
                 created.push(current.clone());
             }
             Err(e) => {
-                return Err(e).with_context(|| format!("failed to stat {}", current.display()))
+                return Err(e)
+                    .with_context(|| format!("failed to stat {}", printable_path(&current)))
             }
         }
     }
@@ -4848,9 +4852,23 @@ fn reject_metadata_asset_path(path: &str) -> Result<()> {
         .split('/')
         .any(|c| c.to_ascii_lowercase().starts_with(".verso"))
     {
-        bail!("asset path points into verso metadata: {}", path);
+        bail!("asset path points into verso metadata: {}", printable(path));
     }
     Ok(())
+}
+
+/// Whether `entry`'s file may be on disk, with a warning if not. A path with a
+/// `\` was allowed before v0.1.0, so a revision that has one is valid, and its
+/// blob is kept (spec §23.9). But on Windows it names a file somewhere else.
+fn is_restorable(entry: &objects::AssetEntry, quiet: bool) -> bool {
+    let is_restorable = !entry.path.contains('\\');
+    if !is_restorable && !quiet {
+        warn_once(format!(
+            "asset file not restored, because its path has a backslash: {}",
+            printable(&entry.path)
+        ));
+    }
+    is_restorable
 }
 
 /// Validate `entry.path`, create its parent directories without following
@@ -4862,8 +4880,7 @@ fn prepare_asset_destination(
     entry: &objects::AssetEntry,
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
-    objects::validate_asset_path(&entry.path)
-        .with_context(|| format!("asset list contains an unsafe path: {}", entry.path))?;
+    objects::validate_asset_path(&entry.path).context("asset list contains an unsafe path")?;
     reject_metadata_asset_path(&entry.path)?;
     let dest = store.root.join(&entry.path);
     if let Some(parent_relative) = Path::new(&entry.path).parent() {
@@ -4877,11 +4894,17 @@ fn prepare_asset_destination(
         let canonical_root = store.root.canonicalize().with_context(|| {
             format!("failed to resolve document root: {}", store.root.display())
         })?;
-        let canonical_parent = parent
-            .canonicalize()
-            .with_context(|| format!("failed to resolve asset directory: {}", parent.display()))?;
+        let canonical_parent = parent.canonicalize().with_context(|| {
+            format!(
+                "failed to resolve asset directory: {}",
+                printable_path(parent)
+            )
+        })?;
         if !canonical_parent.starts_with(&canonical_root) {
-            bail!("asset path escapes the document root: {}", entry.path);
+            bail!(
+                "asset path escapes the document root: {}",
+                printable(&entry.path)
+            );
         }
     }
     Ok(dest)
@@ -4919,7 +4942,7 @@ fn restore_asset_working_copy(
         if !existing_matches && !quiet {
             warn_once(format!(
                 "{} already exists and differs from the bundle's asset; not overwriting",
-                dest.display()
+                printable_path(&dest)
             ));
         }
         return Ok(false);
@@ -4928,14 +4951,15 @@ fn restore_asset_working_copy(
     let data = store.read_asset_blob(&entry.hash).with_context(|| {
         format!(
             "bundle's asset list references blob {} for {} but it is missing from asset-blobs/",
-            entry.hash, entry.path
+            entry.hash,
+            printable(&entry.path)
         )
     })?;
     let (actual_hash, _) = objects::compute_asset_hash(&data);
     if actual_hash != entry.hash {
         bail!(
             "asset blob for {} does not match its recorded hash (expected {}, got {})",
-            entry.path,
+            printable(&entry.path),
             entry.hash,
             actual_hash
         );
@@ -4952,19 +4976,21 @@ fn restore_asset_working_copy(
     {
         Ok(mut f) => {
             f.write_all(&data)
-                .with_context(|| format!("failed to write asset: {}", dest.display()))?;
+                .with_context(|| format!("failed to write asset: {}", printable_path(&dest)))?;
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             if !quiet {
                 warn_once(format!(
                     "{} already exists and differs from the bundle's asset; not overwriting",
-                    dest.display()
+                    printable_path(&dest)
                 ));
             }
             Ok(false)
         }
-        Err(e) => Err(e).with_context(|| format!("failed to write asset: {}", dest.display())),
+        Err(e) => {
+            Err(e).with_context(|| format!("failed to write asset: {}", printable_path(&dest)))
+        }
     }
 }
 
@@ -5764,7 +5790,7 @@ fn collect_asset_blobs(
                 }
                 bail!(
                     "asset blob not found for '{}' (hash: {}); restore it before pushing",
-                    entry.path,
+                    printable(&entry.path),
                     entry.hash
                 );
             }
@@ -5776,7 +5802,7 @@ fn collect_asset_blobs(
             if objects::compute_asset_hash(&blob).0 != entry.hash {
                 bail!(
                     "asset blob for '{}' does not match its hash {}; restore it before pushing",
-                    entry.path,
+                    printable(&entry.path),
                     entry.hash
                 );
             }
@@ -6813,22 +6839,24 @@ pub(crate) fn restore_fast_forward_assets(
     old_head: Option<&str>,
     new_head: &str,
 ) -> Result<()> {
-    let new_rev = store.read_revision(new_head)?;
-    let old_assets: std::collections::HashMap<String, String> = match old_head {
-        Some(h) => store
-            .read_revision(h)?
-            .assets
+    let new_assets = without_dot_segments(&store.read_revision(new_head)?.assets);
+    let old_assets: HashMap<String, String> = match old_head {
+        Some(h) => without_dot_segments(&store.read_revision(h)?.assets)
             .into_iter()
             .map(|a| (a.path, a.hash))
             .collect(),
         None => Default::default(),
     };
     let mut created_dirs = Vec::new();
-    for entry in &new_rev.assets {
+    for entry in &new_assets {
+        if !is_restorable(entry, false) {
+            continue;
+        }
         if !store.asset_blob_exists(&entry.hash) {
             warn_once(format!(
                 "asset blob for {} ({}) was not pulled; file not restored",
-                entry.path, entry.hash
+                printable(&entry.path),
+                entry.hash
             ));
             continue;
         }
@@ -6847,7 +6875,7 @@ pub(crate) fn restore_fast_forward_assets(
                 if !replace_asset_file(store, entry, &dest, old_hash)? {
                     warn_once(format!(
                         "{} changed while being updated; keeping the new bytes",
-                        entry.path
+                        printable(&entry.path)
                     ));
                 }
                 continue;
@@ -6872,13 +6900,17 @@ fn replace_asset_file(
     expected: &str,
 ) -> Result<bool> {
     use std::io::Write;
-    let data = store
-        .read_asset_blob(&entry.hash)
-        .with_context(|| format!("asset blob {} for {} is unreadable", entry.hash, entry.path))?;
+    let data = store.read_asset_blob(&entry.hash).with_context(|| {
+        format!(
+            "asset blob {} for {} is unreadable",
+            entry.hash,
+            printable(&entry.path)
+        )
+    })?;
     if objects::compute_asset_hash(&data).0 != entry.hash {
         bail!(
             "asset blob for {} does not match its recorded hash {}",
-            entry.path,
+            printable(&entry.path),
             entry.hash
         );
     }
@@ -6899,7 +6931,8 @@ fn replace_asset_file(
         if now.as_deref() != Some(expected) {
             return Ok(false);
         }
-        fs::rename(&tmp, dest).with_context(|| format!("failed to replace {}", dest.display()))?;
+        fs::rename(&tmp, dest)
+            .with_context(|| format!("failed to replace {}", printable_path(dest)))?;
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
@@ -8068,7 +8101,8 @@ fn missing_head_blobs(store: &Store, head_assets: &[objects::AssetEntry]) -> Vec
         .map(|asset| {
             let mut message = format!(
                 "asset-blobs: blob {} for {} (listed by HEAD) is missing",
-                asset.hash, asset.path
+                asset.hash,
+                printable(&asset.path)
             );
             let blob_path = store.asset_blob_path(&asset.hash);
             // Such as a directory, which a copy would land inside.
@@ -8084,7 +8118,7 @@ fn missing_head_blobs(store: &Store, head_assets: &[objects::AssetEntry]) -> Vec
             if intact {
                 message.push_str(&format!(
                     "; to restore it, copy {} to {}",
-                    store.root.join(&asset.path).display(),
+                    printable_path(&store.root.join(&asset.path)),
                     blob_path.display()
                 ));
             }
@@ -8115,15 +8149,10 @@ fn check_asset_references(
     markdown: &str,
     head_assets: &[objects::AssetEntry],
 ) -> Result<AssetReferenceReport> {
+    let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
-    // A commit scans the canonical text, but canonicalizing the whole document
-    // collapses blank lines and so moves line numbers. Canonicalizing line by
-    // line spells every path the same way and keeps each line in place.
-    let text: String = markdown
-        .replace("\r\n", "\n")
-        .split(['\n', '\r'])
-        .map(|line| canon::canonicalize(line).trim_end_matches('\n').to_string() + "\n")
-        .collect();
+    let text = canon::canonicalize(markdown);
+    let lines = original_lines(markdown, &text);
 
     let mut checked = 0;
     let mut absent = 0;
@@ -8160,7 +8189,7 @@ fn check_asset_references(
         findings.push(ValidateFinding {
             rule,
             severity: Severity::Warning,
-            line: Some(line),
+            line: lines.get(&line).copied(),
             message,
             suggestion: None,
         });
@@ -8170,6 +8199,24 @@ fn check_asset_references(
         absent,
         findings,
     })
+}
+
+/// The number of the line of `markdown` that each line with text of `canonical`,
+/// its canonical form, comes from. They differ because canonicalizing drops
+/// blank lines, but it keeps the others and their order.
+fn original_lines(markdown: &str, canonical: &str) -> HashMap<usize, usize> {
+    let numbers = |text: &str| -> Vec<usize> {
+        // Two spaces at the end of a line stay, also if there is nothing else.
+        let is_kept = |line: &str| line.ends_with("  ") || !line.trim_end().is_empty();
+        let lines = (1..).zip(text.split('\n'));
+        lines
+            .filter_map(|(number, line)| is_kept(line).then_some(number))
+            .collect()
+    };
+    let original = markdown.trim_start_matches('\u{feff}');
+    let original = original.replace("\r\n", "\n").replace('\r', "\n");
+    let numbers = numbers(canonical).into_iter().zip(numbers(&original));
+    numbers.collect()
 }
 
 /// One `verso validate` finding, as printed by `--json`. `severity` is
@@ -18969,6 +19016,23 @@ mod tests {
         assert_eq!(fs::read(outside.join("a.png")).unwrap(), b"v1");
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// The old revision has the same path with a `.` segment.
+    #[test]
+    fn test_restore_fast_forward_assets_from_an_old_path() {
+        let dir = setup_doc("# Title\n");
+        let store = Store::open_for_file(&dir.join("document.md")).unwrap();
+        let head = store.read_head().unwrap().unwrap();
+        let r1 = mk_asset_rev(&store, &head, "assets/./a.png", b"v1");
+        let r2 = mk_asset_rev(&store, &r1, "assets/a.png", b"v2");
+        let r3 = mk_asset_rev(&store, &r2, "assets\\a.png", b"v3");
+        for (old, new, data) in [(&head, &r1, b"v1"), (&r1, &r2, b"v2"), (&r2, &r3, b"v2")] {
+            restore_fast_forward_assets(&store, Some(old), new).unwrap();
+            assert_eq!(fs::read(dir.join("assets/a.png")).unwrap(), data);
+        }
+        assert!(!dir.join("assets\\a.png").exists() || cfg!(windows));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

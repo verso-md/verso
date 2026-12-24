@@ -117,6 +117,29 @@ fn entry(path: &str, data: &str) -> AssetEntry {
     }
 }
 
+/// Put a revision with these assets on top of HEAD, as another program or an old
+/// version can record them.
+fn record(doc: &Path, assets: &[AssetEntry], blobs: &[&str]) -> Revision {
+    let store = Store::open_for_file(doc).unwrap();
+    let mut rev = head(doc);
+    rev.parents = vec![rev.rev_id.clone()];
+    rev.assets = assets.to_vec();
+    rev.rev_id = Revision::compute_id(
+        &rev.parents,
+        &rev.contributor,
+        rev.message.as_deref(),
+        &rev.content_hash,
+        &rev.assets,
+    );
+    for blob in blobs {
+        let hash = compute_asset_hash(blob.as_bytes()).0;
+        store.store_asset_blob(&hash, blob.as_bytes()).unwrap();
+    }
+    store.store_revision(&rev).unwrap();
+    store.write_head(&rev.rev_id).unwrap();
+    rev
+}
+
 #[test]
 fn images_in_every_form_survive_gc_and_a_bundle() {
     let env = Env::new();
@@ -210,6 +233,11 @@ fn an_old_document_gains_at_most_one_revision() {
             "![a](assets/a.png) <img src=\"assets/b.png\">\n",
             vec!["assets/a.png", "assets/b.png"],
             vec!["assets/a.png", "assets/b.png"],
+        ),
+        (
+            "![a](assets/./a.png)\n",
+            vec!["assets/./a.png"],
+            vec!["assets/./a.png"],
         ),
         (
             "![a](assets/a.png \"T\") ![b](assets/b.png)\n",
@@ -353,36 +381,149 @@ fn a_commit_keeps_the_entries_that_the_text_references() {
 
     // The entry without a directory comes from another program: a commit makes
     // one only for a file in an assets directory.
-    let store = Store::open_for_file(&env.path("doc.md")).unwrap();
-    let mut rev = env.head("doc.md");
-    rev.parents = vec![rev.rev_id.clone()];
-    rev.assets.push(entry("b.png", "b.png"));
-    rev.rev_id = Revision::compute_id(
-        &rev.parents,
-        &rev.contributor,
-        rev.message.as_deref(),
-        &rev.content_hash,
-        &rev.assets,
-    );
-    store
-        .store_asset_blob(&entry("b.png", "b.png").hash, b"b.png")
-        .unwrap();
-    store.store_revision(&rev).unwrap();
-    store.write_head(&rev.rev_id).unwrap();
+    let mut assets = env.head("doc.md").assets;
+    assets.push(entry("b.png", "b.png"));
+    record(&env.path("doc.md"), &assets, &["b.png"]);
 
+    let store = Store::open_for_file(&env.path("doc.md")).unwrap();
     let mut config = store.read_config().unwrap();
     config.document.assets_dirs = Some(vec!["media".to_string()]);
     store.write_config(&config).unwrap();
     assert!(!env.is_modified("."));
     env.write("doc.md", format!("{text}\nMore.\n"));
-    env.ok(".", &["commit", "doc.md"]);
+    let (_, warnings) = env.ok(".", &["commit", "doc.md"]);
+    assert_eq!(warnings, "");
     let recorded = ["assets//sub/a.png", "assets/c.png", "b.png"];
     assert_eq!(paths(&env.head("doc.md")), recorded);
+
+    // `assets_dirs` doesn't say that the document has these files.
+    env.write("b.png", "private");
+    env.write("assets/new.png", "new");
+    env.write("doc.md", format!("{text}\n![n](assets/new.png)\n"));
+    let (_, warnings) = env.ok(".", &["commit", "doc.md"]);
+    let named: Vec<&str> = warnings
+        .lines()
+        .filter_map(|line| line.strip_prefix("warning: '"))
+        .filter_map(|line| line.split_once("' is not in a tracked assets directory, but"))
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(named, ["assets/new.png", "b.png"], "{warnings}");
+    env.write("doc.md", text);
+    let (_, warnings) = env.ok(".", &["commit", "doc.md"]);
+    assert_eq!(warnings, "");
 }
 
-/// A path can hold any character, percent-encoded.
+/// An old version recorded `.` segments. It is the same file without them, so its
+/// entry stays while the file is missing, and `gc` keeps its contents.
 #[test]
-fn history_does_not_print_escape_sequences() {
+fn an_old_entry_with_a_dot_segment_is_kept() {
+    let env = Env::new();
+    env.write("doc.md", "![a](assets/./a.png)\n");
+    env.write("assets/a.png", "a");
+    env.ok(".", &["new", "doc.md"]);
+    let doc = env.path("doc.md");
+    let old = record(&doc, &[entry("assets/./a.png", "a")], &["a"]);
+
+    std::fs::remove_file(env.path("assets/a.png")).unwrap();
+    assert!(!env.is_modified("."));
+    env.ok(".", &["commit", "doc.md"]);
+    assert_eq!(env.head("doc.md").rev_id, old.rev_id);
+
+    env.write("doc.md", "![a](assets/./a.png)\n\nMore.\n");
+    env.ok(".", &["commit", "doc.md"]);
+    assert_eq!(env.head("doc.md").assets, [entry("assets/a.png", "a")]);
+    env.ok(".", &["gc", "--assets", "--yes", "doc.md"]);
+    let (json, _) = env.ok(".", &["validate", "doc.md", "--json"]);
+    // The contents can be restored.
+    assert!(json.contains("V-03"), "{json}");
+}
+
+/// A revision can have a path both with and without a `.` segment. Whichever comes
+/// first in its list, the file is what the one without it has.
+#[test]
+fn an_old_entry_with_a_dot_segment_does_not_replace_the_one_without() {
+    let env = Env::new();
+    let text = "![a](assets/-a.png) ![a](assets/./-a.png) ![b](assets/b.png)\n";
+    env.write("a/doc.md", text);
+    env.write("a/assets/-a.png", "a");
+    env.write("a/assets/b.png", "b");
+    env.ok("a", &["new", "doc.md"]);
+    let assets = [
+        entry("assets/-a.png", "a"),
+        entry("assets/./-a.png", "dot"),
+        entry("assets/./b.png", "dot"),
+        entry("assets/b.png", "b"),
+    ];
+    let old = record(&env.path("a/doc.md"), &assets, &["a", "b", "dot"]);
+    std::fs::create_dir(env.path("b")).unwrap();
+    env.ok("a", &["pack", "doc.md", "--output", "../b/doc.verso"]);
+    let (_, warnings) = env.ok("b", &["unpack", "doc.verso"]);
+    assert_eq!(warnings, "");
+    assert!(!env.is_modified("b"));
+    let show = ["show", "doc.md", &old.rev_id, "--assets", "--out", "out"];
+    let (_, warnings) = env.ok("b", &show);
+    assert_eq!(warnings, "");
+    for dir in ["b/assets", "b/out/assets"] {
+        for (file, contents) in [("-a.png", "a"), ("b.png", "b")] {
+            let path = env.path(dir).join(file);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                contents,
+                "{path:?}"
+            );
+        }
+    }
+}
+
+/// The rule against `\` is newer than the format. A revision from before it is
+/// accepted, but no file gets such a path.
+#[test]
+fn an_old_entry_with_a_backslash_is_accepted_and_not_restored() {
+    let env = Env::new();
+    env.write("a/doc.md", "![a](assets/a.png)\n");
+    env.write("a/assets/a.png", "a");
+    env.ok("a", &["new", "doc.md"]);
+    let assets = [entry("assets/a.png", "a"), entry("assets\\..\\b.png", "b")];
+    let old = record(&env.path("a/doc.md"), &assets, &["a", "b"]);
+    std::fs::create_dir(env.path("b")).unwrap();
+    env.ok("a", &["pack", "doc.md", "--output", "../b/doc.verso"]);
+    let (_, warnings) = env.ok("b", &["unpack", "doc.verso"]);
+    assert_eq!(
+        warnings,
+        "warning: asset file not restored, because its path has a backslash: assets\\..\\b.png\n"
+    );
+    let kept = env.head("b/doc.md");
+    assert_eq!(kept.to_storage_format(), old.to_storage_format());
+    let store = Store::open_for_file(&env.path("b/doc.md")).unwrap();
+    assert!(store.asset_blob_exists(&assets[1].hash));
+    let files = std::fs::read_dir(env.path("b/assets")).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(files, ["a.png"]);
+}
+
+/// A line that starts with U+FEFF keeps it, unlike the document, so the four
+/// spaces after it don't make this a code block.
+#[test]
+fn validate_reads_the_text_that_a_commit_records() {
+    let env = Env::new();
+    let text = "\u{feff}Text\r\n\r\n\r\n\r\n\r\n\u{feff}    ![x](assets/x.png)\r\n   \r\n\
+                \r\n\r\n\r\n![y](assets/y.png)\r\n";
+    env.write("doc.md", text);
+    let (_, warnings) = env.ok(".", &["new", "doc.md"]);
+    assert_eq!(warnings.lines().count(), 2, "{warnings}");
+    // That made the file canonical.
+    env.write("doc.md", text);
+    let (json, _) = env.ok(".", &["validate", "doc.md", "--json"]);
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    let findings = findings.iter().filter(|f| f["rule"] == "V-01");
+    let lines: Vec<_> = findings.map(|f| f["line"].as_u64()).collect();
+    assert_eq!(lines, [Some(6), Some(11)], "{json}");
+}
+
+/// A path can hold any character, percent-encoded. Windows has no file with this.
+#[cfg(unix)]
+#[test]
+fn no_command_prints_escape_sequences_in_paths() {
     let env = Env::new();
     env.write("doc.md", "Text\n");
     env.write("assets/a\x1b[31mb.png", "a");
@@ -399,4 +540,22 @@ fn history_does_not_print_escape_sequences() {
         assert!(log.contains(&change), "{change}: {log}");
     }
     assert!(!log.contains('\x1b'), "{log:?}");
+
+    // With the file missing, and its contents too.
+    env.write("doc.md", "![a](assets/a%1B%5B31mb.png)\n");
+    env.ok(".", &["commit", "doc.md"]);
+    std::fs::remove_file(env.path("assets/a\x1b[31mb.png")).unwrap();
+    let store = Store::open_for_file(&env.path("doc.md")).unwrap();
+    let rev = env.head("doc.md");
+    std::fs::remove_file(store.asset_blob_path(&rev.assets[0].hash)).unwrap();
+    for args in [
+        &["show", "doc.md", &rev.rev_id, "--assets"][..],
+        &["validate", "doc.md"],
+        &["status", "doc.md"],
+    ] {
+        let out = env.run(".", args);
+        let out = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(out.contains("assets/a\u{fffd}[31mb.png"), "{args:?}: {out}");
+        assert!(!out.contains('\x1b'), "{args:?}: {out:?}");
+    }
 }

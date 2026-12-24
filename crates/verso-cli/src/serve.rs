@@ -23,7 +23,7 @@ use crate::catalog::Stamp;
 use crate::guard::{self, Guard, ServerKind, Sessions};
 use crate::index;
 use crate::watch::{is_store_noise, DirWatch, DirWatcher};
-use verso_core::assets::references;
+use verso_core::assets::{references, without_dot_segments};
 use verso_core::canon;
 use verso_core::http_neg::{
     accept_has, base_url, build_api_hint_comment, build_revision_hint_comment,
@@ -4711,7 +4711,9 @@ fn revision_asset(store: &Store, uri: &axum::http::Uri, path: &str) -> Option<Re
     // No lock, as for files on disk (see `configured_assets_dirs`): revisions and
     // blobs are never changed, only added or removed.
     let read = |rev: String| -> Result<Response> {
-        let rev = resolve_revision(store, &rev)?;
+        let mut rev = resolve_revision(store, &rev)?;
+        // Which entry counts if two are for the same file (spec §23.3).
+        rev.assets = without_dot_segments(&rev.assets);
         let not_found = |what| NotFoundError(format!("revision {}: {what}: {path}", rev.rev_id));
         let entry = match rev.assets.iter().find(|a| is_same_path(&a.path, path)) {
             None => undecoded_entry(store, &rev, path)?,
@@ -4728,8 +4730,8 @@ fn revision_asset(store: &Store, uri: &axum::http::Uri, path: &str) -> Option<Re
     Some(rev.and_then(|rev| run_blocking_store(|| read(rev))))
 }
 
-/// Whether two paths are the same without `.` segments. Before v0.1.0, `commit`
-/// recorded these as the text had them, and browsers drop them from addresses.
+/// Whether two paths are the same without `.` segments. Browsers drop them from
+/// addresses, but other clients may not.
 fn is_same_path(a: &str, b: &str) -> bool {
     fn segments(path: &str) -> impl Iterator<Item = &str> {
         path.split('/').filter(|segment| *segment != ".")
@@ -4761,6 +4763,8 @@ fn undecoded_entry<'a>(
 }
 
 async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
+    // For `assets//x.png`, which a revision can record. `/x.png` is absolute.
+    let path = path.trim_start_matches('/');
     let assets_dir = store.assets_dirs().ok()?.into_iter().next()?;
 
     // Verify the configured assets directory is inside the document root.
@@ -5216,7 +5220,7 @@ async fn not_found_page(uri: axum::http::Uri, headers: &HeaderMap) -> Response {
 }
 
 /// Find `rest`, relative to the document's directory, in its assets
-/// directories.
+/// directories, or as a file that HEAD records.
 ///
 /// Unlike `/assets/` (`try_serve_doc_asset`), which maps the URL onto the
 /// first assets directory only, this checks every configured directory: the
@@ -5224,23 +5228,39 @@ async fn not_found_page(uri: axum::http::Uri, headers: &HeaderMap) -> Response {
 /// `assets_dirs` is reachable under its own name, the way a relative link in
 /// the document resolves on disk.
 async fn try_serve_linked_file(store: &Store, rest: &str) -> Option<Response> {
+    // A path can be recorded with empty segments, such as `assets//x.png`, which
+    // mean nothing on disk. Without them, none is taken for an absolute path.
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|segment| !segment.is_empty())
+    }
     // Never serve dot-paths (`.verso.<stem>/` stores) or climb out with `..`,
     // even when an assets directory is the document's own directory.
-    if rest
-        .split('/')
-        .any(|seg| seg.is_empty() || seg.starts_with('.'))
-    {
+    if segments(rest).any(|segment| segment.starts_with('.')) {
         return None;
     }
+    let path = segments(rest).collect::<Vec<_>>().join("/");
     for assets_dir in configured_assets_dirs(store)? {
         let assets_dir = store.root.join(assets_dir);
-        if let Some(response) =
-            serve_file_within(&store.root, &assets_dir, &store.root.join(rest)).await
-        {
-            return Some(response);
+        let response = serve_file_within(&store.root, &assets_dir, &store.root.join(&path)).await;
+        if response.is_some() {
+            return response;
         }
     }
-    None
+
+    // What HEAD records stays an asset if `assets_dirs` doesn't have its directory
+    // (spec §23.3). That is for these very files, and not for others beside them.
+    let recorded_file = || {
+        let head = store.read_revision(&store.read_head().ok()??).ok()?;
+        let mut recorded = head.assets.iter();
+        let is_requested = |recorded: &str| {
+            let recorded = segments(recorded).filter(|segment| *segment != ".");
+            recorded.eq(segments(rest))
+        };
+        recorded.find(|asset| is_requested(&asset.path))?;
+        crate::ops::resolve_asset_file(store, &path)
+    };
+    let file = run_blocking_store(recorded_file)?;
+    serve_file_within(&store.root, &file, &file).await
 }
 
 /// Serve `file` if it exists and resolves (after symlinks) inside `base`,
@@ -6890,7 +6910,8 @@ mod tests {
         let root = tmp_dir();
         init_named_doc(&root, "readme", "# Readme\n");
         let store = Arc::new(Store::open_for_file(&root.join("readme.md")).unwrap());
-        let text = "![](assets/c%20d.png) ![](assets/e%20f.png) ![](assets/e%2520f.png)\n";
+        let text = "![](assets/c%20d.png) ![](assets/e%20f.png) ![](assets/e%2520f.png)\n\
+                    ![](assets/./g%20h.png) ![](assets/g%2520h.png)\n";
         let content_hash = canon::content_hash(text);
         store.store_object(&content_hash, text.as_bytes()).unwrap();
         let commit = |files: &[(&str, &str)]| {
@@ -6915,9 +6936,12 @@ mod tests {
             rev.rev_id
         };
         let old = commit(&[
+            ("assets/./both.png", "with a dot"),
             ("assets/./dot.png", "dot"),
+            ("assets/./g%20h.png", "the file of g%2520h.png"),
             ("assets/a b.svg", "<svg>old</svg>"),
             ("assets/a%20b.svg", "recorded undecoded"),
+            ("assets/both.png", "without a dot"),
             ("assets/c%20d.png", "recorded undecoded"),
             ("assets/e%20f.png", "the file of e%2520f.png"),
             ("assets/lost.png", "lost"),
@@ -6971,11 +6995,20 @@ mod tests {
                 ("c%20d.png", &old[..], &old, "recorded undecoded", false),
                 ("c%2520d.png", &old[..], &old, "recorded undecoded", false),
                 ("./dot.png", &old[..], &old, "dot", false),
+                // Recorded as `assets/./both.png` too.
+                ("both.png", &old[..], &old, "without a dot", false),
                 (
                     "e%2520f.png",
                     &old[..],
                     &old,
                     "the file of e%2520f.png",
+                    false,
+                ),
+                (
+                    "g%2520h.png",
+                    &old[..],
+                    &old,
+                    "the file of g%2520h.png",
                     false,
                 ),
             ] {
@@ -6994,6 +7027,7 @@ mod tests {
                 ("lost.png", &old[..], StatusCode::NOT_FOUND),
                 // The text shows this file too, and it wasn't there.
                 ("e%20f.png", &old[..], StatusCode::NOT_FOUND),
+                ("g%20h.png", &old[..], StatusCode::NOT_FOUND),
                 ("a%20b.svg", "ffffffff", StatusCode::NOT_FOUND),
                 ("a%20b.svg", &content_hash[..], StatusCode::NOT_FOUND),
                 ("a%20b.svg", &old[..7], StatusCode::BAD_REQUEST),
@@ -7468,6 +7502,114 @@ mod tests {
             }
         }
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The files that HEAD records are shown, wherever they are and however their
+    /// paths are spelled, but not what is beside them.
+    #[tokio::test]
+    async fn test_live_assets_recorded_by_head() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        init_named_doc(&root, "readme", "# Readme\n");
+        let store = Store::open_for_file(&root.join("readme.md")).unwrap();
+        let mut config = store.read_config().unwrap();
+        config.document.assets_dir = None;
+        config.document.assets_dirs = Some(vec!["assets".to_string()]);
+        store.write_config(&config).unwrap();
+        for dir in ["assets/sub", "old"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "assets/a.png",
+            "assets/sub/b.png",
+            "old/c.png",
+            "old/beside.png",
+            "d.png",
+            "beside.png",
+        ] {
+            fs::write(root.join(file), file).unwrap();
+        }
+        let recorded = [
+            "assets//sub/b.png",
+            "old/./c.png",
+            "d.png",
+            ".verso.readme/HEAD",
+            "link.png",
+            "outside.png",
+        ];
+        #[cfg(unix)]
+        for (link, target) in [
+            ("link.png", root.join(".verso.readme/HEAD")),
+            ("outside.png", PathBuf::from("/etc/hosts")),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        let content_hash = canon::content_hash("# Readme\n");
+        store.store_object(&content_hash, b"# Readme\n").unwrap();
+        let mut assets = recorded
+            .map(|path| objects::AssetEntry {
+                path: path.to_string(),
+                hash: "a".repeat(64),
+                size: 1,
+            })
+            .to_vec();
+        assets.sort_by(|a, b| a.path.cmp(&b.path));
+        let head = Revision {
+            rev_id: Revision::compute_id(&[], "test", None, &content_hash, &assets),
+            parents: vec![],
+            contributor: "test".to_string(),
+            message: None,
+            content_hash,
+            assets,
+            created_at: "2025-01-02T00:00:00.000Z".to_string(),
+            session: None,
+        };
+        store.store_revision(&head).unwrap();
+        store.write_head(&head.rev_id).unwrap();
+
+        let single = build_router(DocRegistry::single(Arc::new(store)));
+        let state = DocRegistry::workspace(discover_workspace(&root).unwrap(), &root);
+        let page = state.default_doc().unwrap().page_path();
+        let workspace = build_router(state);
+        let get = |router: &Router, uri: String| {
+            let request = Request::get(uri).body(axum::body::Body::empty()).unwrap();
+            let response = router.clone().oneshot(request);
+            async move {
+                let (parts, body) = response.await.unwrap().into_parts();
+                (parts.status, to_bytes(body, usize::MAX).await.unwrap())
+            }
+        };
+        for (path, file) in [
+            ("assets//a.png", Some("assets/a.png")),
+            ("assets/%2Fa.png", Some("assets/a.png")),
+            ("assets//sub/b.png", Some("assets/sub/b.png")),
+            ("old/c.png", Some("old/c.png")),
+            ("d.png", Some("d.png")),
+            ("%2Fd.png", Some("d.png")),
+            ("beside.png", None),
+            ("old/beside.png", None),
+            (".verso.readme/HEAD", None),
+            ("link.png", None),
+            ("outside.png", None),
+            ("%2Fetc/hosts", None),
+        ] {
+            for uri in [format!("{page}/{path}"), format!("/d/{path}")] {
+                let (status, body) = get(&workspace, uri.clone()).await;
+                let expected = match file {
+                    Some(file) => (StatusCode::OK, file.as_bytes()),
+                    None => (StatusCode::NOT_FOUND, &[][..]),
+                };
+                assert_eq!((status, &body[..]), expected, "{uri}");
+            }
+        }
+        for uri in ["/assets//a.png", "/assets/%2Fa.png"] {
+            let (status, body) = get(&single, uri.to_string()).await;
+            assert_eq!((status, &body[..]), (StatusCode::OK, &b"assets/a.png"[..]));
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

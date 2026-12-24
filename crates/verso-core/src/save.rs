@@ -102,11 +102,8 @@ pub fn merge_save(
 ) -> SaveMerge {
     let client_parents = vec![client.base_rev.to_string()];
     let shown = assets::references(client.canonical);
-    let client_assets: Vec<AssetEntry> = base_assets
-        .iter()
-        .filter(|a| shown.contains(&a.path))
-        .cloned()
-        .collect();
+    let mut client_assets = assets::without_dot_segments(base_assets);
+    client_assets.retain(|a| shown.contains(&a.path));
     let client_rev = Revision {
         rev_id: Revision::compute_id(
             &client_parents,

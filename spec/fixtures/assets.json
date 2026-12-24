@@ -863,6 +863,28 @@
           "img/sub/f.png"
         ]
       }
+    },
+    {
+      "id": "directories/head-dot-segments",
+      "section": "23.3",
+      "description": "an entry of the HEAD revision that has `.` segments is for the path without them",
+      "content": "![a](a.png) ![b](././b.png) ![c](old/c.png) ![d](old/./sub/d.png) ![e](e.png)\n",
+      "assetsDirs": [
+        "media"
+      ],
+      "headPaths": [
+        "./a.png",
+        "b.png",
+        "old/./x.png"
+      ],
+      "expected": {
+        "paths": [
+          "a.png",
+          "b.png",
+          "old/c.png",
+          "old/sub/d.png"
+        ]
+      }
     }
   ]
 }

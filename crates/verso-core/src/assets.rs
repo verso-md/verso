@@ -180,9 +180,10 @@ fn starts_with_footnote_label(text: &str) -> bool {
 }
 
 impl References {
-    /// Whether the document shows the file recorded as `path`.
+    /// Whether the document shows the file that a revision recorded as `path`,
+    /// also if that is an old one (see [`without_dot_segments`]).
     pub fn contains(&self, path: &str) -> bool {
-        self.paths.contains_key(path)
+        self.paths.contains_key(&drop_dot_segments(path))
     }
 
     /// Each file that the document shows, by path.
@@ -264,11 +265,12 @@ impl Scope {
             .collect();
         dirs.sort_unstable();
         dirs.dedup_by(|dir, before| dir.starts_with(before.as_str()));
-        let head = paths.map(str::to_string).collect();
+        let head = paths.map(drop_dot_segments).collect();
         Self { dirs, head }
     }
 
-    fn contains(&self, path: &str) -> bool {
+    /// Whether `path`, as [`references`] spells it, is in scope.
+    pub fn contains(&self, path: &str) -> bool {
         if self.head.contains(path) {
             return true;
         }
@@ -278,6 +280,44 @@ impl Scope {
         let after = self.dirs.partition_point(|dir| *dir < path);
         after > 0 && path.starts_with(&self.dirs[after - 1])
     }
+}
+
+/// The entries of a revision, with the paths that a new revision has for them.
+/// Before v0.1.0, `commit` kept the `.` segments that the text had, as in
+/// `assets/./a.png`. Whatever compares an old revision's entries with other
+/// paths, or copies them to a new revision, has to do it with these. Otherwise a
+/// file that the document still shows is taken for one that it no longer does.
+///
+/// They are sorted, and each path is there once. If two entries come to have the
+/// same path, the one that had it already counts, and else the first by its old path.
+///
+/// A path that would become absolute or empty, such as `.//a.png`, stays. No text
+/// references it.
+pub fn without_dot_segments(assets: &[AssetEntry]) -> Vec<AssetEntry> {
+    let paths = assets.iter().map(|asset| {
+        let path = drop_dot_segments(&asset.path);
+        if path.is_empty() || path.starts_with('/') {
+            return asset.path.clone();
+        }
+        path
+    });
+    let mut entries: Vec<_> = paths.zip(assets).collect();
+    entries.sort_by(|(a, old_a), (b, old_b)| {
+        (a, *a != old_a.path, &old_a.path).cmp(&(b, *b != old_b.path, &old_b.path))
+    });
+    entries.dedup_by(|(path, _), (before, _)| path == before);
+    let entries = entries.into_iter();
+    entries
+        .map(|(path, asset)| AssetEntry {
+            path,
+            ..asset.clone()
+        })
+        .collect()
+}
+
+fn drop_dot_segments(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').filter(|s| *s != ".").collect();
+    segments.join("/")
 }
 
 /// `path` with a `/` after each segment, without segments that are empty or `.`.
@@ -297,8 +337,7 @@ fn local_path(url: &str) -> Option<Result<String, String>> {
     let bytes = Cow::from(percent_decode_str(path.strip_prefix('/').unwrap_or(path)));
     let decoded = String::from_utf8_lossy(&bytes);
     let is_utf8 = std::str::from_utf8(&bytes).is_ok();
-    let segments: Vec<&str> = decoded.split('/').filter(|s| *s != ".").collect();
-    let path = segments.join("/");
+    let path = drop_dot_segments(&decoded);
     if path.is_empty() {
         return None;
     }
@@ -356,6 +395,41 @@ mod tests {
             let scope = Scope::new(&dirs, &[]);
             assert_eq!(scope.contains(&path), dirs.iter().any(is_in));
         }
+    }
+
+    #[test]
+    fn entries_get_the_paths_of_a_new_revision() {
+        let entries = |paths: &[(&str, &str)]| -> Vec<AssetEntry> {
+            let entry = |(path, hash): &(&str, &str)| AssetEntry {
+                path: path.to_string(),
+                hash: hash.to_string(),
+                size: 0,
+            };
+            paths.iter().map(entry).collect()
+        };
+        let old = [
+            ("assets/././b.png", "2"),
+            ("assets/./a.png", "1"),
+            ("assets/./b.png", "3"),
+            ("assets/./c%20/.d.png", "4"),
+            ("assets/a.png", "5"),
+            ("assets//e.png", "6"),
+        ];
+        let new = [
+            ("assets//e.png", "6"),
+            ("assets/a.png", "5"),
+            ("assets/b.png", "2"),
+            ("assets/c%20/.d.png", "4"),
+        ];
+        assert_eq!(without_dot_segments(&entries(&old)), entries(&new));
+        assert_eq!(without_dot_segments(&entries(&new)), entries(&new));
+        let not_relative = entries(&[(".", "1"), ("././/a.png", "2"), (".//a.png", "3")]);
+        assert_eq!(without_dot_segments(&not_relative), not_relative);
+
+        let refs = references("![a](assets/a.png)\n");
+        assert!(refs.contains("./assets/./a.png"));
+        let scope = Scope::new(&[], &entries(&[("./a.png", "1")]));
+        assert!(scope.contains("a.png") && !scope.contains("b.png"));
     }
 
     #[test]

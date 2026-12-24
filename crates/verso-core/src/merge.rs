@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use similar::{DiffableStr, TextDiff};
 use std::collections::{HashMap, HashSet};
 
+use crate::assets::{references, without_dot_segments};
+
 /// Statistics about auto-resolution applied during merge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutoResolveStats {
@@ -880,10 +882,14 @@ pub fn merge_revision_assets(
     left_created_at: &str,
     right_created_at: &str,
 ) -> (Vec<crate::objects::AssetEntry>, AssetMergeStats) {
+    // Otherwise a path that only one side has with `.` segments looks like
+    // another file.
+    let [base_assets, left_assets, right_assets] =
+        [base_assets, left_assets, right_assets].map(without_dot_segments);
     let (mut assets, mut stats) = merge_asset_lists(
-        base_assets,
-        left_assets,
-        right_assets,
+        &base_assets,
+        &left_assets,
+        &right_assets,
         left_rev,
         right_rev,
         left_created_at,
@@ -897,14 +903,14 @@ pub fn merge_revision_assets(
     let paths = |assets: &[crate::objects::AssetEntry]| -> HashSet<String> {
         assets.iter().map(|a| a.path.clone()).collect()
     };
-    let (kept, left, right) = (paths(&assets), paths(left_assets), paths(right_assets));
+    let (kept, left, right) = (paths(&assets), paths(&left_assets), paths(&right_assets));
     let removed = base_assets
         .iter()
         .filter(|a| !kept.contains(&a.path))
         .filter(|a| left.contains(&a.path) || right.contains(&a.path));
     assets.extend(removed.cloned());
 
-    let refs = crate::assets::references(canonical);
+    let refs = references(canonical);
     assets.retain(|a| refs.contains(&a.path));
     assets.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -2688,6 +2694,39 @@ mod tests {
                 merge_revision_assets(text, &[], left, right, "aaa", "bbb", EARLIER, LATER);
             assert_eq!(assets, [entries[0].clone(), entries[2].clone()]);
         }
+    }
+
+    /// Whichever side has the paths as an old version recorded them.
+    #[test]
+    fn test_merge_revision_assets_with_old_dot_segments() {
+        let old = [
+            asset("assets/./a.png", "a1"),
+            asset("assets/./b.png", "b1"),
+            asset("assets/./c%20.png", "c1"),
+        ];
+        let new = [
+            asset("assets/a.png", "a2"),
+            asset("assets/b.png", "b1"),
+            asset("assets/c%20.png", "c1"),
+        ];
+        let text = "![](assets/./a.png) ![](./assets/b.png) ![](assets/c%2520.png)\n";
+        let merge = |left: &[_], right: &[_]| {
+            let (assets, stats) = merge_revision_assets(
+                text,
+                &old,
+                left,
+                right,
+                "l",
+                "r",
+                "2025-01-01T00:00:00.000Z",
+                "2025-01-02T00:00:00.000Z",
+            );
+            assert_eq!(stats.conflicts, 0);
+            assets
+        };
+        assert_eq!(merge(&old, &new), new);
+        assert_eq!(merge(&new, &old), new);
+        assert_eq!(merge(&old, &old), crate::assets::without_dot_segments(&old));
     }
 
     /// The text is read once, not once per asset or directory.

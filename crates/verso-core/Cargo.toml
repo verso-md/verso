@@ -30,7 +30,11 @@ strsim = "0.11"
 regex = "1"
 http = "1"
 percent-encoding = "2"
-pulldown-cmark = { version = "0.13", default-features = false }
+# An exact version: which images it finds decides the asset list of a merge, and
+# so the merge's ID (spec §23.5). With another version, the CLI and a server could
+# make different merges of the same revisions. Before changing it, compare what
+# `assets::references` finds.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 
 [dev-dependencies]
 proptest = "1"

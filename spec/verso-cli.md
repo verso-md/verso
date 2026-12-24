@@ -781,6 +781,13 @@ warning: skipping invalid asset path: assets/../chart.png
 
 The second is for a path that spec §23.9 doesn't allow. Both show the path after percent-decoding, with `U+FFFD` in place of control characters.
 
+**Files in scope only because of HEAD.** Files that HEAD records stay in scope when `assets_dirs` doesn't list their directory, and so do others in the same directory (spec §23.3). HEAD can come from someone else's bundle or server. So when a commit records contents for such a file that HEAD doesn't have for its path, the command warns:
+
+```
+warning: 'notes/plan.png' is not in a tracked assets directory, but the new contents of this file are recorded, because the last revision has it or a file in its directory
+  verso push, share and pack will send them
+```
+
 **Untracked image references.** An image that is not in scope (spec §23.3), such as one outside every assets directory, gets no asset entry. To surface this, both commands SHOULD also warn about each **image** (Markdown images and `<img>`, not links or other media) that spec §23.3 finds to refer to a file of the document, if its path is allowed by spec §23.9, is not in scope, has at least one directory component, and exists as a file on disk, e.g.:
 
 ```
