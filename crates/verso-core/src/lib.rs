@@ -13,3 +13,4 @@ pub mod record_json;
 pub mod save;
 pub mod slug;
 pub mod store;
+mod tables;

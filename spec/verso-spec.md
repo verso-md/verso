@@ -999,7 +999,7 @@ Given an anchor **A** created at revision **R_old**, to re-anchor to revision **
 
 For comment anchors specifically, re-anchoring operates on thread roots only (see Section 15.1); a reply has no anchor state of its own and is never re-anchored independently (see Section 15.2). Suggestion anchors (Section 16) are unaffected by this scoping.
 
-A result of ATTACHED in Steps 2 to 4 is subject to Section 14.7, which makes it STALE if the match may be other text. Section 14.1 says how Step 1 uses that section.
+A result of ATTACHED in Steps 2 to 4 is subject to Section 14.7, which makes it STALE if the match may be other text. Section 14.1 says how Step 1 uses that section. For text in tables, Section 14.8 says when a match may be other text, and adds Step 1b after Step 1.
 
 **Precondition:** If R_new content is empty and A.exact is non-empty, the anchor is ORPHANED without executing any steps. If R_new content is empty and A.exact is empty (which should not occur per Section 4.2's constraint that `end > start`), the anchor is ATTACHED at [0, 0).
 
@@ -1007,9 +1007,11 @@ A result of ATTACHED in Steps 2 to 4 is subject to Section 14.7, which makes it 
 
 Extract text at `[A.start, A.end)` in **R_new**. If it byte-equals `A.exact`, compare its surroundings per Section 14.7:
 
-- The match is not doubtful: the anchor is **ATTACHED** at the original position. Done.
+- The match is not doubtful, or it is not newly inside a word and both the prefix and the suffix fit: the anchor is **ATTACHED** at the original position. Done. (The second can only be true without the first in a table, where context can fit without being evidence.)
 - The match is newly inside a word, and each of the prefix and the suffix either fits or has an empty own context in the old text: the anchor is **STALE** at the original position. Done.
-- Otherwise, proceed to Step 2, since the text may have moved elsewhere.
+- Otherwise, proceed to Step 1b (Section 14.8) if the anchored text was in a table, and then to Step 2, since the text may have moved elsewhere.
+
+If the text at that position is different, proceed likewise.
 
 ## 14.2 Step 2 — Exact Text Search
 
@@ -1083,7 +1085,7 @@ Markdown-normalized search before proceeding to Step 4:
   may differ in Markdown syntax and/or whitespace).
 - **Zero or multiple** occurrences: proceed to Step 4.
 
-For a pending suggestion, a Step 2c or Step 4 match whose source span differs from `A.exact` beyond whitespace does not move the anchor; see Section 16.2.
+For a pending suggestion, a Step 1b (Section 14.8), Step 2c or Step 4 match whose source span differs from `A.exact` beyond whitespace does not move the anchor; see Section 16.2.
 
 > **Rationale (Markdown-normalized fallback).**
 > Anchors captured from rendered DOM text lose inline Markdown syntax in
@@ -1140,7 +1142,7 @@ Otherwise:
 - Score >= 0.7: **ATTACHED**.
 - Score < 0.7: **ORPHANED**, or **STALE** at the original position if the text at `[A.start, A.end)` equals `A.exact` (Step 1 found it, but it is doubtful).
 
-**Doubtful selection.** If the selected candidate would be ATTACHED but is doubtful (Section 14.7), look at the candidates that are *unchanged*: not newly inside a word, with both the prefix and the suffix fitting. Of those that score >= 0.7, or of all of them if `A.prefix` and `A.suffix` are both empty, select the highest-scoring one, breaking ties per Section 14.6; the anchor is **ATTACHED** there. If there is none, the anchor is **STALE** at the doubtful candidate.
+**Doubtful selection.** If the selected candidate would be ATTACHED but is doubtful (Section 14.7), look at the candidates that are *unchanged*: not doubtful, with both the prefix and the suffix fitting. Of those that score >= 0.7, or of all of them if `A.prefix` and `A.suffix` are both empty, select the highest-scoring one, breaking ties per Section 14.6; the anchor is **ATTACHED** there. If there is none, the anchor is **STALE** at the doubtful candidate.
 
 Conformance cases are in `spec/fixtures/reanchor.json`.
 
@@ -1217,7 +1219,7 @@ When multiple candidates produce identical scores or similarity values:
 
 ## 14.7 Doubtful Matches
 
-Text that equals `A.exact` can still be other text: `10` is also found in `$100`, and in the next paragraph. A match is **doubtful** if it is *newly inside a word*, or if neither the prefix nor the suffix *fits*. An anchor that Steps 2 to 4 would make ATTACHED at a doubtful match is **STALE** there instead. This section doesn't apply to a result that is already STALE or ORPHANED.
+Text that equals `A.exact` can still be other text: `10` is also found in `$100`, and in the next paragraph. A match is **doubtful** if it is *newly inside a word*, or if neither the prefix nor the suffix *fits*. An anchor that Steps 2 to 4 would make ATTACHED at a doubtful match is **STALE** there instead. This section doesn't apply to a result that is already STALE or ORPHANED. In tables, Section 14.8 says when a match is doubtful and what fits.
 
 Below, the **old text** is `A.prefix + A.exact + A.suffix`, with the anchored text at `[len(A.prefix), len(A.prefix) + len(A.exact))`, and the **new text** is the content of **R_new**, with the match at its source span. "Whitespace" is as in Section 14.2b, a line ends at U+000A, and `>` is U+003E.
 
@@ -1283,11 +1285,86 @@ The **suffix fits** likewise, with the own context after, and with the new text 
 Conformance cases are in `spec/fixtures/reanchor.json`.
 
 > **Rationale (doubtful matches).**
-> A suggestion's replacement is spliced over the match, so attaching it to text that only looks the same changes the wrong text: `10` → `20` turns `$100` into `$200`. Making it again costs little. One side is enough to fit, because an edit next to the anchored text is common and leaves the other side alone. This makes some correct matches STALE, when both sides were edited, and can't detect a match with the same text on one side, such as `10 USD` for another amount, or one that begins or ends its block as the anchored text did, such as an amount at the end of another list item. For the same reason, a sign, a unit or a group of digits added on one side goes unnoticed: `10` stays ATTACHED in `-10`, `10%` and `10 000`. A table is one block (Section 13.2), so changes to the rows on both sides of an anchor make it STALE too.
+> A suggestion's replacement is spliced over the match, so attaching it to text that only looks the same changes the wrong text: `10` → `20` turns `$100` into `$200`. Making it again costs little. One side is enough to fit, because an edit next to the anchored text is common and leaves the other side alone. This makes some correct matches STALE, when both sides were edited, and can't detect a match with the same text on one side, such as `10 USD` for another amount, or one that begins or ends its block as the anchored text did, such as an amount at the end of another list item. For the same reason, a sign, a unit or a group of digits added on one side goes unnoticed: `10` stays ATTACHED in `-10`, `10%` and `10 000`.
 >
 > An empty own context means that the block began or ended there, so it fits as long as that is still so. An anchor with no context is therefore taken for a whole block.
 >
 > If the text is still at its old offsets with all of its context, but became part of a longer word, it was most likely edited there, even if the same text also occurs elsewhere, so Step 1 decides. Otherwise an unchanged occurrence wins over a doubtful one: a longer word that happens to be nearer shouldn't affect an anchor whose block only moved.
+
+## 14.8 Text in Tables
+
+Many cells of a table can have the same text, and each has a `|` next to it. So for text in tables, this section replaces "the prefix fits" and "the suffix fits" of Section 14.7. The context is compared in four parts, without the padding of cells, and a part with nothing but table syntax says nothing about a match. The terms of Section 14.7 are used, and tables are found line by line too.
+
+### Tables
+
+A **border** is a `|` that is not directly after a `\`. The **markers** of a line are what Section 14.7 strips if the line starts a block, and otherwise the whitespace and `>` that it begins with. The **cells** of a line are the parts into which borders divide the line without its markers and without whitespace at its ends. A border at the start or the end of that adds no empty cell, but every line has at least one cell. Whitespace at the ends of a cell isn't part of it. A cell is **dashes** if it has at least one `-` and no characters other than `-` and `:`.
+
+Two consecutive lines are the **header row** and the **delimiter row** of a table if all of these are true:
+
+- the second line has a border, all its cells are dashes, and it doesn't start a block;
+- the first line isn't closed, and has as many cells as the second;
+- the markers of both lines have the same number of `>`.
+
+The table continues with each following line, up to the first that is closed, starts a block, or has another number of `>` in its markers than the delimiter row. Tables are found from the start of the text, and a line is in one table at most, so a header row that is repeated within a table doesn't start another one. Lines in code blocks are not excluded.
+
+The old text can begin and end within a table. So there, tables are found with these differences:
+
+- The first line may lack its markers. If it is a header row, it can have fewer `>` than the second.
+- If `A.prefix` has 64 USVs or more, a table may have begun before the old text. The first line, whatever it is, and the following ones, up to where a table would end, are then the rows of a table that is **cut** at its start. The number of `>` that counts is that of the second line. If one of them is a header row and the line before it has no border, the cut table ends before that header row, and another one begins there. If no row of the cut table has a border, it isn't a table.
+- If `A.suffix` has 64 USVs or more, a table may go on after the old text. A last line that is blank then doesn't end a table, and a table that includes the last line is **cut** at its end. The delimiter row may also be stored only in part: a line that has a border and isn't closed is a header row too if it is the last line, or if it is the one before that and the last line has only `|`, `-`, `:`, `>` and whitespace.
+
+### When this section applies
+
+This section applies to an anchor if its text begins and ends in the same table of the old text. It then applies to each match that begins and ends in the same table of the new text. Whitespace at the ends of the anchored text and of a match counts as context here, and so do the markers of a line if the text begins or ends in them: text that ends in the markers of a line ends with the line before it. If nothing else is left, this section doesn't apply. For every other match, Section 14.7 applies unchanged.
+
+The context is the rest of that table, without the markers of its lines. (In a table that is cut at its start, the markers of the first line are the whitespace and `>` that it begins with.) It has four parts: the **rows above** the line on which the text begins, the **cells before** the text on that line, the **cells after** it on the line on which it ends, and the **rows below** that line. Each part is compared in *normal form*:
+
+1. Remove whitespace next to borders and line breaks, and replace every other run of whitespace with one U+0020.
+2. Remove whitespace from both ends of the part.
+3. A part of a cell of dashes can't be told from other text. So remove whitespace, `-` and `:` from the end next to the anchored text, for the cells before and the cells after. In the old text, also remove them from the *outer end*, the one that is farther from the anchored text, if what is stored ends there because the table is cut.
+
+The characters then have to be the same, except in the delimiter row of the new text: each of its cells is the same as every cell of the old text that is dashes, because the number of dashes only follows the width of the column. In all other rows, dashes are text like any other.
+
+### What fits
+
+A part of the match **continues** a stored part if it ends with it, for the rows above and the cells before, or begins with it, for the cells after and the rows below. If a word is known to end at the outer end of the stored part, then it also has to end there in the match: the next character is whitespace, a border or a line break, or there is none. A word is known to end there if both of these are true:
+
+- before rule 3, the last character there that isn't whitespace is not `|`, `-` or `:`;
+- in the old text, there is whitespace directly beyond it, or the table isn't cut there.
+
+Each of the four parts then *fits*, has *changed*, or *says nothing*:
+
+- **Cells before**, and likewise **cells after**: they have changed if they are not equal to those of the match. If the row itself is cut on that side, because it is the first or the last line of a cut table, it is enough that those of the match continue them. If they haven't changed, they fit if they have a character other than `|`, `-`, `:` and whitespace, and otherwise say nothing.
+- **Rows above**, and likewise **rows below**: they fit if those of the match continue them, and otherwise have changed. If they are empty, they fit if those of the match are empty too. But if the table is cut on that side, and they are empty or have nothing but `|` and line breaks, it is not known what was there: they fit if the cells on the same side fit, and otherwise say nothing.
+
+The match is **doubtful** if it is newly inside a word, if it begins in the delimiter row of its table and the rows above don't fit, or if not more parts fit than have changed. For this comparison:
+
+- If the anchored text was all the text of its row or rows, that is one more part that fits. It was if the cells before and the cells after both have no character other than `|`, `-`, `:` and whitespace in the old text, the row is not cut on either side, and neither has changed.
+- If there are no rows above, neither in the old text nor for the match, and the table is not cut there, rows below that have changed don't count: the match is still in the header row, and adding a column changes every row.
+- If the match begins on the line directly below the delimiter row of its table and there are no rows below it, and both the rows above and the rows below fit, they are one part that fits, not two: many tables have the same header.
+
+Where other sections ask whether the prefix fits, it does if neither the rows above nor the cells before have changed. The suffix fits if neither the cells after nor the rows below have.
+
+### Step 1b — Table Search
+
+If this section applies to the anchor, Step 1b comes after Step 1. Bring `A.exact`, without the whitespace and markers at its ends that count as context, into normal form with rule 1, and without the whitespace and `>` that each line after the first begins with. Bring the rows of each table of the new text, without their markers, into normal form with rule 1. Find all occurrences of the former in the latter. They may overlap. Here too, a cell of the delimiter row is the same as every cell of dashes, but only as a whole: in the old text, apart from whitespace, a border or the start or the end of its row has to be next to the cell on both sides, as far as the old text goes.
+
+The span of an occurrence in the new text goes from the source of its first character to the source of its last. If `A.exact` begins with whitespace or markers that count as context, the span also includes the same characters before it, or if those aren't there, all whitespace directly before it on its line. The same applies to its end.
+
+If no row of the table in the old text has a border and only cells that are dashes, nothing shows that the old text was a table, and not other text with borders. So if that may still be there, proceed to Step 2 instead of the next paragraph. Only if the anchor would be ORPHANED in the end, it is **STALE** at the occurrence that the next paragraph selects, if there is one. The other text may still be there if `A.exact` occurs in the new text where this section doesn't apply, not newly inside a word, and the prefix or the suffix fits there by Section 14.7, and the own context on that side has a character other than `|`, `-`, `:` and whitespace in the old text.
+
+If any occurrences are not doubtful, select the one for which the fewest parts have changed, breaking ties per Section 14.6. Here, rows below a header row that have changed count. The anchor is placed there, and as in Step 2b, `A.exact` stays as it is. It is **ATTACHED**, or **STALE** if the anchored row is cut on both sides and as few parts have changed for another occurrence that isn't doubtful: such a row is longer than the stored context, so the distance doesn't show which one it is. If all occurrences are doubtful, or there are none, proceed to Step 2.
+
+Conformance cases are in `spec/fixtures/reanchor.json`.
+
+> **Rationale (text in tables).**
+> A ` |` after the anchored text is found in every row, so by Section 14.7 alone, a comment on one `No` could attach to another. And aligning the columns of a table changes the padding of nearly every cell, so comments on repeated values lost their place although no text had changed. Comparing cells without their padding, and not counting table syntax as evidence, avoids both.
+>
+> If a row is more than 64 USVs below the delimiter row, or is long itself, what is stored of it looks like a line of a paragraph or of code that has a `|`. If such a line and a table have the same text, an anchor on the line has to stay there. So the other text comes first, although an anchor in the table can then become STALE, or attach to the other text, when only the widths change.
+>
+> Counting parts tolerates an edit nearby, such as another cell of the row or a new row next to it, as long as more of the context is as it was. But nothing tells a cell of a row that was moved from a cell of another row with the same values, so an anchor there is STALE unless one of the rows next to it is still the same. The edges of the table count like rows, so the first and the last row are not treated differently from others.
+>
+> Some matches can still be wrong, because the text around them doesn't show it. If one of two equal rows next to each other is removed, the other one is taken for it. In a table with few rows, or in rows that are longer than the stored context, another place can have enough of the same context by chance.
 
 ---
 
@@ -1304,7 +1381,7 @@ Replies within a thread MUST be displayed in `created_at` order (ascending). If 
 | State | Meaning |
 |-------|---------|
 | ATTACHED | Anchor reliably placed in current revision |
-| STALE | Anchor placed but the text, or the text on both sides of it, has changed, or it is now part of a longer word or number; flagged for review |
+| STALE | Anchor placed but the text, or the text on both sides of it, has changed, or it is now part of a longer word or number, or in a table it may be in another cell; flagged for review |
 | ORPHANED | Anchor text removed or unrecoverable |
 
 Threads MUST never be silently deleted. ORPHANED threads retain their original `exact` text for reference.
@@ -1931,6 +2008,15 @@ Base is the 3,000 lines `line 0\n` through `line 2999\n`. Left (revision `aaa`, 
 - Anchor: `{start: 24, end: 26, exact: "20", prefix: "Cost: ", suffix: " dollars."}`
 - Step 1 fails. Step 2: one occurrence at offset 7. The text before it doesn't end with `Cost: `, and the text after it doesn't begin with ` dollars.`
 - Result: STALE at [7, 9)
+
+**Test 8: Table with other column widths**
+- Old: `| a | b |\n| - | - |\n| x | 5 |\n| y | 5 |\n`
+- New: `| a   | b |\n| --- | - |\n| x   | 5 |\n| y   | 5 |\n`
+- Anchor: `{start: 36, end: 37, exact: "5", prefix: "| a | b |\n| - | - |\n| x | 5 |\n| y | ", suffix: " |"}`
+- Step 1 fails. Step 1b (Section 14.8): the normal form of the table is `|a|b|\n|---|-|\n|x|5|\n|y|5|`, with two occurrences.
+- First occurrence: the rows above, the cells before (`|x|` instead of `|y|`) and the rows below have changed, and the cells after say nothing. It is doubtful.
+- Second occurrence: the rows above, the cells before and the rows below (none) fit, and the cells after say nothing.
+- Result: ATTACHED at [44, 45)
 
 ## A.5 Comment ID Computation
 
