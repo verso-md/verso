@@ -135,6 +135,7 @@
   let copiedTimeout: ReturnType<typeof setTimeout> | undefined;
   // Couldn't be put on the clipboard: its link is shown, to copy by hand.
   let uncopiedRev = $state<string | null>(null);
+  let linkField = $state<HTMLInputElement | null>(null);
   $effect(() => () => clearTimeout(copiedTimeout));
 
   async function copyLink(revId: string) {
@@ -145,16 +146,15 @@
     } catch {
       // Refused, or not there at all: a page needs https for it.
       uncopiedRev = revId;
+      // Here rather than when the field appears: it does so again if the list is reloaded.
+      await tick();
+      linkField?.focus();
+      linkField?.select();
       return;
     }
     copiedRev = revId;
     clearTimeout(copiedTimeout);
     copiedTimeout = setTimeout(() => { copiedRev = null; }, 2000);
-  }
-
-  function selectLink(input: HTMLInputElement) {
-    input.focus();
-    input.select();
   }
 </script>
 
@@ -241,7 +241,7 @@
           {#if uncopiedRev === rev.rev_id}
             <div class="rev-link">
               <p class="rev-link-error" role="alert">Couldn't copy. Select the link below and copy it.</p>
-              <input class="rev-link-url" aria-label="Link to this revision" readonly value={addressOfRevision(BASE, rev.rev_id)} use:selectLink />
+              <input class="rev-link-url" aria-label="Link to this revision" readonly value={addressOfRevision(BASE, rev.rev_id)} bind:this={linkField} />
             </div>
           {/if}
         {/if}
@@ -360,7 +360,7 @@
   }
 
   @media (hover: hover) {
-    .revision-item:hover {
+    .revision-row:not(.selected, .diff-selected) > .revision-item:hover {
       background: var(--accent-bg);
     }
   }
@@ -377,8 +377,8 @@
     border-left: 3px solid var(--accent);
   }
 
-  .selected > .revision-item,
-  .diff-selected > .revision-item {
+  .selected > :is(.revision-item, .rev-link),
+  .diff-selected > :is(.revision-item, .rev-link) {
     padding-left: 11px;
   }
 
@@ -430,7 +430,7 @@
   .rev-link-error {
     margin-bottom: 4px;
     font-size: var(--font-size-xs);
-    color: var(--status-disconnected);
+    color: var(--ink);
   }
 
   .rev-link-url {

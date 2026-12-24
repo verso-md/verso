@@ -105,6 +105,22 @@ describe('Copy link to this revision', () => {
     show('/d/abc');
     await copy(0);
     expect(shownLink()!.value).toBe(link(HEAD));
+    copyButtons()[0].focus();
+    await copy(0);
+    expect(document.activeElement).toBe(shownLink());
+  });
+
+  it('doesn’t take the focus again when the list is reloaded', async () => {
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    show('/d/abc');
+    await copy(1);
+    const list = get(revisions);
+    revisions.set([]);
+    flushSync();
+    revisions.set(list);
+    flushSync();
+    expect(shownLink()!.value).toBe(link(OLD));
+    expect(document.activeElement).not.toBe(shownLink());
   });
 
   it('neither shows nor picks the revision', async () => {
