@@ -44,6 +44,8 @@ pub fn references(markdown: &str) -> References {
     // How many images the parser is in: only the alt text of an image is shown
     // of what is in its brackets.
     let mut depth = 0usize;
+    // Where the table cell ends that the parser is in.
+    let mut cell_end = None;
     // The lines of an HTML block, without the markers of quotes and lists they
     // are in, and where each starts here and in `markdown`.
     let mut html = String::new();
@@ -63,8 +65,9 @@ pub fn references(markdown: &str) -> References {
             }) => {
                 // The parser takes `![a][^1]` for an image and a footnote.
                 // But a label follows, so by CommonMark it isn't an image.
-                let is_shown = link_type != LinkType::Shortcut
-                    || !starts_with_footnote_label(&source.text[range.end..]);
+                let after = &source.text[range.end..cell_end.unwrap_or(source.text.len())];
+                let is_shown =
+                    link_type != LinkType::Shortcut || !starts_with_footnote_label(after);
                 if depth == 0 && is_shown {
                     // The label is empty if the image has an address of its own.
                     match source.definitions.reference_definitions().get(&id) {
@@ -78,6 +81,8 @@ pub fn references(markdown: &str) -> References {
                 depth += 1;
             }
             Event::End(TagEnd::Image) => depth -= 1,
+            Event::Start(Tag::TableCell) => cell_end = Some(range.end),
+            Event::End(TagEnd::TableCell) => cell_end = None,
             Event::InlineHtml(tag) if depth == 0 => found.add_html(&tag, |_| start),
             Event::Html(line) => {
                 lines.push((html.len(), start));
@@ -158,14 +163,14 @@ impl<'a> Source<'a> {
     }
 }
 
-/// The length of the label that `text` is in, up to its `]`. Longer ones than
-/// this looks at aren't labels.
+/// The length of the footnote label that `text` is in, up to its `]`. It can't go
+/// over a line break.
 fn label_len(text: &str) -> Option<usize> {
     let mut is_escaped = false;
-    let end = text.bytes().take(1000).position(|b| {
-        let is_bracket = matches!(b, b'[' | b']') && !is_escaped;
+    let end = text.bytes().position(|b| {
+        let is_end = b == b'\n' || matches!(b, b'[' | b']') && !is_escaped;
         is_escaped = b == b'\\' && !is_escaped;
-        is_bracket
+        is_end
     })?;
     text[end..].starts_with(']').then_some(end)
 }

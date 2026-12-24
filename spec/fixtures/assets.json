@@ -192,6 +192,36 @@
       }
     },
     {
+      "id": "image/before-footnote",
+      "section": "23.3",
+      "description": "a footnote's label after a shortcut reference makes it another form, which has no definition",
+      "content": "![a][^1] ![b] [^1] ![c][][^1]\n\n[a]: assets/a.png\n[b]: assets/b.png\n[c]: assets/c.png\n\n[^1]: note\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/b.png",
+          "assets/c.png"
+        ]
+      }
+    },
+    {
+      "id": "image/before-bracket",
+      "section": "23.3",
+      "description": "a bracket that isn't closed in the paragraph or cell is not a label",
+      "content": "![a][^ b\n\nc ] d\n\n| h | i |\n|---|---|\n| ![b][^x | y] |\n\n[a]: assets/a.png\n[b]: assets/b.png\n",
+      "assetsDirs": [
+        "assets"
+      ],
+      "expected": {
+        "paths": [
+          "assets/a.png",
+          "assets/b.png"
+        ]
+      }
+    },
+    {
       "id": "image/many-references",
       "section": "23.3",
       "description": "there is no limit on references, here to more than 100 kB of titles",

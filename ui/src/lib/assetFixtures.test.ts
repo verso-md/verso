@@ -33,6 +33,8 @@ const differences: Record<string, string[]> = {
   'html/value': ['assets/cd.png', 'assets/e.png'],
   // Browsers read `&#150;` as Windows-1252, and any number of digits.
   'html/numeric-references': ['assets/AB.png', 'assets/c–.png', 'assets/dA.png'],
+  // micromark wants a label after `[`, or takes the reference for text.
+  'image/before-bracket': [],
   // A footnote is shown only if something refers to it.
   'image/unused-footnote': [],
 
