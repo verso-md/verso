@@ -467,9 +467,12 @@ impl StoredContext {
             self.last_fit.0.get_or_find(start, || {
                 let (before, after) = text.split_at(start);
                 let fits = begins_with_ignoring_ws(before.iter().rev(), self.before.iter().rev());
-                // The same up to the end of the whitespace that is before `start`.
-                let is_after_space = before.last().is_some_and(|c| c.is_whitespace());
-                let spaces = after.iter().take_while(|c| is_after_space && is_space(c));
+                // The same up to the end of the whitespace that is before `start`, if that
+                // was compared at all.
+                let is_compared = [before, &self.before]
+                    .iter()
+                    .all(|text| text.last().is_some_and(|c| c.is_whitespace()));
+                let spaces = after.iter().take_while(|c| is_compared && is_space(c));
                 (fits, start + spaces.count() + 1)
             })
         };
@@ -480,9 +483,11 @@ impl StoredContext {
                 let next = end + rest.take_while(|c| is_space(c) && **c != '\n').count();
                 (ends_block(new, next), next + 1)
             } else {
-                let spaces = rest.clone().take_while(is_space).count();
-                let fits = begins_with_ignoring_ws(rest, self.after.iter());
-                (fits, end + spaces.max(1))
+                // The same up to the end of the whitespace, if that was compared at all.
+                let is_compared = self.after[0].is_whitespace();
+                let spaces = rest.clone().take_while(|c| is_compared && is_space(c));
+                let to = end + spaces.count().max(1);
+                (begins_with_ignoring_ws(rest, self.after.iter()), to)
             }
         });
         (before, after)
@@ -3060,6 +3065,28 @@ mod tests {
                 let a = make_anchor("r", at, at + 1, " ", context.0, context.1);
                 // The closest match doesn't fit, so all others that score enough were tried.
                 reanchor(&a, &text, "s").state == AnchorState::Stale
+            }));
+        }
+    }
+
+    /// Reading all of the new whitespace for each comment would take minutes. Its stored
+    /// context has none there, so one character of it is enough.
+    #[test]
+    fn comments_next_to_a_lot_of_new_whitespace_are_fast() {
+        let n = 1_000_000;
+        for (text, start, exact, context) in [
+            // The prefix still fits.
+            (format!("aX{}y", " ".repeat(n)), 1, "X", ("a", "y")),
+            // It still ends its block.
+            ("\n".repeat(n), 1, "\n", ("a", "")),
+        ] {
+            assert!(succeeds_fast(move || {
+                let anchor = make_anchor("r", start, start + 1, exact, context.0, context.1);
+                let comment = serde_json::json!({
+                    "id": "c", "type": "comment", "status": "active", "anchor": anchor,
+                });
+                // They stay where they are, so there is nothing to update.
+                reanchor_all_comments(&vec![comment; 50_000], &text, "s").is_empty()
             }));
         }
     }
