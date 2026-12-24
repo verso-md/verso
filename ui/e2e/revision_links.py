@@ -371,7 +371,18 @@ try:
         expect(by_hand).to_have_value(f"{url}?rev={FIRST}")
         expect(by_hand).to_be_focused()
         shot("hosted-copy-refused")
-        ok("hosted: a link that can't be copied is shown")
+        selected = "e => e.value.slice(e.selectionStart, e.selectionEnd)"
+        assert by_hand.evaluate(selected) == f"{url}?rev={FIRST}"
+        page.locator(".sidebar-title").click()
+        by_hand.evaluate("e => e.setSelectionRange(0, 0)")
+        by_hand.click()
+        assert by_hand.evaluate(selected) == f"{url}?rev={FIRST}"
+        page.keyboard.press("Shift+Tab")
+        by_hand.evaluate("e => e.setSelectionRange(0, 0)")
+        page.keyboard.press("Tab")
+        expect(by_hand).to_be_focused()
+        assert by_hand.evaluate(selected) == f"{url}?rev={FIRST}"
+        ok("hosted: a link that can't be copied is shown, and selected whenever the reader goes to it")
 
         # On a phone, at an address without a name.
         phone = browser.new_context(viewport={"width": 375, "height": 667}, has_touch=True, is_mobile=True,

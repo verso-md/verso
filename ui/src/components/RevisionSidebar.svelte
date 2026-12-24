@@ -241,7 +241,15 @@
           {#if uncopiedRev === rev.rev_id}
             <div class="rev-link">
               <p class="rev-link-error" role="alert">Couldn't copy. Select the link below and copy it.</p>
-              <input class="rev-link-url" aria-label="Link to this revision" readonly value={addressOfRevision(BASE, rev.rev_id)} bind:this={linkField} />
+              <!-- At a click: one can put a caret in place of a selection made on focus. -->
+              <input
+                class="rev-link-url"
+                aria-label="Link to this revision"
+                readonly
+                value={addressOfRevision(BASE, rev.rev_id)}
+                bind:this={linkField}
+                onclick={e => e.currentTarget.select()}
+              />
             </div>
           {/if}
         {/if}

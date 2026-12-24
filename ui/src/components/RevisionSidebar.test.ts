@@ -1,6 +1,8 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRevision } from '../lib/api';
+import { clearRevisionSelection } from '../lib/revisionView';
 import { diffRevisions, doc, revisions, selectedRevision, viewMode } from '../lib/stores';
 import type { Doc, Revision } from '../lib/types';
 import RevisionSidebar from './RevisionSidebar.svelte';
@@ -9,6 +11,7 @@ const server = vi.hoisted(() => ({ base: '' }));
 vi.mock('../lib/api', async original => ({
   ...await original<typeof import('../lib/api')>(),
   get BASE() { return server.base; },
+  getRevision: vi.fn(),
 }));
 
 const HEAD = 'a1'.repeat(32);
@@ -39,7 +42,9 @@ async function copy(row: number) {
 beforeEach(() => {
   vi.useFakeTimers();
   writeText.mockReset().mockResolvedValue();
+  vi.mocked(getRevision).mockReset().mockImplementation(async id => ({ ...rev(id, 'm'), content: 'old text' }));
   vi.stubGlobal('navigator', { clipboard: { writeText } });
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
   window.history.replaceState(null, '', '/d/abc/plan?rev=b2b2b2b2#details');
   doc.set({ content: '', head: HEAD } as Doc);
   revisions.set([rev(HEAD, 'latest'), rev(OLD, 'first')]);
@@ -48,6 +53,7 @@ beforeEach(() => {
 afterEach(() => {
   if (sidebar) void unmount(sidebar);
   sidebar = null;
+  clearRevisionSelection();
   doc.set(null);
   revisions.set([]);
   viewMode.set('doc');
@@ -110,6 +116,18 @@ describe('Copy link to this revision', () => {
     expect(document.activeElement).toBe(shownLink());
   });
 
+  it('selects all of the shown link at a click', async () => {
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    show('/d/abc');
+    await copy(1);
+    const field = shownLink()!;
+    const selected = () => field.value.slice(field.selectionStart!, field.selectionEnd!);
+    expect(selected()).toBe(link(OLD));
+    field.setSelectionRange(3, 3);
+    field.click();
+    expect(selected()).toBe(link(OLD));
+  });
+
   it('doesn’t take the focus again when the list is reloaded', async () => {
     writeText.mockRejectedValueOnce(new Error('denied'));
     show('/d/abc');
@@ -125,11 +143,22 @@ describe('Copy link to this revision', () => {
 
   it('neither shows nor picks the revision', async () => {
     show('/d/abc');
+    const row = document.querySelectorAll<HTMLButtonElement>('.revision-item')[1];
+    const picked = () => document.querySelectorAll('.revision-item[aria-pressed=true]').length;
     await copy(1);
+    expect(getRevision).not.toHaveBeenCalled();
     expect(get(selectedRevision)).toBeNull();
+    // The row itself does both, so the checks here would notice.
+    row.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get(selectedRevision)).toBe(OLD);
+
     viewMode.set('diff');
     flushSync();
     await copy(1);
-    expect(document.querySelectorAll('.revision-item[aria-pressed=true]')).toHaveLength(0);
+    expect(picked()).toBe(0);
+    row.click();
+    flushSync();
+    expect(picked()).toBe(1);
   });
 });
