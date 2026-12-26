@@ -574,7 +574,7 @@ assets_dirs = ["assets"]   # Paths relative to working copy location; default ["
 
 Remote replicas are configured in a `[remotes]` section (see the "Remotes" subsection below).
 
-Unknown sections SHOULD be preserved by implementations.
+Implementations that change this file MUST preserve unknown sections, and unknown keys in the sections and remotes they know (Appendix E).
 
 ### `.verso.<stem>/HEAD`
 
@@ -2300,7 +2300,7 @@ origin = { url = "https://example.com", doc_id = "DOC_ID" }
 
 The `[author]` section is NOT part of the document format. Author identity is resolved from environment variables, global config (`~/.verso/config.toml`), or git config, and implementations MAY cache the result here (see CLI §8).
 
-Vendor extensions SHOULD use `[x-vendorname]` sections. Unknown sections MUST be preserved.
+Vendor extensions SHOULD use `[x-vendorname]` sections. Unknown sections MUST be preserved, and so MUST unknown keys in known sections and in remotes, except those of a remote that is removed. Comments SHOULD be preserved.
 
 ---
 

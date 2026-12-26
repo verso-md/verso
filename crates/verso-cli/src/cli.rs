@@ -25,6 +25,7 @@ use crate::terminal::{printable, printable_path};
 use verso_core::annotations::to_storage_json;
 use verso_core::assets::{references, without_dot_segments};
 use verso_core::canon;
+use verso_core::config_edit::ConfigEdit;
 use verso_core::graph;
 use verso_core::merge;
 use verso_core::objects::{self, is_reserved_contributor, Contributor, Revision};
@@ -304,6 +305,8 @@ fn server_url_from_arg(url: &str) -> Result<String> {
 /// already points at this `doc_id`; otherwise picks a name based on the
 /// short `doc_id` to avoid silently overwriting an unrelated "origin".
 fn ensure_remote_for_doc(store: &Store, server_url: &str, doc_id: &str) -> Result<String> {
+    // Another command can't take the name between the check and the write.
+    let _guard = store.lock()?;
     let config = store.read_config()?;
     for (name, remote) in &config.remotes {
         if remote.doc_id == doc_id {
@@ -4580,18 +4583,18 @@ fn store_path(path: &str) -> PathBuf {
 /// it is.
 fn keep_auto_push_off(old: &verso_core::store::Config, new: &[u8]) -> Option<Vec<u8>> {
     let new = std::str::from_utf8(new).ok()?;
-    let target = SyncTarget::of(&toml::from_str(new).ok()?)?;
+    let mut config: verso_core::store::Config = toml::from_str(new).ok()?;
+    let target = SyncTarget::of(&config)?;
     let was_off =
         !old.auto_push(&target.name) || SyncTarget::of(old).is_some_and(|target| !target.auto_push);
     if !was_off || !target.auto_push {
         return None;
     }
-    let mut config: toml::Value = toml::from_str(new).ok()?;
-    let remote = config.get_mut("remotes")?.get_mut(&target.name)?;
-    remote
-        .as_table_mut()?
-        .insert("auto_push".into(), false.into());
-    toml::to_string_pretty(&config).ok().map(String::into_bytes)
+    let mut remote = config.remotes.remove(&target.name)?;
+    remote.auto_push = Some(false);
+    let mut config = ConfigEdit::parse(new).ok()?;
+    config.set_remote(&target.name, &remote).ok()?;
+    Some(config.to_string().into_bytes())
 }
 
 /// `config`, the text of a bundle's config, with `[sync] excluded` as the user
@@ -4599,25 +4602,18 @@ fn keep_auto_push_off(old: &verso_core::store::Config, new: &[u8]) -> Option<Vec
 /// left out: it would override an exclusion in the index. `None` if it can stay
 /// as it is.
 fn set_bundled_exclusion(config: &[u8], was_excluded: Option<bool>) -> Result<Option<Vec<u8>>> {
-    let parse = || -> Result<toml::Table> { Ok(toml::from_str(std::str::from_utf8(config)?)?) };
+    let parse = || ConfigEdit::parse(std::str::from_utf8(config)?);
     let mut config = match parse() {
         Err(_) if was_excluded != Some(true) => return Ok(None),
         config => config.context("the bundle's config.toml can't be read")?,
     };
-    let sync = config
-        .entry("sync")
-        .or_insert_with(|| toml::Table::new().into());
-    let sync = sync.as_table_mut().context("[sync] is not a table")?;
-    let bundled = sync.get("excluded").and_then(toml::Value::as_bool);
+    let bundled = config.excluded()?;
     let wanted = was_excluded.or(bundled.filter(|excluded| *excluded));
     if wanted == bundled {
         return Ok(None);
     }
-    match wanted {
-        Some(excluded) => sync.insert("excluded".into(), excluded.into()),
-        None => sync.remove("excluded"),
-    };
-    Ok(Some(toml::to_string_pretty(&config)?.into_bytes()))
+    config.set_excluded(wanted)?;
+    Ok(Some(config.to_string().into_bytes()))
 }
 
 /// Check that no record in a bundle's `comments.jsonl` has a key that could make
@@ -5198,22 +5194,16 @@ pub(crate) fn read_remote(store: &Store, name: &str) -> Result<verso_core::store
         .with_context(|| format!("remote '{}' not found — run `verso share` to register this document with a server, or `verso remote add` to configure a remote explicitly\n{}", name, crate::guide::hint("remotes")))
 }
 
-/// Save `remote` as `name`. An `auto_push` already set for that name is kept
-/// unless `remote` has its own, so sharing doesn't undo it.
+/// Save `remote` as `name`. If there already is one, its other settings are kept,
+/// also `auto_push` unless `remote` has its own, so sharing doesn't undo it.
 fn write_remote(store: &Store, name: &str, remote: &verso_core::store::RemoteConfig) -> Result<()> {
-    let _guard = store.lock()?;
-    let mut config = store.read_config()?;
-    let mut remote = remote.clone();
-    let old = config.remotes.get(name);
-    remote.auto_push = remote.auto_push.or(old.and_then(|r| r.auto_push));
-    config.remotes.insert(name.to_string(), remote);
-    store.write_config(&config)
+    store.set_remote(name, remote)
 }
 
 fn remove_remote(store: &Store, name: &str) -> Result<()> {
     let _guard = store.lock()?;
-    let mut config = store.read_config()?;
-    if config.remotes.remove(name).is_none() {
+    let config = store.read_config()?;
+    if !config.remotes.contains_key(name) {
         // Most often a mistyped name, so name the remotes that do exist.
         let mut names: Vec<&str> = config.remotes.keys().map(String::as_str).collect();
         names.sort_unstable();
@@ -5226,7 +5216,7 @@ fn remove_remote(store: &Store, name: &str) -> Result<()> {
             names.join(", ")
         );
     }
-    store.write_config(&config)
+    store.remove_remote(name)
 }
 
 fn list_remotes(store: &Store) -> Result<Vec<(String, verso_core::store::RemoteConfig)>> {
@@ -7426,44 +7416,16 @@ fn share_url(server_url: &str, doc_id: &str, stem: Option<&str>) -> String {
 // ---------------------------------------------------------------------------
 
 /// Rewrite the deprecated singular `document.assets_dir` key to `assets_dirs`
-/// in the config file at `config_path`, bailing if both keys are already
-/// present (`verso migrate` refuses to guess which one wins). No-op (and
-/// returns `Ok(false)`) if the file doesn't exist or already uses
+/// in the config of the store directory `verso_dir`, bailing if both keys are
+/// already present (`verso migrate` refuses to guess which one wins). No-op (and
+/// returns `Ok(false)`) if there is no config or it already uses
 /// `assets_dirs` — idempotent, so re-running migrate is always safe.
 /// Returns `Ok(true)` if the file was rewritten.
-fn rewrite_assets_dir_alias(config_path: &Path) -> Result<bool> {
-    if !config_path.exists() {
+fn rewrite_assets_dir_alias(verso_dir: &Path) -> Result<bool> {
+    if !verso_dir.join("config.toml").exists() {
         return Ok(false);
     }
-    let content = std::fs::read_to_string(config_path).context("failed to read config.toml")?;
-    let mut doc: toml::Value = toml::from_str(&content).context("failed to parse config.toml")?;
-
-    let mut changed = false;
-    if let Some(table) = doc.as_table_mut() {
-        if let Some(document) = table.get_mut("document").and_then(|v| v.as_table_mut()) {
-            let has_assets_dir = document.contains_key("assets_dir");
-            let has_assets_dirs = document.contains_key("assets_dirs");
-            if has_assets_dir && has_assets_dirs {
-                bail!("config has both assets_dir and assets_dirs; remove one and retry");
-            }
-            if has_assets_dir {
-                if let Some(toml::Value::String(dir)) = document.remove("assets_dir") {
-                    document.insert(
-                        "assets_dirs".to_string(),
-                        toml::Value::Array(vec![toml::Value::String(dir)]),
-                    );
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    if changed {
-        let new_content =
-            toml::to_string_pretty(&doc).context("failed to serialize config.toml")?;
-        std::fs::write(config_path, new_content).context("failed to write config.toml")?;
-    }
-    Ok(changed)
+    verso_core::store::edit_config_in(verso_dir, ConfigEdit::rename_assets_dir)
 }
 
 fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
@@ -7514,7 +7476,7 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
         // the deprecated assets_dir alias may still need rewriting, and
         // re-running migrate on an up-to-date store must be a no-op, not an
         // error.
-        let changed = rewrite_assets_dir_alias(&new_dir.join("config.toml"))?;
+        let changed = rewrite_assets_dir_alias(&new_dir)?;
         if !quiet {
             if changed {
                 println!("Migrated config.toml in .verso.{}/", stem);
@@ -7529,7 +7491,7 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
     // so a rejected migration never leaves the store renamed with no way for
     // a re-run to find it again. rewrite_assets_dir_alias performs the same
     // check, but we need it to run (and possibly bail) before the rename.
-    rewrite_assets_dir_alias(&legacy_dir.join("config.toml"))?;
+    rewrite_assets_dir_alias(&legacy_dir)?;
 
     // Rename .verso/ -> .verso.<stem>/
     std::fs::rename(&legacy_dir, &new_dir).with_context(|| {
@@ -7542,63 +7504,24 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
 
     // Update config.toml: remove document.filename, ensure assets_dirs is
     // set, and migrate any legacy remotes/<name>.toml files into [remotes].
-    let config_path = new_dir.join("config.toml");
-    if config_path.exists() {
-        let content =
-            std::fs::read_to_string(&config_path).context("failed to read config.toml")?;
-        // Parse as a raw TOML value to remove/add legacy fields
-        let mut doc: toml::Value =
-            toml::from_str(&content).context("failed to parse config.toml")?;
-
-        if let Some(table) = doc.as_table_mut() {
-            if let Some(document) = table.get_mut("document").and_then(|v| v.as_table_mut()) {
-                document.remove("filename");
-                if !document.contains_key("assets_dirs") {
-                    document.insert(
-                        "assets_dirs".to_string(),
-                        toml::Value::Array(vec![toml::Value::String("assets".to_string())]),
-                    );
-                }
+    if new_dir.join("config.toml").exists() {
+        let mut remotes = Vec::new();
+        for entry in std::fs::read_dir(new_dir.join("remotes"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
             }
-
-            // Migrate legacy remotes/<name>.toml files into [remotes] inline tables
-            let remotes_dir = new_dir.join("remotes");
-            if remotes_dir.is_dir() {
-                let mut remotes_table = toml::value::Table::new();
-                // Preserve any existing [remotes] entries
-                if let Some(existing) = table.get("remotes").and_then(|v| v.as_table()) {
-                    remotes_table.extend(existing.clone());
-                }
-                if let Ok(entries) = std::fs::read_dir(&remotes_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                            if let Some(name) = path
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .map(|s| s.to_string())
-                            {
-                                if let Ok(toml_str) = std::fs::read_to_string(&path) {
-                                    if let Ok(remote_val) = toml::from_str::<toml::Value>(&toml_str)
-                                    {
-                                        if !remotes_table.contains_key(&name) {
-                                            remotes_table.insert(name, remote_val);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !remotes_table.is_empty() {
-                    table.insert("remotes".to_string(), toml::Value::Table(remotes_table));
-                }
+            let name = path.file_stem().and_then(|s| s.to_str());
+            if let (Some(name), Ok(text)) = (name, std::fs::read_to_string(&path)) {
+                remotes.push((name.to_string(), text));
             }
         }
-
-        let new_content =
-            toml::to_string_pretty(&doc).context("failed to serialize config.toml")?;
-        std::fs::write(&config_path, new_content).context("failed to write config.toml")?;
+        remotes.sort();
+        verso_core::store::edit_config_in(&new_dir, |config| config.migrate_legacy(&remotes))?;
     }
 
     if !quiet {

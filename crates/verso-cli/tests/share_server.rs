@@ -711,3 +711,23 @@ fn images_of_an_existing_file_are_shared_and_pulled() {
     assert!(sent.parents.is_empty());
     assert_eq!(sent.assets.len(), names.len());
 }
+
+/// Sharing fills in the document ID of a configured remote, and changes
+/// nothing else in the config.
+#[test]
+fn share_keeps_comments_and_unknown_settings() {
+    let env = Env::new();
+    let server = MockServer::start();
+    let path = env.work.join(".verso.doc/config.toml");
+    let text = format!(
+        "{}\n[remotes]\n# Ours\norigin = {{ url = \"{}\", x-region = \"eu\" }} # main\n\n\
+         # Team\n[x-team]\nowner = \"docs\"\n",
+        std::fs::read_to_string(&path).unwrap(),
+        server.url
+    );
+    std::fs::write(&path, &text).unwrap();
+    env.run_ok(&["share", "doc.md", "--yes"]);
+    let id = "x-region = \"eu\", doc_id = \"mockdoc12345\"";
+    let expected = text.replace("x-region = \"eu\"", id);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+}
