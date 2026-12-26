@@ -33,6 +33,22 @@ function isReserved(id: string): boolean {
   return id === 'anonymous' || id === 'verso-merge' || id.startsWith('session:');
 }
 
+/**
+ * Whether `email` is the author's of a suggestion, so that they can undo its rejection. The
+ * registry decides, as on the server. The inline email fills in if it has none, as for an
+ * author who was registered since it was fetched. A person and their agents
+ * have the same email.
+ */
+export function isAuthor(
+  item: { contributor: string; contributor_email?: string | null },
+  contributors: Contributor[],
+  email: string | null | undefined,
+): boolean {
+  if (!email || isReserved(item.contributor)) return false;
+  const registered = contributors.find(c => c.id === item.contributor)?.email;
+  return (registered || item.contributor_email)?.toLowerCase() === email.toLowerCase();
+}
+
 /** The label for `id`, given the best name known for the person. */
 function authorLabel(id: string, contributors: Contributor[], name: string | null): AuthorLabel {
   const record = contributors.find(c => c.id === id);

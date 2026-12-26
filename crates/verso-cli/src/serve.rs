@@ -3207,7 +3207,12 @@ fn check_pending(suggestion: &serde_json::Value) -> Result<()> {
 
 /// Whether the author of `suggestion` is who sent a request with `identity`. A person and
 /// their agents have different IDs but the same email (spec §5.1.1). Nobody is the author
-/// if the request says nothing about who sent it.
+/// if the request says nothing about who sent it, or if the suggestion is by a reserved
+/// identity such as `anonymous`: the email inside a suggestion is only for display.
+///
+/// This keeps people from undoing someone else's rejection by mistake. It isn't a security
+/// boundary: who sent it is what the request claims, as for every write (spec Appendix B.2),
+/// and whoever may write here can edit the document anyway.
 fn is_author(
     store: &Store,
     suggestion: &serde_json::Value,
@@ -3215,18 +3220,16 @@ fn is_author(
 ) -> Result<bool> {
     let sender = resolve_author(store, identity)?;
     let author = suggestion["contributor"].as_str().unwrap_or("");
-    if objects::is_reserved_contributor(&sender.id) || sender.email.trim().is_empty() {
+    let is_reserved = objects::is_reserved_contributor;
+    if is_reserved(&sender.id) || is_reserved(author) || sender.email.trim().is_empty() {
         return Ok(false);
     }
     if sender.id == author {
         return Ok(true);
     }
     let contributors = store.read_contributors()?;
-    let email = match contributors.iter().find(|c| c.id == author) {
-        Some(record) => &record.email,
-        None => suggestion["contributor_email"].as_str().unwrap_or(""),
-    };
-    Ok(email.to_lowercase() == sender.email.to_lowercase())
+    let record = contributors.iter().find(|c| c.id == author);
+    Ok(record.is_some_and(|c| c.email.to_lowercase() == sender.email.to_lowercase()))
 }
 
 /// What was read from the store, or `None` if that failed. Says why on stderr, unless it is
@@ -3271,8 +3274,11 @@ fn locate_rejected(
         });
         ok_or_warn(text)
     };
-    verso_core::rejected::locate_rejected(anchor, head, content, parents, text_of)
-        .map_err(|e| ConflictError(format!("{e}; make a new suggestion instead")).into())
+    let found = verso_core::rejected::locate_rejected(anchor, head, content, parents, text_of)
+        .map_err(|e| ConflictError(format!("{e}; make a new suggestion instead")))?;
+    #[cfg(test)]
+    crate::ops::outside_edit::run(store);
+    Ok(found)
 }
 
 /// The 400 for a malformed optional JSON body.
@@ -3451,6 +3457,17 @@ async fn accept_suggestion_as(
             let now = crate::time::now_iso8601();
             let message = "accept suggestion";
 
+            // An image can have changed since `locate_rejected` checked them.
+            let checked_assets = match store.read_head()? {
+                Some(head) if is_rejected => Some(crate::ops::collect_edited_assets(
+                    store,
+                    &content,
+                    &canonical,
+                    &store.read_revision(&head)?.assets,
+                )?),
+                _ => None,
+            };
+
             // Before the document changes, as it fails on an unreadable
             // config.toml or contributors.jsonl.
             let accepter = resolve_and_register_author(store, identity)?;
@@ -3468,8 +3485,10 @@ async fn accept_suggestion_as(
                         (head, false)
                     } else {
                         // (a) Normal case: new revision with HEAD as parent.
-                        let assets =
-                            crate::cli::commit_assets(store, &canonical, &head_rev.assets)?;
+                        let assets = match checked_assets {
+                            Some(assets) => crate::cli::commit_collected_assets(store, assets)?,
+                            None => crate::cli::commit_assets(store, &canonical, &head_rev.assets)?,
+                        };
                         let rev_id = Revision::compute_id(
                             std::slice::from_ref(&head),
                             &contributor,
@@ -3523,8 +3542,13 @@ async fn accept_suggestion_as(
             };
 
             let mut updated = suggestion.clone();
-            if is_old_state {
-                updated["anchor"] = serde_json::json!(typed_anchor);
+            if is_rejected {
+                // Its other fields stay.
+                if let serde_json::Value::Object(fields) = serde_json::to_value(&typed_anchor)? {
+                    for (name, value) in fields {
+                        updated["anchor"][name] = value;
+                    }
+                }
                 updated["anchor_state"] = serde_json::json!("attached");
             }
             updated["status"] = serde_json::json!("accepted");
@@ -16030,6 +16054,76 @@ mod tests {
         assert_eq!(doc.undo(anonymous()).await.0, StatusCode::OK);
     }
 
+    /// Suggestions from elsewhere can have a `contributor_email`, but it is only for display.
+    #[tokio::test]
+    async fn test_undo_goes_by_the_registered_author() {
+        let agent = who("ann@example.com", Some("claude"));
+        let id = |doc: &RejectedSuggestion| doc.stored()["contributor"].clone();
+        for (author, email, expected) in [
+            ("anonymous", Some("ann@example.com"), StatusCode::FORBIDDEN),
+            (
+                "0123456789abcdef",
+                Some("ann@example.com"),
+                StatusCode::FORBIDDEN,
+            ),
+            ("registered", None, StatusCode::OK),
+            ("registered", Some("bob@example.com"), StatusCode::OK),
+        ] {
+            let doc = RejectedSuggestion::new("one\n", "one", "two", agent.clone()).await;
+            let mut imported = doc.stored();
+            imported["contributor"] = match author {
+                "registered" => id(&doc),
+                other => serde_json::json!(other),
+            };
+            imported["contributor_email"] = serde_json::json!(email);
+            doc.store.append_comment(&imported.to_string()).unwrap();
+            if expected == StatusCode::OK {
+                let (status, body) = doc.undo(ann()).await;
+                assert_eq!(status, expected, "{body}");
+            } else {
+                doc.assert_refused(ann(), expected).await;
+            }
+        }
+    }
+
+    /// The editor makes anchors on the file, so their offsets can be for CRLF.
+    #[tokio::test]
+    async fn test_undo_records_the_anchor_for_the_committed_text() {
+        let doc = RejectedSuggestion::new("Cat\n\nFox\n", "Fox", "Dog", ann()).await;
+        let raw = "Cat\r\n\r\nFox\r\n";
+        fs::write(doc.store.working_copy_path(), raw).unwrap();
+        let mut on_file = doc.stored();
+        let head = doc.store.read_head().unwrap().unwrap();
+        let anchor = verso_core::anchor::build_anchor(raw, &head, 7, 10);
+        on_file["anchor"] = serde_json::json!(anchor);
+        on_file["anchor"]["x_other"] = serde_json::json!("kept");
+        doc.store.append_comment(&on_file.to_string()).unwrap();
+        let (status, accepted) = doc.undo(ann()).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        let anchor = &doc.stored()["anchor"];
+        assert_eq!((&anchor["start"], &anchor["end"]), (&5.into(), &8.into()));
+        assert_eq!(anchor["x_other"], "kept");
+        assert_eq!(doc.store.read_working_copy().unwrap(), "Cat\n\nDog\n");
+    }
+
+    #[tokio::test]
+    async fn test_undo_does_not_commit_an_image_that_changes_meanwhile() {
+        let text = "The cost is 10.\n\n![](assets/a.png)\n";
+        let doc = RejectedSuggestion::new(text, "10", "20", ann()).await;
+        let image = doc.root.path().join("assets/a.png");
+        fs::create_dir(image.parent().unwrap()).unwrap();
+        fs::write(&image, "1").unwrap();
+        doc.commit(&format!("{text}\nMore.\n")).await;
+        let changed = image.clone();
+        let edit =
+            crate::ops::outside_edit::before_each_write(move |_| fs::write(&changed, "2").unwrap());
+        let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+        assert!(reason.contains("assets have uncommitted"), "{reason}");
+        drop(edit);
+        fs::write(&image, "1").unwrap();
+        assert_eq!(doc.undo(ann()).await.0, StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn test_undo_never_replaces_other_text() {
         let text = "The cost is 10.\n\nMore.\n";
@@ -16073,12 +16167,9 @@ mod tests {
             let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
             assert!(reason.contains(why), "{commits:?}: {reason}");
 
-            // It is certain again once all is as it was.
+            // It isn't certain either once all is as it was: that can be other text.
             doc.commit(text).await;
-            let (status, body) = doc.undo(ann()).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            let now = doc.store.read_working_copy().unwrap();
-            assert_eq!(now, text.replace("10", "20"));
+            doc.assert_refused(ann(), StatusCode::CONFLICT).await;
         }
     }
 

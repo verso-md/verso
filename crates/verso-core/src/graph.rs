@@ -108,22 +108,24 @@ where
     Ok(false)
 }
 
-/// `rev` and all of its ancestors that can be reached. `parents` is `None` for a revision
-/// that isn't here: a history can be incomplete, and unlike for a merge base, that is
-/// fine for knowing what is certainly an ancestor.
-pub(crate) fn known_ancestors(
+/// `rev` and all of its ancestors, with `parents` as in [`merge_base_with`]: an error from
+/// it aborts the walk.
+pub(crate) fn ancestors_with<F, E>(
     rev: &str,
-    parents: impl Fn(&str) -> Option<Vec<String>>,
-) -> std::collections::HashSet<String> {
+    mut parents: F,
+) -> Result<std::collections::HashSet<String>, E>
+where
+    F: FnMut(&str) -> Result<Vec<String>, E>,
+{
     let mut found = std::collections::HashSet::new();
     let mut stack = vec![rev.to_string()];
     while let Some(id) = stack.pop() {
         if !found.contains(&id) {
-            stack.extend(parents(&id).unwrap_or_default());
+            stack.extend(parents(&id)?);
             found.insert(id);
         }
     }
-    found
+    Ok(found)
 }
 
 /// Select the `n` revisions nearest `head` in the revision graph, by

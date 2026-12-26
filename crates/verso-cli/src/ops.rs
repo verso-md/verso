@@ -2562,6 +2562,29 @@ fn uncommitted_assets() -> anyhow::Error {
     Failure::new(ErrorKind::DirtyWorkingCopy, message).into()
 }
 
+/// The assets to commit with `text`, made by editing `working`. Fails if one that `working`
+/// already referred to isn't as in `head_assets`.
+///
+/// These are the very files that are committed, as they may have changed since the
+/// caller checked them. Only the ones that the edits add references to are new.
+pub(crate) fn collect_edited_assets(
+    store: &Store,
+    working: &str,
+    text: &str,
+    head_assets: &[objects::AssetEntry],
+) -> Result<(Vec<PendingAsset>, Vec<String>)> {
+    let head_assets = without_dot_segments(head_assets);
+    let assets = collect_commit_assets(store, text, &head_assets)?;
+    let referenced = references(&canon::canonicalize(working));
+    let is_committed = |asset: &PendingAsset| {
+        !referenced.contains(&asset.entry.path) || head_assets.contains(&asset.entry)
+    };
+    if !assets.0.iter().all(is_committed) {
+        return Err(uncommitted_assets());
+    }
+    Ok(assets)
+}
+
 /// Commit `text`, made by editing `working`, the text read from the working copy.
 /// If that fails, `working` is put back. Within [`run_write`].
 ///
@@ -2579,19 +2602,10 @@ fn commit_edited(
 ) -> Result<Commit> {
     let head = store.read_head()?;
     let head_assets = match &head {
-        Some(head) => without_dot_segments(&store.read_revision(head)?.assets),
+        Some(head) => store.read_revision(head)?.assets,
         None => Vec::new(),
     };
-    // The very files that are committed, as they may have changed since the
-    // caller checked them. Only the ones that the edits add references to are new.
-    let assets = collect_commit_assets(store, text, &head_assets)?;
-    let referenced = references(&canon::canonicalize(working));
-    let is_committed = |asset: &PendingAsset| {
-        !referenced.contains(&asset.entry.path) || head_assets.contains(&asset.entry)
-    };
-    if !assets.0.iter().all(is_committed) {
-        return Err(uncommitted_assets());
-    }
+    let assets = collect_edited_assets(store, working, text, &head_assets)?;
 
     let wrote = Cell::new(false);
     let write = || {

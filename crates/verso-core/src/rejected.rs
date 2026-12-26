@@ -2,12 +2,13 @@
 //! Section 16.1). Only pending ones are re-anchored (Section 14.9), so the anchor of a
 //! rejected one can be for an older revision.
 
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 
 use crate::anchor::build_anchor;
 use crate::edit::{moved_span, usv_range_to_bytes};
-use crate::graph::known_ancestors;
+use crate::graph::ancestors_with;
 use crate::objects::Anchor;
 use crate::reanchor::{
     made_on, matches_up_to_two, normalize_ws, reanchor, AnchorState, AnchoredText, UnsureAnchor,
@@ -48,9 +49,11 @@ pub enum NotCertain {
 
 /// How much text [`locate_rejected`] compares at most, in bytes, as the caller can hold the
 /// document's lock. It usually takes less than a second, but can take 20 if each revision
-/// changed most lines of a long document. This doesn't limit how many revisions it reads
-/// the parents of: that is all before the anchor's too, as for a merge base.
+/// changed most lines of a long document.
 const MAX_COMPARED: usize = 10_000_000;
+
+/// How much each revision that is read counts towards [`MAX_COMPARED`] besides its text.
+const REVISION_COST: usize = 500;
 
 /// Where the text that a rejected suggestion replaces is in `HEAD`, as a byte range, and
 /// the anchor for it there. An error if it isn't certain that it is the text `anchor`
@@ -67,7 +70,11 @@ const MAX_COMPARED: usize = 10_000_000;
 /// between. Each must have it once, ignoring whitespace, and each step must have kept it
 /// ([`moved_span`]). If a side of a merge branched off before the anchor's revision, the
 /// text must also have been kept from there to the anchor's revision, or that side can have
-/// other text. Re-anchoring must also find it, and not make it STALE (Section 16.2).
+/// other text. If a merge has it from only some of its parents, its block must be as it was
+/// there, or the merge can have put it into other text. Re-anchoring must also find it, and
+/// not make it STALE (Section 16.2).
+///
+/// Only if the anchor names `HEAD` do its offsets decide which text it is.
 ///
 /// A copy that replaced the original in a single revision can look like text that only
 /// moved, and can't be told from it.
@@ -79,23 +86,15 @@ pub fn locate_rejected(
     text_of: impl Fn(&str) -> Option<String>,
 ) -> Result<(Anchor, Range<usize>), NotCertain> {
     let (head, text) = head;
-    let (original, raw) = if anchor.rev == head {
-        (text.to_string(), raw)
-    } else {
-        let original = text_of(&anchor.rev).ok_or(NotCertain::MissingRevision)?;
-        (original, "")
-    };
-    if original == text {
-        // As it was when the suggestion was made, so its offsets still count.
+    if anchor.rev == head {
         return match AnchoredText::new(text, raw, Some(text)).locate(anchor) {
             Ok(Some(at)) => {
-                let mut now = anchor.clone();
-                if place_in(text, anchor) != Some(at.clone()) {
-                    // Its offsets are for `raw`.
-                    let offset = |byte: usize| text[..byte].chars().count();
-                    now = build_anchor(text, head, offset(at.start), offset(at.end));
-                }
-                now.rev = head.to_string();
+                let is_for_raw = place_in(text, anchor) != Some(at.clone());
+                let now = if is_for_raw {
+                    anchor_at(text, head, &at)
+                } else {
+                    anchor.clone()
+                };
                 Ok((now, at))
             }
             Ok(None) => Err(NotCertain::Gone),
@@ -104,6 +103,10 @@ pub fn locate_rejected(
         };
     }
 
+    let original = text_of(&anchor.rev).ok_or(NotCertain::MissingRevision)?;
+    if original.len() + text.len() > MAX_COMPARED {
+        return Err(NotCertain::TooManyRevisions);
+    }
     let was = place_in(&original, anchor).ok_or(NotCertain::Uncommitted)?;
     let at = only_match(text, &anchor.exact)?;
     let now = reanchor(anchor, text, head);
@@ -130,17 +133,25 @@ fn follow_back(
     text_of: impl Fn(&str) -> Option<String>,
     max_compared: usize,
 ) -> Result<Range<usize>, NotCertain> {
-    let parents = |rev: &str| parents(rev).ok_or(NotCertain::MissingRevision);
-    let mut compared = 0;
-    let mut read = |rev: &str| {
+    let left = Cell::new(max_compared);
+    let spend = |cost: usize| {
+        let now = left.get().checked_sub(cost);
+        left.set(now.ok_or(NotCertain::TooManyRevisions)?);
+        Ok(())
+    };
+    let known_parents = |rev: &str| {
+        spend(REVISION_COST)?;
+        Ok(parents(rev))
+    };
+    let parents = |rev: &str| known_parents(rev)?.ok_or(NotCertain::MissingRevision);
+    let read = |rev: &str| {
         let text = text_of(rev).ok_or(NotCertain::MissingRevision)?;
-        compared += text.len();
-        if compared > max_compared {
-            return Err(NotCertain::TooManyRevisions);
-        }
+        spend(text.len())?;
         Ok(text)
     };
-    let before = known_ancestors(&anchor.rev, |rev| parents(rev).ok());
+    // The anchor's revision and its ancestors that are here. Without a merge, the walk gets
+    // to that revision before any of those, or never does.
+    let mut before: Option<HashSet<String>> = None;
     let mut origin = None;
     // Those before the anchor's revision that a side with the text branched off from.
     let mut forks = HashSet::new();
@@ -148,21 +159,40 @@ fn follow_back(
     let mut found = vec![(head.to_string(), text.to_string(), at)];
     while let Some((rev, text, at)) = found.pop() {
         let mut is_new = true;
-        for parent in parents(&rev)? {
+        let mut is_added = false;
+        let mut is_same_block = true;
+        let parents = parents(&rev)?;
+        let is_merge = parents.len() > 1;
+        if parents.is_empty() && before.is_none() {
+            return Err(NotCertain::NotBasedOn);
+        }
+        if is_merge && before.is_none() {
+            before = Some(ancestors_with(&anchor.rev, |rev| {
+                Ok(known_parents(rev)?.unwrap_or_default())
+            })?);
+        }
+        for parent in parents {
             let older = read(&parent)?;
             let was = match only_match(&older, &anchor.exact) {
                 Ok(was) => was,
                 // A merge can have it from its other parent.
-                Err(NotCertain::Gone) => continue,
+                Err(NotCertain::Gone) => {
+                    is_added = true;
+                    continue;
+                }
                 Err(_) => return Err(NotCertain::WasRepeated),
             };
             is_new = false;
             if moved_span(&older, &text, was.clone()) != Some(at.clone()) {
                 return Err(NotCertain::Edited);
             }
+            is_same_block &= !is_merge || block_around(&older, &was) == block_around(&text, &at);
             if parent == anchor.rev {
                 origin = Some((older, was));
-            } else if before.contains(&parent) {
+            } else if before
+                .as_ref()
+                .is_some_and(|before| before.contains(&parent))
+            {
                 forks.insert(parent);
             } else if seen.insert(parent.clone()) {
                 found.push((parent, older, was));
@@ -170,7 +200,8 @@ fn follow_back(
         }
         // This revision added the text, so it is other text like the original. A merge can
         // do that too, with words of both sides.
-        if is_new {
+        // It can also put the text of one side into a block of the other.
+        if is_new || (is_added && !is_same_block) {
             return Err(NotCertain::Edited);
         }
     }
@@ -193,6 +224,19 @@ fn follow_back(
         }
     }
     Ok(start)
+}
+
+/// An anchor for the text at the byte range `at`.
+fn anchor_at(text: &str, rev: &str, at: &Range<usize>) -> Anchor {
+    let offset = |byte: usize| text[..byte].chars().count();
+    build_anchor(text, rev, offset(at.start), offset(at.end))
+}
+
+/// What is around the byte range `at` in its block, as far as an anchor stores it, ignoring
+/// differences in whitespace.
+fn block_around(text: &str, at: &Range<usize>) -> [String; 2] {
+    let anchor = anchor_at(text, "", at);
+    [anchor.prefix, anchor.suffix].map(|side| normalize_ws(side.trim()))
 }
 
 /// The byte range at the anchor's offsets in `text`, that of its revision, if its text is
@@ -263,7 +307,6 @@ mod tests {
             (&["Fox\n\nCat\n"][..], "Fox", ""),
             // Two copies, but the text is as it was.
             (&["Cat\n\nFox\n\nCat\n"], "Cat", ""),
-            (&["Fox\n\nCat\n", "Dog\n\nCat\n", "Fox\n\nCat\n"], "Fox", ""),
             // It moved down, and what is next to it was edited.
             (
                 &[
@@ -370,6 +413,9 @@ mod tests {
                 "10",
                 WasRepeated,
             ),
+            // Also if the whole text is as it was.
+            (&["Fox\n", "Fox\n\nFox\n", "Fox\n"], "Fox", WasRepeated),
+            (&["Fox\n", "Dog\n", "Fox\n"], "Fox", Edited),
             // The original was edited or removed, and then there was other text like it.
             (
                 &[
@@ -555,6 +601,86 @@ mod tests {
         }
     }
 
+    /// One side deletes the original's block and the other the block next to it, and the
+    /// merge puts the original's words into that.
+    #[test]
+    fn text_that_a_merge_put_into_another_block_is_not_found() {
+        for gap in ["\n", "\n\n"] {
+            let (al, bob) = ("Alice pays 20.", "Bob pays 10.");
+            let made = format!("{al}{gap}{bob}\n");
+            let (a, b) = (format!("{al}\n"), format!("{bob}\n"));
+            for merged in ["Bob pays 20.\n", "Bob\npays 20.\n"] {
+                let history = [
+                    ("made", &[][..], &made[..]),
+                    ("a", &["made"], &a),
+                    ("b", &["made"], &b),
+                    ("head", &["a", "b"], merged),
+                ];
+                let found = locate(&history, &anchor_on(&made, "made", "20"));
+                assert_eq!(found.unwrap_err(), NotCertain::Edited, "{history:?}");
+            }
+        }
+        // `verso merge` does this.
+        let (base, a, b) = (
+            "- Alice pays 10.\n",
+            "- Alice pays 20.\n",
+            "- Carol pays 10.\n",
+        );
+        let (at, later) = ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+        let merged = three_way_merge_with_auto_resolve(base, a, b, "a", "b", at, later, true).0;
+        assert_eq!(merged, "- Carol pays 20.\n");
+        let history = [
+            ("base", &[][..], base),
+            ("a", &["base"], a),
+            ("b", &["base"], b),
+            ("head", &["a", "b"], &merged),
+        ];
+        let found = locate(&history, &anchor_on(a, "a", "20"));
+        assert_eq!(found.unwrap_err(), NotCertain::Edited);
+    }
+
+    /// What is before the anchor's revision is only read if there was a merge since.
+    #[test]
+    fn older_revisions_are_only_read_for_a_merge() {
+        let text = "Fox\n";
+        let find = |merge: bool, older: usize| {
+            let parents = |rev: &str| {
+                Some(match rev {
+                    "head" if merge => vec!["made".to_string(), "side".into()],
+                    "head" => vec!["made".into()],
+                    "made" | "side" => vec![older.to_string()],
+                    "0" => vec![],
+                    n => {
+                        assert!(merge);
+                        vec![(n.parse::<usize>().unwrap() - 1).to_string()]
+                    }
+                })
+            };
+            let head = ("head", "Fox\n\nCat\n");
+            let anchor = anchor_on(text, "made", "Fox");
+            locate_rejected(&anchor, head, "", parents, |_| Some(text.into())).map(|(_, at)| at)
+        };
+        let many = MAX_COMPARED / REVISION_COST;
+        assert_eq!(find(false, many), Ok(0..3));
+        assert_eq!(find(true, many / 2), Ok(0..3));
+        assert_eq!(find(true, many), Err(NotCertain::TooManyRevisions));
+    }
+
+    #[test]
+    fn a_long_document_is_not_searched() {
+        let text = format!("Fox\n\n{}\n", "a".repeat(MAX_COMPARED / 2));
+        let head = format!("{text}\nMore.\n");
+        let anchor = Anchor {
+            rev: "made".into(),
+            ..anchor_on("Fox\n", "made", "Fox")
+        };
+        let found = locate(
+            &[("made", &[][..], &text), ("head", &["made"], &head)],
+            &anchor,
+        );
+        assert_eq!(found.unwrap_err(), NotCertain::TooManyRevisions);
+    }
+
     /// The editor makes anchors on the file, naming HEAD.
     #[test]
     fn an_anchor_made_on_the_file_is_found_only_in_that_text() {
@@ -608,7 +734,8 @@ mod tests {
                 max_compared,
             )
         };
-        let len = texts[0].len() + texts[1].len();
+        // The parents of two revisions, and the texts of those.
+        let len = 2 * REVISION_COST + texts[0].len() + texts[1].len();
         assert_eq!(follow(len), Ok(0..3));
         assert_eq!(follow(len - 1), Err(NotCertain::TooManyRevisions));
     }
@@ -686,11 +813,6 @@ mod tests {
                 continue;
             };
             kept += 1;
-            // If the whole text is as it was, the suggestion does what it was made for.
-            if texts[0] == head.2 {
-                assert_eq!(at.start, start);
-                continue;
-            }
             let index = doc.iter().position(|(id, _)| *id == original.0);
             let index = index.unwrap_or_else(|| panic!("{round}: {texts:?}"));
             let now: usize = doc[..index].iter().map(|(_, text)| text.len() + 2).sum();

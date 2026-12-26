@@ -3,7 +3,7 @@
   import { tick } from 'svelte';
   import { comments, doc, contributors, suggestions, scrollToAnchorRequest, showSuggestionHistory, showResolvedComments, effectiveIdentity, reviewPanelScrollToThread, reviewPanelScrollToSuggestion, currentDocId, openThreadRequest, reviewPanelOpen, selectedRevision, viewMode, editMode } from '../lib/stores';
   import { viewRevision } from '../lib/revisionView';
-  import { contributorLabel as labelFor, commentAuthorLabel, type AuthorLabel } from '../lib/contributor';
+  import { contributorLabel as labelFor, commentAuthorLabel, isAuthor, type AuthorLabel } from '../lib/contributor';
   import AuthorName from './AuthorName.svelte';
   import type { Comment, Suggestion } from '../lib/types';
   import { referenceDefinitionsSource, buildTextIndex, buildSourceElementIndex } from '../lib/anchor';
@@ -248,12 +248,7 @@
         // (409 "already accepted") still shows why.
         if ($showSuggestionHistory || s.status === 'pending' || rowErrors[s.id]) return true;
         // Always surface a user's own rejected suggestions so they can undo.
-        return (
-          s.status === 'rejected' &&
-          !!$effectiveIdentity?.email &&
-          !!s.contributor_email &&
-          s.contributor_email.toLowerCase() === $effectiveIdentity.email.toLowerCase()
-        );
+        return s.status === 'rejected' && isAuthor(s, $contributors, $effectiveIdentity?.email);
       })
       .sort((a, b) => a.anchor.start - b.anchor.start),
   );
@@ -683,7 +678,7 @@
           {#each visibleSuggestions as s (s.id)}
             {@const section = sections.get(s.id) ?? null}
             {@const detached = detachedAnchor(s)}
-            {@const canUndo = s.status === 'rejected' && !!$effectiveIdentity?.email && !!s.contributor_email && s.contributor_email.toLowerCase() === $effectiveIdentity.email.toLowerCase()}
+            {@const canUndo = s.status === 'rejected' && isAuthor(s, $contributors, $effectiveIdentity?.email)}
             <li class="suggestion-item" class:dimmed={s.status === 'not_applicable'} data-suggestion-id={s.id}>
               <!-- Clicking the preview jumps too; keyboard users have the jump button. -->
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->

@@ -1909,9 +1909,17 @@ pub(crate) fn commit_assets(
     canonical: &str,
     head_assets: &[objects::AssetEntry],
 ) -> Result<Vec<objects::AssetEntry>> {
+    let collected = collect_commit_assets(store, canonical, head_assets)?;
+    commit_collected_assets(store, collected)
+}
+
+/// [`commit_assets`], for assets that were collected before.
+pub(crate) fn commit_collected_assets(
+    store: &Store,
+    (pending, warnings): (Vec<ops::PendingAsset>, Vec<String>),
+) -> Result<Vec<objects::AssetEntry>> {
     static WARNED: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let (pending, warnings) = collect_commit_assets(store, canonical, head_assets)?;
     if !warnings.is_empty() {
         let doc = store.root.join(format!("{}.md", store.stem));
         let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
