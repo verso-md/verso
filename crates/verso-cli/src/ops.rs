@@ -3137,7 +3137,18 @@ pub(crate) fn ensure_contributor(
 ) -> Result<(String, String, String)> {
     // First, so that a malformed name fails before the config is written.
     let agent = agent.name()?;
-    let config = store.read_config()?;
+    let mut config = store.read_config()?;
+    let has_id = |config: &verso_core::store::Config| {
+        let author = config.author.as_ref();
+        author.is_some_and(|a| a.contributor_id.is_some())
+    };
+    // Held until the author is saved, so that one that another command saves
+    // meanwhile is used rather than replaced.
+    let mut _guard = None;
+    if !has_id(&config) {
+        _guard = Some(store.lock()?);
+        config = store.read_config()?;
+    }
 
     let (name, email, source) = if let Some(ref a) = config.author {
         (a.name.clone(), a.email.clone(), AuthorSource::Config)
@@ -3152,20 +3163,12 @@ pub(crate) fn ensure_contributor(
         .unwrap_or_else(|| compute_contributor_id(&email));
 
     // Persist contributor_id to config if not already set
-    if config.author.is_none()
-        || config
-            .author
-            .as_ref()
-            .and_then(|a| a.contributor_id.as_ref())
-            .is_none()
-    {
-        let mut config = config;
-        config.author = Some(verso_core::store::AuthorConfig {
+    if !has_id(&config) {
+        store.set_author(&verso_core::store::AuthorConfig {
             name: name.clone(),
             email: email.clone(),
             contributor_id: Some(cid.clone()),
-        });
-        store.write_config(&config)?;
+        })?;
         // Privacy notice: the git identity has been recorded in the
         // document (and published by a later push/share). Shown regardless of
         // --quiet, and even if the command fails later: once saved, later

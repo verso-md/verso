@@ -19,6 +19,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/canon.rs` — Markdown canonicalization (7 steps) + content hashing
 - `src/objects.rs` — Revision, Comment, Suggestion structs + deterministic ID computation
 - `src/store.rs` — On-disk `.verso.<stem>/` directory (JSONL append-only, content-addressed objects and asset blobs)
+- `src/config_edit.rs` — Changes single settings in a document's `config.toml`, keeping comments and unknown settings
 - `src/merge.rs` — 3-way merge with diff3, auto-resolution, last-writer-wins
 - `src/reanchor.rs` — Anchor re-anchoring algorithm
 - `src/tables.rs` — Finds tables, and compares what is around a match in a table with what was around the anchored text (for `reanchor.rs`)

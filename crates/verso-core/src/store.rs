@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::config_edit::ConfigEdit;
 use crate::objects::{Contributor, Revision};
 
 // ---------------------------------------------------------------------------
@@ -566,6 +567,30 @@ fn write_atomic_if(dest: &Path, bytes: &[u8], check: impl FnOnce() -> Result<()>
     }
 
     Ok(())
+}
+
+/// Change settings in the `config.toml` of the store directory `verso_dir`, under
+/// its lock and atomically. Everything that `edit` doesn't change is kept.
+/// Returns whether the file changed. Fails without changing it if the result isn't
+/// a valid [`Config`]. For a directory that isn't a [`Store`], such as one that is
+/// still to be migrated.
+pub fn edit_config_in(
+    verso_dir: &Path,
+    edit: impl FnOnce(&mut ConfigEdit) -> Result<()>,
+) -> Result<bool> {
+    let _guard = lock_file(&verso_dir.join("lock"))?;
+    let path = verso_dir.join("config.toml");
+    let content = fs::read_to_string(&path).context("failed to read config.toml")?;
+    let mut config = ConfigEdit::parse(&content)?;
+    let old = config.to_string();
+    edit(&mut config)?;
+    let new = config.to_string();
+    toml::from_str::<Config>(&new).context("failed to parse config.toml")?;
+    if new == old {
+        return Ok(false);
+    }
+    write_atomic(&path, new.as_bytes()).context("failed to write config.toml")?;
+    Ok(true)
 }
 
 /// Create a directory in `dir` in which to put a new store together.
@@ -1357,31 +1382,41 @@ impl Store {
         toml::from_str(&content).context("failed to parse config.toml")
     }
 
-    /// Write config to `.verso.<stem>/config.toml` atomically.
+    /// Replace `.verso.<stem>/config.toml` with `config`. This loses comments and
+    /// settings that [`Config`] doesn't have, so it is only for tests. To change a
+    /// setting, use the methods below.
+    #[doc(hidden)]
     pub fn write_config(&self, config: &Config) -> Result<()> {
         let _guard = self.lock()?;
         let content = toml::to_string_pretty(config).context("failed to serialize config.toml")?;
         write_atomic(&self.config_path(), content.as_bytes()).context("failed to write config.toml")
     }
 
-    /// Set `[sync] excluded` in `.verso.<stem>/config.toml`. Keeps settings
-    /// that [`Config`] doesn't have.
+    /// [`edit_config_in`] for this store.
+    fn edit_config(&self, edit: impl FnOnce(&mut ConfigEdit) -> Result<()>) -> Result<()> {
+        edit_config_in(&self.verso_dir(), edit).map(|_| ())
+    }
+
+    /// Set the name, email and contributor ID in `[author]`. Without an ID, one
+    /// that is there is removed.
+    pub fn set_author(&self, author: &AuthorConfig) -> Result<()> {
+        self.edit_config(|config| config.set_author(author))
+    }
+
+    /// Add the remote `name`, or change its URL and document ID. An `auto_push`
+    /// it already has is kept unless `remote` has its own.
+    pub fn set_remote(&self, name: &str, remote: &RemoteConfig) -> Result<()> {
+        self.edit_config(|config| config.set_remote(name, remote))
+    }
+
+    /// Remove the remote `name`, if there is one.
+    pub fn remove_remote(&self, name: &str) -> Result<()> {
+        self.edit_config(|config| config.remove_remote(name))
+    }
+
+    /// Set `[sync] excluded`.
     pub fn set_excluded(&self, excluded: bool) -> Result<()> {
-        let _guard = self.lock()?;
-        if self.read_config()?.sync.excluded == Some(excluded) {
-            return Ok(());
-        }
-        let content =
-            fs::read_to_string(self.config_path()).context("failed to read config.toml")?;
-        let mut config: toml::Table =
-            toml::from_str(&content).context("failed to parse config.toml")?;
-        let sync = config
-            .entry("sync")
-            .or_insert_with(|| toml::Table::new().into());
-        let sync = sync.as_table_mut().context("[sync] is not a table")?;
-        sync.insert("excluded".into(), excluded.into());
-        let content = toml::to_string_pretty(&config).context("failed to serialize config.toml")?;
-        write_atomic(&self.config_path(), content.as_bytes()).context("failed to write config.toml")
+        self.edit_config(|config| config.set_excluded(Some(excluded)))
     }
 
     // -- Revisions ----------------------------------------------------------

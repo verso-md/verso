@@ -18,6 +18,9 @@ hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
+# Changes single settings in `config.toml` and keeps the comments, which `toml`
+# can't. The major that `toml` 1 shares its parser with.
+toml_edit = "0.25"
 unicode-normalization = "0.1"
 # Held at 2: similar 3 changes diff output on ambiguous inputs (even with
 # Algorithm::RawMyers), which changes 3-way merge results (spec §8). See

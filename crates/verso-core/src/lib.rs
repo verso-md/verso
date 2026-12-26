@@ -3,6 +3,7 @@ pub mod annotations;
 pub mod assets;
 pub mod blocks;
 pub mod canon;
+pub mod config_edit;
 pub mod edit;
 pub mod graph;
 pub mod html;
