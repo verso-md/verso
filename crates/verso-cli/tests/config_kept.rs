@@ -158,3 +158,32 @@ fn migrating_an_old_store_keeps_the_rest() {
         + "\n[remotes]\norigin = { url = \"https://a.example\" }\n";
     assert_eq!(env.config(), expected);
 }
+
+/// One that can't be migrated is left as it is, for another try.
+#[test]
+fn a_failed_migration_does_not_move_the_store() {
+    let env = Env::new();
+    let legacy = env.tmp.path().join(".verso");
+    std::fs::rename(env.tmp.path().join(".verso.doc"), &legacy).unwrap();
+    let text = "spec_version = \"1.0\"\nremotes = 1\n";
+    std::fs::write(legacy.join("config.toml"), text).unwrap();
+    std::fs::create_dir(legacy.join("remotes")).unwrap();
+    std::fs::write(legacy.join("remotes/a.toml"), "url = \"a\"\n").unwrap();
+    let mut migrate = env.verso(&["migrate", "doc.md"]);
+    assert!(!migrate.status().unwrap().success());
+    let config = std::fs::read_to_string(legacy.join("config.toml")).unwrap();
+    assert_eq!(config, text);
+    assert!(!env.config_path().exists());
+}
+
+/// Checking an up-to-date store needs no lock, so it can be read-only.
+#[test]
+fn migrating_an_up_to_date_store_writes_nothing() {
+    let env = Env::new();
+    let lock = env.tmp.path().join(".verso.doc/lock");
+    std::fs::remove_file(&lock).unwrap();
+    let config = env.config();
+    env.run(&["migrate", "doc.md"]);
+    assert_eq!(env.config(), config);
+    assert!(!lock.exists());
+}

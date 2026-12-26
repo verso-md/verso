@@ -7422,7 +7422,16 @@ fn share_url(server_url: &str, doc_id: &str, stem: Option<&str>) -> String {
 /// `assets_dirs` — idempotent, so re-running migrate is always safe.
 /// Returns `Ok(true)` if the file was rewritten.
 fn rewrite_assets_dir_alias(verso_dir: &Path) -> Result<bool> {
-    if !verso_dir.join("config.toml").exists() {
+    let path = verso_dir.join("config.toml");
+    if !path.exists() {
+        return Ok(false);
+    }
+    // Without the lock first, as an up-to-date store may be read-only.
+    let content = std::fs::read_to_string(path).context("failed to read config.toml")?;
+    let mut config = ConfigEdit::parse(&content)?;
+    let old = config.to_string();
+    config.rename_assets_dir()?;
+    if config.to_string() == old {
         return Ok(false);
     }
     verso_core::store::edit_config_in(verso_dir, ConfigEdit::rename_assets_dir)
@@ -7487,26 +7496,13 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Check for the both-keys config conflict before touching the filesystem,
-    // so a rejected migration never leaves the store renamed with no way for
-    // a re-run to find it again. rewrite_assets_dir_alias performs the same
-    // check, but we need it to run (and possibly bail) before the rename.
-    rewrite_assets_dir_alias(&legacy_dir)?;
-
-    // Rename .verso/ -> .verso.<stem>/
-    std::fs::rename(&legacy_dir, &new_dir).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            legacy_dir.display(),
-            new_dir.display()
-        )
-    })?;
-
     // Update config.toml: remove document.filename, ensure assets_dirs is
     // set, and migrate any legacy remotes/<name>.toml files into [remotes].
-    if new_dir.join("config.toml").exists() {
+    // Before the rename, so that if it fails, such as because both assets_dir and
+    // assets_dirs are set, a re-run still finds the legacy store.
+    if legacy_dir.join("config.toml").exists() {
         let mut remotes = Vec::new();
-        for entry in std::fs::read_dir(new_dir.join("remotes"))
+        for entry in std::fs::read_dir(legacy_dir.join("remotes"))
             .into_iter()
             .flatten()
             .flatten()
@@ -7521,8 +7517,20 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
             }
         }
         remotes.sort();
-        verso_core::store::edit_config_in(&new_dir, |config| config.migrate_legacy(&remotes))?;
+        verso_core::store::edit_config_in(&legacy_dir, |config| {
+            config.rename_assets_dir()?;
+            config.migrate_legacy(&remotes)
+        })?;
     }
+
+    // Rename .verso/ -> .verso.<stem>/
+    std::fs::rename(&legacy_dir, &new_dir).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            legacy_dir.display(),
+            new_dir.display()
+        )
+    })?;
 
     if !quiet {
         println!("Migrated .verso/ -> .verso.{}/", stem);

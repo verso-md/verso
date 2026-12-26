@@ -13,18 +13,35 @@ use crate::store::{AuthorConfig, RemoteConfig};
 /// The text of a `config.toml`, for editing. `to_string` gives the new text.
 pub struct ConfigEdit {
     doc: DocumentMut,
+    /// Whether the text started with a byte order mark, and whether all its
+    /// lines ended with CRLF. `toml_edit` keeps neither.
+    has_bom: bool,
+    is_crlf: bool,
 }
 
 impl fmt::Display for ConfigEdit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.doc.fmt(f)
+        if self.has_bom {
+            f.write_str("\u{feff}")?;
+        }
+        if !self.is_crlf {
+            return self.doc.fmt(f);
+        }
+        // Those in multi-line strings are still CRLF.
+        let text = self.doc.to_string().replace("\r\n", "\n");
+        f.write_str(&text.replace('\n', "\r\n"))
     }
 }
 
 impl ConfigEdit {
     pub fn parse(text: &str) -> Result<Self> {
         let doc = text.parse().context("failed to parse config.toml")?;
-        Ok(Self { doc })
+        let crlf = text.matches("\r\n").count();
+        Ok(Self {
+            doc,
+            has_bom: text.starts_with('\u{feff}'),
+            is_crlf: crlf > 0 && crlf == text.matches('\n').count(),
+        })
     }
 
     /// Set the name, email and contributor ID in `[author]`.
@@ -115,11 +132,12 @@ impl ConfigEdit {
     /// skipped.
     pub fn migrate_legacy(&mut self, remotes: &[(String, String)]) -> Result<()> {
         if self.doc.get("document").is_some_and(Item::is_table_like) {
-            self.remove("document", "filename")?;
+            // Added first, so that the section stays where it is.
             let document = self.section_mut("document")?;
             if !document.contains_key("assets_dirs") {
                 set(document, "assets_dirs", Value::from_iter(["assets"]));
             }
+            self.remove("document", "filename")?;
         }
         for (name, text) in remotes {
             let Ok(remote) = text.parse::<DocumentMut>() else {
@@ -156,7 +174,7 @@ impl ConfigEdit {
     /// Remove `key` from the section `name`, but keep the comments above it:
     /// they can be about more than the one entry. `toml_edit` counts them as
     /// part of the entry, so it is replaced with a marker, and then the lines
-    /// that have the marker are removed.
+    /// that have the marker are removed. Comments inside the entry go with it.
     fn remove(&mut self, name: &str, key: &str) -> Result<()> {
         if !self.section(name)?.is_some_and(|s| s.contains_key(key)) {
             return Ok(());
@@ -433,14 +451,26 @@ mod tests {
     }
 
     #[test]
-    fn windows_line_ends_stay_valid() {
-        let text = "# c\r\n[remotes]\r\na = { url = \"a\" }\r\nb = { url = \"b\" }\r\n";
+    fn a_migrated_document_section_stays_in_place() {
+        let text = "# Doc\n[document]\nfilename = \"d.md\"\n\n# Merge\n[merge]\n";
+        assert_eq!(
+            edited(text, |c| c.migrate_legacy(&[])),
+            "# Doc\n[document]\nassets_dirs = [\"assets\"]\n\n# Merge\n[merge]\n"
+        );
+    }
+
+    #[test]
+    fn line_ends_and_a_byte_order_mark_are_kept() {
+        let text = "\u{feff}# c\r\nk = \"\"\"a\r\nb\"\"\"\r\n[remotes]\r\n\
+                    a = { url = \"a\" }\r\nb = { url = \"b\" }\r\n";
+        assert_eq!(edited(text, |_| Ok(())), text);
         let new = edited(text, |c| {
             c.remove_remote("a")?;
             c.set_excluded(Some(true))
         });
-        assert!(new.contains("# c"), "{new:?}");
-        assert!(!new.contains("\"a\""), "{new:?}");
-        assert!(toml::from_str::<toml::Table>(&new).is_ok(), "{new:?}");
+        assert_eq!(
+            new,
+            text.replace("a = { url = \"a\" }\r\n", "") + "\r\n[sync]\r\nexcluded = true\r\n"
+        );
     }
 }
