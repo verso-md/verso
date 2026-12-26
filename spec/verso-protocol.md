@@ -216,7 +216,7 @@ type AssetBlobOutput {
 
 A document made with `createDocument` always has a head. If a server also has documents with no revisions, their `head` MUST be an empty string in `document` and `pull`, and `null` in `documentSyncStates`. The daemon's background sync supports such documents; `verso pull` does not.
 
-Subscriptions are reserved for future live editing sessions (Section 7).
+The sync protocol has no subscriptions. They are reserved for the document API (a draft, in `spec/api/`), and for future live editing sessions (Section 7).
 
 ### createDocument
 
