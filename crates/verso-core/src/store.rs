@@ -760,7 +760,12 @@ fn author_with_email<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<AuthorConfig>, D::Error> {
     let author = Option::<AuthorConfig>::deserialize(deserializer)?;
-    Ok(author.filter(|a| !a.email.trim().is_empty()))
+    // Trimmed as in the other sources: a stray space would make another ID.
+    let author = author.map(|a| AuthorConfig {
+        email: a.email.trim().to_string(),
+        ..a
+    });
+    Ok(author.filter(|a| !a.email.is_empty()))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

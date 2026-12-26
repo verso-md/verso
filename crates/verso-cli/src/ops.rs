@@ -3063,8 +3063,9 @@ fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSourc
     let env_name = std::env::var("VERSO_AUTHOR_NAME").ok();
     let env_email = std::env::var("VERSO_AUTHOR_EMAIL").ok();
     if let (Some(name), Some(email)) = (env_name, env_email) {
-        if !email.trim().is_empty() {
-            return Ok((name, email, AuthorSource::Env));
+        let email = email.trim();
+        if !email.is_empty() {
+            return Ok((name, email.to_string(), AuthorSource::Env));
         }
     }
 

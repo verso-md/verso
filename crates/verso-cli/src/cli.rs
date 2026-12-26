@@ -4373,8 +4373,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         .as_ref()
         .and_then(|text| toml::from_str::<verso_core::store::Config>(text).ok());
     // If the config can't be read, there is no author to keep.
-    let old_author = old_config.as_ref().and_then(|c| c.author.clone());
-    let author_from = old_text.as_deref().filter(|_| old_author.is_some());
+    let author_from = old_text.as_deref().filter(|_| old_config.is_some());
     let author_from = ConfigEdit::parse(author_from.unwrap_or(""))?;
     // One that is there, or could be, in a config that can't be read.
     let is_author_lost = old_store.is_some()

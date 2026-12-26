@@ -599,7 +599,7 @@ Implementations MAY cache the resolved identity in an `[author]` section of the 
 
 If a name and email cannot be resolved when a command requires a contributor identity (e.g., `verso commit`), the implementation MUST fail with an error instructing the user to configure their identity.
 
-In each source, an email that is empty or only whitespace counts as no author, and the next source is used.
+In each source, whitespace around the email is ignored. If nothing is left, that counts as no author, and the next source is used.
 
 The resolved name and email populate the contributor record in `contributors.jsonl`. The contributor ID MUST be computed from the resolved email (spec §5.1.1). A `contributor_id` in `[author]`, which older versions saved, MUST be ignored, and is removed when `[author]` is next written. After the email in `[author]` is edited, new revisions, comments and suggestions therefore have another contributor ID. Earlier ones keep theirs, and the old email's record stays as it is.
 

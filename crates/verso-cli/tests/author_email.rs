@@ -171,3 +171,34 @@ fn a_blank_email_is_no_author() {
         assert_eq!(env.read("contributors.jsonl"), contributors);
     }
 }
+
+/// Replacing the store keeps all that is in its `[author]`, also if it names
+/// nobody, except for the saved ID.
+#[test]
+fn a_replaced_store_keeps_an_author_with_a_blank_email() {
+    let env = Env::new();
+    env.ok(&["pack", "doc.md", "--output", "doc.verso"]);
+    env.edit_email("");
+    let config = env.read("config.toml");
+    let config = config.replace("[author]\n", "[author]\nx-pronouns = \"they\"\n");
+    std::fs::write(env.path(".verso.doc/config.toml"), config).unwrap();
+    env.ok(&["unpack", "--force", "doc.verso"]);
+    let config = env.read("config.toml");
+    assert!(config.contains("x-pronouns = \"they\"\n"), "{config}");
+    assert!(config.contains("email = \"\"\n"), "{config}");
+    assert!(!config.contains("contributor_id"), "{config}");
+}
+
+/// Whitespace around an email doesn't make another contributor.
+#[test]
+fn a_stray_space_is_not_another_email() {
+    let env = Env::new();
+    env.edit_email(&format!(" {OLD} "));
+    assert_eq!(env.commit(&[]), compute_contributor_id(OLD));
+    let mut new = env.verso(&["new", "bob/other.md"]);
+    let new = new.env("VERSO_AUTHOR_EMAIL", format!("{OLD} "));
+    succeed(new.output().unwrap());
+    let ids = [".verso.doc", "bob/.verso.other"].map(|s| emails(&env.path(s)));
+    let expected = [(compute_contributor_id(OLD), OLD.to_string())].into();
+    assert_eq!(ids, [&expected, &expected].map(Clone::clone));
+}

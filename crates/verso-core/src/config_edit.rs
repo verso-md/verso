@@ -554,6 +554,19 @@ mod tests {
             edited("", |c| c.copy_author(&from)),
             "[author]\nname = \"Ann\"\nemail = \"a@x\"\n# id\nx = 1\n"
         );
+        for (from, copied) in [
+            (
+                "author = { name = \"Ann\", contributor_id = \"1\", x = 1 }\n",
+                "author = { name = \"Ann\", x = 1 }\n",
+            ),
+            (
+                "author.name = \"Ann\"\nauthor.contributor_id = \"1\"\nauthor.x = 1\n",
+                "author.name = \"Ann\"\nauthor.x = 1\n",
+            ),
+        ] {
+            let from = ConfigEdit::parse(from).unwrap();
+            assert_eq!(edited("", |c| c.copy_author(&from)), copied);
+        }
     }
 
     #[test]
