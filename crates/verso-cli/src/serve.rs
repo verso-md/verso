@@ -3178,19 +3178,22 @@ async fn post_suggestion(
     }
 }
 
-/// The pending suggestion `id` in `all`. A missing one is 404; one that exists
-/// but is no longer pending (already accepted, rejected, ...) is 409, so a
-/// client acting on a stale view gets a reason rather than a server error.
-fn find_pending_suggestion(all: &[serde_json::Value], id: &str) -> Result<serde_json::Value> {
-    let suggestion = all
-        .iter()
+/// The suggestion `id` in `all`. A missing one is 404.
+fn find_suggestion<'a>(all: &'a [serde_json::Value], id: &str) -> Result<&'a serde_json::Value> {
+    all.iter()
         .find(|v| {
             v.get("id").and_then(|i| i.as_str()) == Some(id)
                 && v.get("type").and_then(|t| t.as_str()) == Some("suggestion")
         })
-        .ok_or_else(|| NotFoundError("suggestion not found".into()))?;
+        .ok_or_else(|| NotFoundError("suggestion not found".into()).into())
+}
+
+/// Fail unless `suggestion` is pending. If it no longer is (already accepted,
+/// rejected, ...), that is 409, so a client acting on a stale view gets a
+/// reason rather than a server error.
+fn check_pending(suggestion: &serde_json::Value) -> Result<()> {
     let msg = match suggestion.get("status").and_then(|s| s.as_str()) {
-        Some("pending") => return Ok(suggestion.clone()),
+        Some("pending") => return Ok(()),
         Some("accepted") => "suggestion was already accepted".to_string(),
         Some("rejected") => "suggestion was already rejected".to_string(),
         Some("not_applicable") => {
@@ -3200,6 +3203,50 @@ fn find_pending_suggestion(all: &[serde_json::Value], id: &str) -> Result<serde_
         None => "suggestion is not pending".to_string(),
     };
     Err(ConflictError(msg).into())
+}
+
+/// Whether the author of `suggestion` is who sent a request with `identity`. A person and
+/// their agents have different IDs but the same email (spec §5.1.1). Nobody is the author
+/// if the request says nothing about who sent it.
+fn is_author(
+    store: &Store,
+    suggestion: &serde_json::Value,
+    identity: &RequestIdentity,
+) -> Result<bool> {
+    let sender = resolve_author(store, identity)?;
+    let author = suggestion["contributor"].as_str().unwrap_or("");
+    if objects::is_reserved_contributor(&sender.id) || sender.email.trim().is_empty() {
+        return Ok(false);
+    }
+    if sender.id == author {
+        return Ok(true);
+    }
+    let contributors = store.read_contributors()?;
+    let email = match contributors.iter().find(|c| c.id == author) {
+        Some(record) => &record.email,
+        None => suggestion["contributor_email"].as_str().unwrap_or(""),
+    };
+    Ok(email.to_lowercase() == sender.email.to_lowercase())
+}
+
+/// Where the text of a rejected suggestion is in `HEAD`, and its anchor there. An error if
+/// that isn't certain, or if `content`, the working copy, has uncommitted changes, which
+/// would be committed with the suggestion.
+fn locate_rejected(
+    store: &Store,
+    anchor: &Anchor,
+    head: Option<(&str, &str)>,
+    content: &str,
+) -> Result<(Anchor, std::ops::Range<usize>)> {
+    let head = head.ok_or_else(|| ConflictError("nothing is committed yet".into()))?;
+    crate::ops::check_committed(store, content)?;
+    let parents = |rev: &str| {
+        let is_id = is_well_formed_rev(rev);
+        Some(is_id.then(|| store.read_revision(rev).ok())??.parents)
+    };
+    let text_of = |rev: &str| crate::ops::revision_text(store, rev);
+    verso_core::rejected::locate_rejected(anchor, head, content, parents, text_of)
+        .map_err(|e| ConflictError(format!("{e}; make a new suggestion instead")).into())
 }
 
 /// The 400 for a malformed optional JSON body.
@@ -3268,12 +3315,25 @@ async fn accept_suggestion_as(
         retry_disk_race(|| -> Result<(serde_json::Value, String, String)> {
             let _store_guard = store.lock()?;
             let all = store.read_comments()?;
-            let suggestion = find_pending_suggestion(&all, id)?;
+            let suggestion = find_suggestion(&all, id)?.clone();
+            // The page's Undo: its author can accept a suggestion that was rejected.
+            let is_rejected = suggestion["status"] == "rejected";
+            if !is_rejected {
+                check_pending(&suggestion)?;
+            } else if !is_author(store, &suggestion, identity)? {
+                let msg = "only its author can accept a suggestion that was rejected";
+                return Err(ForbiddenError(msg.into()).into());
+            }
 
             // Spec §16.2: only apply an ATTACHED suggestion. A STALE one's anchored text
             // has changed, and an ORPHANED one's can't be located, so the replacement
-            // would land on a different span than it was written for.
-            let detached = match suggestion.get("anchor_state").and_then(|s| s.as_str()) {
+            // would land on a different span than it was written for. A rejected one isn't
+            // re-anchored, so unless its anchor is for HEAD, its state is an old one, and
+            // `locate_rejected` finds out below.
+            let is_old_state = is_rejected
+                && suggestion["anchor"]["rev"].as_str() != store.read_head()?.as_deref();
+            let state = suggestion.get("anchor_state").and_then(|s| s.as_str());
+            let detached = match state.filter(|_| !is_old_state) {
                 Some("stale") => {
                     Some("suggestion is stale: the text it replaces, or the text around it, has changed since it was made")
                 }
@@ -3323,13 +3383,18 @@ async fn accept_suggestion_as(
                 .map(|(rev, text)| (rev.as_str(), text.as_str()));
             let target = crate::ops::AcceptTarget::new(store, &text, &content, head);
             let is_dirty = head.is_some_and(|(_, head)| head != text);
-            let found = target
-                .locate(&typed_anchor.rev, &[&typed_anchor])
-                .and_then(|mut found| found.pop())
-                .ok_or_else(|| {
-                    ConflictError("the suggestion is for a revision that isn't here".into())
-                })?
-                .map_err(|e| ConflictError(not_located_message(&e, is_dirty)))?;
+            let (typed_anchor, found) = if is_rejected {
+                locate_rejected(store, &typed_anchor, head, &content)?
+            } else {
+                let found = target
+                    .locate(&typed_anchor.rev, &[&typed_anchor])
+                    .and_then(|mut found| found.pop())
+                    .ok_or_else(|| {
+                        ConflictError("the suggestion is for a revision that isn't here".into())
+                    })?
+                    .map_err(|e| ConflictError(not_located_message(&e, is_dirty)))?;
+                (typed_anchor, found)
+            };
             // A deletion that empties its line removes the line too, as `verso suggest
             // apply` does. The overlap pass below uses this widened span.
             let (found_start, found_end) =
@@ -3432,6 +3497,10 @@ async fn accept_suggestion_as(
             };
 
             let mut updated = suggestion.clone();
+            if is_old_state {
+                updated["anchor"] = serde_json::json!(typed_anchor);
+                updated["anchor_state"] = serde_json::json!("attached");
+            }
             updated["status"] = serde_json::json!("accepted");
             updated["applied_at"] = serde_json::json!(now);
             updated["applied_in_rev"] = serde_json::json!(&new_rev_id);
@@ -3507,7 +3576,8 @@ async fn reject_suggestion(
     let updated = run_blocking_store(|| -> Result<serde_json::Value, AppError> {
         let _store_guard = store.lock()?;
         let all = store.read_comments()?;
-        let suggestion = find_pending_suggestion(&all, id)?;
+        let suggestion = find_suggestion(&all, id)?;
+        check_pending(suggestion)?;
 
         let now = crate::time::now_iso8601();
         let mut updated = suggestion.clone();
@@ -5581,6 +5651,18 @@ impl std::fmt::Display for BadRequestError {
 
 impl std::error::Error for BadRequestError {}
 
+/// A request that its sender isn't allowed to make; maps to `403 Forbidden`.
+#[derive(Debug)]
+struct ForbiddenError(String);
+
+impl std::fmt::Display for ForbiddenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ForbiddenError {}
+
 /// A client-named object that doesn't exist; maps to `404 Not Found`.
 #[derive(Debug)]
 struct NotFoundError(String);
@@ -5659,8 +5741,11 @@ impl IntoResponse for AppError {
                 .0
                 .downcast_ref::<crate::cli::MissingDocIdError>()
                 .is_some()
+            || crate::ops::is_dirty_working_copy(&self.0)
         {
             StatusCode::CONFLICT
+        } else if self.0.downcast_ref::<ForbiddenError>().is_some() {
+            StatusCode::FORBIDDEN
         } else if self.0.downcast_ref::<NotFoundError>().is_some() {
             StatusCode::NOT_FOUND
         } else if self.0.downcast_ref::<BadRequestError>().is_some() {
@@ -15708,5 +15793,303 @@ mod tests {
         assert_eq!(store.read_contributors().unwrap(), before);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A document that is served, with a suggestion that was rejected.
+    struct RejectedSuggestion {
+        root: tempfile::TempDir,
+        store: Arc<Store>,
+        router: Router,
+        path: String,
+    }
+
+    impl RejectedSuggestion {
+        /// Ann, or who `author` says, suggests to replace the first `exact` in `text` with
+        /// `new`, and Bob rejects it.
+        async fn new(text: &str, exact: &str, new: &str, author: serde_json::Value) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let base = init_doc_with_revision(root.path(), text, "testuser");
+            let store = Arc::new(Store::open_for_file(&root.path().join("document.md")).unwrap());
+            let router = build_router(edits_state(store.clone()));
+            let start = text[..text.find(exact).unwrap()].chars().count();
+            let end = start + exact.chars().count();
+            let mut body = author;
+            body["anchor"] =
+                serde_json::json!(verso_core::anchor::build_anchor(text, &base, start, end));
+            body["replacement"] = serde_json::json!(new);
+            let (status, made) = post_json(&router, "/api/suggestions", &body).await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            let path = format!("/api/suggestions/{}", made["id"].as_str().unwrap());
+            let mut bob = who("bob@example.com", None);
+            bob["reason"] = serde_json::json!("no");
+            let (status, _) = post_json(&router, &format!("{path}/reject"), &bob).await;
+            assert_eq!(status, StatusCode::OK);
+            RejectedSuggestion {
+                root,
+                store,
+                router,
+                path,
+            }
+        }
+
+        fn stored(&self) -> serde_json::Value {
+            self.store.read_comments().unwrap().remove(0)
+        }
+
+        async fn commit(&self, text: &str) {
+            let head = self.store.read_head().unwrap();
+            let body = serde_json::json!({"content": text, "base_rev": head});
+            let (status, saved) = post_json(&self.router, "/api/doc", &body).await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+        }
+
+        async fn undo(&self, who: serde_json::Value) -> (StatusCode, serde_json::Value) {
+            post_json(&self.router, &format!("{}/accept", self.path), &who).await
+        }
+
+        /// Nothing changes if `who` tries to undo it. Returns the reason.
+        async fn assert_refused(&self, who: serde_json::Value, expected: StatusCode) -> String {
+            let state = || {
+                (
+                    self.store.read_comments().unwrap(),
+                    self.store.read_contributors().unwrap(),
+                    self.store.read_head().unwrap(),
+                    self.store.read_working_copy().unwrap(),
+                )
+            };
+            let before = state();
+            let (status, body) = self.undo(who.clone()).await;
+            assert_eq!(status, expected, "{who}: {body}");
+            assert_eq!(state(), before);
+            body["error"].as_str().unwrap().to_string()
+        }
+    }
+
+    fn who(email: &str, agent: Option<&str>) -> serde_json::Value {
+        serde_json::json!({"author_email": email, "author_agent": agent})
+    }
+
+    fn ann() -> serde_json::Value {
+        who("ann@example.com", None)
+    }
+
+    #[tokio::test]
+    async fn test_undo_accepts_a_rejected_suggestion() {
+        // With HEAD where it was, and after the text has moved in later commits.
+        for commits in [
+            &[][..],
+            &[
+                "New 🧦.\n\nThe cost is 10.\n",
+                "New 🧦.\n\nMore.\n\nThe cost is 10.\n",
+            ],
+        ] {
+            let doc = RejectedSuggestion::new("The cost is 10.\n", "10", "20", ann()).await;
+            let rejected = doc.stored();
+            assert_eq!(rejected["status"], "rejected");
+            assert_eq!(rejected["rejection_reason"], "no");
+            for text in commits {
+                doc.commit(text).await;
+                assert_eq!(doc.stored(), rejected, "it isn't re-anchored");
+            }
+            let head = doc.store.read_head().unwrap().unwrap();
+            let before = doc.store.read_working_copy().unwrap();
+
+            let (status, accepted) = doc.undo(ann()).await;
+            assert_eq!(status, StatusCode::OK, "{accepted}");
+            assert_eq!(accepted, doc.stored());
+            assert_eq!(accepted["status"], "accepted");
+            assert_eq!(
+                accepted["accepted_by"],
+                objects::compute_contributor_id("ann@example.com")
+            );
+            for field in ["rejected_by", "rejection_reason"] {
+                assert_eq!(accepted.get(field), Some(&serde_json::Value::Null));
+            }
+            assert!(accepted["last_modified"].as_str() > rejected["last_modified"].as_str());
+            // The anchor is for the text it was applied to, as for a pending one.
+            let anchor: Anchor = serde_json::from_value(accepted["anchor"].clone()).unwrap();
+            assert_eq!(anchor.rev, head);
+            assert!(verso_core::reanchor::anchor_holds_exact(&before, &anchor));
+
+            let expected = before.replace("10", "20");
+            assert_eq!(doc.store.read_working_copy().unwrap(), expected);
+            let now = doc.store.read_head().unwrap().unwrap();
+            assert_eq!(accepted["applied_in_rev"], now);
+            assert_eq!(doc.store.read_revision(&now).unwrap().parents, [head]);
+            // Not a second time.
+            let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+            assert_eq!(reason, "suggestion was already accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_only_its_author_can_undo_a_rejected_suggestion() {
+        let agent = |name| who("ann@example.com", Some(name));
+        let anonymous = || serde_json::json!({});
+        // A person and their agents are the same author.
+        for (author, sender, is_author) in [
+            (ann(), who("Ann@Example.com", None), true),
+            (ann(), agent("claude"), true),
+            (agent("claude"), ann(), true),
+            (agent("claude"), agent("other"), true),
+            (ann(), who("bob@example.com", None), false),
+            (
+                agent("claude"),
+                who("bob@example.com", Some("claude")),
+                false,
+            ),
+            (ann(), anonymous(), false),
+            (ann(), serde_json::json!({"author_name": "Ann"}), false),
+            // Anybody could have made it.
+            (anonymous(), anonymous(), false),
+            (anonymous(), ann(), false),
+        ] {
+            let doc = RejectedSuggestion::new("one\n", "one", "two", author.clone()).await;
+            if is_author {
+                let (status, body) = doc.undo(sender.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{author} {sender}: {body}");
+            } else {
+                let reason = doc.assert_refused(sender, StatusCode::FORBIDDEN).await;
+                assert!(reason.contains("only its author"), "{reason}");
+            }
+        }
+
+        // Every write is by the `[author]` in the document's config.toml, if it has one.
+        let doc = RejectedSuggestion::new("one\n", "one", "two", ann()).await;
+        let config = doc.store.verso_dir().join("config.toml");
+        let configured = |email: &str| {
+            let author = format!("\n[author]\nname = \"A\"\nemail = \"{email}\"\n");
+            fs::write(&config, format!("spec_version = \"1.0\"\n{author}")).unwrap();
+        };
+        for email in ["bob@example.com", ""] {
+            configured(email);
+            doc.assert_refused(ann(), StatusCode::FORBIDDEN).await;
+        }
+        configured("ann@example.com");
+        assert_eq!(doc.undo(anonymous()).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_undo_never_replaces_other_text() {
+        let text = "The cost is 10.\n\nMore.\n";
+        for (commits, why) in [
+            // It was edited.
+            (&["The cost is 12.\n\nMore.\n"][..], "no longer in"),
+            (&["The cost is 100.\n\nMore.\n"], "was edited"),
+            // There is a second copy.
+            (
+                &["The cost is 10.\n\nMore.\n\nThe cost is 10.\n"],
+                "more than once",
+            ),
+            // Only the copy is left.
+            (
+                &[
+                    "The cost is 10.\n\nMore.\n\nThe cost is 10.\n",
+                    "More.\n\nThe cost is 10.\n",
+                ],
+                "may be a copy",
+            ),
+            (
+                &[
+                    "The cost is 10.\n\nNew.\n\nThe cost is 10.\n\nMore.\n",
+                    "New.\n\nThe cost is 10.\n\nMore.\n",
+                ],
+                "may be a copy",
+            ),
+            // It was edited, and there is another one now.
+            (
+                &[
+                    "The cost is 12.\n\nMore.\n",
+                    "The cost is 12.\n\nThe cost is 10.\n\nMore.\n",
+                ],
+                "was edited",
+            ),
+        ] {
+            let doc = RejectedSuggestion::new(text, "10", "20", ann()).await;
+            for commit in commits {
+                doc.commit(commit).await;
+            }
+            let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+            assert!(reason.contains(why), "{commits:?}: {reason}");
+
+            // It is certain again once all is as it was.
+            doc.commit(text).await;
+            let (status, body) = doc.undo(ann()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let now = doc.store.read_working_copy().unwrap();
+            assert_eq!(now, text.replace("10", "20"));
+        }
+    }
+
+    /// A stale anchor can only name HEAD in a store that an older version wrote.
+    #[tokio::test]
+    async fn test_undo_goes_by_the_anchor_state_if_it_is_for_head() {
+        let doc = RejectedSuggestion::new("Cost: $100\n", "10", "20", ann()).await;
+        let mut stale = doc.stored();
+        stale["anchor_state"] = serde_json::json!("stale");
+        doc.store.append_comment(&stale.to_string()).unwrap();
+        let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+        assert!(reason.contains("is stale"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn test_undo_is_refused_while_there_are_uncommitted_changes() {
+        let text = "The cost is 10.\n\n![](assets/a.png)\n";
+        let doc = RejectedSuggestion::new(text, "10", "20", ann()).await;
+        let file = doc.root.path().join("document.md");
+        fs::write(&file, format!("{text}\nMine.\n")).unwrap();
+        let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+        assert!(reason.contains("uncommitted changes"), "{reason}");
+        // An image that the document shows would be committed too.
+        fs::write(&file, text).unwrap();
+        let assets = doc.root.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join("a.png"), "png").unwrap();
+        let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+        assert!(reason.contains("assets have uncommitted"), "{reason}");
+
+        // Other line endings aren't a change.
+        fs::remove_file(assets.join("a.png")).unwrap();
+        fs::write(&file, text.replace('\n', "\r\n")).unwrap();
+        let (status, body) = doc.undo(ann()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let now = doc.store.read_working_copy().unwrap();
+        assert_eq!(now, text.replace("10", "20"));
+    }
+
+    #[tokio::test]
+    async fn test_only_rejected_suggestions_can_be_undone() {
+        for (status, why) in [
+            ("accepted", "already accepted"),
+            ("not_applicable", "no longer applies"),
+        ] {
+            let doc = RejectedSuggestion::new("one\n", "one", "two", ann()).await;
+            let mut decided = doc.stored();
+            decided["status"] = serde_json::json!(status);
+            doc.store.append_comment(&decided.to_string()).unwrap();
+            let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+            assert!(reason.contains(why), "{reason}");
+        }
+        // Nor can one be rejected again, by its author either.
+        let doc = RejectedSuggestion::new("one\n", "one", "two", ann()).await;
+        let path = format!("{}/reject", doc.path);
+        let (status, body) = post_json(&doc.router, &path, &ann()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_undo_through_the_daemon() {
+        let mut doc = RejectedSuggestion::new("one\n", "one", "two", ann()).await;
+        let registry = DocRegistry::daemon();
+        let file = doc.root.path().join("document.md");
+        let store = Store::open_for_file(&file).unwrap();
+        registry.add_indexed("abcdefghijkl", &file.to_string_lossy(), store);
+        doc.router = build_router(registry);
+        doc.path = format!("/d/abcdefghijkl{}", doc.path);
+        doc.assert_refused(who("bob@example.com", None), StatusCode::FORBIDDEN)
+            .await;
+        let (status, body) = doc.undo(ann()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(doc.store.read_working_copy().unwrap(), "two\n");
     }
 }

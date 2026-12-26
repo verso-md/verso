@@ -12,6 +12,7 @@ pub mod merge;
 pub mod objects;
 pub mod reanchor;
 pub mod record_json;
+pub mod rejected;
 pub mod save;
 pub mod slug;
 pub mod store;

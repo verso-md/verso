@@ -85,8 +85,10 @@ describe('resolvedStatusFromError and undoErrorMessage', () => {
   });
 
   it('explains a refused undo', () => {
-    expect(undoErrorMessage(err(403, 'only the original contributor may reopen a rejected suggestion'))).toBe('Not permitted.');
-    expect(undoErrorMessage(err(409, 'suggestion was already rejected'))).toBe("This server can't reopen a rejected suggestion.");
+    expect(undoErrorMessage(err(403, 'only its author can accept a suggestion that was rejected'))).toBe('Only its author can accept a suggestion that was rejected.');
+    expect(undoErrorMessage(err(403, null))).toBe('Not permitted.');
+    expect(undoErrorMessage(err(409, 'the text the suggestion replaces is no longer in the document; make a new suggestion instead'))).toBe('The text the suggestion replaces is no longer in the document; make a new suggestion instead.');
+    expect(undoErrorMessage(err(409, 'working copy has uncommitted changes; commit or undo them first'))).toBe('Working copy has uncommitted changes; commit or undo them first.');
     expect(undoErrorMessage(err(409, 'suggestion is stale: x'))).toBe("This suggestion's text, or the text around it, changed since it was written; reject it or re-suggest.");
     expect(undoErrorMessage(new Error('network'))).toBe('Failed to undo.');
   });

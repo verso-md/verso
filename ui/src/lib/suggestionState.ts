@@ -65,11 +65,9 @@ export function suggestionActionErrorMessage(e: unknown, fallback: string): stri
   return writeErrorMessage(e, fallback);
 }
 
-/** The message for a failed Undo (reopening a rejected suggestion). */
+/** The message for a failed Undo (accepting a rejected suggestion). */
 export function undoErrorMessage(e: unknown): string {
-  if (e instanceof HttpError && e.status === 403) return 'Not permitted.';
-  // Local serve accepts only pending suggestions, so it refuses to reopen one.
-  if (resolvedStatusFromError(e) === 'rejected') return "This server can't reopen a rejected suggestion.";
+  if (e instanceof HttpError && e.status === 403 && !e.reason) return 'Not permitted.';
   return suggestionActionErrorMessage(e, 'Failed to undo.');
 }
 

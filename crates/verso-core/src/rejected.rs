@@ -1,0 +1,533 @@
+//! Finds the text of a rejected suggestion, to accept the suggestion after all (spec
+//! Section 16.1). Only pending ones are re-anchored (Section 14.9), so the anchor of a
+//! rejected one can be for an older revision.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use crate::edit::{moved_span, usv_range_to_bytes};
+use crate::objects::Anchor;
+use crate::reanchor::{
+    made_on, matches_up_to_two, reanchor, AnchorState, AnchoredText, UnsureAnchor,
+};
+
+/// Why [`locate_rejected`] can't tell which text a suggestion would replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NotCertain {
+    #[error("the text the suggestion replaces is no longer in the document")]
+    Gone,
+    #[error(
+        "the text the suggestion replaces is in the document more than once, \
+         and it isn't certain which one is meant"
+    )]
+    Repeated,
+    #[error(
+        "the text the suggestion replaces was in the document more than once, \
+         and what is left may be a copy of it"
+    )]
+    WasRepeated,
+    #[error(
+        "the text the suggestion replaces, or the text around it, was edited, \
+         and what looks like it now may be other text"
+    )]
+    Edited,
+    #[error("the suggestion was made on text that was never committed")]
+    Uncommitted,
+    #[error("the current revision isn't based on the one the suggestion was made on")]
+    NotBasedOn,
+    #[error("some of the revisions since the suggestion was made aren't here")]
+    MissingRevision,
+    #[error("the document has changed too often since the suggestion was made")]
+    TooManyRevisions,
+}
+
+/// How much text [`locate_rejected`] compares at most, in bytes. That takes seconds, and
+/// the caller can hold the document's lock.
+const MAX_COMPARED: usize = 300_000_000;
+
+/// Where the text that a rejected suggestion replaces is in `HEAD`, as a byte range, and
+/// the anchor for it there. An error if it isn't certain that it is the text `anchor`
+/// was made for: that is never guessed.
+///
+/// `head` is the ID and the text of `HEAD`. `raw` is the file with that text, as the
+/// offsets of an anchor that names `HEAD` can be for that, or empty if there is none.
+/// `parents` and `text_of` return the parents and the text of a revision, or `None` if
+/// it isn't here.
+///
+/// If the text was edited since, comparing it with that of the anchor's revision isn't
+/// enough: when a copy was added and then the original removed, it looks as if something
+/// was inserted before the original. So the text is followed through all revisions in
+/// between. Each must have it once, ignoring whitespace, and each step must have kept it
+/// ([`moved_span`]). Re-anchoring must also find it, and not make it STALE (Section 16.2).
+///
+/// A copy that replaced the original in a single revision can look like text that only
+/// moved, and can't be told from it.
+pub fn locate_rejected(
+    anchor: &Anchor,
+    head: (&str, &str),
+    raw: &str,
+    parents: impl Fn(&str) -> Option<Vec<String>>,
+    text_of: impl Fn(&str) -> Option<String>,
+) -> Result<(Anchor, Range<usize>), NotCertain> {
+    let (head, text) = head;
+    let (original, raw) = if anchor.rev == head {
+        (text.to_string(), raw)
+    } else {
+        let original = text_of(&anchor.rev).ok_or(NotCertain::MissingRevision)?;
+        (original, "")
+    };
+    if original == text {
+        // As it was when the suggestion was made, so its offsets still count.
+        return match AnchoredText::new(text, raw, Some(text)).locate(anchor) {
+            Ok(Some(at)) => {
+                let mut now = anchor.clone();
+                now.rev = head.to_string();
+                Ok((now, at))
+            }
+            Ok(None) => Err(NotCertain::Gone),
+            Err(UnsureAnchor::Repeated) => Err(NotCertain::Repeated),
+            Err(UnsureAnchor::Edited) => Err(NotCertain::Uncommitted),
+        };
+    }
+
+    let was = made_on(&original, anchor).ok_or(NotCertain::Uncommitted)?;
+    let at = only_match(text, &anchor.exact)?;
+    let now = reanchor(anchor, text, head);
+    let found = usv_range_to_bytes(text, now.anchor.start, now.anchor.end);
+    if now.state != AnchorState::Attached || found != Some((at.start, at.end)) {
+        return Err(NotCertain::Edited);
+    }
+    let head = (head, text);
+    let start = follow_back(anchor, head, at.clone(), parents, text_of, MAX_COMPARED)?;
+    if start != was {
+        return Err(NotCertain::Edited);
+    }
+    Ok((now.anchor, at))
+}
+
+/// Follow the anchored text from `at` in `HEAD` back to the anchor's revision, through all
+/// revisions in between, unless they have more than `max_compared` bytes. Returns where it
+/// is there.
+fn follow_back(
+    anchor: &Anchor,
+    (head, text): (&str, &str),
+    at: Range<usize>,
+    parents: impl Fn(&str) -> Option<Vec<String>>,
+    text_of: impl Fn(&str) -> Option<String>,
+    max_compared: usize,
+) -> Result<Range<usize>, NotCertain> {
+    let mut compared = 0;
+    let until = ancestors(&anchor.rev, &parents);
+    let mut origin = None;
+    let mut seen = HashSet::new();
+    let mut found = vec![(head.to_string(), text.to_string(), at)];
+    while let Some((rev, text, at)) = found.pop() {
+        let parents = parents(&rev).ok_or(NotCertain::MissingRevision)?;
+        for parent in &parents {
+            let older = text_of(parent).ok_or(NotCertain::MissingRevision)?;
+            compared += older.len();
+            if compared > max_compared {
+                return Err(NotCertain::TooManyRevisions);
+            }
+            let was = match only_match(&older, &anchor.exact) {
+                Ok(was) => was,
+                // A merge can have it from its other parent.
+                Err(NotCertain::Gone) if parents.len() > 1 && *parent != anchor.rev => continue,
+                // It was removed or changed, and then there was text like it again.
+                Err(NotCertain::Gone) => return Err(NotCertain::Edited),
+                Err(_) => return Err(NotCertain::WasRepeated),
+            };
+            if moved_span(&older, &text, was.clone()) != Some(at.clone()) {
+                return Err(NotCertain::Edited);
+            }
+            if *parent == anchor.rev {
+                origin = Some(was);
+            } else if !until.contains(parent) && seen.insert(parent.clone()) {
+                found.push((parent.clone(), older, was));
+            }
+        }
+    }
+    origin.ok_or(NotCertain::NotBasedOn)
+}
+
+/// `rev` and its ancestors, as far as they are here.
+fn ancestors(rev: &str, parents: impl Fn(&str) -> Option<Vec<String>>) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut stack = vec![rev.to_string()];
+    while let Some(id) = stack.pop() {
+        if !found.contains(&id) {
+            stack.extend(parents(&id).unwrap_or_default());
+            found.insert(id);
+        }
+    }
+    found
+}
+
+/// The only place where `exact` occurs in `text`, ignoring differences in whitespace.
+fn only_match(text: &str, exact: &str) -> Result<Range<usize>, NotCertain> {
+    match matches_up_to_two(text, exact).as_slice() {
+        [] => Err(NotCertain::Gone),
+        [only] => Ok(only.clone()),
+        _ => Err(NotCertain::Repeated),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anchor::build_anchor;
+
+    /// An anchor on the first `exact` in `text`, which revision `rev` has.
+    fn anchor_on(text: &str, rev: &str, exact: &str) -> Anchor {
+        let start = text[..text.find(exact).unwrap()].chars().count();
+        build_anchor(text, rev, start, start + exact.chars().count())
+    }
+
+    /// Revisions with their ID, parents and text. The last one is `HEAD`.
+    type History<'a> = [(&'a str, &'a [&'a str], &'a str)];
+
+    fn locate(history: &History, anchor: &Anchor) -> Result<(Anchor, Range<usize>), NotCertain> {
+        let (head, _, text) = *history.last().unwrap();
+        let find = |rev: &str| history.iter().find(|(id, ..)| *id == rev);
+        let parents = |rev: &str| {
+            let (_, parents, _) = find(rev)?;
+            Some(parents.iter().map(|id| id.to_string()).collect())
+        };
+        let text_of = |rev: &str| Some(find(rev)?.2.to_string());
+        locate_rejected(anchor, (head, text), "", parents, text_of)
+    }
+
+    /// Where the first `exact` of `texts[0]` is in the last of `texts`, each committed on the
+    /// one before.
+    fn follow(texts: &[&str], exact: &str) -> Result<(Anchor, Range<usize>), NotCertain> {
+        let ids: Vec<String> = (0..texts.len()).map(|i| i.to_string()).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let history: Vec<_> = (0..texts.len())
+            .map(|i| (ids[i], &ids[i.saturating_sub(1)..i], texts[i]))
+            .collect();
+        locate(&history, &anchor_on(texts[0], "0", exact))
+    }
+
+    #[test]
+    fn text_that_was_kept_is_found() {
+        for (texts, exact, before) in [
+            // HEAD is still the anchor's revision.
+            (&["Fox\n\nCat\n"][..], "Fox", ""),
+            // Two copies, but the text is as it was.
+            (&["Cat\n\nFox\n\nCat\n"], "Cat", ""),
+            (&["Fox\n\nCat\n", "Dog\n\nCat\n", "Fox\n\nCat\n"], "Fox", ""),
+            // It moved down, and what is next to it was edited.
+            (
+                &[
+                    "Écoute 🦊: 10 €.\n",
+                    "Été 🧦\n\nÉcoute 🦊: 10 €.\n",
+                    "Été 🧦\n\nÉcoute 🦊: 10 £.\n",
+                ],
+                "10",
+                "Été 🧦\n\nÉcoute 🦊: ",
+            ),
+            // Wrapped differently.
+            (
+                &["The quick fox ran.\n", "The quick\nfox ran.\n\nMore.\n"],
+                "quick fox",
+                "The ",
+            ),
+        ] {
+            let (anchor, at) = follow(texts, exact).unwrap();
+            let head = texts[texts.len() - 1];
+            assert_eq!(at.start, before.len(), "{texts:?}");
+            assert!(head.starts_with(before));
+            assert_eq!(crate::reanchor::normalize_ws(&head[at.clone()]), exact);
+            // The anchor is for HEAD, and in characters.
+            assert_eq!(anchor.rev, (texts.len() - 1).to_string());
+            let bytes = usv_range_to_bytes(head, anchor.start, anchor.end);
+            assert_eq!(bytes, Some((at.start, at.end)));
+            assert_eq!(anchor.exact, exact);
+        }
+    }
+
+    #[test]
+    fn text_that_may_be_other_text_is_not_found() {
+        use NotCertain::*;
+        for (texts, exact, why) in [
+            // It was edited or removed.
+            (&["Cost: 10.\n", "Cost: 12.\n"][..], "10", Gone),
+            (&["Fox\n\nCat\n", "Cat\n"], "Fox", Gone),
+            // It is now part of a longer number.
+            (&["Cost: $10\n", "Cost: $100\n"], "10", Edited),
+            // There is a second copy, or were two all along.
+            (&["Fox\n\nCat\n", "Fox\n\nCat\n\nFox\n"], "Fox", Repeated),
+            (
+                &["Fox\n\nCat\n", "Fox\n\nCat\n\nThe Fox\n"],
+                "Fox",
+                Repeated,
+            ),
+            (&["a b\n\nCat\n", "a b\n\nCat\n\na\nb\n"], "a b", Repeated),
+            (&["Fox\n\nFox\n", "Fox\n\nFox\n\nCat\n"], "Fox", Repeated),
+            // One of two copies was removed.
+            (&["Fox\n\nFox\n", "Cat\n\nFox\n"], "Fox", WasRepeated),
+            // A copy was made, and then the original removed. The first and the last look
+            // as if something was inserted before it.
+            (
+                &["Fox\n", "Fox\n\nNew\n\nFox\n", "New\n\nFox\n"],
+                "Fox",
+                WasRepeated,
+            ),
+            (
+                &[
+                    "A 10.\nB.\n\nCat\n",
+                    "A 10.\nB.\n\nCat\n\nA 10.\nB.\n",
+                    "Cat\n\nA 10.\nB.\n",
+                ],
+                "10",
+                WasRepeated,
+            ),
+            // The original was edited or removed, and then there was other text like it.
+            (
+                &[
+                    "Limit: 10\n\nCat\n",
+                    "Limit: 12\n\nCat\n",
+                    "Limit: 12\n\nLimit: 10\n\nCat\n",
+                ],
+                "10",
+                Edited,
+            ),
+            (
+                &["Fox\n\nCat\n", "Cat\n", "Dog\n\nFox\n\nCat\n"],
+                "Fox",
+                Edited,
+            ),
+            // All in one revision.
+            (
+                &["Fox\n\nCat\n\nEel\n", "Cat\n\nEel\n\nFox\n"],
+                "Fox",
+                Edited,
+            ),
+        ] {
+            assert_eq!(follow(texts, exact).unwrap_err(), why, "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn text_is_followed_through_merges() {
+        use NotCertain::*;
+        let (base, original) = ("Fox\n", "Fox\n\nCat\n");
+        for (history, expected) in [
+            // The other side never had the text, or kept it.
+            (
+                &[
+                    ("base", &[][..], "Eel\n"),
+                    ("made", &["base"], "Fox\n\nEel\n"),
+                    ("side", &["base"], "Eel\n\nDog\n"),
+                    ("head", &["made", "side"], "Fox\n\nEel\n\nDog\n"),
+                ][..],
+                Ok(0..3),
+            ),
+            (
+                &[
+                    ("base", &[], base),
+                    ("made", &["base"], original),
+                    ("side", &["base"], "New\n\nFox\n"),
+                    ("head", &["made", "side"], "New\n\nFox\n\nCat\n"),
+                ],
+                Ok(5..8),
+            ),
+            // Both sides are based on the anchor's revision.
+            (
+                &[
+                    ("made", &[], original),
+                    ("a", &["made"], "New\n\nFox\n\nCat\n"),
+                    ("b", &["made"], "Fox\n\nCat\n\nDog\n"),
+                    ("head", &["a", "b"], "New\n\nFox\n\nCat\n\nDog\n"),
+                ],
+                Ok(5..8),
+            ),
+            // On the other side, the original was replaced by a copy.
+            (
+                &[
+                    ("base", &[], base),
+                    ("made", &["base"], original),
+                    ("copied", &["base"], "Fox\n\nNew\n\nFox\n"),
+                    ("side", &["copied"], "New\n\nFox\n"),
+                    ("head", &["made", "side"], "New\n\nFox\n\nCat\n"),
+                ],
+                Err(WasRepeated),
+            ),
+            (
+                &[
+                    ("base", &[], base),
+                    ("made", &["base"], original),
+                    ("edited", &["base"], "Fix\n"),
+                    ("side", &["edited"], "Fix\n\nFox\n"),
+                    ("head", &["side", "made"], "Fix\n\nFox\n\nCat\n"),
+                ],
+                Err(Edited),
+            ),
+            // HEAD isn't based on the anchor's revision.
+            (
+                &[
+                    ("base", &[], base),
+                    ("made", &["base"], original),
+                    ("head", &["base"], "New\n\nFox\n"),
+                ],
+                Err(NotBasedOn),
+            ),
+            // Not all revisions are here.
+            (
+                &[
+                    ("made", &[], original),
+                    ("head", &["gone"], "New\n\nFox\n\nCat\n"),
+                ],
+                Err(MissingRevision),
+            ),
+            (&[("head", &[], original)], Err(MissingRevision)),
+        ] {
+            let made = history.iter().find(|(id, ..)| *id == "made");
+            let text = made.map_or(original, |(.., text)| text);
+            let found = locate(history, &anchor_on(text, "made", "Fox"));
+            assert_eq!(found.map(|(_, at)| at), expected, "{history:?}");
+        }
+    }
+
+    /// The editor makes anchors on the file, naming HEAD.
+    #[test]
+    fn an_anchor_made_on_the_file_is_found_only_in_that_text() {
+        let (text, raw) = ("Cat\n\nFox\n", "Cat\r\n\r\nFox\r\n");
+        let on_file = anchor_on(raw, "head", "Fox");
+        assert_eq!(on_file.start, 7);
+        let locate_in = |raw: &str, anchor: &Anchor| {
+            let head = ("head", text);
+            locate_rejected(anchor, head, raw, |_| Some(vec![]), |_| None).map(|(_, at)| at)
+        };
+        assert_eq!(locate_in(raw, &on_file), Ok(5..8));
+
+        // The text was there twice, and the copy wasn't committed.
+        let copy = Anchor {
+            start: 10,
+            end: 13,
+            ..anchor_on(text, "head", "Fox")
+        };
+        assert_eq!(locate_in(text, &copy), Err(NotCertain::Uncommitted));
+        let history = [
+            ("head", &[][..], text),
+            ("new", &["head"], "Cat\n\nFox\n\nEel\n"),
+        ];
+        assert_eq!(
+            locate(&history, &copy).unwrap_err(),
+            NotCertain::Uncommitted
+        );
+    }
+
+    #[test]
+    fn a_long_history_is_not_followed_to_its_end() {
+        let texts = ["Fox\n", "Fox\n\na\n", "Fox\n\nb\n"];
+        let follow = |max_compared| {
+            follow_back(
+                &anchor_on(texts[0], "0", "Fox"),
+                ("2", texts[2]),
+                0..3,
+                |rev| {
+                    Some(
+                        rev.parse::<usize>()
+                            .unwrap()
+                            .checked_sub(1)
+                            .map(|n| n.to_string())
+                            .into_iter()
+                            .collect(),
+                    )
+                },
+                |rev| Some(texts[rev.parse::<usize>().unwrap()].to_string()),
+                max_compared,
+            )
+        };
+        let len = texts[0].len() + texts[1].len();
+        assert_eq!(follow(len), Ok(0..3));
+        assert_eq!(follow(len - 1), Err(NotCertain::TooManyRevisions));
+    }
+
+    /// Edits a document at random, one paragraph in each revision, while keeping track of
+    /// which paragraph the suggestion was made on. Whatever is found has to be that.
+    #[test]
+    fn no_other_paragraph_is_ever_found() {
+        const WORDS: [&str; 6] = ["Limit: 10", "Limit: 12", "Fox", "Fox 10", "Cat\nEel", "A"];
+        let mut state = 7u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let (mut kept, mut refused) = (0, 0);
+        for round in 0..4_000 {
+            let mut next = 0;
+            let mut new = |text: &str| {
+                next += 1;
+                (next, text.to_string())
+            };
+            let mut doc: Vec<_> = (0..1 + random(4)).map(|_| new(WORDS[random(6)])).collect();
+            let text_of = |doc: &[(i32, String)]| {
+                let texts: Vec<&str> = doc.iter().map(|(_, text)| text.as_str()).collect();
+                texts.join("\n\n") + "\n"
+            };
+            let made_on = random(doc.len());
+            let original = doc[made_on].clone();
+            let start: usize = doc[..made_on].iter().map(|(_, text)| text.len() + 2).sum();
+            let mut texts = vec![text_of(&doc)];
+            for _ in 0..1 + random(4) {
+                let (at, to) = (random(doc.len()), random(doc.len() + 1));
+                match random(5) {
+                    0 => doc.insert(to, new(WORDS[random(6)])),
+                    1 => doc.insert(to, new(&doc[at].1.clone())),
+                    2 if doc.len() > 1 => drop(doc.remove(at)),
+                    3 => {
+                        // The same words again aren't an edit.
+                        let edited = new(WORDS[random(6)]);
+                        if edited.1 != doc[at].1 {
+                            doc[at] = edited;
+                        }
+                    }
+                    _ => {
+                        let moved = doc.remove(at);
+                        doc.insert(to.min(doc.len()), moved);
+                    }
+                }
+                texts.push(text_of(&doc));
+            }
+            let anchor = build_anchor(&texts[0], "0", start, start + original.1.len());
+            let history: Vec<(String, Vec<String>, String)> = (0..texts.len())
+                .map(|i| {
+                    let parents = i.checked_sub(1).map(|i| i.to_string());
+                    (
+                        i.to_string(),
+                        parents.into_iter().collect(),
+                        texts[i].clone(),
+                    )
+                })
+                .collect();
+            let head = history.last().unwrap();
+            let find = |rev: &str| history.iter().find(|(id, ..)| id == rev);
+            let found = locate_rejected(
+                &anchor,
+                (&head.0, &head.2),
+                "",
+                |rev| Some(find(rev)?.1.clone()),
+                |rev| Some(find(rev)?.2.clone()),
+            );
+            let Ok((_, at)) = found else {
+                refused += 1;
+                continue;
+            };
+            kept += 1;
+            // If the whole text is as it was, the suggestion does what it was made for.
+            if texts[0] == head.2 {
+                assert_eq!(at.start, start);
+                continue;
+            }
+            let index = doc.iter().position(|(id, _)| *id == original.0);
+            let index = index.unwrap_or_else(|| panic!("{round}: {texts:?}"));
+            let now: usize = doc[..index].iter().map(|(_, text)| text.len() + 2).sum();
+            assert_eq!(at, now..now + original.1.len(), "{round}: {texts:?}");
+        }
+        assert!(kept > 300 && refused > 300, "{kept} {refused}");
+    }
+}
