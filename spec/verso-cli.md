@@ -78,6 +78,8 @@ Suggestions: <N> pending, <N> applied
 
 The working copy is `modified` if its canonicalized text differs from HEAD's, or if any asset is **new**, **modified** or **de-referenced** (spec §23.7): then `verso commit` records a new revision. A **missing** asset alone leaves it `clean`, as a commit records nothing for it. If the text is unchanged but the assets can't be checked, for example because one can't be read, it is `unknown`.
 
+`Comments` counts threads, not replies. A thread is active or resolved as its first comment is, whatever the status of its replies. A reply whose thread is missing counts as a thread of its own. The active ones are the `open_comments` of `verso mcp`.
+
 **Errors:** The assets can't be checked → the output above without them, then the reason (exit 1).
 
 ## `verso log [--limit <n>] [--oneline]`
@@ -213,7 +215,7 @@ Create merge revision using sentinel contributor `verso-merge` and message `auto
 
 ## `verso comment [<stem>.md] list [--all]`
 
-List comments. Default: active only. `--all` includes resolved ones. Re-anchor to current HEAD for display. `[STALE]` and `[ORPHANED]` mark comments whose anchored text changed or is gone (spec §14, §15.2).
+List comments and replies. Default: only the active ones in active threads (see `verso status`), so a reply in a resolved thread is left out. `--all` includes everything. Re-anchor to current HEAD for display. `[STALE]` and `[ORPHANED]` mark comments whose anchored text changed or is gone (spec §14, §15.2).
 
 ## `verso suggest [<stem>.md] list [--all]`
 

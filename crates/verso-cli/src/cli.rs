@@ -915,9 +915,9 @@ enum CommentAction {
         #[arg(long)]
         reply_to: Option<String>,
     },
-    /// List comments
+    /// List active comments (use --all to include resolved threads)
     List {
-        /// Include resolved comments
+        /// Include resolved threads and their replies
         #[arg(long)]
         all: bool,
     },
@@ -2038,7 +2038,7 @@ fn cmd_status(file: PathBuf) -> Result<()> {
     println!("Working copy: {working_copy}");
     println!(
         "Comments: {} active, {} resolved",
-        status.active_comments, status.resolved_comments
+        status.open_threads, status.resolved_threads
     );
     println!(
         "Suggestions: {} pending, {} applied",

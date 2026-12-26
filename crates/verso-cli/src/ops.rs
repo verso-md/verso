@@ -685,9 +685,9 @@ pub(crate) struct Status {
     pub(crate) message: Option<String>,
     /// Whether the text differs from `head`, or `assets` has changes to commit.
     pub(crate) modified: bool,
-    /// Replies included.
-    pub(crate) active_comments: usize,
-    pub(crate) resolved_comments: usize,
+    /// As in [`ReviewStatus`].
+    pub(crate) open_threads: usize,
+    pub(crate) resolved_threads: usize,
     pub(crate) pending_suggestions: usize,
     pub(crate) accepted_suggestions: usize,
     /// `None` if the assets can't be checked, for the reason in `assets_error`.
@@ -719,9 +719,14 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
         let text_modified = head_rev.content_hash != canon::content_hash(&canonical);
 
         let comments = store.read_comments()?;
-        let count = |obj_type: &str, status: &str| {
+        let threads = threads(&comments, &[], true);
+        let count_threads = |status: &str| {
+            let counted = |thread: &&Thread| thread.comment.status == status;
+            threads.iter().filter(counted).count()
+        };
+        let count_suggestions = |status: &str| {
             let counted = |obj: &&serde_json::Value| {
-                is_type(obj, obj_type) && obj.get("status").and_then(|v| v.as_str()) == Some(status)
+                is_type(obj, "suggestion") && text(obj, "status").as_deref() == Some(status)
             };
             comments.iter().filter(counted).count()
         };
@@ -737,10 +742,10 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             head,
             author: format_contributor_display(store, &head_rev.contributor),
             modified,
-            active_comments: count("comment", "active"),
-            resolved_comments: count("comment", "resolved"),
-            pending_suggestions: count("suggestion", "pending"),
-            accepted_suggestions: count("suggestion", "accepted"),
+            open_threads: count_threads("active"),
+            resolved_threads: count_threads("resolved"),
+            pending_suggestions: count_suggestions("pending"),
+            accepted_suggestions: count_suggestions("accepted"),
             assets,
             assets_error,
             message: head_rev.message,
@@ -1016,17 +1021,23 @@ pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Log> {
     })
 }
 
-/// The active comments, or with `all` the resolved and deleted ones too.
+/// The active comments in open threads, or with `all` every comment, in the order
+/// they are stored.
 pub(crate) fn list_comments(store: &Store, all: bool) -> OpResult<Vec<CommentInfo>> {
     run(|_| {
         let _guard = store.read_lock()?;
         let comments = store.read_comments()?;
         let contributors = store.read_contributors().unwrap_or_default();
+        let open: HashSet<String> = threads(&comments, &[], false)
+            .into_iter()
+            .flat_map(|thread| std::iter::once(thread.comment).chain(thread.replies))
+            .map(|comment| comment.id)
+            .collect();
         Ok(comments
             .iter()
             .filter(|obj| is_type(obj, "comment"))
             .map(|obj| CommentInfo::read(obj, &contributors))
-            .filter(|comment| all || comment.status == "active")
+            .filter(|comment| all || open.contains(&comment.id))
             .collect())
     })
 }
@@ -4504,6 +4515,16 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(review_status(&store).unwrap().value.open_threads, 2);
+
+        // `status` and `list_comments` go by thread too.
+        let status = status(&store).unwrap().value;
+        assert_eq!((status.open_threads, status.resolved_threads), (2, 1));
+        let listed = |all| -> Vec<String> {
+            let comments = list_comments(&store, all).unwrap().value;
+            comments.into_iter().map(|c| c.id).collect()
+        };
+        assert_eq!(listed(false), ["late", "b", "a", "open", "lost"]);
+        assert_eq!(listed(true).len(), 8);
     }
 
     /// Records from before `type` and `thread_id`, and from other programs.
@@ -5528,6 +5549,7 @@ pub(crate) mod tests {
         }
         assert_eq!(list_comments(&store, false).unwrap().value.len(), 3);
         resolve_thread(&store, &root, AGENT).unwrap();
+        assert!(list_comments(&store, false).unwrap().value.is_empty());
 
         // Without its thread, it is listed as one.
         let path = store.verso_dir().join("comments.jsonl");
