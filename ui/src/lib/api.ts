@@ -189,12 +189,13 @@ export type WriteIdentity = ContributorIdentity & { configured?: boolean };
 /**
  * Identity fields for a write's JSON body. In the body rather than in
  * `X-Contributor-*` headers, because fetch throws on a header value outside
- * Latin-1 (e.g. the name 李雷). None for an identity the server configured
- * (`configured: true`): the local server attributes writes to its config.toml
- * author anyway.
+ * Latin-1 (e.g. the name 李雷). Also sent for the author the server configured
+ * (`configured: true`): the server uses its config.toml author if there still is
+ * one, but that can have been removed since the page got it. The write is then by
+ * the author the page shows, not `anonymous`.
  */
 export function identityFields(identity?: WriteIdentity): { author_name?: string; author_email?: string } {
-  if (!identity || identity.configured) return {};
+  if (!identity) return {};
   return { author_name: identity.name, author_email: identity.email };
 }
 
