@@ -158,6 +158,7 @@ pub(crate) mod check {
 mod tests {
     use super::*;
     use apollo_compiler::ast::OperationType;
+    use apollo_compiler::schema::{ComponentOrigin, ExtendedType};
     use apollo_compiler::validation::Valid;
     use apollo_compiler::{ExecutableDocument, Schema};
     use serde_json::{json, Value};
@@ -207,6 +208,51 @@ mod tests {
             ExecutableDocument::parse_and_validate(&schema, example, "example.graphql")
                 .unwrap_or_else(|e| panic!("{example}\n{e}"));
         }
+    }
+
+    /// `schema.graphql` is the same schema in one file, with the usual names for the root
+    /// types, as some code generators need.
+    #[test]
+    fn test_the_document_api_in_one_file_is_up_to_date() {
+        let rename = |name: &str| {
+            check::read_spec(name)
+                .replace("QueryRoot", "Query")
+                .replace("MutationRoot", "Mutation")
+                .replace("SubscriptionRoot", "Subscription")
+        };
+        let mut schema = Schema::builder()
+            .parse(rename("sync.graphql"), "sync.graphql")
+            .parse(rename("api/verso.graphqls"), "verso.graphqls")
+            .build()
+            .unwrap();
+        // Move what the extensions add into the types.
+        let roots = schema.schema_definition.make_mut();
+        for root in [
+            &mut roots.query,
+            &mut roots.mutation,
+            &mut roots.subscription,
+        ] {
+            root.as_mut().unwrap().origin = ComponentOrigin::Definition;
+        }
+        for ty in schema.types.values_mut() {
+            if let ExtendedType::Object(object) = ty {
+                for field in object.make_mut().fields.values_mut() {
+                    field.origin = ComponentOrigin::Definition;
+                }
+            }
+        }
+        let expected = format!(
+            "# Generated from ../sync.graphql and verso.graphqls. Don't edit it: see README.md.\n\n{schema}"
+        );
+        assert!(!expected.contains("\nextend "));
+        if std::env::var_os("UPDATE_API_SCHEMA").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/api/schema.graphql");
+            std::fs::write(path, &expected).unwrap();
+        }
+        assert!(
+            check::read_spec("api/schema.graphql") == expected,
+            "spec/api/schema.graphql is out of date; run this test with UPDATE_API_SCHEMA=1"
+        );
     }
 
     /// The table in the document API's README has every API route of `verso serve`,
@@ -272,7 +318,6 @@ mod tests {
     /// same, so that the daemon can have both.
     #[test]
     fn test_the_document_api_fits_the_daemon() {
-        use apollo_compiler::schema::ExtendedType;
         let api = document_api();
         let sdl = crate::graphql::sdl();
         let daemon = Schema::parse_and_validate(sdl, "daemon.graphql").unwrap();
