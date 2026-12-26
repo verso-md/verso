@@ -95,7 +95,7 @@ verso new draft.md
 
 This creates a `.verso.draft/` directory alongside your file (the suffix matches the document's filename stem), stores the initial revision, and sets `draft.md` as your working copy.
 
-> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`.
+> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves.
 
 ### Edit and commit
 
@@ -311,7 +311,7 @@ The changes are recorded as yours. Use `"args": ["mcp", "--agent", "claude"]` to
 | Command | What it does |
 |---------|--------------|
 | `verso pack [FILE] [--output <PATH>]` | Write the document, its history, comments and suggestions to a portable bundle: `<stem>.verso`, or the path you give. Merge one that comes back with `verso merge --from` |
-| `verso unpack <BUNDLE>` | Recreate the document and its store next to a `.verso` bundle |
+| `verso unpack <BUNDLE>` | Recreate the document and its store next to a `.verso` bundle, and show who the next commit will be by |
 | `verso validate <FILE> [--strict] [--json]` | Check the store's structure, config, objects, HEAD, assets and comments, and warn about referenced assets missing from disk and `#fragment` links to missing headings. `--strict` fails on warnings; `--json` prints findings for CI |
 | `verso search <QUERY> [--dir <PATH>] [--json]` | Search the text of the documents you've used on this machine, or of those under a directory. Tolerates typos and shows the matching section and line. Quote phrases: `verso search '"token refresh"'` |
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |

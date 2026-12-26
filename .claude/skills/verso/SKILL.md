@@ -142,6 +142,8 @@ verso pack doc.md            # writes doc.verso (tar+zstd) alongside doc.md
 verso unpack doc.verso       # elsewhere: restores the store and checks out doc.md
 ```
 
+A bundle doesn't include the sender's `[author]`, so the recipient's commits are their own. `unpack` prints who the next commit will be by; `unpack --force` keeps the `[author]` of the store it replaces.
+
 To browse or edit a document with the viewer/editor UI instead of the CLI, start the local server:
 
 ```bash

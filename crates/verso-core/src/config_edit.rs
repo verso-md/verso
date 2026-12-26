@@ -57,6 +57,17 @@ impl ConfigEdit {
         Ok(())
     }
 
+    /// Remove `[author]` with everything in it, however it is written. Comments
+    /// above it stay.
+    pub fn remove_author(&mut self) -> Result<()> {
+        let marker = self.unused_marker();
+        let Some(author) = self.doc.get_mut("author") else {
+            return Ok(());
+        };
+        mark(author, &marker);
+        self.remove_marked(&marker)
+    }
+
     /// Add the remote `name`, or change it to have the URL and document ID of
     /// `remote`. Its `auto_push` is only changed if `remote` has one.
     pub fn set_remote(&mut self, name: &str, remote: &RemoteConfig) -> Result<()> {
@@ -191,12 +202,7 @@ impl ConfigEdit {
         if !self.section(name)?.is_some_and(|s| s.contains_key(key)) {
             return Ok(());
         }
-        let mut marker = "verso-removed".to_string();
-        let text = self.doc.to_string();
-        while text.contains(&marker) {
-            marker.push('-');
-        }
-
+        let marker = self.unused_marker();
         if let Some(section) = self.doc.get_mut(name).and_then(Item::as_inline_table_mut) {
             // Its entries can share a line.
             remove_inline(section, key);
@@ -219,6 +225,16 @@ impl ConfigEdit {
             }
         }
         Ok(())
+    }
+
+    /// A text for [`mark`] that isn't in the config yet.
+    fn unused_marker(&self) -> String {
+        let mut marker = "verso-removed".to_string();
+        let text = self.doc.to_string();
+        while text.contains(&marker) {
+            marker.push('-');
+        }
+        marker
     }
 
     /// Remove the lines that contain `marker`.
@@ -510,6 +526,33 @@ mod tests {
         assert_eq!(
             edited(text, |c| c.set_author(&author)),
             "[author]\nname = \"Bob\"\nemail = \"b@x\"\n# id\nx = 1\n"
+        );
+    }
+
+    #[test]
+    fn an_author_is_removed_however_it_is_written() {
+        let before = "# Ours\nspec_version = \"1.0\"\n";
+        let after = "\n# Merges\n[merge]\nauto_resolve = true\n# The end\n";
+        let ann = "name = \"Ann\", email = \"a@x\"";
+        for author in [
+            "\n[author] # who\nname = \"Ann\"\n# work\nemail = \"a@x\"\nx-a = 1\n".to_string(),
+            // Only half of one, and more than verso knows.
+            "\n[author]\nemail = \"a@x\"\n\n[author.x-more]\na = 1\n".to_string(),
+            "\n[author.x-more]\na = 1\n".to_string(),
+            "\n[[author]]\nname = \"Ann\"\n".to_string(),
+            format!("author = {{ {ann} }} # who\n"),
+            "author.name = \"Ann\"\nauthor.email = \"a@x\"\n".to_string(),
+            "author = \"Ann\"\n".to_string(),
+            String::new(),
+        ] {
+            let text = format!("{before}{author}{after}");
+            let removed = edited(&text, |c| c.remove_author());
+            assert_eq!(removed, format!("{before}{after}"), "{author}");
+        }
+        let last = "spec_version = \"1.0\"\n\n# Who\n[author]\nname = \"verso-removed\"\n";
+        assert_eq!(
+            edited(last, |c| c.remove_author()),
+            "spec_version = \"1.0\"\n\n# Who\n"
         );
     }
 

@@ -3040,7 +3040,7 @@ fn contributor_display(
 
 /// Where `resolve_author_identity` found the author identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthorSource {
+pub(crate) enum AuthorSource {
     /// `[author]` in the document's `config.toml`.
     Config,
     /// `VERSO_AUTHOR_NAME` / `VERSO_AUTHOR_EMAIL`.
@@ -3097,6 +3097,34 @@ fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSourc
     }
 
     fail!(NoAuthor, "author identity not configured (set [author] in this document's Verso config, set VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL, set [author] in ~/.verso/config.toml, or configure git user.name and user.email)")
+}
+
+/// Who the next write to a document will be recorded as.
+pub(crate) struct NextAuthor {
+    /// As in `verso log`, such as "Name <email>".
+    pub(crate) display: String,
+    pub(crate) source: AuthorSource,
+    /// Whether the document's config has a `contributor_id`, which is used
+    /// whatever the email is.
+    pub(crate) has_saved_id: bool,
+}
+
+/// What [`ensure_contributor`] would use, without writing anything.
+pub(crate) fn next_author(store: &Store, agent: Agent) -> Result<NextAuthor> {
+    let agent = agent.name()?;
+    let (name, email, source) = resolve_author_identity(store)?;
+    let saved = store.read_config()?.author;
+    let author = Contributor {
+        id: String::new(),
+        name,
+        email,
+        agent,
+    };
+    Ok(NextAuthor {
+        display: format_contributor_record(&author).unwrap_or(author.email),
+        source,
+        has_saved_id: saved.is_some_and(|a| a.contributor_id.is_some()),
+    })
 }
 
 /// The notice given when a git-config identity is first saved to a
