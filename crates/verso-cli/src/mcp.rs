@@ -52,7 +52,7 @@ const INSTRUCTIONS: &str = "Read, review and edit verso documents: Markdown file
 history, comments and suggestions. Call `read` to get a document's blocks, each with a token. Pass \
 a block's token as `anchor`, or some of its text as `exact`, to `comment`, `suggest` or `edit`. \
 `suggest` proposes a change for a person to decide on; `edit` changes the document and commits it, \
-and so does `accept`. Call `guide` with topic `mcp` for more.";
+and so does `accept`. If a result has `author_warning`, tell the user. Call `guide` with topic `mcp` for more.";
 
 /// Who changes, comments and decisions are by.
 #[derive(Clone)]

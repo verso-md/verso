@@ -155,6 +155,38 @@ fn bob_is_warned_in_a_copy_of_alices_store() {
     assert_eq!((stdout.as_str(), stderr.as_str()), ("no changes\n", ""));
 }
 
+/// The warning can't be written while the pipe is full, so the commit waits for
+/// that, and must not have recorded anything by then.
+#[cfg(unix)]
+#[test]
+fn the_warning_comes_before_the_revision() {
+    use std::io::Read;
+    let env = Env::new();
+    env.edit("bob");
+    let before = env.head("bob");
+    let (mut stderr, writer) = std::io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    let filling = std::thread::spawn(move || filler.write_all(&[b'.'; 1 << 20]).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let mut cmd = env.verso("Bob", "bob", &["commit", "-m", "edit"]);
+    let mut child = cmd.stdout(Stdio::null()).stderr(writer).spawn().unwrap();
+    // Also closes this process's copy of the pipe.
+    drop(cmd);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(env.head("bob"), before);
+
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).unwrap();
+    filling.join().unwrap();
+    // The two were written at the same time.
+    let text = text.replace('.', "");
+    assert!(child.wait().unwrap().success());
+    assert!(text.contains("warning: the author saved"));
+    assert_ne!(env.head("bob"), before);
+}
+
 #[test]
 fn every_kind_of_write_warns_once() {
     let env = Env::new();
@@ -313,28 +345,32 @@ fn mcp(mut cmd: Command, tools: &[(&str, Value)]) -> (Vec<Value>, String) {
 fn mcp_writes_warn_in_the_result_and_on_stderr() {
     let env = Env::new();
     let edit = json!({ "path": "plan.md", "edits": [{ "exact": "one", "replacement": "two" }] });
+    let mut dry_run = edit.clone();
+    dry_run["dry_run"] = json!(true);
     let tools = [
+        ("edit", dry_run),
         ("edit", edit),
         ("comment", json!({ "path": "plan.md", "text": "Hi" })),
         ("read", json!({ "path": "plan.md" })),
     ];
     let (results, stderr) = mcp(env.verso("Bob", "bob", &["mcp"]), &tools);
-    assert_eq!(results[0]["committed"], true);
-    for result in &results[..2] {
+    assert_eq!(results[0]["committed"], false);
+    assert_eq!(results[1]["committed"], true);
+    for result in &results[..3] {
         let warning = result["author_warning"].as_str().unwrap();
         assert!(warning.contains(ALICE), "{warning}");
         assert!(warning.contains("bob@example.com"), "{warning}");
     }
-    assert!(results[2].get("author_warning").is_none());
-    assert_eq!(stderr.matches("warning: the author saved").count(), 2);
+    assert!(results[3].get("author_warning").is_none());
+    assert_eq!(stderr.matches("warning: the author saved").count(), 3);
 
     // Not if the author was given for the session, or is the usual one.
     let bot = ["mcp", "--author", "Bot <bot@example.com>"];
     for (name, dir, args) in [("Bob", "bob", &bot[..]), ("Alice", "alice", &["mcp"])] {
         let env = Env::new();
         let (results, stderr) = mcp(env.verso(name, dir, args), &tools);
-        assert_eq!(results[0]["committed"], true);
-        assert!(results[0].get("author_warning").is_none());
+        assert_eq!(results[1]["committed"], true);
+        assert!(results[1].get("author_warning").is_none());
         assert_eq!(stderr, "");
     }
 }

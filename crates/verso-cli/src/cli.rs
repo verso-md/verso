@@ -1133,6 +1133,11 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Some(agent) = agent.or_else(|| std::env::var_os("VERSO_AGENT")) {
         let _ = AGENT.set(agent);
     }
+    // The MCP server must not wait for its client to read stderr.
+    if !matches!(cli.command, Command::Mcp { .. }) {
+        let show = |warning: &Notice| show_notices(std::slice::from_ref(warning), false);
+        let _ = ops::AUTHOR_WARNING_SINK.set(show);
+    }
 
     match cli.command {
         Command::New { file } => {
@@ -1797,10 +1802,13 @@ pub(crate) fn show_notices(notices: &[Notice], quiet: bool) {
 
 /// Show an operation's notices, and unwrap its result.
 fn finish<T>(result: ops::OpResult<T>, quiet: bool) -> Result<T> {
-    let (notices, result) = match result {
+    let (mut notices, result) = match result {
         Ok(outcome) => (outcome.notices, Ok(outcome.value)),
         Err(e) => (e.notices, Err(e.cause)),
     };
+    if ops::AUTHOR_WARNING_SINK.get().is_some() {
+        notices.retain(|notice| notice.kind != NoticeKind::Author);
+    }
     show_notices(&notices, quiet);
     result
 }
@@ -2095,7 +2103,7 @@ fn cmd_status(file: PathBuf) -> Result<()> {
     println!();
     match ops::next_author(&store, current_agent()) {
         Ok(next) => {
-            show_notices(&next.warnings, false);
+            show_notices(next.warning.as_slice(), false);
             println!(
                 "Next commit as: {} (from {})",
                 printable(&next.display),
@@ -6144,7 +6152,7 @@ async fn cmd_share_inner(
 fn show_author_before_share(store: &Store, file: &Path) {
     // Without an author, sharing works all the same.
     if let Ok(next) = ops::next_author(store, current_agent()) {
-        show_notices(&next.warnings, false);
+        show_notices(next.warning.as_slice(), false);
         eprintln!(
             "Author: {} (from {})",
             printable(&next.display),

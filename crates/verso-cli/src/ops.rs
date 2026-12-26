@@ -63,6 +63,7 @@ pub(crate) enum NoticeKind {
     /// once per document, so always show it.
     Identity,
     /// The document's saved author isn't the one the user would otherwise be.
+    /// Goes to [`AUTHOR_WARNING_SINK`] too.
     Author,
     /// The global document index could not be updated, or its database can't
     /// work as it should here.
@@ -78,6 +79,12 @@ pub(crate) enum NoticeKind {
     /// The text read has uncommitted changes.
     Uncommitted,
 }
+
+/// Shows a [`NoticeKind::Author`] at once, before the write it is about: what
+/// is recorded can't be given another author later. Set by the CLI, which then
+/// leaves these out when it shows the notices of the operation.
+pub(crate) static AUTHOR_WARNING_SINK: std::sync::OnceLock<fn(&Notice)> =
+    std::sync::OnceLock::new();
 
 impl Notice {
     pub(crate) fn new(kind: NoticeKind, message: impl Into<String>) -> Self {
@@ -3161,45 +3168,55 @@ pub(crate) struct NextAuthor {
     pub(crate) display: String,
     pub(crate) source: AuthorSource,
     /// The warning that a write would give about this author, if any.
-    pub(crate) warnings: Vec<Notice>,
+    pub(crate) warning: Option<Notice>,
 }
 
 /// What [`ensure_contributor`] would use, without writing anything.
 pub(crate) fn next_author(store: &Store, agent: Agent) -> Result<NextAuthor> {
     let agent = agent.name()?;
     let (name, email, source) = resolve_author_identity(store)?;
-    let mut warnings = Vec::new();
-    if source == AuthorSource::Config {
-        warn_if_unusual_author(store, &name, &email, &mut warnings);
-    }
+    let warning = match source {
+        AuthorSource::Config => unusual_author(store, &name, &email),
+        _ => None,
+    };
     let author = contributor_for(name, email, agent);
     let display = format_contributor_record(&author).unwrap_or(author.email);
     Ok(NextAuthor {
         display,
         source,
-        warnings,
+        warning,
     })
 }
 
-/// Warn, once per operation, if the author saved in the document's config has
-/// another email than the one that would be used without it. The store can be a
-/// copy of someone else's, from git for example. Never fails: the saved author
-/// is valid whatever the other sources have.
+/// Give the warning of [`unusual_author`], once per operation.
 fn warn_if_unusual_author(store: &Store, name: &str, email: &str, notices: &mut Vec<Notice>) {
     // Accepting a suggestion registers its author twice.
     if notices.iter().any(|n| n.kind == NoticeKind::Author) {
         return;
     }
+    if let Some(notice) = unusual_author(store, name, email) {
+        if let Some(show) = AUTHOR_WARNING_SINK.get() {
+            show(&notice);
+        }
+        notices.push(notice);
+    }
+}
+
+/// A warning if the author saved in the document's config has another email than
+/// the one that would be used without it. The store can be a copy of someone
+/// else's, from git for example. Never fails: the saved author is valid whatever
+/// the other sources have.
+fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
     let document = crate::terminal::printable_path(&store.working_copy_path());
     let saved = printable(&format!("{name} <{email}>"));
     let message = match find_author_identity(store, None) {
-        Ok(None) => return,
+        Ok(None) => return None,
         // IDs ignore case.
         Ok(Some((_, usual, _)))
             if objects::compute_contributor_id(&usual)
                 == objects::compute_contributor_id(email) =>
         {
-            return
+            return None
         }
         Ok(Some((usual_name, usual_email, source))) => {
             let user_config = crate::cli::user_config_path().unwrap_or_default();
@@ -3217,7 +3234,7 @@ fn warn_if_unusual_author(store: &Store, name: &str, email: &str, notices: &mut 
              normally use another: {e:#}"
         ),
     };
-    notices.push(Notice::new(NoticeKind::Author, message));
+    Some(Notice::new(NoticeKind::Author, message))
 }
 
 /// The notice given when a git-config identity is first saved to a

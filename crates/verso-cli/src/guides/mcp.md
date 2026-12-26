@@ -124,4 +124,5 @@ verso mcp --author "Review Bot <bot@example.com>"
 ```
 
 If a result has `author_warning`, the change was recorded as the author saved
-in the document, who may not be the user. Tell them.
+in the document, who may not be the user (with `dry_run`, it would be). Tell
+them.
