@@ -95,7 +95,7 @@ verso new draft.md
 
 This creates a `.verso.draft/` directory alongside your file (the suffix matches the document's filename stem), stores the initial revision, and sets `draft.md` as your working copy.
 
-> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`. With another email you count as another contributor, and earlier revisions keep the old one. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves. Edits made in the browser are by the same author, and the page asks who you are only if none is configured.
+> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`. `verso status` shows who the next commit will be by, and commands warn if the saved email isn't the one you would otherwise use, as in a copy of someone else's document. With another email you count as another contributor, and earlier revisions keep the old one. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves. Edits made in the browser are by the same author, and the page asks who you are only if none is configured.
 
 ### Edit and commit
 
@@ -288,7 +288,7 @@ verso apply edits.json --dry-run   # only show the diff
 verso status
 ```
 
-Shows the current revision, whether the working copy has uncommitted changes, and counts of comments and suggestions.
+Shows the current revision, whether the working copy has uncommitted changes, counts of comments and suggestions, and who your next commit will be by.
 
 ### Use verso from an AI app
 

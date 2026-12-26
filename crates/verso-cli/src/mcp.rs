@@ -3,7 +3,8 @@
 //! daemon.
 //!
 //! stdout carries only the protocol. What the CLI would tell the user
-//! ([`ops::Notice`]) goes to stderr.
+//! ([`ops::Notice`]) goes to stderr. A warning about the author is in the result
+//! too, as few clients show their user what is on stderr.
 
 use anyhow::{Context, Result};
 use rmcp::handler::server::common::schema_for_input;
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use verso_core::store::Store;
 
@@ -91,7 +92,12 @@ pub(crate) async fn run(identity: Identity) -> Result<()> {
         }
         drop(done);
     });
-    let result = serve(Server { identity, notices }).await;
+    let result = serve(Server {
+        identity,
+        notices,
+        author_warning: Arc::default(),
+    })
+    .await;
     // The thread is done once nothing has the sending end any more.
     let _ = tokio::time::timeout(LAST_NOTICES, all_written).await;
     result
@@ -113,6 +119,9 @@ struct Server {
     identity: Identity,
     /// To the thread that writes them to stderr.
     notices: SyncSender<Vec<Notice>>,
+    /// The warning about the author that the current call gave. Each call has
+    /// its own.
+    author_warning: Arc<OnceLock<String>>,
 }
 
 impl ServerHandler for Server {
@@ -140,12 +149,20 @@ impl ServerHandler for Server {
             let message = format!("unknown tool: {}", request.name);
             return Err(ErrorData::invalid_params(message, None));
         };
-        let server = self.clone();
+        let server = Server {
+            author_warning: Arc::default(),
+            ..self.clone()
+        };
+        let author_warning = server.author_warning.clone();
         let arguments = request.arguments.unwrap_or_default();
         // The operations wait for file locks, so not on the async threads.
         let result = tokio::task::spawn_blocking(move || (tool.call)(&server, arguments))
             .await
             .unwrap_or_else(|e| Err(ToolError::new(ErrorKind::Other, format!("{e}"))));
+        let result = match author_warning.get() {
+            Some(warning) => result.map(|result| with_author_warning(result, warning)),
+            None => result,
+        };
         Ok(result.unwrap_or_else(ToolError::into_result).into())
     }
 }
@@ -574,6 +591,9 @@ impl Server {
         };
         // `read` says so in its result, each time.
         notices.retain(|notice| notice.kind != NoticeKind::Uncommitted);
+        if let Some(warning) = notices.iter().find(|n| n.kind == NoticeKind::Author) {
+            let _ = self.author_warning.set(warning.message.clone());
+        }
         if !notices.is_empty() {
             let _ = self.notices.try_send(notices);
         }
@@ -790,6 +810,17 @@ fn reply(value: &impl Serialize) -> ToolResult {
     match serde_json::to_value(value) {
         Ok(value) => Ok(CallToolResult::structured(value)),
         Err(e) => Err(ToolError::new(ErrorKind::Other, format!("{e}"))),
+    }
+}
+
+/// Add `author_warning` to the object that a tool returned.
+fn with_author_warning(result: CallToolResult, warning: &str) -> CallToolResult {
+    match result.structured_content {
+        Some(Value::Object(mut fields)) => {
+            fields.insert("author_warning".to_string(), json!(warning));
+            CallToolResult::structured(Value::Object(fields))
+        }
+        _ => result,
     }
 }
 
@@ -1087,6 +1118,7 @@ mod tests {
                 quiet: true,
             },
             notices: sync_channel(MAX_WAITING_NOTICES).0,
+            author_warning: Arc::default(),
         };
         for tool in ["edit", "accept"] {
             let (_dir, store) = ops::tests::doc("one\n\ntwo\n");

@@ -122,3 +122,6 @@ to give the agent an identity of its own, add one of these to `args`:
 verso mcp --agent claude
 verso mcp --author "Review Bot <bot@example.com>"
 ```
+
+If a result has `author_warning`, the change was recorded as the author saved
+in the document, who may not be the user. Tell them.

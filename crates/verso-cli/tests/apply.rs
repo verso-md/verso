@@ -68,7 +68,10 @@ fn applies_edits_from_a_file_or_stdin() {
     let env = Env::new();
     std::fs::write(env.tmp.path().join("edits.json"), EDITS).unwrap();
     let out = env.run(&["apply", "edits.json", "-m", "Fix"], "");
-    assert!(out.starts_with('[') && out.ends_with("] Fix\n"), "{out}");
+    assert!(
+        out.starts_with('[') && out.ends_with("] Fix (as Alice <alice@example.com>)\n"),
+        "{out}"
+    );
     assert_eq!(env.text(), EDITED);
     assert_eq!(env.run(&["log", "--oneline"], "").lines().count(), 2);
 
