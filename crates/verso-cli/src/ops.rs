@@ -3120,8 +3120,13 @@ pub(crate) fn next_author(store: &Store, agent: Agent) -> Result<NextAuthor> {
         email,
         agent,
     };
+    let display = match format_contributor_record(&author) {
+        Some(display) => display,
+        None if author.email.is_empty() => "an author without a name or email".to_string(),
+        None => author.email,
+    };
     Ok(NextAuthor {
-        display: format_contributor_record(&author).unwrap_or(author.email),
+        display,
         source,
         has_saved_id: saved.is_some_and(|a| a.contributor_id.is_some()),
     })

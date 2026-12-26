@@ -68,6 +68,18 @@ impl ConfigEdit {
         self.remove_marked(&marker)
     }
 
+    /// Replace `[author]` with the one in `other`, or remove it if that has none.
+    /// Everything in it is kept, such as keys that verso doesn't know.
+    pub fn copy_author(&mut self, other: &ConfigEdit) -> Result<()> {
+        self.remove_author()?;
+        if let Some(author) = other.doc.get("author") {
+            let mut author = author.clone();
+            forget_position(&mut author);
+            self.doc.insert("author", author);
+        }
+        Ok(())
+    }
+
     /// Add the remote `name`, or change it to have the URL and document ID of
     /// `remote`. Its `auto_push` is only changed if `remote` has one.
     pub fn set_remote(&mut self, name: &str, remote: &RemoteConfig) -> Result<()> {
@@ -258,6 +270,17 @@ impl ConfigEdit {
             .parse()
             .context("failed to remove a setting from config.toml")?;
         Ok(())
+    }
+}
+
+/// Let the tables in `item` go where they are inserted, not where they were in
+/// the file they are from.
+fn forget_position(item: &mut Item) {
+    if let Item::Table(table) = item {
+        table.set_position(None);
+        for (_, inner) in table.iter_mut() {
+            forget_position(inner);
+        }
     }
 }
 
@@ -554,6 +577,29 @@ mod tests {
             edited(last, |c| c.remove_author()),
             "spec_version = \"1.0\"\n\n# Who\n"
         );
+    }
+
+    #[test]
+    fn a_copied_author_keeps_all_that_is_in_it() {
+        let to = "spec_version = \"1.0\"\n\n[author]\nname = \"Ann\"\nx-ann = 1\n\n\
+                  [merge]\nauto_resolve = true\n\n[remotes]\na = { url = \"a\" }\n";
+        let without = to.replace("[author]\nname = \"Ann\"\nx-ann = 1\n\n", "");
+        for author in [
+            "\n[author] # me\nname = \"Bob\"\n# work\nemail = \"b@x\"\nx-b = 1\n",
+            "\n[author]\nname = \"Bob\"\n\n[author.x-more]\na = 1\n",
+            "author = { name = \"Bob\", x-b = 1 }\n",
+            "author.name = \"Bob\"\nauthor.x-b = 1\n",
+        ] {
+            let from = format!("spec_version = \"1.0\"\n{author}\n[x-other]\nb = 1\n");
+            let from = ConfigEdit::parse(&from).unwrap();
+            let copied = edited(to, |c| c.copy_author(&from));
+            assert!(copied.contains(author), "{copied}");
+            assert!(!copied.contains("x-other"), "{copied}");
+            // Nor is it in the middle of another section.
+            assert_eq!(edited(&copied, |c| c.remove_author()), without);
+        }
+        let none = ConfigEdit::parse("spec_version = \"1.0\"\n").unwrap();
+        assert_eq!(edited(to, |c| c.copy_author(&none)), without);
     }
 
     #[test]

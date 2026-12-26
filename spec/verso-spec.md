@@ -1471,7 +1471,7 @@ These sections moved to the [Sync Protocol](verso-protocol.md), which is version
 
 ## 22.1 Overview
 
-A `.verso` bundle file is a portable, self-contained archive for sharing a document via email, file transfer, or any binary-capable channel. The bundle contains the complete store; the working copy is reconstructed from the HEAD content blob on unpack.
+A `.verso` bundle file is a portable, self-contained archive for sharing a document via email, file transfer, or any binary-capable channel. The bundle contains the complete store, except for the `[author]` in its `config.toml` (Section 22.5); the working copy is reconstructed from the HEAD content blob on unpack.
 
 - **File extension:** `.verso`
 - **MIME type:** `application/x-verso-bundle`
@@ -1550,8 +1550,8 @@ Restoring `<stem>.verso` to unpacked form in the same directory (the CLI's `vers
 
 1. Validate manifest format and version.
 2. Determine the stem from the bundle filename by stripping only the trailing `.verso` suffix (e.g., `foo.bar.verso` → stem `foo.bar`).
-3. Refuse to extract if `.verso.<stem>/` already exists. Implementations MUST abort unless the user has explicitly asked to replace the store, in which case the existing store is replaced entirely, except for its `[author]` (step 4).
-4. Extract archive contents into `.verso.<stem>/`. An `[author]` section in the bundle's `config.toml`, as in bundles from older implementations, MUST be ignored and MUST NOT be written to the store. If a store is replaced under step 3 and its `config.toml` has an `[author]`, the new store MUST keep that one. If it has none, or its `config.toml` can't be read, the new store has none.
+3. Refuse to extract if `.verso.<stem>/` already exists. Implementations MUST abort unless the user has explicitly asked to replace the store, in which case the existing store is replaced entirely, except for its `[author]` (step 4). Implementations MAY also keep its `[sync] excluded` and an `auto_push = false`.
+4. Extract archive contents into `.verso.<stem>/`. An `[author]` section in the bundle's `config.toml`, as in bundles from older implementations, MUST be ignored and MUST NOT be written to the store. If the bundle's `config.toml` isn't valid TOML, implementations MUST abort, as in step 5. If a store is replaced under step 3 and its `config.toml` has an `[author]`, the new store MUST keep that one. If it has none, or its `config.toml` can't be read, the new store has none.
 5. Verify integrity: all object hashes MUST match their filenames, and this applies to `asset-blobs/` entries as well as `objects/` — every asset blob's SHA256 MUST match its archive filename, regardless of whether it is referenced by the restored HEAD revision. Revision objects MUST have valid `rev_id` values and all referenced content blobs MUST be present. If any check fails, implementations MUST abort, remove the partially extracted `.verso.<stem>/`, and leave any pre-existing `<stem>.md` untouched.
 6. Check out the HEAD content blob to `<stem>.md`. If `<stem>.md` already exists and differs from the HEAD blob, warn but do not overwrite — the working copy is intentionally preserved. This applies even when the store was replaced under step 3: replacement affects the store only, not the working copy.
 7. Restore asset working copies from `asset-blobs/` according to the HEAD revision's asset list (Section 23). If an asset working copy already exists, apply the same "warn but do not overwrite" rule as the working copy.

@@ -86,7 +86,7 @@ impl Env {
         self.ok("Bob", &["commit", "-m", "by bob", doc]);
         self.ok("Bob", &["validate", doc]);
         let log = self.ok("Bob", &["log", doc, "--limit", "1"]);
-        String::from_utf8(log.stdout).unwrap()
+        stdout(&log)
     }
 }
 
@@ -98,6 +98,35 @@ fn succeed(cmd: &mut Command) -> Output {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8(out.stderr.clone()).unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+/// Write a bundle like `bundle`, with these as its last entries. Its own
+/// `config.toml` is left out if one of them has that name.
+fn add_entries(bundle: &Path, entries: &[(&str, &str)]) {
+    let tar = zstd::decode_all(std::fs::File::open(bundle).unwrap()).unwrap();
+    let mut changed = tar::Builder::new(Vec::new());
+    for entry in tar::Archive::new(&tar[..]).entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().into_owned();
+        if !entries.iter().any(|(name, _)| path == Path::new(name)) {
+            let mut header = entry.header().clone();
+            changed.append_data(&mut header, path, &mut entry).unwrap();
+        }
+    }
+    for (path, text) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        changed
+            .append_data(&mut header, path, text.as_bytes())
+            .unwrap();
+    }
+    let packed = zstd::encode_all(&changed.into_inner().unwrap()[..], 3).unwrap();
+    std::fs::write(bundle, packed).unwrap();
 }
 
 /// `config.toml` of a bundle.
@@ -151,21 +180,55 @@ fn the_recipients_revisions_are_theirs() {
 
     for stem in ["doc", "demo"] {
         let bundle = format!("bob/{stem}.verso");
-        let err = stderr(&env.ok("Bob", &["unpack", &bundle]));
+        let text = stdout(&env.ok("Bob", &["unpack", &bundle]));
         let config = env.config(&format!("bob/.verso.{stem}"));
         assert!(!config.contains("[author]"), "{config}");
         let note = format!(
-            "the next commit will be by {BOB} (from VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL)"
+            "The next commit will be by {BOB} (from VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL)"
         );
-        assert!(err.contains(&note), "{err}");
+        assert!(text.contains(&note), "{text}");
         let log = env.commit_as_bob(&format!("bob/{stem}.md"));
         assert!(log.contains(BOB) && !log.contains("Alice"), "{log}");
     }
 }
 
+/// macOS and Windows take some of these names for `config.toml`.
+#[test]
+fn an_entry_with_a_similar_name_brings_no_author() {
+    let author = "spec_version = \"1.0\"\n[author]\nname = \"Alice\"\nemail = \"alice@x\"\n";
+    for name in ["con\u{fb01}g.toml", "CONFIG.TOML", "./config.toml"] {
+        let env = Env::new();
+        env.send();
+        add_entries(&env.path("bob/doc.verso"), &[(name, author)]);
+        env.ok("Bob", &["unpack", "bob/doc.verso"]);
+        let config = env.config("bob/.verso.doc");
+        assert!(!config.contains("[author]"), "{name}: {config}");
+        let log = env.commit_as_bob("bob/doc.md");
+        assert!(log.contains(BOB), "{name}: {log}");
+    }
+}
+
+/// Whoever repairs it would otherwise commit as the sender.
+#[test]
+fn a_bundle_with_an_invalid_config_is_refused() {
+    let env = Env::new();
+    env.send();
+    let config = "[author]\nname = \"Alice\"\nemail = \"alice@x\"\nx = \n";
+    add_entries(&env.path("bob/doc.verso"), &[("config.toml", config)]);
+    let out = env.verso_as("Bob", &["unpack", "bob/doc.verso"]).output();
+    let out = out.unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("the bundle's config.toml can't be used"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(env.path("bob")).unwrap().count(), 1);
+}
+
 #[test]
 fn a_forced_unpack_keeps_the_author_of_the_replaced_store() {
-    let own = "[author]\nname = \"Work Bob\"\nemail = \"bob@work.example\"\n";
+    let own = "[author] # me\nname = \"Work Bob\"\nemail = \"bob@work.example\"\nx-role = 1\n";
     let half = "[author]\nemail = \"bob@work.example\"\n";
     let valid = "spec_version = \"1.0\"\n";
     for (old_config, is_kept) in [
@@ -187,17 +250,17 @@ fn a_forced_unpack_keeps_the_author_of_the_replaced_store() {
             std::fs::remove_file(&doc).unwrap();
 
             let out = env.ok("Bob", &["unpack", "--force", "bob/doc.verso"]);
-            let (config, err) = (env.config("bob/.verso.doc"), stderr(&out));
+            let (config, text) = (env.config("bob/.verso.doc"), stdout(&out));
             assert_eq!(config.contains(own), is_kept, "{old_config}: {config}");
-            assert_eq!(config.contains("[author]"), is_kept, "{config}");
+            assert_eq!(config.contains("author"), is_kept, "{config}");
             assert!(!config.contains("Alice"), "{config}");
             let expected = match is_kept {
                 true => "Work Bob <bob@work.example>",
                 false => BOB,
             };
             assert!(
-                err.contains(&format!("will be by {expected} (from")),
-                "{err}"
+                text.contains(&format!("will be by {expected} (from")),
+                "{text}"
             );
             let log = env.commit_as_bob("bob/doc.md");
             assert!(log.contains(expected), "{log}");
@@ -219,30 +282,44 @@ fn unpack_says_who_commits_and_how_to_change_it() {
 
     let git = "[user]\n\tname = Git Bob\n\temail = git@example.com\n";
     std::fs::write(env.path("home/.gitconfig"), git).unwrap();
-    let err = stderr(&succeed(&mut env.verso(&unpack)));
+    let text = stdout(&succeed(&mut env.verso(&unpack)));
     let by = "by Git Bob <git@example.com> (from git config)";
-    assert!(err.contains(by), "{err}");
+    assert!(text.contains(by), "{text}");
     let hint = format!("add an [author] with name and email to {config}\n");
-    assert!(err.contains(&hint), "{err}");
+    assert!(text.contains(&hint), "{text}");
 
     let user = "[author]\nname = \"User Bob\"\nemail = \"user@example.com\"\n";
     std::fs::write(env.path("home/config.toml"), user).unwrap();
-    let err = stderr(&succeed(&mut env.verso(&unpack)));
+    let text = stdout(&succeed(&mut env.verso(&unpack)));
     let by = "by User Bob <user@example.com> (from ~/.verso/config.toml)";
-    assert!(err.contains(by), "{err}");
+    assert!(text.contains(by), "{text}");
+
+    let mut blank = env.verso(&unpack);
+    blank
+        .env("VERSO_AUTHOR_NAME", "")
+        .env("VERSO_AUTHOR_EMAIL", "");
+    let text = stdout(&succeed(&mut blank));
+    let by = "by an author without a name or email (from VERSO_AUTHOR_NAME";
+    assert!(text.contains(by), "{text}");
 
     let mut as_agent = env.verso_as("Bob", &unpack);
-    let err = stderr(&succeed(as_agent.env("VERSO_AGENT", "claude")));
-    assert!(err.contains(&format!("by claude for {BOB} (from")), "{err}");
+    let text = stdout(&succeed(as_agent.env("VERSO_AGENT", "claude")));
+    assert!(
+        text.contains(&format!("by claude for {BOB} (from")),
+        "{text}"
+    );
 
     // The first commit saves the author and their ID.
     env.commit_as_bob("bob/doc.md");
-    let err = stderr(&succeed(&mut env.verso(&unpack)));
-    assert!(err.contains(&format!("by {BOB} (from {config})")), "{err}");
-    assert!(err.contains("and remove contributor_id\n"), "{err}");
+    let text = stdout(&succeed(&mut env.verso(&unpack)));
+    assert!(
+        text.contains(&format!("by {BOB} (from {config})")),
+        "{text}"
+    );
+    assert!(text.contains("and remove contributor_id\n"), "{text}");
 
     let quiet = env.ok("Bob", &["unpack", "--force", "--quiet", "bob/doc.verso"]);
-    assert_eq!(stderr(&quiet), "");
+    assert_eq!(stdout(&quiet) + &stderr(&quiet), "");
 }
 
 #[test]
@@ -263,6 +340,6 @@ fn a_bundle_without_an_author_can_be_merged() {
     );
     assert_eq!(env.config("alice/.verso.doc"), config);
     let log = env.ok("Alice", &["log", "alice/doc.md"]);
-    let log = String::from_utf8(log.stdout).unwrap();
+    let log = stdout(&log);
     assert!(log.contains(BOB) && log.contains("Alice <"), "{log}");
 }
