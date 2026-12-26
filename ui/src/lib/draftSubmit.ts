@@ -1,4 +1,4 @@
-import { DocumentFullError, HttpError, RateLimitedError, StaleRevisionError, UncommittedCopyError } from './api';
+import { AuthorChangedError, DocumentFullError, HttpError, RateLimitedError, StaleRevisionError, UncommittedCopyError } from './api';
 
 // Retry-safe submission of a comment/suggestion draft.
 //
@@ -104,6 +104,8 @@ export function describeSubmitError(e: unknown): SubmitErrorInfo {
   if (e instanceof UncommittedCopyError) return { message: e.message, retryable: true };
   // The message says when; resending after that wait can succeed.
   if (e instanceof RateLimitedError) return { message: e.message, retryable: true };
+  // The form shows the new author by now.
+  if (e instanceof AuthorChangedError) return { message: e.message, retryable: true };
   // 409 is excluded: without `from_rev` it means concurrent writers exhausted
   // the server's CAS retries, which a resend can get past.
   if (e instanceof HttpError && e.status >= 400 && e.status < 500 && e.status !== 409) {

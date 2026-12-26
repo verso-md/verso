@@ -1,5 +1,5 @@
 import { get } from 'svelte/store';
-import { DocumentFullError, RateLimitedError, resolveComment } from './api';
+import { explainsItself, resolveComment } from './api';
 import { comments, currentDocId, effectiveIdentity } from './stores';
 import type { Comment } from './types';
 
@@ -33,17 +33,14 @@ export async function resolveThread(root: Comment): Promise<void> {
 /**
  * Error text after resolving `total` threads, of which `reasons` failed. A
  * document-full rejection explains itself and says how to export the
- * document, and a rate-limit rejection says when to try again, so their text
- * is kept even when only some of the threads failed.
+ * document, a rate-limit rejection says when to try again, and a changed
+ * author is named, so their text is kept even when only some of the threads failed.
  */
 export function resolveFailureMessage(reasons: unknown[], total: number): string {
   const summary = reasons.length === total
     ? 'Failed to resolve.'
     : `Failed to resolve ${reasons.length} of ${total}.`;
-  const full = reasons.find(
-    (r): r is DocumentFullError | RateLimitedError =>
-      r instanceof DocumentFullError || r instanceof RateLimitedError,
-  );
+  const full = reasons.find(explainsItself);
   if (!full) return summary;
   return reasons.length === total ? full.message : `${summary} ${full.message}`;
 }

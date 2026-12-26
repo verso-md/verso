@@ -242,11 +242,16 @@ fn request(port: u16, method: &str, path: &str, body: &Value) -> Value {
 
 /// Send a request, and return the status and the JSON it answers with.
 fn send(port: u16, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    send_with(port, method, path, "", body)
+}
+
+/// [`send`] with more header lines, each ending in `\r\n`.
+fn send_with(port: u16, method: &str, path: &str, headers: &str, body: &Value) -> (u16, Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let body = body.to_string();
     write!(
         stream,
-        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{headers}\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
@@ -278,7 +283,7 @@ fn writes_are_by_the_configured_author(server: Server) {
         assert_eq!(author["email"], email);
         assert_eq!(author["source"], *source);
         assert_eq!(author["document_config"], ".verso.doc/config.toml");
-        let user_config = Path::new("~/.verso").join("config.toml");
+        let user_config = Path::new("~").join(".verso").join("config.toml");
         let name = match *source {
             "document" => ".verso.doc/config.toml",
             "environment" => "VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL",
@@ -358,4 +363,62 @@ fn a_blank_email_is_no_author() {
     let by = env.write_over_http(port, &page, &dana());
     let person = compute_contributor_id("environment@example.com");
     assert_eq!(by, [(); 3].map(|()| person.clone()));
+}
+
+/// A page that shows another author than the one configured by now is told so,
+/// and nothing is recorded.
+#[test]
+fn a_write_is_refused_if_the_page_shows_another_author() {
+    let env = Env::new(&["git"]);
+    let (_server, port, _) = env.start(Server::Serve);
+    let doc = request(port, "GET", "/api/doc", &Value::Null);
+    let git = doc["author"]["id"].as_str().unwrap().to_string();
+    let anchor = json!({
+        "rev": doc["head"], "start": 0, "end": 3, "exact": "one", "prefix": "", "suffix": "\n",
+    });
+    let new = json!({"body": "hi", "replacement": "uno", "anchor": anchor});
+    let post = |path: &str, shown: &str, mut body: Value| {
+        body.as_object_mut()
+            .unwrap()
+            .extend(dana().as_object().unwrap().clone());
+        let shown = format!("X-Verso-Shown-Author: {shown}\r\n");
+        send_with(port, "POST", &format!("/api/{path}"), &shown, &body)
+    };
+    let (status, comment) = post("comments", &git, new.clone());
+    assert_eq!((status, &comment["contributor"]), (201, &json!(git)));
+    let (status, suggestion) = post("suggestions", &git, new.clone());
+    assert_eq!(status, 201, "{suggestion}");
+
+    // Another command saves an author meanwhile.
+    let saved = "\n[author]\nname = \"Bob\"\nemail = \"bob@example.com\"\n";
+    std::fs::write(env.config_path(), env.config() + saved).unwrap();
+    let bob = compute_contributor_id("bob@example.com");
+    let store = |file: &str| std::fs::read(env.path("docs/.verso.doc").join(file)).unwrap();
+    let files = ["HEAD", "comments.jsonl", "contributors.jsonl"];
+    let before = files.map(store);
+    let id = |item: &Value| item["id"].as_str().unwrap().to_string();
+    let (comment, suggestion) = (id(&comment), id(&suggestion));
+    let save = json!({"content": "two\n", "base_rev": doc["head"]});
+    let edit = json!({
+        "base_rev": doc["head"], "edits": [{"anchor": anchor, "replacement": "two"}],
+    });
+    for (path, body) in [
+        ("comments".to_string(), &new),
+        (format!("comments/{comment}/resolve"), &json!({})),
+        ("suggestions".to_string(), &new),
+        (format!("suggestions/{suggestion}/accept"), &json!({})),
+        (format!("suggestions/{suggestion}/reject"), &json!({})),
+        ("doc".to_string(), &save),
+        ("doc/edits".to_string(), &edit),
+    ] {
+        for shown in [git.as_str(), "none"] {
+            let (status, answer) = post(&path, shown, body.clone());
+            assert_eq!(status, 409, "{path}: {answer}");
+            assert_eq!(answer["code"], "AUTHOR_CHANGED", "{path}");
+            assert_eq!(answer["author"]["id"], bob, "{path}");
+        }
+    }
+    assert!(files.map(store) == before);
+    let (status, answer) = post("doc", &bob, save);
+    assert_eq!(status, 200, "{answer}");
 }

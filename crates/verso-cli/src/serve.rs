@@ -1296,7 +1296,7 @@ struct DocResponse {
     author: Option<DocAuthor>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct DocAuthor {
     /// Contributor ID the person's writes are recorded under, as
     /// `resolve_author` computes it.
@@ -1474,14 +1474,49 @@ async fn get_doc(Doc(doc): Doc) -> impl IntoResponse {
 /// The identity a REST write was sent with (`X-Contributor-*` headers >
 /// request body fields), or a 400 for a malformed agent name or email. Handlers call
 /// this first, so such a request fails whatever else it would do.
-fn request_identity(headers: &HeaderMap, body: &BodyIdentity) -> Result<RequestIdentity, AppError> {
-    verso_core::identity::request_identity(headers, body)
-        .map_err(|e| BadRequestError(format!("{e:#}")).into())
+fn request_identity(headers: &HeaderMap, body: &BodyIdentity) -> Result<WriteIdentity, AppError> {
+    let request = verso_core::identity::request_identity(headers, body)
+        .map_err(|e| BadRequestError(format!("{e:#}")))?;
+    let shown_author = headers
+        .get(SHOWN_AUTHOR_HEADER)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_string());
+    Ok(WriteIdentity {
+        request,
+        shown_author,
+    })
 }
+
+/// The ID of the configured author that the page shows, or `none`. See
+/// [`resolve_author`].
+const SHOWN_AUTHOR_HEADER: &str = "x-verso-shown-author";
+
+/// What a REST write says about who it is by.
+struct WriteIdentity {
+    request: RequestIdentity,
+    /// The value of [`SHOWN_AUTHOR_HEADER`], if it was sent.
+    shown_author: Option<String>,
+}
+
+/// The author configured now is not the one the page showed when it sent a
+/// write. Maps to `409 Conflict`, with the author for the page to show.
+#[derive(Debug)]
+struct AuthorChangedError(DocAuthor);
+
+impl std::fmt::Display for AuthorChangedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let DocAuthor { name, email, .. } = &self.0;
+        write!(
+            f,
+            "the author is now {name} <{email}>; nothing was recorded"
+        )
+    }
+}
+
+impl std::error::Error for AuthorChangedError {}
 
 /// Resolve the contributor for a REST write (see [`resolve_author`]) and
 /// register it if new. Returns the contributor ID.
-fn resolve_and_register_author(store: &Store, identity: &RequestIdentity) -> Result<String> {
+fn resolve_and_register_author(store: &Store, identity: &WriteIdentity) -> Result<String> {
     let author = resolve_author(store, identity)?;
     register_author(store, &author)?;
     Ok(author.contributor.id)
@@ -1523,13 +1558,25 @@ fn find_author(store: &Store) -> Result<Option<(String, String, crate::ops::Auth
 /// Resolve the contributor for a REST write without registering it. The
 /// configured author overrides the request's name and email; the request's agent
 /// is added to it. This server's own `VERSO_AGENT` isn't (CLI reference §8.1).
-fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<WriteAuthor> {
+///
+/// Fails with [`AuthorChangedError`] if the request says that the page showed
+/// another configured author, or none.
+fn resolve_author(store: &Store, identity: &WriteIdentity) -> Result<WriteAuthor> {
     use verso_core::identity::{contributor_for, resolve_contributor};
-    let configured = find_author(store)?;
+    let WriteIdentity {
+        request,
+        shown_author,
+    } = identity;
+    let configured = find_author(store)?.map(|found| doc_author(store, found));
+    if let (Some(author), Some(shown)) = (&configured, shown_author) {
+        if author.id != *shown {
+            return Err(AuthorChangedError(author.clone()).into());
+        }
+    }
     let is_configured = configured.is_some();
     let contributor = match configured {
-        Some((name, email, _)) => contributor_for(name, email, identity.agent.clone()),
-        None => resolve_contributor(identity, None),
+        Some(author) => contributor_for(author.name, author.email, request.agent.clone()),
+        None => resolve_contributor(request, None),
     };
     Ok(WriteAuthor {
         contributor,
@@ -1537,11 +1584,11 @@ fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<WriteAuth
     })
 }
 
-/// [`find_author`] for the UI.
-fn doc_author(store: &Store) -> Result<Option<DocAuthor>> {
-    let Some((name, email, source)) = find_author(store)? else {
-        return Ok(None);
-    };
+/// What [`find_author`] found, for the UI.
+fn doc_author(
+    store: &Store,
+    (name, email, source): (String, String, crate::ops::AuthorSource),
+) -> DocAuthor {
     let person = verso_core::identity::contributor_for(name, email, None);
     let document_config = format!(".verso.{}/config.toml", store.stem);
     let user_config = crate::cli::user_config_path().unwrap_or_default();
@@ -1554,14 +1601,14 @@ fn doc_author(store: &Store) -> Result<Option<DocAuthor>> {
         _ => user_config,
     };
     let user_config = crate::home::display_path(&user_config.to_string_lossy());
-    Ok(Some(DocAuthor {
+    DocAuthor {
         id: person.id,
         name: person.name,
         email: person.email,
         source,
         source_name: source.display(&document_config, &user_config),
         document_config,
-    }))
+    }
 }
 
 /// Revision message for a web save with no message. Keep in step with the
@@ -3361,7 +3408,7 @@ fn not_located_message(not_located: &crate::ops::NotLocated, is_dirty: bool) -> 
 async fn accept_suggestion_as(
     doc: &DocRuntime,
     id: &str,
-    identity: &RequestIdentity,
+    identity: &WriteIdentity,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let store = &doc.store;
     // Hold accept_lock for the entire read-modify-write to prevent TOCTOU races.
@@ -3857,7 +3904,9 @@ fn build_doc_response(doc: &DocRuntime) -> Result<DocResponse> {
         // An unreadable config means no configured author here, and the write
         // handlers fail. The page only says that they did, so say why on
         // stderr. Before taking the lock, as this can run `git`.
-        let author = ok_or_warn(doc_author(store)).flatten();
+        let author = ok_or_warn(find_author(store))
+            .flatten()
+            .map(|found| doc_author(store, found));
         let _guard = store.read_lock()?;
         let content = store.read_working_copy()?;
         let head = store.read_head()?;
@@ -5781,6 +5830,10 @@ impl AppError {
     /// Like `into_response`, with `store`'s directories left out of the
     /// message: the document is named by file name only.
     fn into_response_for(self, store: &Store) -> Response {
+        // Has more than a message, and names no directory.
+        if self.0.is::<AuthorChangedError>() {
+            return self.into_response();
+        }
         let mut message = self.0.to_string();
         let wc = store.working_copy_path();
         if let Some(name) = wc.file_name() {
@@ -5811,6 +5864,17 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
                     "error": "the file kept changing on disk, please retry",
+                })),
+            )
+                .into_response();
+        }
+        if let Some(AuthorChangedError(author)) = self.0.downcast_ref() {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": self.0.to_string(),
+                    "code": "AUTHOR_CHANGED",
+                    "author": author,
                 })),
             )
                 .into_response();

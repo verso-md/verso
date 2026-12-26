@@ -1,8 +1,8 @@
-import type { Doc, Revision, RevisionWithContent, Comment, Contributor, Anchor, Suggestion, SyncStatus, WsEvent, WorkspaceDoc } from './types';
+import type { Doc, DocAuthor, Revision, RevisionWithContent, Comment, Contributor, Anchor, Suggestion, SyncStatus, WsEvent, WorkspaceDoc } from './types';
 import type { LinkBase } from './markdown';
 import { keepSocketOpen } from './liveSocket';
 import { addressOfLatest } from './revisionAddress';
-import { signedOutOf } from './stores';
+import { setDocAuthor, signedOutOf } from './stores';
 import type { ContributorIdentity } from './stores';
 
 export class HttpError extends Error {
@@ -99,6 +99,18 @@ export class RateLimitedError extends HttpError {
   }
 }
 
+/** The local server refused a write because the author configured by now isn't
+ *  the one the page showed (409 with code `AUTHOR_CHANGED`). Nothing was
+ *  recorded, and the page shows the new one, so resending can succeed. */
+export class AuthorChangedError extends HttpError {
+  constructor(public readonly author: DocAuthor) {
+    const who = `${author.name.trim() || author.email} <${author.email}>, from ${author.source_name}`;
+    const message = `The author is now ${who}. Nothing was recorded. Try again to go on as that author.`;
+    super(409, message, message);
+    this.name = 'AuthorChangedError';
+  }
+}
+
 /** Throw `DocumentFullError`, `StorageFullError` or `RateLimitedError` if
  *  `res` is one of those rejections from the server. */
 async function throwIfDocumentFull(res: Response): Promise<void> {
@@ -110,10 +122,14 @@ async function throwIfDocumentFull(res: Response): Promise<void> {
   if (res.status === 507 && body.code === 'STORAGE_FULL') throw new StorageFullError(body.error);
 }
 
-/** The server's message when `e` is a document-full, storage-full or
- *  rate-limit rejection, else `fallback`. */
+/** A rejection whose `message` says all there is to say. */
+export function explainsItself(e: unknown): e is DocumentFullError | RateLimitedError | AuthorChangedError {
+  return e instanceof DocumentFullError || e instanceof RateLimitedError || e instanceof AuthorChangedError;
+}
+
+/** The message of a rejection that explains itself, else `fallback`. */
 export function writeErrorMessage(e: unknown, fallback: string): string {
-  return e instanceof DocumentFullError || e instanceof RateLimitedError ? e.message : fallback;
+  return explainsItself(e) ? e.message : fallback;
 }
 
 // BASE must be a relative path prefix (e.g. '' or '/d/abc123'), not an absolute URL.
@@ -184,7 +200,7 @@ export function revisionImageBase(docId: string | null, doc: Doc | null): LinkBa
 }
 
 /** Who a write is from; `configured` marks the author the local server found. */
-export type WriteIdentity = ContributorIdentity & { configured?: boolean };
+export type WriteIdentity = ContributorIdentity & { configured?: boolean; id?: string };
 
 /**
  * Identity fields for a write's JSON body. In the body rather than in
@@ -197,6 +213,30 @@ export type WriteIdentity = ContributorIdentity & { configured?: boolean };
 export function identityFields(identity?: WriteIdentity): { author_name?: string; author_email?: string } {
   if (!identity) return {};
   return { author_name: identity.name, author_email: identity.email };
+}
+
+/**
+ * Send a write by `identity`. The local server is told which configured author the
+ * page shows, and refuses the write if another is configured by now: git config or
+ * a config file can have changed since. Throws `AuthorChangedError` then.
+ */
+async function sendWrite(
+  path: string,
+  init: Pick<RequestInit, 'body' | 'signal' | 'keepalive'>,
+  identity: WriteIdentity | undefined,
+  docId: string | null | undefined,
+): Promise<Response> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (!BASE) headers['X-Verso-Shown-Author'] = (identity?.configured && identity.id) || 'none';
+  const res = await apiFetch(path, { method: 'POST', headers, ...init });
+  if (res.status === 409) {
+    const body = await res.clone().json().catch(() => null) as { code?: string; author?: DocAuthor } | null;
+    if (body?.code === 'AUTHOR_CHANGED' && body.author) {
+      setDocAuthor(docId ?? null, body.author);
+      throw new AuthorChangedError(body.author);
+    }
+  }
+  return res;
 }
 
 export async function getDoc(docId?: string | null, signal?: AbortSignal): Promise<Doc> {
@@ -309,9 +349,7 @@ export async function postDoc(
   check?: { baseContent?: string | null; overwriteDisk?: string },
 ): Promise<CommitDocResponse | null> {
   const path = `${docBase(docId)}/api/doc`;
-  const res = await apiFetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+  const res = await sendWrite(path, {
     body: JSON.stringify({
       content,
       ...(baseRev ? { base_rev: baseRev } : {}),
@@ -320,7 +358,7 @@ export async function postDoc(
       ...(message?.trim() ? { message: message.trim() } : {}),
       ...identityFields(identity),
     }),
-  });
+  }, identity, docId);
   await throwIfDocumentFull(res);
   if (res.status === 400) {
     const body = await res.json().catch(() => ({})) as { error?: string };
@@ -386,13 +424,11 @@ export async function postDocEdits(
   if (keepalive) keepaliveBytes += bytes;
   let res: Response;
   try {
-    res = await apiFetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+    res = await sendWrite(path, {
       body,
       keepalive,
       signal: AbortSignal.timeout(EDITS_TIMEOUT_MS),
-    });
+    }, identity, docId);
   } finally {
     if (keepalive) keepaliveBytes -= bytes;
   }
@@ -489,9 +525,7 @@ export async function postComment(
   opts: PostItemOptions = {},
 ): Promise<Comment> {
   const path = `${docBase(opts.docId)}/api/comments`;
-  const res = await apiFetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+  const res = await sendWrite(path, {
     body: JSON.stringify({
       body,
       anchor,
@@ -502,7 +536,7 @@ export async function postComment(
       ...identityFields(identity),
     }),
     signal: opts.signal,
-  });
+  }, identity, opts.docId);
   await throwIfStaleRevision(res);
   await throwIfDocumentFull(res);
   if (!res.ok) throw new HttpError(res.status, `POST ${path} failed: ${res.status}`);
@@ -535,9 +569,7 @@ export async function postSuggestion(
   docId?: string | null,
 ): Promise<Suggestion> {
   const path = `${docBase(docId)}/api/suggestions`;
-  const res = await apiFetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+  const res = await sendWrite(path, {
     body: JSON.stringify({
       replacement,
       anchor,
@@ -546,7 +578,7 @@ export async function postSuggestion(
       ...identityFields(identity),
     }),
     signal: opts.signal,
-  });
+  }, identity, docId);
   await throwIfStaleRevision(res);
   await throwIfUncommittedCopy(res);
   await throwIfDocumentFull(res);
@@ -565,11 +597,9 @@ export async function acceptSuggestion(
   identity?: WriteIdentity,
 ): Promise<Suggestion> {
   const path = suggestionActionPath(id, 'accept', docId);
-  const res = await apiFetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+  const res = await sendWrite(path, {
     body: JSON.stringify(identityFields(identity)),
-  });
+  }, identity, docId);
   await throwIfDocumentFull(res);
   if (!res.ok) throw await suggestionActionError(res, path);
   return readJson(res);
@@ -589,11 +619,9 @@ export async function rejectSuggestion(
   identity?: WriteIdentity,
 ): Promise<Suggestion> {
   const path = suggestionActionPath(id, 'reject', docId);
-  const res = await apiFetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+  const res = await sendWrite(path, {
     body: JSON.stringify(identityFields(identity)),
-  });
+  }, identity, docId);
   await throwIfDocumentFull(res);
   if (!res.ok) throw await suggestionActionError(res, path);
   return readJson(res);
@@ -601,11 +629,9 @@ export async function rejectSuggestion(
 
 export async function resolveComment(id: string, identity?: WriteIdentity, docId?: string | null): Promise<Comment> {
   const path = `${docBase(docId)}/api/comments/${encodeURIComponent(id)}/resolve`;
-  const res = await apiFetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+  const res = await sendWrite(path, {
     body: JSON.stringify(identityFields(identity)),
-  });
+  }, identity, docId);
   await throwIfDocumentFull(res);
   if (!res.ok) throw new Error(`POST ${path} failed: ${res.status}`);
   return readJson(res);

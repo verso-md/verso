@@ -15,7 +15,7 @@
   import { dropRevisionFromAddress, revisionQuery, revisionsInAddress } from './lib/revisionAddress';
   import { fetchLinkedRevision, RevisionLinkError } from './lib/revisionLink';
   import { stepHeading } from './lib/headingNav';
-  import { doc, revisions, comments, suggestions, contributors, contributorsOrder, viewMode, sidebarOpen, reviewPanelOpen, outlinePaneOpen, currentDocId, workspaceDocs, outlineItems, activeHeadingId, loadError, syncStatus, pushToast, editMode, isDirty, editorBaseRev, selectedRevision, markDiskChanged, editorBaseContent, docEventGeneration } from './lib/stores';
+  import { doc, revisions, comments, suggestions, contributors, contributorsOrder, viewMode, sidebarOpen, reviewPanelOpen, outlinePaneOpen, currentDocId, setDocAuthor, workspaceDocs, outlineItems, activeHeadingId, loadError, syncStatus, pushToast, editMode, isDirty, editorBaseRev, selectedRevision, markDiskChanged, editorBaseContent, docEventGeneration } from './lib/stores';
   import { isNewerHead, diskChangeNotice } from './lib/committed';
   import { coalescedRefetch } from './lib/reviewRefetch';
   import { latestWins } from './lib/latestWins';
@@ -28,6 +28,7 @@
   import type { OutlineItem } from './lib/types';
   import { scrollIntoViewWithOffset } from './lib/scroll';
   import { connectTaskToggles } from './lib/taskSaving';
+  import { connectGitAuthorNotice } from './lib/gitAuthorNotice';
   import { recordRecentDoc as recordRecentDocEntry } from './lib/recentDocs';
   import { IS_HOME_PAGE, IS_LOCAL_HOME } from './lib/localNav';
 
@@ -88,6 +89,17 @@
 
   $effect(() => {
     if (!isHomeMode) return connectTaskToggles();
+  });
+
+  $effect(() => {
+    if (!isHomeMode) return connectGitAuthorNotice();
+  });
+
+  // The author can change in git config, a config file or, by a CLI command, in the
+  // document's own config, and only the last of these comes with a live update.
+  $effect(() => {
+    window.addEventListener('focus', refreshAuthor);
+    return () => window.removeEventListener('focus', refreshAuthor);
   });
 
   // After a save, TopBar fetches the authoritative HEAD. Apply it exactly like
@@ -774,6 +786,21 @@
     return true;
   }, { onError: e => console.error('Failed to refetch the document after reconnecting:', e) });
 
+  // Only so that the page shows who the next write is by: the server refuses one by
+  // another author than the page shows.
+  const refetchAuthor = coalescedRefetch(async () => {
+    const docId = get(currentDocId);
+    const { author } = await getDoc(docId);
+    if (get(currentDocId) !== docId) return false;
+    setDocAuthor(docId, author ?? null);
+    return true;
+  }, { maxErrorRetries: 0, onError: e => console.error('Failed to refetch the author:', e) });
+
+  function refreshAuthor() {
+    // A hosted server has none, and neither has the home page.
+    if (!window.__VERSO_API__ && get(doc)) void refetchAuthor();
+  }
+
   /** Catch up on everything a connection gap may have hidden. */
   function refetchAfterReconnect() {
     refetchReviewData();
@@ -816,6 +843,7 @@
         // changes made between loading the document (or losing the last socket)
         // and that. A hosted server doesn't send it, hence the callback below.
         if (event.type === 'connected') refetchAfterReconnect();
+        if (event.type === 'connected' || event.type === 'doc' || event.type === 'review') refreshAuthor();
         handleWsEvent(event);
       },
       () => { if (isOpen()) refetchAfterReconnect(); },

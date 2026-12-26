@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { DocumentFullError, type DocEdit, type DocEditsResult, type WriteIdentity } from './api';
+import { AuthorChangedError, DocumentFullError, type DocEdit, type DocEditsResult, type WriteIdentity } from './api';
 import { isChecked, taskMarkers } from './taskList';
 import { createTaskToggles, FLUSH_AFTER_MS, MAX_EDITS, REFRESH_TIMEOUT_MS, resultShown, type Author } from './taskToggles';
 
@@ -621,6 +621,23 @@ describe('switching documents', () => {
     expect(t.boxes()[0]).toBe(true);
     t.tick(0, false);
     expect(t.state()).toEqual({ saving: false, needsIdentity: false });
+  });
+
+  it('retries as the new author after a save was refused because the author changed', async () => {
+    const t = setup();
+    const author = (id: string, name: string) => ({
+      id, name, email: `${name}@x.org`, source: 'git' as const, source_name: 'git config', document_config: '.verso.a/config.toml',
+    });
+    t.toggles.switchDoc('A');
+    t.setDoc(MD, 'a1', author('u1', 'Al'));
+    t.tick(0);
+    t.toggles.switchDoc('B');
+    expect(t.sent[0]).toMatchObject({ docId: 'A', identity: { name: 'Al' } });
+    await t.sent[0].fail(new AuthorChangedError(author('u2', 'Bo')));
+    expect(t.toasts[0].message).toContain('The author is now Bo <Bo@x.org>');
+    t.toasts[0].retry!();
+    await flushPromises();
+    expect(t.sent[1]).toMatchObject({ docId: 'A', identity: { name: 'Bo' } });
   });
 
   it('saves as the author of the document the ticks were made in', async () => {

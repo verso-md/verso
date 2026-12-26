@@ -2,7 +2,7 @@
 //
 // Kept apart from TopBar.svelte so the rules can be tested without a DOM.
 
-import { DocumentFullError, HttpError, RateLimitedError } from './api';
+import { AuthorChangedError, DocumentFullError, HttpError, RateLimitedError } from './api';
 
 export type ConnectionState = 'connecting' | 'connected' | 'disconnected' | 'reconnecting';
 
@@ -99,6 +99,7 @@ export function saveFailure(
   if (err instanceof DocumentFullError) return { message: err.message, retry: false, retryOnReconnect: false };
   // Its own words: says when to try again.
   if (err instanceof RateLimitedError) return { message: err.message, retry: true, retryOnReconnect: false };
+  if (err instanceof AuthorChangedError) return { message: err.message, retry: true, retryOnReconnect: false };
   if (err instanceof HttpError) {
     const what = err.reason
       ? `The server couldn't save your edits: ${withStop(err.reason)}`
