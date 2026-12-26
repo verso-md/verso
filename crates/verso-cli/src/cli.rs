@@ -2066,15 +2066,17 @@ fn cmd_apply(
     Ok(())
 }
 
-/// `author` is `None` if there is no new revision.
+/// `author` is `None` if there is no new revision. It goes after the first line
+/// of the message, so that it doesn't look like part of the rest.
 fn print_new_revision(rev_id: &str, message: Option<&str>, author: Option<&str>) {
     let Some(author) = author.map(printable) else {
         println!("no changes");
         return;
     };
     let rev_id = abbreviate(rev_id);
-    match message {
-        Some(msg) => println!("[{rev_id}] {msg} (as {author})"),
+    match message.map(|msg| msg.split_once('\n').unwrap_or((msg, ""))) {
+        Some((subject, "")) => println!("[{rev_id}] {subject} (as {author})"),
+        Some((subject, body)) => println!("[{rev_id}] {subject} (as {author})\n{body}"),
         None => println!("[{rev_id}] (as {author})"),
     }
 }
@@ -6154,7 +6156,7 @@ fn show_author_before_share(store: &Store, file: &Path) {
     if let Ok(next) = ops::next_author(store, current_agent()) {
         show_notices(next.warning.as_slice(), false);
         eprintln!(
-            "Author: {} (from {})",
+            "Next commit as: {} (from {})",
             printable(&next.display),
             author_source(file, next.source)
         );

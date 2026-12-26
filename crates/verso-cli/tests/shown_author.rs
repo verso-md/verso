@@ -122,7 +122,7 @@ fn assert_warned(stderr: &str) {
     for part in [
         ALICE,
         "\"Bob <bob@example.com>\" (from VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL)",
-        "edit name and email under [author] in .verso.plan/config.toml",
+        "edit name and email under [author] in that file",
     ] {
         assert!(stderr.contains(part), "{part}: {stderr}");
     }
@@ -185,6 +185,30 @@ fn the_warning_comes_before_the_revision() {
     assert!(child.wait().unwrap().success());
     assert!(text.contains("warning: the author saved"));
     assert_ne!(env.head("bob"), before);
+}
+
+/// The path in the warning can be used from any directory.
+#[test]
+fn the_warning_has_the_full_path_of_the_config() {
+    let env = Env::new();
+    let (_, stderr) = env.ok(&mut env.verso("Bob", ".", &["status", "bob/plan.md"]));
+    assert_warned(&stderr);
+    let start = "warning: the author saved in ";
+    let line = stderr.lines().find_map(|l| l.strip_prefix(start)).unwrap();
+    let path = std::path::Path::new(line.split(" is \"").next().unwrap());
+    assert!(path.is_absolute(), "{stderr}");
+    let config = env.path("bob").join(CONFIG);
+    assert_eq!(path.canonicalize().unwrap(), config.canonicalize().unwrap());
+}
+
+#[test]
+fn the_author_follows_the_first_line_of_the_message() {
+    let env = Env::new();
+    env.edit("alice");
+    let args = ["commit", "-m", "subject\n\nbody"];
+    let (stdout, _) = env.ok(&mut env.verso("Alice", "alice", &args));
+    let expected = format!("] subject (as {ALICE})\n\nbody\n");
+    assert!(stdout.ends_with(&expected), "{stdout}");
 }
 
 #[test]

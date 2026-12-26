@@ -3207,7 +3207,9 @@ fn warn_if_unusual_author(store: &Store, name: &str, email: &str, notices: &mut 
 /// else's, from git for example. Never fails: the saved author is valid whatever
 /// the other sources have.
 fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
-    let document = crate::terminal::printable_path(&store.working_copy_path());
+    // The full path, as MCP clients don't show the server's directory.
+    let config = store.verso_dir().join("config.toml");
+    let config = crate::terminal::printable_path(&config);
     let saved = printable(&format!("{name} <{email}>"));
     let message = match find_author_identity(store, None) {
         Ok(None) => return None,
@@ -3222,15 +3224,14 @@ fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
             let user_config = crate::cli::user_config_path().unwrap_or_default();
             let source = source.display("", &crate::terminal::printable_path(&user_config));
             let usual = printable(&format!("{usual_name} <{usual_email}>"));
-            let stem = printable(&store.stem);
             format!(
-                "the author saved for {document} is \"{saved}\", but would otherwise be \"{usual}\" \
+                "the author saved in {config} is \"{saved}\", but would otherwise be \"{usual}\" \
                  (from {source}); to change it for this document, edit name and email under \
-                 [author] in .verso.{stem}/config.toml"
+                 [author] in that file"
             )
         }
         Err(e) => format!(
-            "the author saved for {document} is \"{saved}\"; could not check whether you \
+            "the author saved in {config} is \"{saved}\"; could not check whether you \
              normally use another: {e:#}"
         ),
     };

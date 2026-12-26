@@ -254,7 +254,7 @@ fn server_flag_publishes_without_prompt() {
 #[test]
 fn first_share_shows_the_author_before_publishing() {
     let env = Env::new();
-    let author = "Author: Test <test@example.com> (from .verso.doc/config.toml)\n";
+    let author = "Next commit as: Test <test@example.com> (from .verso.doc/config.toml)\n";
     let err = stderr(&env.run(&["share", "doc.md"]));
     let (before, _) = err.split_once("refusing to publish").unwrap();
     assert!(before.contains(author), "{err}");
@@ -268,14 +268,14 @@ fn first_share_shows_the_author_before_publishing() {
     assert!(out.status.success(), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains(author), "{err}");
-    assert!(err.contains("warning: the author saved for"), "{err}");
+    assert!(err.contains("warning: the author saved in"), "{err}");
     assert!(err.contains("other@example.com"), "{err}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("test@example.com"), "{stdout}");
 
     // It is public by now.
     let err = stderr(&env.run(&share));
-    assert!(!err.contains("Author: "), "{err}");
+    assert!(!err.contains("Next commit as: "), "{err}");
 }
 
 #[test]
