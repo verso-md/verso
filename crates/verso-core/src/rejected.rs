@@ -2,7 +2,7 @@
 //! Section 16.1). Only pending ones are re-anchored (Section 14.9), so the anchor of a
 //! rejected one can be for an older revision.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 
 use crate::anchor::build_anchor;
@@ -63,7 +63,9 @@ const MAX_COMPARED: usize = 50_000_000;
 /// enough: when a copy was added and then the original removed, it looks as if something
 /// was inserted before the original. So the text is followed through all revisions in
 /// between. Each must have it once, ignoring whitespace, and each step must have kept it
-/// ([`moved_span`]). Re-anchoring must also find it, and not make it STALE (Section 16.2).
+/// ([`moved_span`]). If a side of a merge branched off before the anchor's revision, the
+/// text must also have been kept from there to the anchor's revision, or that side can have
+/// other text. Re-anchoring must also find it, and not make it STALE (Section 16.2).
 ///
 /// A copy that replaced the original in a single revision can look like text that only
 /// moved, and can't be told from it.
@@ -116,8 +118,8 @@ pub fn locate_rejected(
 }
 
 /// Follow the anchored text from `at` in `HEAD` back to the anchor's revision, through all
-/// revisions in between, unless they have more than `max_compared` bytes. Returns where it
-/// is there.
+/// revisions in between, unless more than `max_compared` bytes have to be compared. Returns
+/// where it is there.
 fn follow_back(
     anchor: &Anchor,
     (head, text): (&str, &str),
@@ -126,19 +128,26 @@ fn follow_back(
     text_of: impl Fn(&str) -> Option<String>,
     max_compared: usize,
 ) -> Result<Range<usize>, NotCertain> {
+    let parents = |rev: &str| parents(rev).ok_or(NotCertain::MissingRevision);
     let mut compared = 0;
-    let until = ancestors(&anchor.rev, &parents);
+    let mut read = |rev: &str| {
+        let text = text_of(rev).ok_or(NotCertain::MissingRevision)?;
+        compared += text.len();
+        if compared > max_compared {
+            return Err(NotCertain::TooManyRevisions);
+        }
+        Ok(text)
+    };
+    let before = ancestors(&anchor.rev, |rev| parents(rev).ok());
     let mut origin = None;
+    // Those before the anchor's revision that a side with the text branched off from.
+    let mut forks = HashSet::new();
     let mut seen = HashSet::new();
     let mut found = vec![(head.to_string(), text.to_string(), at)];
     while let Some((rev, text, at)) = found.pop() {
         let mut is_new = true;
-        for parent in &parents(&rev).ok_or(NotCertain::MissingRevision)? {
-            let older = text_of(parent).ok_or(NotCertain::MissingRevision)?;
-            compared += older.len();
-            if compared > max_compared {
-                return Err(NotCertain::TooManyRevisions);
-            }
+        for parent in parents(&rev)? {
+            let older = read(&parent)?;
             let was = match only_match(&older, &anchor.exact) {
                 Ok(was) => was,
                 // A merge can have it from its other parent.
@@ -149,10 +158,12 @@ fn follow_back(
             if moved_span(&older, &text, was.clone()) != Some(at.clone()) {
                 return Err(NotCertain::Edited);
             }
-            if *parent == anchor.rev {
-                origin = Some(was);
-            } else if !until.contains(parent) && seen.insert(parent.clone()) {
-                found.push((parent.clone(), older, was));
+            if parent == anchor.rev {
+                origin = Some((older, was));
+            } else if before.contains(&parent) {
+                forks.insert(parent);
+            } else if seen.insert(parent.clone()) {
+                found.push((parent, older, was));
             }
         }
         // This revision added the text, so it is other text like the original. A merge can
@@ -161,7 +172,25 @@ fn follow_back(
             return Err(NotCertain::Edited);
         }
     }
-    origin.ok_or(NotCertain::NotBasedOn)
+
+    let (original, start) = origin.ok_or(NotCertain::NotBasedOn)?;
+    let mut found = VecDeque::from([(anchor.rev.clone(), original, start.clone())]);
+    while !forks.is_empty() {
+        // If there is none left, a fork has other text than the original.
+        let (rev, text, at) = found.pop_front().ok_or(NotCertain::Edited)?;
+        for parent in parents(&rev)? {
+            let older = read(&parent)?;
+            let Ok(was) = only_match(&older, &anchor.exact) else {
+                continue;
+            };
+            let is_kept = moved_span(&older, &text, was.clone()) == Some(at.clone());
+            if is_kept && seen.insert(parent.clone()) {
+                forks.remove(&parent);
+                found.push_back((parent, older, was));
+            }
+        }
+    }
+    Ok(start)
 }
 
 /// `rev` and its ancestors, as far as they are here.
@@ -377,6 +406,29 @@ mod tests {
                 ],
                 Err(Edited),
             ),
+            // That side branched off before the original was written, from text like it.
+            (
+                &[
+                    ("base", &[], "- Alice pays 12.\n- Bob pays 20.\n"),
+                    ("removed", &["base"], "- Alice pays 12.\n"),
+                    ("made", &["removed"], "- Alice pays 20.\n"),
+                    ("side", &["base"], "- Bob pays 20.\n"),
+                    ("head", &["made", "side"], "- Bob pays 20.\n"),
+                ],
+                Err(Edited),
+            ),
+            // One path from there to the original has the text, but the other doesn't.
+            (
+                &[
+                    ("base", &[], base),
+                    ("edited", &["base"], "Fix\n"),
+                    ("kept", &["base"], "Fox\n\nEel\n"),
+                    ("made", &["edited", "kept"], "Fox\n\nCat\n\nEel\n"),
+                    ("side", &["base"], "New\n\nFox\n"),
+                    ("head", &["made", "side"], "New\n\nFox\n\nCat\n\nEel\n"),
+                ],
+                Ok(5..8),
+            ),
             // The other side has text like it, but its own.
             (
                 &[
@@ -407,7 +459,8 @@ mod tests {
         ] {
             let made = history.iter().find(|(id, ..)| *id == "made");
             let text = made.map_or(original, |(.., text)| text);
-            let found = locate(history, &anchor_on(text, "made", "Fox"));
+            let exact = if text.contains("Fox") { "Fox" } else { "20" };
+            let found = locate(history, &anchor_on(text, "made", exact));
             assert_eq!(found.map(|(_, at)| at), expected, "{history:?}");
         }
     }

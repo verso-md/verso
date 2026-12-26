@@ -3427,8 +3427,7 @@ async fn accept_suggestion_as(
 
             // Before the document changes, as it fails on an unreadable
             // config.toml or contributors.jsonl.
-            let accepter = resolve_author(store, identity)?;
-            store.read_contributors()?;
+            let accepter = resolve_and_register_author(store, identity)?;
 
             // Determine the revision to attribute this accept to. Three cases:
             //   (a) HEAD exists and content changed  → new revision with HEAD as parent
@@ -3497,8 +3496,6 @@ async fn accept_suggestion_as(
                 }
             };
 
-            // Only now, so that an attempt that is refused records nobody.
-            register_author(store, &accepter)?;
             let mut updated = suggestion.clone();
             if is_old_state {
                 updated["anchor"] = serde_json::json!(typed_anchor);
@@ -3507,7 +3504,7 @@ async fn accept_suggestion_as(
             updated["status"] = serde_json::json!("accepted");
             updated["applied_at"] = serde_json::json!(now);
             updated["applied_in_rev"] = serde_json::json!(&new_rev_id);
-            updated["accepted_by"] = serde_json::json!(accepter.id);
+            updated["accepted_by"] = serde_json::json!(accepter);
             updated["rejected_by"] = serde_json::Value::Null;
             updated["rejection_reason"] = serde_json::Value::Null;
             updated["last_modified"] = serde_json::json!(crate::time::next_last_modified(
@@ -16072,14 +16069,12 @@ mod tests {
         let state = || {
             (
                 doc.store.read_comments().unwrap(),
-                doc.store.read_contributors().unwrap(),
                 doc.store.read_head().unwrap(),
             )
         };
         let before = state();
         let _edit = crate::ops::outside_edit::before_next_write("one\n\nMine.\n");
-        // By an agent that isn't registered yet.
-        let (status, body) = doc.undo(who("ann@example.com", Some("claude"))).await;
+        let (status, body) = doc.undo(ann()).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         let reason = body["error"].as_str().unwrap();
         assert!(reason.contains("uncommitted changes"), "{reason}");
