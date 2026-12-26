@@ -687,6 +687,7 @@ pub(crate) struct Status {
     pub(crate) modified: bool,
     /// As in [`ReviewStatus`].
     pub(crate) open_threads: usize,
+    /// Threads whose first comment is resolved, whatever the status of its replies.
     pub(crate) resolved_threads: usize,
     pub(crate) pending_suggestions: usize,
     pub(crate) accepted_suggestions: usize,
