@@ -1397,7 +1397,8 @@ impl Store {
         edit_config_in(&self.verso_dir(), edit).map(|_| ())
     }
 
-    /// Set the name, email and contributor ID in `[author]`.
+    /// Set the name, email and contributor ID in `[author]`. Without an ID, one
+    /// that is there is removed.
     pub fn set_author(&self, author: &AuthorConfig) -> Result<()> {
         self.edit_config(|config| config.set_author(author))
     }

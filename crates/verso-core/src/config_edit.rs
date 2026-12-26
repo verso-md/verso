@@ -44,13 +44,15 @@ impl ConfigEdit {
         })
     }
 
-    /// Set the name, email and contributor ID in `[author]`.
+    /// Set the name, email and contributor ID in `[author]`. Without an ID, one
+    /// that is there is removed, as it can be another author's.
     pub fn set_author(&mut self, author: &AuthorConfig) -> Result<()> {
         let table = self.section_mut("author")?;
         set(table, "name", author.name.as_str());
         set(table, "email", author.email.as_str());
-        if let Some(id) = &author.contributor_id {
-            set(table, "contributor_id", id.as_str());
+        match &author.contributor_id {
+            Some(id) => set(table, "contributor_id", id.as_str()),
+            None => self.remove("author", "contributor_id")?,
         }
         Ok(())
     }
@@ -195,13 +197,12 @@ impl ConfigEdit {
             marker.push('-');
         }
 
-        let is_inline = self.doc.get(name).is_some_and(Item::is_inline_table);
-        let section = self.section_mut(name)?;
-        if is_inline {
-            // It has no lines of its own.
-            section.remove(key);
+        if let Some(section) = self.doc.get_mut(name).and_then(Item::as_inline_table_mut) {
+            // Its entries can share a line.
+            remove_inline(section, key);
             return Ok(());
         }
+        let section = self.section_mut(name)?;
         if let Some(entry) = section.get_mut(key) {
             mark(entry, &marker);
         }
@@ -269,6 +270,52 @@ fn set(table: &mut dyn TableLike, key: &str, value: impl Into<Value>) {
     if !is_same {
         *value.decor_mut() = old.decor().clone();
         *old = value;
+    }
+}
+
+/// Remove `key` from `table`, which can have several lines and comments since
+/// TOML 1.1. The comments above it move to the next entry, or to the end.
+fn remove_inline(table: &mut InlineTable, key: &str) {
+    let mut above = String::new();
+    with_leaf_decor(table, key, &mut |decor| above = prefix_of(decor));
+    let keys: Vec<String> = table.iter().map(|(key, _)| key.to_string()).collect();
+    let next = keys.iter().skip_while(|k| *k != key).nth(1);
+    table.remove(key);
+    if !above.contains('#') {
+        return;
+    }
+    // What follows a comment has to start on a new line.
+    let joined = |after: &str| match after.contains('\n') {
+        true => format!("{}{after}", above.trim_end()),
+        false => format!("{above}{}", after.trim_start()),
+    };
+    match next {
+        Some(next) => with_leaf_decor(table, next, &mut |decor| {
+            decor.set_prefix(joined(&prefix_of(decor)));
+        }),
+        None => {
+            let trailing = joined(table.trailing().as_str().unwrap_or(""));
+            table.set_trailing(trailing);
+        }
+    }
+}
+
+fn prefix_of(decor: &Decor) -> String {
+    let prefix = decor.prefix().and_then(|p| p.as_str());
+    prefix.unwrap_or("").to_string()
+}
+
+/// Call `f` with the decor that has the comments above the entry `key`: its own,
+/// or for `key.a = 1`, that of the `a`.
+fn with_leaf_decor(table: &mut dyn TableLike, key: &str, f: &mut dyn FnMut(&mut Decor)) {
+    if let Some(inner) = table.get_mut(key).and_then(Item::as_table_like_mut) {
+        let first = inner.iter().next().map(|(key, _)| key.to_string());
+        if let Some(first) = first.filter(|_| inner.is_dotted()) {
+            return with_leaf_decor(inner, &first, f);
+        }
+    }
+    if let Some(mut key) = table.key_mut(key) {
+        f(key.leaf_decor_mut());
     }
 }
 
@@ -415,6 +462,55 @@ mod tests {
         }
         let text = "[remotes]\nb = { url = \"b\" }\n";
         assert_eq!(edited(text, |c| c.remove_remote("a")), text);
+    }
+
+    #[test]
+    fn removing_a_remote_from_a_multiline_inline_table_keeps_the_comments_above_it() {
+        for (old, new) in [
+            (
+                "remotes = {\n  # ours\n  a = { url = \"a\" },\n  # b\n  b = { url = \"b\" },\n}\n",
+                "remotes = {\n  # ours\n  # b\n  b = { url = \"b\" },\n}\n",
+            ),
+            (
+                "remotes = {\n  b = { url = \"b\" },\n  # ours\n  a = { url = \"a\" },\n  # end\n}\n",
+                "remotes = {\n  b = { url = \"b\" },\n  # ours\n  # end\n}\n",
+            ),
+            (
+                "remotes = {\n  b = { url = \"b\" },\n  # ours\n  a = { url = \"a\" } }\nk = 1\n",
+                "remotes = {\n  b = { url = \"b\" }\n  # ours\n  }\nk = 1\n",
+            ),
+            (
+                "remotes = {\n  # ours\n  a = { url = \"a\" }, b = { url = \"b\" } }\n",
+                "remotes = {\n  # ours\n  b = { url = \"b\" } }\n",
+            ),
+            (
+                "remotes = {\n  # ours\n  a.url = \"a\",\n  # b\n  b.url = \"b\",\n}\n",
+                "remotes = {\n  # ours\n  # b\n  b.url = \"b\",\n}\n",
+            ),
+            (
+                "remotes = {\n  # ours\n  a = { url = \"a\" }\n}\n",
+                "remotes = {\n  # ours\n  }\n",
+            ),
+        ] {
+            let edited = edited(old, |c| c.remove_remote("a"));
+            assert!(toml::from_str::<toml::Table>(&edited).is_ok(), "{edited}");
+            assert_eq!(edited, new);
+        }
+    }
+
+    #[test]
+    fn an_author_without_an_id_does_not_get_the_old_one() {
+        let text =
+            "[author]\nname = \"Ann\"\nemail = \"a@x\"\n# id\ncontributor_id = \"1\"\nx = 1\n";
+        let author = AuthorConfig {
+            name: "Bob".into(),
+            email: "b@x".into(),
+            contributor_id: None,
+        };
+        assert_eq!(
+            edited(text, |c| c.set_author(&author)),
+            "[author]\nname = \"Bob\"\nemail = \"b@x\"\n# id\nx = 1\n"
+        );
     }
 
     #[test]

@@ -305,6 +305,13 @@ fn server_url_from_arg(url: &str) -> Result<String> {
 /// already points at this `doc_id`; otherwise picks a name based on the
 /// short `doc_id` to avoid silently overwriting an unrelated "origin".
 fn ensure_remote_for_doc(store: &Store, server_url: &str, doc_id: &str) -> Result<String> {
+    // Without the write lock first, as nothing changes for a known remote, and the
+    // store may be read-only.
+    let config = store.read_config()?;
+    let mut remotes = config.remotes.iter();
+    if let Some((name, _)) = remotes.find(|(_, r)| r.doc_id == doc_id && r.url == server_url) {
+        return Ok(name.clone());
+    }
     // Another command can't take the name between the check and the write.
     let _guard = store.lock()?;
     let config = store.read_config()?;
@@ -11460,6 +11467,43 @@ mod tests {
         bundle
     }
 
+    /// Whatever `unpack` changes in the bundle's config, it keeps the rest.
+    #[test]
+    fn test_unpack_keeps_comments_and_unknown_settings() {
+        let text = "# Ours\nspec_version = \"1.0\"\n\n[sync] # how\nx-every = 5\n\
+                    excluded = false\n\n[remotes]\n# main\n\
+                    origin = { url = \"https://a.example\", doc_id = \"abc\", x-region = \"eu\" } # a\n\n\
+                    # Team\n[x-team]\nowner = \"docs\"\n";
+        let auto_push = |text: &str| text.replace("\"eu\"", "\"eu\", auto_push = false");
+        let excluded = |text: &str| text.replace("excluded = false", "excluded = true");
+        for (is_excluded, is_auto_push_off, expected) in [
+            // Without a store to replace, `excluded = false` is left out.
+            (None, false, text.replace("excluded = false\n", "")),
+            (Some(false), true, auto_push(text)),
+            (Some(true), false, excluded(text)),
+            (Some(true), true, auto_push(&excluded(text))),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            init_in_dir(dir.path());
+            let file = dir.path().join("document.md");
+            let store = Store::open_for_file(&file).unwrap();
+            let path = store.verso_dir().join("config.toml");
+            fs::write(&path, text).unwrap();
+            cmd_pack(file, None, false, AssetsMode::All, true).unwrap();
+            match is_excluded {
+                None => fs::remove_dir_all(store.verso_dir()).unwrap(),
+                Some(is_excluded) => {
+                    let mut config = store.read_config().unwrap();
+                    config.sync.excluded = Some(is_excluded);
+                    config.sync.auto_push = is_auto_push_off.then_some(false);
+                    store.write_config(&config).unwrap();
+                }
+            }
+            cmd_unpack(dir.path().join("document.verso"), true, true).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+
     /// What an interrupted `unpack` with the same process ID left behind is
     /// neither in the way nor deleted.
     #[test]
@@ -16003,6 +16047,23 @@ mod tests {
         assert_eq!(name, "origin");
         let config = store.read_config().unwrap();
         assert_eq!(config.remotes["origin"].doc_id, "abcdef123456");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_remote_for_doc_finds_a_known_remote_in_a_read_only_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path(), "doc").unwrap();
+        ensure_remote_for_doc(&store, "https://vso.pub", "abcdef123456").unwrap();
+        fs::remove_file(store.lock_path()).unwrap();
+        let set_mode = |mode| {
+            fs::set_permissions(store.verso_dir(), fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o555);
+        let name = ensure_remote_for_doc(&store, "https://vso.pub", "abcdef123456");
+        set_mode(0o755);
+        assert_eq!(name.unwrap(), "origin");
     }
 
     #[test]
