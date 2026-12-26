@@ -28,9 +28,9 @@
   </div>
 {:else}
   <div class="identity-note">
-    <span class="identity-note-text">
-      {verb} <strong><bdi>{identity.name || identity.email}</bdi></strong>
-      {#if identity.name}<bdi>&lt;{identity.email}&gt;</bdi>{/if}
+    <span class="identity-note-text wrapping">
+      {verb} <strong><bdi>{identity.name.trim() || identity.email}</bdi></strong>
+      {#if identity.name.trim()}<bdi>&lt;{identity.email}&gt;</bdi>{/if}
       from {identity.configured ? identity.source : 'this browser'}
     </span>
     {#if identity.configured}
@@ -60,7 +60,7 @@
     color: var(--ink-dim);
   }
 
-  .identity-note-text {
+  .wrapping {
     min-width: 0;
     overflow-wrap: anywhere;
     line-height: 1.5;

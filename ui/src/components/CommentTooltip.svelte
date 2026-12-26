@@ -370,7 +370,12 @@
     vv.addEventListener('resize', reposition);
     vv.addEventListener('scroll', reposition);
     reposition();
+    // For what changes the height by itself, such as opening the note on how to
+    // change the author, or dragging the text box larger.
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(reposition) : null;
+    if (tooltipEl) observer?.observe(tooltipEl);
     return () => {
+      observer?.disconnect();
       vv.removeEventListener('resize', reposition);
       vv.removeEventListener('scroll', reposition);
     };

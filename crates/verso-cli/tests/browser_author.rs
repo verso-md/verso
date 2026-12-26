@@ -214,6 +214,13 @@ fn run(cmd: &mut Command) -> String {
 
 /// Send a request that must succeed, and return the JSON it answers with.
 fn request(port: u16, method: &str, path: &str, body: &Value) -> Value {
+    let (status, answer) = send(port, method, path, body);
+    assert!((200..300).contains(&status), "{method} {path}: {answer}");
+    answer
+}
+
+/// Send a request, and return the status and the JSON it answers with.
+fn send(port: u16, method: &str, path: &str, body: &Value) -> (u16, Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let body = body.to_string();
     write!(
@@ -226,9 +233,8 @@ fn request(port: u16, method: &str, path: &str, body: &Value) -> Value {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    let status = head.split(' ').nth(1).unwrap();
-    assert!(status.starts_with('2'), "{method} {path}: {response}");
-    serde_json::from_str(body).unwrap()
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap())
 }
 
 fn dana() -> Value {
@@ -296,4 +302,34 @@ fn without_a_configured_author_the_browser_says_who_it_is() {
         let dana = compute_contributor_id("dana@example.com");
         assert_eq!(by, [(); 3].map(|()| dana.clone()));
     }
+}
+
+/// The user config may name an author, so a write fails rather than be recorded
+/// as someone else. The page can still be read.
+#[test]
+fn an_invalid_user_config_fails_writes_but_not_reads() {
+    let env = Env::new(&["git"]);
+    std::fs::write(env.path("home/.verso/config.toml"), "[author\n").unwrap();
+    let (_server, port, page) = env.start(Server::Serve);
+    let doc = request(port, "GET", &format!("{page}/api/doc"), &Value::Null);
+    assert_eq!(doc["author"], Value::Null);
+    let mut body = dana();
+    body["body"] = json!("hi");
+    let (status, answer) = send(port, "POST", "/api/comments", &body);
+    assert_eq!(status, 500, "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("invalid user config"), "{error}");
+    let comments = std::fs::read_to_string(env.path("docs/.verso.doc/comments.jsonl"));
+    assert_eq!(comments.unwrap(), "");
+}
+
+#[test]
+fn a_blank_email_is_no_author() {
+    let env = Env::new(&["environment", "user_config"]);
+    let blank = "\n[author]\nname = \"Nobody\"\nemail = \" \"\n";
+    std::fs::write(env.config_path(), env.config() + blank).unwrap();
+    let (_server, port, page) = env.start(Server::Serve);
+    let by = env.write_over_http(port, &page, &dana());
+    let person = compute_contributor_id("environment@example.com");
+    assert_eq!(by, [(); 3].map(|()| person.clone()));
 }

@@ -3839,10 +3839,10 @@ pub(crate) fn title_of(content: &str) -> Option<String> {
 fn build_doc_response(doc: &DocRuntime) -> Result<DocResponse> {
     let store = &doc.store;
     run_blocking_store(|| {
-        // An unreadable config means no configured author here; the write
-        // handlers report that error themselves. Before taking the lock, as
-        // this can run `git`.
-        let author = doc_author(store).unwrap_or_default();
+        // An unreadable config means no configured author here, and the write
+        // handlers fail. The page only says that they did, so say why on
+        // stderr. Before taking the lock, as this can run `git`.
+        let author = ok_or_warn(doc_author(store)).flatten();
         let _guard = store.read_lock()?;
         let content = store.read_working_copy()?;
         let head = store.read_head()?;
