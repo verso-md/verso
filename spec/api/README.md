@@ -21,8 +21,8 @@
 3. A server MAY have more types and fields, as the daemon does. An argument or input field that it adds MUST be optional.
 4. The names of the three root types aren't part of the API. All other names are.
 5. Old or damaged records can lack fields that can't be null here. A server fills them in where that is safe: `threadId` with `id`, unless it is a reply, `lastModified` with `createdAt`, and a missing anchor state with `ATTACHED`, if there is an anchor. A record that still doesn't fit, for example without a status or with one that isn't in the schema, is left out of lists, and the server SHOULD log that. Otherwise one such record would take the whole list with it. It stays in the document, and sync still transfers it. In the same way, a document that can't be read is left out of `workspaceDocuments`.
-6. A mutation that fails MUST change nothing in the document. One that made its change MUST NOT fail because the `document` in its result can't be read: that is null then, with an error.
-7. A response MUST follow GraphQL's rules for null: if a field that can't be null fails, the closest parent that can be null becomes null. Not every library does this. async-graphql 7, for one, leaves out the field that failed and keeps the parent. With it, load all the fields of an object that can't be null before returning the object.
+6. A mutation that fails MUST change nothing in the document. One that made its change MUST NOT fail because the `document` in its result can't be read: that is null then, with an error. So a write was made if its result isn't null, even if there are errors.
+7. A response MUST follow GraphQL's rules for null: if a field that can't be null fails, the closest parent that can be null becomes null. Not every library does this. async-graphql 7, for one, leaves out the field that failed and keeps the parent, and leaves out a parent whose own resolver returns an error. With it, before returning an object, load those of its selected fields that can't be null (`ctx.look_ahead()` tells which). If one fails, call `ctx.add_error` and return `None`.
 8. A server MAY refuse a query that is too expensive, such as the `content` of every revision, with `QUERY_TOO_COMPLEX`. It MUST NOT shorten a list instead. It MUST accept the `content` of a single revision.
 
 ## Documents
@@ -42,13 +42,15 @@ new InMemoryCache({
 });
 ```
 
-This needs `docId` in every selection of these types. Relay always uses `id` alone, so it needs a `getDataID` that does the same.
+This needs `docId` in every selection of these types, and `id` in every selection of a document, or a change isn't seen as one to the document on the page. Also set `errorPolicy: "all"`. By default, Apollo Client drops the whole answer if one part of it failed, and reports a write that was made as failed.
+
+Relay always uses `id` alone, so it needs a `getDataID` that does the same.
 
 ## Who a write is from
 
 `author` says so in the request. The `X-Contributor-*` headers that REST accepts have no part in this API. How a server checks access is separate, as in the sync protocol (Section 6).
 
-- **A server where users log in** MUST attribute a write to the user who is logged in, and ignore the name and email in `author`. Otherwise anyone could write as somebody else. It keeps `agent`, which only says how the user made the change.
+- **A server where users log in** MUST attribute a write to the user who is logged in, and ignore the name and email in `author`. Otherwise anyone could write as somebody else. It keeps `agent`, which only says how the user made the change. For `acceptSuggestion`, that user is `acceptedById`: the contributor of the new revision is still whoever made the suggestion.
 - **A local server with a configured author** does the same with that author.
 - **In both cases,** `Document.writesAs` is the person that writes are attributed to.
 - **On any other server,** `author` is a name for the history, and no proof of identity. A rule such as "only its author can accept a rejected suggestion" then prevents mistakes, not abuse.
@@ -59,22 +61,24 @@ If the answer to a write is lost, a client can't tell whether it was made.
 
 | Mutation | Sending it again |
 |---|---|
-| `saveDocument` | Safe. The outcome is `ALREADY_SAVED` or `UNCHANGED` if the first one was saved |
-| `applyEdits` | Safe with the same `requestId`. Without one, an edit can be applied twice, so a client MUST NOT do it by itself |
-| `addComment`, `addSuggestion` | Safe with the same `createdAt`, text and author. Without `createdAt`, it adds another one |
+| `saveDocument` | Safe with the same `requestId`. Without one, nobody's text is lost, but the outcome can be `DISK_CONFLICT` although the first one was saved |
+| `applyEdits` | Safe with the same `requestId`. Without one, an edit can be applied twice, so a client MUST NOT send it again by itself |
+| `addComment`, `addSuggestion` | Safe with the same input, if that has `createdAt`. Without it, it adds another one |
 | `resolveComment` | Safe |
 | `acceptSuggestion`, `rejectSuggestion` | Changes nothing if the first one was made: it fails with `NOT_PENDING`, and `status` says what happened. Accepting may fail with `NOT_AUTHOR` instead if the suggestion was rejected meanwhile |
 | `pushToRemote` | Safe |
 
+A server only has to know a `requestId` for 10 minutes. A client MUST NOT send the request again by itself after that, for example when a laptop wakes up. It reads the document instead.
+
 For `requestId`, a server MUST:
 
-- keep the first result for at least 10 minutes, and give it for a repeat, with `document` as it is now
-- keep it per document, and SHOULD keep it over a restart
+- keep the result for at least 10 minutes, and give it for a repeat. `document`, `head` and `content` are then as they are now
+- know the ID on every machine that serves the document, and store it together with the revision, so that a crash can't leave one without the other
 - hold a repeat back until the first request is done
-- keep nothing for a request that failed, so that it can be tried again
-- fail with `INVALID_INPUT` if the ID comes with different edits, or is empty or too long
+- keep nothing for a request that failed or ended in `DISK_CONFLICT`, so that it can be tried again
+- fail with `INVALID_INPUT` if the ID comes with a different input, or is empty or too long
 
-A server compares `createdAt` with its clock only if there is no such comment or suggestion yet, so a late repeat works.
+A server compares `createdAt` with its clock only if there is no such comment or suggestion yet, so a late repeat works. It looks for that one before all other checks, such as `HEAD_MOVED`.
 
 ## Errors
 
@@ -157,14 +161,16 @@ Also not in the API yet, as no server can do it: opening a resolved comment agai
 - **`baseRev` is required** when saving. REST overwrites newer revisions without it, which is deprecated.
 - **A revision's prefix needs 8 characters,** as in links (protocol §3.5). REST takes shorter ones.
 - **An attached comment always says so.** REST leaves out `anchor_state` for one that was never re-anchored.
+- **A document that can't be read** is not in `workspaceDocuments`. The daemon lists it by its file name in REST.
 - **Comments and suggestions are separate.** `verso serve` returns both from `GET /api/comments`.
-- **Events don't carry the text.** They have `document`, so a client selects what it needs, and `EVENTS_MISSED` tells it to read again.
+- **Events don't carry the text.** They have `document`, so a client selects what it needs, and `EVENTS_MISSED` has the current one.
 
 ## Example
 
 ```graphql
 query Page($docId: ID!) {
   document(id: $docId) {
+    id
     head
     title
     content
@@ -185,7 +191,7 @@ query Page($docId: ID!) {
 mutation Suggest($docId: ID!, $input: AddSuggestionInput!) {
   addSuggestion(docId: $docId, input: $input) {
     suggestion { docId id status }
-    document { head }
+    document { id head }
   }
 }
 ```
@@ -194,7 +200,7 @@ mutation Suggest($docId: ID!, $input: AddSuggestionInput!) {
 subscription Follow($docId: ID!) {
   documentEvents(docId: $docId) {
     type
-    document { head content }
+    document { id head content }
     comment { docId id status }
     suggestion { docId id status }
   }
@@ -206,7 +212,7 @@ subscription Follow($docId: ID!) {
 Use [`schema.graphql`](schema.graphql).
 
 - **`JSON`,** which only the sync operations use, needs a type. With DGS codegen, for example: `typeMapping = ["JSON": "Object"]`.
-- **Unknown enum values** must not break a client. TypeScript doesn't check them, so give each `switch` a default. On the JVM, Jackson fails on them unless `READ_UNKNOWN_ENUM_VALUES_AS_NULL` is on.
+- **Unknown enum values** must not break a client. TypeScript doesn't check them, so give each `switch` a default. On the JVM, Jackson fails on them unless `READ_UNKNOWN_ENUM_VALUES_AS_NULL` is on. Then check for null before a `switch`, which fails on null even with a default. An `outcome` that is null means not saved.
 - **Times are strings,** not a scalar of their own. `createdAt` is part of the ID of a comment, so it must stay exactly as it is.
 
 ## Versions

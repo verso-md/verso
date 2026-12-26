@@ -100,7 +100,7 @@ type Document {
   the author that a local server is set up with. If this isn't null, the server
   ignores the name and email in an `AuthorInput`, but not the agent.
   """
-  writesAs: Contributor
+  writesAs: WriteIdentity
   """
   The current revision and its ancestors, breadth-first: by the fewest steps from the
   current one, and in the order of `parentIds` where a merge has two parents. Null only
@@ -115,6 +115,12 @@ type Document {
     Fails with `INVALID_INPUT` if the document doesn't have it.
     """
     since: String,
+    """
+    Start from these revisions instead of the current one. To get a long history in
+    parts, use the `parentIds` that weren't in the parts so far, and skip revisions
+    that come twice. Fails with `INVALID_INPUT` if the document doesn't have one.
+    """
+    from: [String!],
   ): [Revision!]
   """
   One revision, by its ID or a prefix of at least 8 characters. Null if the
@@ -279,6 +285,21 @@ type Revision {
   The canonical text. Select it for one revision, not for all of `revisions`.
   """
   content: String!
+}
+
+"""
+The person that this client's writes are attributed to. The name and email can be newer
+than those in `Document.contributors`.
+"""
+type WriteIdentity {
+  """
+  A `Contributor.id`, though there may be no such contributor in the document yet.
+  """
+  contributorId: ID!
+  """Empty if it isn't known."""
+  name: String!
+  """Empty if it isn't known."""
+  email: String!
 }
 
 """A person, or an agent acting for a person (spec §5)."""
@@ -500,6 +521,8 @@ input SaveDocumentInput {
   overwriteDisk: String
   """One line that describes the change. `edit` if it is missing or blank."""
   message: String
+  """As in `ApplyEditsInput`. The outcome of a repeat is `ALREADY_SAVED`."""
+  requestId: String
   author: AuthorInput
 }
 
@@ -513,8 +536,8 @@ type SaveDocumentResult {
   """The current revision afterwards: the merge, if there was one."""
   head: String!
   """
-  The document's text afterwards. For `DISK_CONFLICT`, the text of the file as it is
-  on disk, which `overwriteDisk` takes.
+  The document's text afterwards, as in `Document.content`. For `DISK_CONFLICT`, that
+  is the text of the file as it is on disk, which `overwriteDisk` takes.
   """
   content: String!
   """SHA256 of `content`."""
@@ -524,10 +547,16 @@ type SaveDocumentResult {
   """Whether changes to the file on disk were merged into the save."""
   diskMerged: Boolean!
   """
-  The revision that has exactly the text that was sent, if there is one and it isn't
-  `head`: after a merge, or for a repeated save. Use it as the next `baseRev` if the
-  editor keeps its own text. If `baseContent` wasn't the text of `baseRev`, it has the
-  changes between those two as well.
+  The revision that the text sent stands for, if that isn't `head`:
+
+  - after a merge, and for `ALREADY_SAVED`: the revision that was made of that text. If
+    `baseContent` wasn't the text of `baseRev`, it has the changes between those two as
+    well.
+  - for `UNCHANGED`: `baseRev`, if the text is the same as there but not as in `head`.
+
+  An editor that keeps its own text MUST use this as its next `baseRev`, or `head` if
+  this is null. With `head` alone, its next save would undo what others wrote. After
+  `DISK_CONFLICT` this is null, and the editor keeps the `baseRev` it has.
   """
   clientRev: String
   """
@@ -544,7 +573,10 @@ enum SaveOutcome {
   `baseRev`.
   """
   UNCHANGED
-  """The same save was made before, and this is a repeat."""
+  """
+  The same save was made before, and this is a repeat. A server says this rather than
+  `UNCHANGED` if both are true.
+  """
   ALREADY_SAVED
   """
   Nothing was saved, because the file changed on disk and doesn't fit the save. Ask
@@ -591,8 +623,8 @@ input ApplyEditsInput {
   edits: [EditInput!]!
   """
   A new random ID for this request, such as a UUID, at most 100 characters. Sending
-  the request again with the same ID gives the first result and changes nothing.
-  Without it, a repeat can apply an edit twice. The README has the rules.
+  the request again with the same ID within 10 minutes makes no second change. Without
+  it, a repeat can apply an edit twice. The README has the rules.
   """
   requestId: String
   """One line that describes the change. `edit` if it is missing or blank."""
