@@ -268,6 +268,32 @@ fn a_forced_unpack_keeps_the_author_of_the_replaced_store() {
     }
 }
 
+/// Even with `--quiet`, as the next commit can be by someone else.
+#[test]
+fn a_forced_unpack_says_if_an_author_is_lost() {
+    let valid = "spec_version = \"1.0\"\n";
+    let author = "[author]\nname = \"Bob\"\nemail = \"bob@work.example\"\n";
+    let wrong_type = "[sync]\nexcluded = \"yes\"\n";
+    for (old_config, is_lost) in [
+        (format!("{valid}{wrong_type}{author}"), true),
+        (format!("{valid}[author]\nemail = \"bob@x\"\n"), true),
+        ("not TOML".to_string(), true),
+        (format!("{valid}{wrong_type}"), false),
+        (format!("{valid}{author}"), false),
+        (valid.to_string(), false),
+    ] {
+        let env = Env::new();
+        env.send();
+        env.ok("Bob", &["unpack", "bob/doc.verso"]);
+        std::fs::write(env.path("bob/.verso.doc/config.toml"), &old_config).unwrap();
+        let args = ["unpack", "--force", "--quiet", "bob/doc.verso"];
+        let err = stderr(&env.ok("Bob", &args));
+        let note = "its [author], if it had one, wasn't kept";
+        assert_eq!(err.contains(note), is_lost, "{old_config}: {err}");
+        assert!(is_lost || err.is_empty(), "{old_config}: {err}");
+    }
+}
+
 #[test]
 fn unpack_says_who_commits_and_how_to_change_it() {
     let env = Env::new();

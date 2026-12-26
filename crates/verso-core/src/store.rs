@@ -739,7 +739,7 @@ fn validate_assets_dir_entry(dir: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorConfig {
     pub name: String,
     pub email: String,

@@ -4375,7 +4375,13 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     let old_author = old_config.as_ref().and_then(|c| c.author.clone());
     let author_from = old_text.as_deref().filter(|_| old_author.is_some());
     let author_from = ConfigEdit::parse(author_from.unwrap_or(""))?;
-    let old_excluded = old_config.as_ref().map(|c| c.sync.excluded);
+    // One that is there, or could be, in a config that can't be read.
+    let is_author_lost = old_store.is_some()
+        && old_config.is_none()
+        && old_text
+            .as_ref()
+            .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+            .is_none_or(|config| config.contains_key("author"));
     let was_excluded = match (&old_store, &old_config) {
         (None, _) => Some(None),
         (Some(_), None) => None,
@@ -4507,9 +4513,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // On Windows, it wasn't locked just before the move.
     if let Some(replaced) = replaced.as_ref().filter(|_| cfg!(windows)) {
         let config = fs::read_to_string(replaced.old.join("config.toml")).ok();
-        let config = config.and_then(|c| toml::from_str::<verso_core::store::Config>(&c).ok());
-        let excluded = config.as_ref().map(|c| c.sync.excluded);
-        if excluded != old_excluded || config.and_then(|c| c.author) != old_author {
+        if config != old_text {
             bail!("the document's settings were just changed; try again");
         }
     }
@@ -4618,6 +4622,12 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     }
     if let Some(replaced) = replaced {
         replaced.delete();
+    }
+    // Even with --quiet: the user's next commit can be by someone else.
+    if is_author_lost {
+        eprintln!(
+            "note: the old config.toml can't be read, so its [author], if it had one, wasn't kept"
+        );
     }
 
     if !quiet {
