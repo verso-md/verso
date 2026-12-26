@@ -3427,7 +3427,8 @@ async fn accept_suggestion_as(
 
             // Before the document changes, as it fails on an unreadable
             // config.toml or contributors.jsonl.
-            let accepter = resolve_and_register_author(store, identity)?;
+            let accepter = resolve_author(store, identity)?;
+            store.read_contributors()?;
 
             // Determine the revision to attribute this accept to. Three cases:
             //   (a) HEAD exists and content changed  → new revision with HEAD as parent
@@ -3496,6 +3497,8 @@ async fn accept_suggestion_as(
                 }
             };
 
+            // Only now, so that an attempt that is refused records nobody.
+            register_author(store, &accepter)?;
             let mut updated = suggestion.clone();
             if is_old_state {
                 updated["anchor"] = serde_json::json!(typed_anchor);
@@ -3504,7 +3507,7 @@ async fn accept_suggestion_as(
             updated["status"] = serde_json::json!("accepted");
             updated["applied_at"] = serde_json::json!(now);
             updated["applied_in_rev"] = serde_json::json!(&new_rev_id);
-            updated["accepted_by"] = serde_json::json!(accepter);
+            updated["accepted_by"] = serde_json::json!(accepter.id);
             updated["rejected_by"] = serde_json::Value::Null;
             updated["rejection_reason"] = serde_json::Value::Null;
             updated["last_modified"] = serde_json::json!(crate::time::next_last_modified(
@@ -16026,7 +16029,7 @@ mod tests {
         }
     }
 
-    /// A stale anchor can only name HEAD in a store that an older version wrote.
+    /// The state of an anchor is for the revision that the anchor names.
     #[tokio::test]
     async fn test_undo_goes_by_the_anchor_state_if_it_is_for_head() {
         let doc = RejectedSuggestion::new("Cost: $100\n", "10", "20", ann()).await;
@@ -16060,6 +16063,67 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let now = doc.store.read_working_copy().unwrap();
         assert_eq!(now, text.replace("10", "20"));
+    }
+
+    /// If the file is edited meanwhile, there are uncommitted changes after all.
+    #[tokio::test]
+    async fn test_undo_is_refused_if_the_file_is_edited_meanwhile() {
+        let doc = RejectedSuggestion::new("one\n", "one", "two", ann()).await;
+        let state = || {
+            (
+                doc.store.read_comments().unwrap(),
+                doc.store.read_contributors().unwrap(),
+                doc.store.read_head().unwrap(),
+            )
+        };
+        let before = state();
+        let _edit = crate::ops::outside_edit::before_next_write("one\n\nMine.\n");
+        // By an agent that isn't registered yet.
+        let (status, body) = doc.undo(who("ann@example.com", Some("claude"))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let reason = body["error"].as_str().unwrap();
+        assert!(reason.contains("uncommitted changes"), "{reason}");
+        assert_eq!(state(), before);
+        let now = doc.store.read_working_copy().unwrap();
+        assert_eq!(now, "one\n\nMine.\n");
+    }
+
+    /// The anchor can name any revision, as the client or a sync server sent it.
+    #[tokio::test]
+    async fn test_undo_is_refused_if_the_revision_of_its_anchor_is_not_here() {
+        for rev in ["f".repeat(64), "../../HEAD".into(), String::new()] {
+            let doc = RejectedSuggestion::new("one\n", "one", "two", ann()).await;
+            let mut other = doc.stored();
+            other["anchor"]["rev"] = serde_json::json!(rev);
+            doc.store.append_comment(&other.to_string()).unwrap();
+            let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+            assert!(reason.contains("aren't here"), "{rev}: {reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_undo_closes_pending_suggestions_on_the_same_text() {
+        let text = "The cost is 10.\n\nMore.\n";
+        let doc = RejectedSuggestion::new(text, "10", "20", ann()).await;
+        doc.commit("New.\n\nThe cost is 10.\n\nMore.\n").await;
+        let (now, head) = (
+            doc.store.read_working_copy().unwrap(),
+            doc.store.read_head().unwrap().unwrap(),
+        );
+        for (exact, status) in [("is 10", "not_applicable"), ("More", "pending")] {
+            let start = now.find(exact).unwrap();
+            let anchor = verso_core::anchor::build_anchor(&now, &head, start, start + exact.len());
+            let mut body = who("bob@example.com", None);
+            body["anchor"] = serde_json::json!(anchor);
+            body["replacement"] = serde_json::json!(status);
+            let (made, _) = post_json(&doc.router, "/api/suggestions", &body).await;
+            assert_eq!(made, StatusCode::CREATED);
+        }
+        let (status, body) = doc.undo(ann()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for other in &doc.store.read_comments().unwrap()[1..] {
+            assert_eq!(other["status"], other["replacement"], "{other}");
+        }
     }
 
     #[tokio::test]

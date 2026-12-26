@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use crate::anchor::build_anchor;
 use crate::edit::{moved_span, usv_range_to_bytes};
 use crate::objects::Anchor;
 use crate::reanchor::{
@@ -31,7 +32,10 @@ pub enum NotCertain {
          and what looks like it now may be other text"
     )]
     Edited,
-    #[error("the suggestion was made on text that was never committed")]
+    #[error(
+        "the suggestion was made on text that differs from what was committed, \
+         such as a file with uncommitted changes or other line endings"
+    )]
     Uncommitted,
     #[error("the current revision isn't based on the one the suggestion was made on")]
     NotBasedOn,
@@ -41,9 +45,10 @@ pub enum NotCertain {
     TooManyRevisions,
 }
 
-/// How much text [`locate_rejected`] compares at most, in bytes. That takes seconds, and
-/// the caller can hold the document's lock.
-const MAX_COMPARED: usize = 300_000_000;
+/// How much text [`locate_rejected`] compares at most, in bytes, as the caller can hold the
+/// document's lock. It usually takes less than a second, but tens of seconds if each
+/// revision changed most lines of a long document.
+const MAX_COMPARED: usize = 50_000_000;
 
 /// Where the text that a rejected suggestion replaces is in `HEAD`, as a byte range, and
 /// the anchor for it there. An error if it isn't certain that it is the text `anchor`
@@ -81,6 +86,11 @@ pub fn locate_rejected(
         return match AnchoredText::new(text, raw, Some(text)).locate(anchor) {
             Ok(Some(at)) => {
                 let mut now = anchor.clone();
+                if made_on(text, anchor).is_none() {
+                    // Its offsets are for `raw`.
+                    let offset = |byte: usize| text[..byte].chars().count();
+                    now = build_anchor(text, head, offset(at.start), offset(at.end));
+                }
                 now.rev = head.to_string();
                 Ok((now, at))
             }
@@ -122,8 +132,8 @@ fn follow_back(
     let mut seen = HashSet::new();
     let mut found = vec![(head.to_string(), text.to_string(), at)];
     while let Some((rev, text, at)) = found.pop() {
-        let parents = parents(&rev).ok_or(NotCertain::MissingRevision)?;
-        for parent in &parents {
+        let mut is_new = true;
+        for parent in &parents(&rev).ok_or(NotCertain::MissingRevision)? {
             let older = text_of(parent).ok_or(NotCertain::MissingRevision)?;
             compared += older.len();
             if compared > max_compared {
@@ -132,11 +142,10 @@ fn follow_back(
             let was = match only_match(&older, &anchor.exact) {
                 Ok(was) => was,
                 // A merge can have it from its other parent.
-                Err(NotCertain::Gone) if parents.len() > 1 && *parent != anchor.rev => continue,
-                // It was removed or changed, and then there was text like it again.
-                Err(NotCertain::Gone) => return Err(NotCertain::Edited),
+                Err(NotCertain::Gone) => continue,
                 Err(_) => return Err(NotCertain::WasRepeated),
             };
+            is_new = false;
             if moved_span(&older, &text, was.clone()) != Some(at.clone()) {
                 return Err(NotCertain::Edited);
             }
@@ -145,6 +154,11 @@ fn follow_back(
             } else if !until.contains(parent) && seen.insert(parent.clone()) {
                 found.push((parent.clone(), older, was));
             }
+        }
+        // This revision added the text, so it is other text like the original. A merge can
+        // do that too, with words of both sides.
+        if is_new {
+            return Err(NotCertain::Edited);
         }
     }
     origin.ok_or(NotCertain::NotBasedOn)
@@ -175,7 +189,7 @@ fn only_match(text: &str, exact: &str) -> Result<Range<usize>, NotCertain> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anchor::build_anchor;
+    use crate::merge::three_way_merge_with_auto_resolve;
 
     /// An anchor on the first `exact` in `text`, which revision `rev` has.
     fn anchor_on(text: &str, rev: &str, exact: &str) -> Anchor {
@@ -363,6 +377,15 @@ mod tests {
                 ],
                 Err(Edited),
             ),
+            // The other side has text like it, but its own.
+            (
+                &[
+                    ("made", &[], original),
+                    ("other", &[], "New\n\nFox\n"),
+                    ("head", &["made", "other"], "New\n\nFox\n\nCat\n"),
+                ],
+                Err(Edited),
+            ),
             // HEAD isn't based on the anchor's revision.
             (
                 &[
@@ -389,6 +412,43 @@ mod tests {
         }
     }
 
+    /// `verso merge` combines the words of both sides, so a merge can have the text though
+    /// neither side does.
+    #[test]
+    fn text_that_a_merge_made_is_other_text() {
+        let made = "A costs ten euros now.\n\nEnd.\n";
+        let changed = "B costs 10 EUR now.\n\nEnd.\n";
+        let (a, b) = (
+            changed.replace("10", "ten"),
+            changed.replace("EUR", "euros"),
+        );
+        let kept = made.replace("End", "The end");
+        let merge = |base: &str, ours: &str, theirs: &str| {
+            let (at, later) = ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+            three_way_merge_with_auto_resolve(base, ours, theirs, "a", "b", at, later, true).0
+        };
+        let merged = merge(changed, &a, &b);
+        assert_eq!(merged, "B costs ten euros now.\n\nEnd.\n");
+        // This also has the original.
+        let both = merge(made, &merged, &kept);
+        assert_eq!(both, "B costs ten euros now.\n\nThe end.\n");
+
+        let history = [
+            ("made", &[][..], made),
+            ("changed", &["made"], changed),
+            ("a", &["changed"], &a),
+            ("b", &["changed"], &b),
+            ("merged", &["a", "b"], &merged),
+            ("kept", &["made"], &kept),
+            ("both", &["merged", "kept"], &both),
+        ];
+        let anchor = anchor_on(made, "made", "ten euros");
+        for head in [5, 7] {
+            let found = locate(&history[..head], &anchor);
+            assert_eq!(found.unwrap_err(), NotCertain::Edited, "{head}");
+        }
+    }
+
     /// The editor makes anchors on the file, naming HEAD.
     #[test]
     fn an_anchor_made_on_the_file_is_found_only_in_that_text() {
@@ -397,9 +457,11 @@ mod tests {
         assert_eq!(on_file.start, 7);
         let locate_in = |raw: &str, anchor: &Anchor| {
             let head = ("head", text);
-            locate_rejected(anchor, head, raw, |_| Some(vec![]), |_| None).map(|(_, at)| at)
+            locate_rejected(anchor, head, raw, |_| Some(vec![]), |_| None)
+                .map(|(now, at)| (now.start, at))
         };
-        assert_eq!(locate_in(raw, &on_file), Ok(5..8));
+        // The anchor that is returned is for the committed text.
+        assert_eq!(locate_in(raw, &on_file), Ok((5, 5..8)));
 
         // The text was there twice, and the copy wasn't committed.
         let copy = Anchor {
