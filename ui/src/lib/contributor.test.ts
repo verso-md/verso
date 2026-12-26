@@ -1,7 +1,30 @@
 import { describe, it, expect } from 'vitest';
-import { commentAuthorLabel, contributorLabel, highlightAuthor, isUnlisted, knownName, UNKNOWN_AUTHOR } from './contributor';
+import { commentAuthorLabel, contributorLabel, highlightAuthor, isAuthor, isUnlisted, knownName, UNKNOWN_AUTHOR } from './contributor';
 
 const alice = { id: 'aaaaaaaaaaaaaaaa', name: 'Alice', email: 'alice@example.com' };
+
+describe('isAuthor', () => {
+  const by = (contributor: string, contributor_email?: string) => ({ contributor, contributor_email });
+
+  it('goes by the registry, also for an agent, and needs no inline email', () => {
+    const agent = { ...alice, id: 'bbbbbbbbbbbbbbbb', agent: 'helper' };
+    expect(isAuthor(by(alice.id), [alice], 'Alice@example.com')).toBe(true);
+    expect(isAuthor(by(agent.id), [alice, agent], alice.email)).toBe(true);
+    expect(isAuthor(by(alice.id, 'bob@example.com'), [alice], 'bob@example.com')).toBe(false);
+  });
+
+  it('falls back to the inline email if the registry has none', () => {
+    expect(isAuthor(by(alice.id, alice.email), [], alice.email)).toBe(true);
+    expect(isAuthor(by(alice.id, alice.email), [{ ...alice, email: '' }], alice.email)).toBe(true);
+    expect(isAuthor(by(alice.id), [], alice.email)).toBe(false);
+  });
+
+  it('is false for a reserved author, and for a reader without an email', () => {
+    expect(isAuthor(by('anonymous', alice.email), [], alice.email)).toBe(false);
+    expect(isAuthor(by(alice.id, ''), [], '')).toBe(false);
+    expect(isAuthor(by(alice.id), [alice], undefined)).toBe(false);
+  });
+});
 
 describe('contributorLabel', () => {
   it('uses the registered name', () => {

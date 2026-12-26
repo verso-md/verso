@@ -2090,10 +2090,7 @@ fn apply_suggestion_as(
 
         let working = store.read_working_copy()?;
         if only_this {
-            let committed = head_text(store)?;
-            check_text_committed(&working, &committed)?;
-            let head = store.read_head()?.context("no HEAD revision")?;
-            check_assets_committed(store, &committed, &store.read_revision(&head)?.assets)?;
+            check_committed(store, &working)?;
         }
         let mut content = working.clone();
         let typed = Anchor {
@@ -2525,6 +2522,14 @@ fn check_head(head: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
+/// Fail if a commit of `working`, the text of the working copy, would change anything.
+pub(crate) fn check_committed(store: &Store, working: &str) -> Result<()> {
+    let committed = head_text(store)?;
+    check_text_committed(working, &committed)?;
+    let head = store.read_head()?.context("no HEAD revision")?;
+    check_assets_committed(store, &committed, &store.read_revision(&head)?.assets)
+}
+
 /// Fail unless `working`, the text of the working copy, is `committed`, that of
 /// `HEAD`.
 fn check_text_committed(working: &str, committed: &str) -> Result<()> {
@@ -2557,6 +2562,29 @@ fn uncommitted_assets() -> anyhow::Error {
     Failure::new(ErrorKind::DirtyWorkingCopy, message).into()
 }
 
+/// The assets to commit with `text`, made by editing `working`. Fails if one that `working`
+/// already referred to isn't as in `head_assets`.
+///
+/// These are the very files that are committed, as they may have changed since the
+/// caller checked them. Only the ones that the edits add references to are new.
+pub(crate) fn collect_edited_assets(
+    store: &Store,
+    working: &str,
+    text: &str,
+    head_assets: &[objects::AssetEntry],
+) -> Result<(Vec<PendingAsset>, Vec<String>)> {
+    let head_assets = without_dot_segments(head_assets);
+    let assets = collect_commit_assets(store, text, &head_assets)?;
+    let referenced = references(&canon::canonicalize(working));
+    let is_committed = |asset: &PendingAsset| {
+        !referenced.contains(&asset.entry.path) || head_assets.contains(&asset.entry)
+    };
+    if !assets.0.iter().all(is_committed) {
+        return Err(uncommitted_assets());
+    }
+    Ok(assets)
+}
+
 /// Commit `text`, made by editing `working`, the text read from the working copy.
 /// If that fails, `working` is put back. Within [`run_write`].
 ///
@@ -2574,19 +2602,10 @@ fn commit_edited(
 ) -> Result<Commit> {
     let head = store.read_head()?;
     let head_assets = match &head {
-        Some(head) => without_dot_segments(&store.read_revision(head)?.assets),
+        Some(head) => store.read_revision(head)?.assets,
         None => Vec::new(),
     };
-    // The very files that are committed, as they may have changed since the
-    // caller checked them. Only the ones that the edits add references to are new.
-    let assets = collect_commit_assets(store, text, &head_assets)?;
-    let referenced = references(&canon::canonicalize(working));
-    let is_committed = |asset: &PendingAsset| {
-        !referenced.contains(&asset.entry.path) || head_assets.contains(&asset.entry)
-    };
-    if !assets.0.iter().all(is_committed) {
-        return Err(uncommitted_assets());
-    }
+    let assets = collect_edited_assets(store, working, text, &head_assets)?;
 
     let wrote = Cell::new(false);
     let write = || {
@@ -3505,6 +3524,12 @@ fn replace_working_copy_if_different(store: &Store, seen: &str, content: &str) -
 /// Whether `e` says another program changed the working copy meanwhile.
 pub(crate) fn is_working_copy_changed(e: &anyhow::Error) -> bool {
     e.is::<verso_core::store::WorkingCopyChanged>()
+}
+
+/// Whether `e` says that there are uncommitted changes, as [`check_committed`] does.
+pub(crate) fn is_dirty_working_copy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Failure>()
+        .is_some_and(|failure| failure.kind == ErrorKind::DirtyWorkingCopy)
 }
 
 /// Bring the working copy, read as `seen`, to `canonical`, the text of the
@@ -4908,8 +4933,12 @@ pub(crate) mod tests {
         assert_eq!(rejected.value.rejection_reason.as_deref(), Some("no"));
         assert!(rejected.value.rejected_by.is_some());
         let not_pending = ErrorKind::NotPending;
+        // Not by its author either: only `verso serve` lets them undo the rejection.
         assert_fails(apply_suggestion(&store, &id, false, AGENT), not_pending);
+        assert_fails(apply_suggestion(&store, &id, true, AGENT), not_pending);
+        assert_fails(accept_suggestion(&store, &id, None, AGENT), not_pending);
         assert_fails(reject_suggestion(&store, &id, None, AGENT), not_pending);
+        assert_eq!(store.read_working_copy().unwrap(), "one\n\ntwo\n");
     }
 
     #[test]

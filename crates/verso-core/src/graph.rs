@@ -108,6 +108,26 @@ where
     Ok(false)
 }
 
+/// `rev` and all of its ancestors, with `parents` as in [`merge_base_with`]: an error from
+/// it aborts the walk.
+pub(crate) fn ancestors_with<F, E>(
+    rev: &str,
+    mut parents: F,
+) -> Result<std::collections::HashSet<String>, E>
+where
+    F: FnMut(&str) -> Result<Vec<String>, E>,
+{
+    let mut found = std::collections::HashSet::new();
+    let mut stack = vec![rev.to_string()];
+    while let Some(id) = stack.pop() {
+        if !found.contains(&id) {
+            stack.extend(parents(&id)?);
+            found.insert(id);
+        }
+    }
+    Ok(found)
+}
+
 /// Select the `n` revisions nearest `head` in the revision graph, by
 /// breadth-first distance following parent edges (Section 23.5's
 /// `recent:<N>` semantics). Ties at the cutoff distance break by

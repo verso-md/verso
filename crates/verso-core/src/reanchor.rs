@@ -2181,17 +2181,8 @@ impl<'a> AnchoredText<'a> {
         }
         // Which text the offsets fit, going by the context too: the file may have
         // changed since the anchor was made on it.
-        // An anchor that ended its block, but wouldn't there, wasn't made on that text.
         let has_context = !anchor.prefix.is_empty() || !anchor.suffix.is_empty();
-        let in_committed = committed.and_then(|committed| {
-            anchored_span(committed, anchor).filter(|at| {
-                if has_context {
-                    keeps_block_edges(committed, at, anchor)
-                } else {
-                    !cuts_word(committed, at)
-                }
-            })
-        });
+        let in_committed = committed.and_then(|committed| made_on(committed, anchor));
         let in_raw = match anchored_span(raw, anchor) {
             // Not by comparing the two, which can take a line for a copy of it.
             Some(at) if raw != text => {
@@ -2448,6 +2439,19 @@ fn anchored_span(content: &str, anchor: &Anchor) -> Option<std::ops::Range<usize
     fits.then_some(start..end)
 }
 
+/// The byte range at the anchor's offsets, if the anchor can have been made on `content`:
+/// its text is there with its context, and one that ended its block still does.
+pub(crate) fn made_on(content: &str, anchor: &Anchor) -> Option<std::ops::Range<usize>> {
+    let has_context = !anchor.prefix.is_empty() || !anchor.suffix.is_empty();
+    anchored_span(content, anchor).filter(|at| {
+        if has_context {
+            keeps_block_edges(content, at, anchor)
+        } else {
+            !cuts_word(content, at)
+        }
+    })
+}
+
 /// Whether `at` begins its block if the anchor did, and ends it likewise.
 ///
 /// The browser and [`crate::anchor::build_anchor`] don't agree on every block, such
@@ -2533,7 +2537,7 @@ fn has_context_at(content: &str, at: &std::ops::Range<usize>, anchor: &Anchor) -
 /// The first two places where `text` occurs, ignoring differences in whitespace
 /// unless it is nothing else. If a place has `text` as it is, that is the range:
 /// `a ` in `a  b` has one of the two spaces.
-fn matches_up_to_two(content: &str, text: &str) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn matches_up_to_two(content: &str, text: &str) -> Vec<std::ops::Range<usize>> {
     if text.trim().is_empty() {
         return occurrences(content, text)
             .take(2)

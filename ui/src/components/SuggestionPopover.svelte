@@ -6,7 +6,7 @@
   import { detachedAnchor, focusDropped, watchLeave, patchIfUnreplaced, refusalPatch, suggestionActionErrorMessage, undoErrorMessage, type ResolvedStatus } from '../lib/suggestionState';
   import { noteAnnotationAction } from '../lib/annotationAction';
   import { suggestions, contributors, effectiveIdentity, currentDocId } from '../lib/stores';
-  import { contributorLabel as labelFor } from '../lib/contributor';
+  import { contributorLabel as labelFor, isAuthor } from '../lib/contributor';
   import AuthorName from './AuthorName.svelte';
   import { formatAge } from '../lib/revisionList';
   import type { AlsoOnTextLink } from '../lib/nestedHighlights';
@@ -48,9 +48,7 @@
   const canUndo = $derived(
     canEdit &&
     status === 'rejected' &&
-    !!$effectiveIdentity?.email &&
-    !!suggestion.contributor_email &&
-    suggestion.contributor_email.toLowerCase() === $effectiveIdentity.email.toLowerCase()
+    isAuthor(suggestion, $contributors, $effectiveIdentity?.email)
   );
 
   const suggestionAuthor = $derived(
