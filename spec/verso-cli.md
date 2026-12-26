@@ -603,6 +603,12 @@ In each source, whitespace around the email is ignored. If nothing is left, that
 
 The resolved name and email populate the contributor record in `contributors.jsonl`. The contributor ID MUST be computed from the resolved email (spec §5.1.1). A `contributor_id` in `[author]`, which older versions saved, MUST be ignored, and is removed when `[author]` is next written. After the email in `[author]` is edited, new revisions, comments and suggestions therefore have another contributor ID. Earlier ones keep theirs, and the old email's record stays as it is.
 
+`verso serve` and the daemon MUST attribute writes made over HTTP to the author that sources 2–4, or a cached identity, give for the document, whatever name and email the request has. They use those of the request, which the browser asks the user for, only if there is no such author. If the document's config or the global config that has to be read is invalid, the write fails. The environment is that of the server: for the daemon, of the command that started it. Neither serving a page nor a write over HTTP changes the document's `config.toml`.
+
+The JSON of a document has the author as `author`, or `null` if none is configured or the config is invalid: `id` (the contributor ID), `name`, `email`, `source` (`document`, `environment`, `user_config` or `git`), `source_name` (the same for people to read, such as the path of the file) and `document_config` (the path of the document's `config.toml`, relative to the document's directory). The web page shows the name, the email and where they come from, and says how to change them. If they are from git config, it also says once, before anything is written, that they will be used.
+
+A write can say which configured author the page shows, in the header `X-Verso-Shown-Author`: its contributor ID, or `none`. If the document has a configured author by then with another ID, the server MUST record nothing and answer `409` with the `code` `AUTHOR_CHANGED` and that author as `author`. The page then shows that author, and the user can try again. Without the header, there is no such check.
+
 ## 8.1 Agents
 
 An agent running a command for a person says so with the global option `--agent <name>` or the environment variable `VERSO_AGENT`. The option wins. If the value used is empty or only whitespace, there is no agent, so `--agent ""` overrides `VERSO_AGENT`. Implementations MUST NOT infer an agent from anything else, such as variables that agent tools set, and MUST NOT read one from a configuration file.

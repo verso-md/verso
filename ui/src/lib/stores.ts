@@ -1,5 +1,5 @@
 import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
-import type { Doc, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem } from './types';
+import type { Doc, DocAuthor, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem } from './types';
 import { latestWins } from './latestWins';
 import type { RevisionLinkError } from './revisionLink';
 import type { ModeSwitchAnchor } from './modeSwitchAnchor';
@@ -128,22 +128,41 @@ export const titleHeadingInView = writable(true);
 export const contributorIdentity = localStorageJson<ContributorIdentity>('contributorIdentity', null);
 
 /**
- * The identity writes are attributed to. A local server with an `[author]` in
- * its config.toml reports it on the document and attributes every write to
- * it, so it wins over anything the user entered; otherwise it's the identity
- * the user entered (persisted in `contributorIdentity`), or null when the UI
- * must ask.
+ * The identity writes are attributed to. A local server that finds an author
+ * configured, as the CLI does, reports it on the document and attributes every
+ * write to it, so it wins over anything the user entered; otherwise it's the
+ * identity the user entered (persisted in `contributorIdentity`), or null when
+ * the UI must ask.
  */
 export interface EffectiveIdentity extends ContributorIdentity {
-  /** True when the identity comes from the server's config and can't be changed here. */
+  /** True when the server found the identity configured, so it can't be changed here. */
   configured: boolean;
+  /** Contributor ID of a configured identity. */
+  id?: string;
+  /** A configured identity comes from git config, so it may not be meant for verso. */
+  fromGit?: boolean;
+  /** Where a configured identity comes from, such as `git config`. */
+  source?: string;
+  /** For a configured identity: how to use another one for this document. */
+  howToChange?: string;
+}
+
+function howToChange({ document_config }: DocAuthor): string {
+  // Not "add an [author]": there can be one with a blank email, which counts as none.
+  return `To use another author for this document, set the name and email under [author] in ${document_config}. `
+    + 'This page shows the change when you come back to it.';
 }
 
 export function effectiveIdentityFor(
   d: Pick<Doc, 'author'> | null,
   entered: ContributorIdentity | null,
 ): EffectiveIdentity | null {
-  if (d?.author) return { name: d.author.name, email: d.author.email, configured: true };
+  if (d?.author) {
+    const { id, name, email, source, source_name } = d.author;
+    return {
+      id, name, email, configured: true, fromGit: source === 'git', source: source_name, howToChange: howToChange(d.author),
+    };
+  }
   if (entered) return { name: entered.name, email: entered.email, configured: false };
   return null;
 }
@@ -152,6 +171,13 @@ export const effectiveIdentity: Readable<EffectiveIdentity | null> = derived(
   [doc, contributorIdentity],
   ([d, entered]) => effectiveIdentityFor(d, entered),
 );
+
+/** Show `author` as the one configured for document `docId`, if that is still open. */
+export function setDocAuthor(docId: string | null, author: DocAuthor | null) {
+  const d = get(doc);
+  if (!d || get(currentDocId) !== docId || JSON.stringify(d.author ?? null) === JSON.stringify(author)) return;
+  doc.set({ ...d, author });
+}
 
 /** Whether to show all suggestion history (true) or pending-only (false). Shared across components; resets to false on page load. */
 export const showSuggestionHistory = writable(false);

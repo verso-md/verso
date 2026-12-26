@@ -1288,20 +1288,28 @@ struct DocResponse {
     head: Option<String>,
     filename: String,
     title: String,
-    /// The `[author]` from `config.toml`, when set. Writes through this server
-    /// are attributed to it, or to the request's agent acting for it, regardless
-    /// of any name and email the request carries, in `X-Contributor-*` headers
-    /// or in the body, so the UI uses it instead of asking who the user is.
+    /// The author configured on this machine (see [`find_author`]), if any.
+    /// Writes through this server are attributed to it, or to the request's
+    /// agent acting for it, regardless of any name and email the request
+    /// carries, in `X-Contributor-*` headers or in the body, so the UI uses it
+    /// instead of asking who the user is.
     author: Option<DocAuthor>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct DocAuthor {
     /// Contributor ID the person's writes are recorded under, as
     /// `resolve_author` computes it.
     id: String,
     name: String,
     email: String,
+    /// Where the name and email are configured.
+    source: crate::ops::AuthorSource,
+    /// `source` for people: a file, the environment variables or `git config`.
+    source_name: String,
+    /// The document's config, relative to its directory. An `[author]` there
+    /// comes before every other source.
+    document_config: String,
 }
 
 #[derive(Serialize)]
@@ -1466,24 +1474,69 @@ async fn get_doc(Doc(doc): Doc) -> impl IntoResponse {
 /// The identity a REST write was sent with (`X-Contributor-*` headers >
 /// request body fields), or a 400 for a malformed agent name or email. Handlers call
 /// this first, so such a request fails whatever else it would do.
-fn request_identity(headers: &HeaderMap, body: &BodyIdentity) -> Result<RequestIdentity, AppError> {
-    verso_core::identity::request_identity(headers, body)
-        .map_err(|e| BadRequestError(format!("{e:#}")).into())
+fn request_identity(headers: &HeaderMap, body: &BodyIdentity) -> Result<WriteIdentity, AppError> {
+    let request = verso_core::identity::request_identity(headers, body)
+        .map_err(|e| BadRequestError(format!("{e:#}")))?;
+    let shown_author = headers
+        .get(SHOWN_AUTHOR_HEADER)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_string());
+    Ok(WriteIdentity {
+        request,
+        shown_author,
+    })
 }
+
+/// The ID of the configured author that the page shows, or `none`. See
+/// [`resolve_author`].
+const SHOWN_AUTHOR_HEADER: &str = "x-verso-shown-author";
+
+/// What a REST write says about who it is by.
+struct WriteIdentity {
+    request: RequestIdentity,
+    /// The value of [`SHOWN_AUTHOR_HEADER`], if it was sent.
+    shown_author: Option<String>,
+}
+
+/// The author configured now is not the one the page showed when it sent a
+/// write. Maps to `409 Conflict`, with the author for the page to show.
+#[derive(Debug)]
+struct AuthorChangedError(DocAuthor);
+
+impl std::fmt::Display for AuthorChangedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let DocAuthor { name, email, .. } = &self.0;
+        write!(
+            f,
+            "the author is now {name} <{email}>; nothing was recorded"
+        )
+    }
+}
+
+impl std::error::Error for AuthorChangedError {}
 
 /// Resolve the contributor for a REST write (see [`resolve_author`]) and
 /// register it if new. Returns the contributor ID.
-fn resolve_and_register_author(store: &Store, identity: &RequestIdentity) -> Result<String> {
+fn resolve_and_register_author(store: &Store, identity: &WriteIdentity) -> Result<String> {
     let author = resolve_author(store, identity)?;
     register_author(store, &author)?;
-    Ok(author.id)
+    Ok(author.contributor.id)
 }
 
-/// Resolve the contributor for a REST write without registering it.
+/// Who a REST write is recorded as.
+struct WriteAuthor {
+    contributor: Contributor,
+    /// Whether the name and email are configured on this machine, rather than
+    /// from the request.
+    is_configured: bool,
+}
+
+/// The author configured for `store`'s document, as the CLI finds it, and where.
+/// Writes nothing, so that reading a page can't change the document's config.
 ///
 /// A missing config.toml names no author. One that can't be read may name one,
-/// so it is an error rather than a write under someone else's name.
-fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<Contributor> {
+/// so it is an error rather than a write under someone else's name. So is a
+/// user config that can't be read.
+fn find_author(store: &Store) -> Result<Option<(String, String, crate::ops::AuthorSource)>> {
     let config_author = match store.read_config() {
         Ok(config) => config.author,
         Err(e)
@@ -1494,19 +1547,67 @@ fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<Contribut
         }
         Err(e) => return Err(e),
     };
-    Ok(author_from(config_author.as_ref(), identity))
+    // Unit tests must not depend on the developer's environment and git config.
+    // `tests/browser_author.rs` covers those sources.
+    if cfg!(test) && config_author.is_none() {
+        return Ok(None);
+    }
+    crate::ops::find_author_identity(store, config_author)
 }
 
-/// The contributor for a REST write, given the `[author]` in `config.toml`.
-/// `[author]` overrides the request's name and email; the request's agent is
-/// added to it (CLI reference §8.1).
-fn author_from(
-    config_author: Option<&verso_core::store::AuthorConfig>,
-    identity: &RequestIdentity,
-) -> Contributor {
-    match config_author {
-        Some(author) => author.contributor(identity.agent.clone()),
-        None => verso_core::identity::resolve_contributor(identity, None),
+/// Resolve the contributor for a REST write without registering it. The
+/// configured author overrides the request's name and email; the request's agent
+/// is added to it. This server's own `VERSO_AGENT` isn't (CLI reference §8.1).
+///
+/// Fails with [`AuthorChangedError`] if the request says that the page showed
+/// another configured author, or none.
+fn resolve_author(store: &Store, identity: &WriteIdentity) -> Result<WriteAuthor> {
+    use verso_core::identity::{contributor_for, resolve_contributor};
+    let WriteIdentity {
+        request,
+        shown_author,
+    } = identity;
+    let configured = find_author(store)?.map(|found| doc_author(store, found));
+    if let (Some(author), Some(shown)) = (&configured, shown_author) {
+        if author.id != *shown {
+            return Err(AuthorChangedError(author.clone()).into());
+        }
+    }
+    let is_configured = configured.is_some();
+    let contributor = match configured {
+        Some(author) => contributor_for(author.name, author.email, request.agent.clone()),
+        None => resolve_contributor(request, None),
+    };
+    Ok(WriteAuthor {
+        contributor,
+        is_configured,
+    })
+}
+
+/// What [`find_author`] found, for the UI.
+fn doc_author(
+    store: &Store,
+    (name, email, source): (String, String, crate::ops::AuthorSource),
+) -> DocAuthor {
+    let person = verso_core::identity::contributor_for(name, email, None);
+    let document_config = format!(".verso.{}/config.toml", store.stem);
+    let user_config = crate::cli::user_config_path().unwrap_or_default();
+    // `display_path` needs a canonical path. Only the directory, so that a
+    // symlinked file is still shown where verso looks for it.
+    let user_config = match (user_config.parent(), user_config.file_name()) {
+        (Some(dir), Some(name)) => dir
+            .canonicalize()
+            .map_or_else(|_| user_config.clone(), |dir| dir.join(name)),
+        _ => user_config,
+    };
+    let user_config = crate::home::display_path(&user_config.to_string_lossy());
+    DocAuthor {
+        id: person.id,
+        name: person.name,
+        email: person.email,
+        source,
+        source_name: source.display(&document_config, &user_config),
+        document_config,
     }
 }
 
@@ -1524,10 +1625,16 @@ fn commit_message(message: Option<&str>) -> &str {
 }
 
 /// Register `author` in `contributors.jsonl` if it isn't there yet, or restore
-/// an `agent` that an older tool dropped from its record. Reserved identities
-/// such as `anonymous` are skipped: servers reject a push that has a record for
-/// one (spec §5.5).
-fn register_author(store: &Store, author: &Contributor) -> Result<()> {
+/// an `agent` that an older tool dropped from its record. A configured author's
+/// name and email are also updated, as the CLI does; those in a request are only
+/// what someone entered in a browser, so they don't rename a known contributor.
+/// Reserved identities such as `anonymous` are skipped: servers reject a push
+/// that has a record for one (spec §5.5).
+fn register_author(store: &Store, author: &WriteAuthor) -> Result<()> {
+    if author.is_configured {
+        return crate::ops::register_contributor(store, author.contributor.clone()).map(drop);
+    }
+    let author = &author.contributor;
     if objects::is_reserved_contributor(&author.id) {
         return Ok(());
     }
@@ -1735,7 +1842,7 @@ fn commit_merge_save(
     base_rev: &str,
     canonical: &str,
     content_hash: &str,
-    author: &Contributor,
+    author: &WriteAuthor,
     message: &str,
     seen: Option<&str>,
 ) -> Result<PostDocOutcome> {
@@ -1779,7 +1886,7 @@ fn commit_merge_save(
                 base_rev,
                 canonical,
                 content_hash,
-                contributor: &author.id,
+                contributor: &author.contributor.id,
                 message,
                 created_at,
             },
@@ -2019,9 +2126,14 @@ async fn post_doc(
         // must not be merged again: with auto-resolve, keep-both would add
         // the same insertion twice. Report the revision that holds it.
         if let Some(base_rev) = req.base_rev.as_deref().filter(|b| *b != head) {
-            if let Some(saved) =
-                find_saved_revision(store, &head, base_rev, &sent_hash, &author.id, message)
-            {
+            if let Some(saved) = find_saved_revision(
+                store,
+                &head,
+                base_rev,
+                &sent_hash,
+                &author.contributor.id,
+                message,
+            ) {
                 return Ok(PostDocOutcome::AlreadySaved(CommitDocResponse {
                     rev_id: head.clone(),
                     content_hash: head_rev.content_hash.clone(),
@@ -2163,7 +2275,7 @@ async fn post_doc(
                 &head_rev,
                 &sent,
                 &sent_hash,
-                author.id.clone(),
+                author.contributor.id.clone(),
                 message,
             )?;
             let merged = store_revision_on(
@@ -2171,7 +2283,7 @@ async fn post_doc(
                 &client,
                 &canonical,
                 &content_hash,
-                author.id,
+                author.contributor.id,
                 DISK_MERGE_MESSAGE,
             )?;
             make_head(store, &merged.rev_id, &canonical, seen)?;
@@ -2189,7 +2301,7 @@ async fn post_doc(
             &head_rev,
             &canonical,
             &content_hash,
-            author.id,
+            author.contributor.id,
             message,
             seen,
         )?;
@@ -2728,12 +2840,13 @@ async fn post_comment(
     let result: Result<(StatusCode, Json<serde_json::Value>), AppError> =
         run_blocking_store(|| {
             let _store_guard = store.lock()?;
+            let author = resolve_author(store, &identity)?;
             let Contributor {
                 id: contributor_id,
                 name,
                 email,
-                agent,
-            } = resolve_author(store, &identity)?;
+                ..
+            } = author.contributor.clone();
 
             let now =
                 crate::time::resolve_created_at(req.created_at.as_deref(), chrono::Utc::now());
@@ -2756,15 +2869,7 @@ async fn post_comment(
             }
 
             // Register contributor if not already present
-            register_author(
-                store,
-                &Contributor {
-                    id: contributor_id.clone(),
-                    name: name.clone(),
-                    email: email.clone(),
-                    agent,
-                },
-            )?;
+            register_author(store, &author)?;
 
             let thread_id = req.thread_id.unwrap_or_else(|| id.clone());
 
@@ -3079,12 +3184,13 @@ async fn post_suggestion(
     let result: Result<(StatusCode, Json<serde_json::Value>), AppError> =
         run_blocking_store(|| {
             let _store_guard = store.lock()?;
+            let author = resolve_author(store, &identity)?;
             let Contributor {
                 id: contributor_id,
                 name,
                 email,
-                agent,
-            } = resolve_author(store, &identity)?;
+                ..
+            } = author.contributor.clone();
 
             let now =
                 crate::time::resolve_created_at(req.created_at.as_deref(), chrono::Utc::now());
@@ -3110,15 +3216,7 @@ async fn post_suggestion(
             }
 
             // Register contributor if not already present (same as post_comment)
-            register_author(
-                store,
-                &Contributor {
-                    id: contributor_id.clone(),
-                    name: name.clone(),
-                    email: email.clone(),
-                    agent,
-                },
-            )?;
+            register_author(store, &author)?;
 
             let suggestion = serde_json::json!({
                 "id": id,
@@ -3188,7 +3286,7 @@ fn check_pending(suggestion: &serde_json::Value) -> Result<()> {
     Err(ConflictError(msg).into())
 }
 
-/// Whether the author of `suggestion` is who sent a request with `identity`. A person and
+/// Whether the author of `suggestion` is `sender`, who sent a request. A person and
 /// their agents have different IDs but the same email (spec §5.1.1). Nobody is the author
 /// if the request says nothing about who sent it, or if the suggestion is by a reserved
 /// identity such as `anonymous`: the email inside a suggestion is only for display.
@@ -3196,12 +3294,7 @@ fn check_pending(suggestion: &serde_json::Value) -> Result<()> {
 /// This keeps people from undoing someone else's rejection by mistake. It isn't a security
 /// boundary: who sent it is what the request claims, as for every write (spec Appendix B.2),
 /// and whoever may write here can edit the document anyway.
-fn is_author(
-    store: &Store,
-    suggestion: &serde_json::Value,
-    identity: &RequestIdentity,
-) -> Result<bool> {
-    let sender = resolve_author(store, identity)?;
+fn is_author(store: &Store, suggestion: &serde_json::Value, sender: &Contributor) -> Result<bool> {
     let author = suggestion["contributor"].as_str().unwrap_or("");
     let is_reserved = objects::is_reserved_contributor;
     if is_reserved(&sender.id) || is_reserved(author) || sender.email.trim().is_empty() {
@@ -3315,7 +3408,7 @@ fn not_located_message(not_located: &crate::ops::NotLocated, is_dirty: bool) -> 
 async fn accept_suggestion_as(
     doc: &DocRuntime,
     id: &str,
-    identity: &RequestIdentity,
+    identity: &WriteIdentity,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let store = &doc.store;
     // Hold accept_lock for the entire read-modify-write to prevent TOCTOU races.
@@ -3333,11 +3426,16 @@ async fn accept_suggestion_as(
             let suggestion = find_suggestion(&all, id)?.clone();
             // The page's Undo: its author can accept a suggestion that was rejected.
             let is_rejected = suggestion["status"] == "rejected";
-            if !is_rejected {
+            let mut sender = None;
+            if is_rejected {
+                let author = resolve_author(store, identity)?;
+                if !is_author(store, &suggestion, &author.contributor)? {
+                    let msg = "only its author can accept a suggestion that was rejected";
+                    return Err(ForbiddenError(msg.into()).into());
+                }
+                sender = Some(author);
+            } else {
                 check_pending(&suggestion)?;
-            } else if !is_author(store, &suggestion, identity)? {
-                let msg = "only its author can accept a suggestion that was rejected";
-                return Err(ForbiddenError(msg.into()).into());
             }
 
             // Spec §16.2: only apply an ATTACHED suggestion. A STALE one's anchored text
@@ -3453,7 +3551,12 @@ async fn accept_suggestion_as(
 
             // Before the document changes, as it fails on an unreadable
             // config.toml or contributors.jsonl.
-            let accepter = resolve_and_register_author(store, identity)?;
+            let accepter = match sender {
+                Some(author) => author,
+                None => resolve_author(store, identity)?,
+            };
+            register_author(store, &accepter)?;
+            let accepter = accepter.contributor.id;
 
             // Determine the revision to attribute this accept to. Three cases:
             //   (a) HEAD exists and content changed  → new revision with HEAD as parent
@@ -3798,25 +3901,18 @@ pub(crate) fn title_of(content: &str) -> Option<String> {
 fn build_doc_response(doc: &DocRuntime) -> Result<DocResponse> {
     let store = &doc.store;
     run_blocking_store(|| {
+        // An unreadable config means no configured author here, and the write
+        // handlers fail. The page only says that they did, so say why on
+        // stderr. Before taking the lock, as this can run `git`.
+        let author = ok_or_warn(find_author(store))
+            .flatten()
+            .map(|found| doc_author(store, found));
         let _guard = store.read_lock()?;
         let content = store.read_working_copy()?;
         let head = store.read_head()?;
         let filename = format!("{}.md", store.stem);
 
         let title = title_of(&content).unwrap_or_else(|| filename.clone());
-
-        // A missing or unreadable config.toml means no configured author; the
-        // write handlers report that error themselves.
-        let author = store
-            .read_config()
-            .ok()
-            .and_then(|c| c.author)
-            .map(|a| a.contributor(None))
-            .map(|c| DocAuthor {
-                id: c.id,
-                name: c.name,
-                email: c.email,
-            });
 
         Ok(DocResponse {
             local_id: doc.local_id.clone(),
@@ -5734,6 +5830,10 @@ impl AppError {
     /// Like `into_response`, with `store`'s directories left out of the
     /// message: the document is named by file name only.
     fn into_response_for(self, store: &Store) -> Response {
+        // Has more than a message, and names no directory.
+        if self.0.is::<AuthorChangedError>() {
+            return self.into_response();
+        }
         let mut message = self.0.to_string();
         let wc = store.working_copy_path();
         if let Some(name) = wc.file_name() {
@@ -5764,6 +5864,17 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
                     "error": "the file kept changing on disk, please retry",
+                })),
+            )
+                .into_response();
+        }
+        if let Some(AuthorChangedError(author)) = self.0.downcast_ref() {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": self.0.to_string(),
+                    "code": "AUTHOR_CHANGED",
+                    "author": author,
                 })),
             )
                 .into_response();
@@ -13376,6 +13487,8 @@ mod tests {
         let doc = get_doc_json(&state).await;
         assert_eq!(doc["author"]["name"], "Alice Example");
         assert_eq!(doc["author"]["email"], "alice@example.com");
+        assert_eq!(doc["author"]["source"], "document");
+        assert_eq!(doc["author"]["source_name"], ".verso.document/config.toml");
         assert_eq!(
             doc["author"]["id"],
             objects::compute_contributor_id("alice@example.com")
@@ -15599,6 +15712,14 @@ mod tests {
             email: "alice@example.com".to_string(),
             agent: agent.map(str::to_string),
         };
+        let register = |contributor: Contributor, is_configured| {
+            let author = WriteAuthor {
+                contributor,
+                is_configured,
+            };
+            register_author(&store, &author).unwrap();
+            store.read_contributors().unwrap()
+        };
         // (registering, agent recorded afterwards)
         for (agent, recorded) in [
             (None, None),
@@ -15606,12 +15727,21 @@ mod tests {
             (Some("Claude"), Some("claude")),
             (None, Some("claude")),
         ] {
-            register_author(&store, &author(agent)).unwrap();
-            let known = store.read_contributors().unwrap();
-            assert_eq!(known, [author(recorded)]);
+            for is_configured in [false, true] {
+                let known = register(author(agent), is_configured);
+                assert_eq!(known, [author(recorded)]);
+            }
         }
         let log = fs::read_to_string(store.verso_dir().join("contributors.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 2, "{log}");
+
+        // Only a configured author renames a known contributor.
+        let renamed = |agent: Option<&str>| Contributor {
+            name: "Alice B".to_string(),
+            ..author(agent)
+        };
+        assert_eq!(register(renamed(None), false), [author(Some("claude"))]);
+        assert_eq!(register(renamed(None), true), [renamed(Some("claude"))]);
         fs::remove_dir_all(&root).unwrap();
     }
 

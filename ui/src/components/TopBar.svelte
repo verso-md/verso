@@ -6,7 +6,7 @@
   import { doc, workspaceDocs, sidebarOpen, connectionStatus, outlinePaneOpen, viewMode, reviewPanelOpen, syncStatus, editMode, isDirty, effectiveIdentity, editorContent, savingContent, editorDraftOrigin, editorDraftKey, revisions, contributors, pushToast, diffRevisions, editorBaseRev, editorBaseContent, diskChanged, markDiskChanged, docEventGeneration, currentDocId, selectedRevision, titleHeadingInView, modeSwitchAnchor, savesSettling } from '../lib/stores';
   import { captureModeSwitchAnchor } from '../lib/modeSwitchAnchor';
   import { clearRevisionSelection, liveDocument } from '../lib/revisionView';
-  import { postPush, postDoc, getDoc, HttpError, NoRemoteError, DiskConflictError } from '../lib/api';
+  import { postPush, postDoc, getDoc, AuthorChangedError, HttpError, NoRemoteError, DiskConflictError } from '../lib/api';
   import type { SaveMerge, CommitDocResponse, DiskConflictReason } from '../lib/api';
   import { loadCommittedHead } from '../lib/committedHead';
   import { taskSaved, taskToggles } from '../lib/taskSaving';
@@ -727,7 +727,7 @@
         console.error('[verso] Error after save', err);
       } else if (err instanceof DiskConflictError) {
         if (!stale()) diskConflict = { content: err.content, text: content, baseRev, baseContent, key, origin, message, reason: err.reason };
-      } else if (err instanceof HttpError && err.status === 409) {
+      } else if (err instanceof HttpError && err.status === 409 && !(err instanceof AuthorChangedError)) {
         pushToast('Merge conflict — reload the page to resolve', 8000);
       } else if (stale() || !sameEditor() || !get(editMode)) {
         // The editor this save came from is gone (another document, or

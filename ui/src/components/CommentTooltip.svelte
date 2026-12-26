@@ -164,6 +164,14 @@
     composerOpen = true;
   }
 
+  /** The configured author can have been removed since the form opened. */
+  function askWhoIsWriting(): boolean {
+    if (get(effectiveIdentity) || mode === 'identity') return false;
+    pendingMode = mode;
+    mode = 'identity';
+    return true;
+  }
+
   function handleIdentitySaved() {
     mode = pendingMode;
   }
@@ -200,6 +208,7 @@
 
   async function submitComment() {
     if (!commentText.trim() || submitting || anchorStale) return;
+    if (askWhoIsWriting()) return;
     submitting = true;
     submitError = null;
 
@@ -246,6 +255,7 @@
 
   async function submitSuggestion() {
     if (replacementText === suggestionSource || submitting || anchorStale) return;
+    if (askWhoIsWriting()) return;
     submitting = true;
     submitError = null;
 
@@ -329,6 +339,8 @@
   let commentTextareaEl: HTMLTextAreaElement | undefined = $state();
   let suggestTextareaEl: HTMLTextAreaElement | undefined = $state();
   let yAdjust = $state(0);
+  // A form taller than this scrolls (see .tooltip-form).
+  let visibleHeight = $state(window.visualViewport?.height ?? window.innerHeight);
 
   // Focus the form's textarea so typing and Cmd+A act on the draft rather
   // than the page. A suggestion's caret goes after its prefilled text.
@@ -349,6 +361,7 @@
     if (!vv) return;
     const vvTop = vv.offsetTop;
     const vvBottom = vvTop + vv.height;
+    visibleHeight = vv.height;
     const h = tooltipEl.getBoundingClientRect().height;
     // Compute where top/bottom land when yAdjust = 0, so yAdjust is an
     // absolute offset from y rather than a delta from the current position.
@@ -370,7 +383,12 @@
     vv.addEventListener('resize', reposition);
     vv.addEventListener('scroll', reposition);
     reposition();
+    // For what changes the height by itself, such as opening the note on how to
+    // change the author, or dragging the text box larger.
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(reposition) : null;
+    if (tooltipEl) observer?.observe(tooltipEl);
     return () => {
+      observer?.disconnect();
       vv.removeEventListener('resize', reposition);
       vv.removeEventListener('scroll', reposition);
     };
@@ -385,7 +403,7 @@
   });
 </script>
 
-<div class="tooltip" class:position-below={positionBelow} style="left: {x}px; top: {y + yAdjust}px;" bind:this={tooltipEl}>
+<div class="tooltip" class:position-below={positionBelow} style="left: {x}px; top: {y + yAdjust}px; --visible-height: {visibleHeight}px;" bind:this={tooltipEl}>
   {#if !showForm}
     <div class="tooltip-buttons">
       {#if !readOnly}
@@ -580,6 +598,10 @@
     border-radius: 6px;
     padding: 12px;
     width: 300px;
+    /* Leaves the 8px that reposition() keeps on each side. */
+    max-height: calc(var(--visible-height) - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     box-shadow: 0 4px 24px rgba(0, 0, 0, 0.15);
   }
 

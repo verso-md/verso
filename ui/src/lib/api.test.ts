@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { DiskConflictError, DocumentFullError, HttpError, NoRemoteError, RateLimitedError, StaleRevisionError, StorageFullError, acceptSuggestion, connectWS, getRevision, getSuggestions, getWorkspaceDocs, postComment, postDoc, postDocEdits, postPush, postSuggestion, rejectSuggestion, resolveComment, revisionImageBase, writeErrorMessage } from './api';
+import { AuthorChangedError, DiskConflictError, DocumentFullError, HttpError, NoRemoteError, RateLimitedError, StaleRevisionError, StorageFullError, acceptSuggestion, connectWS, getRevision, getSuggestions, getWorkspaceDocs, postComment, postDoc, postDocEdits, postPush, postSuggestion, rejectSuggestion, resolveComment, revisionImageBase, writeErrorMessage } from './api';
 import type { WriteIdentity } from './api';
-import { connectionStatus, signedOutOf } from './stores';
-import type { Doc } from './types';
+import { connectionStatus, currentDocId, doc as openDoc, signedOutOf } from './stores';
+import type { Doc, DocAuthor } from './types';
 
 /** Mock the push, with the share check before it answering "has a remote". */
 function mockPush(status: number, body: string) {
@@ -33,6 +33,63 @@ describe('revisionImageBase', () => {
     vi.resetModules();
     const hosted = await import('./api');
     expect(hosted.revisionImageBase(null, doc)).toBe('/d/hosted');
+    vi.resetModules();
+  });
+});
+
+describe('a write when another author is configured by now', () => {
+  const author = (id: string, name: string): DocAuthor => ({
+    id, name, email: `${name}@example.com`, source: 'git', source_name: 'git config', document_config: '.verso.d/config.toml',
+  });
+  const [alice, bob] = [author('a1', 'alice'), author('b2', 'bob')];
+  const shown: WriteIdentity = { id: 'a1', name: 'alice', email: 'alice@example.com', configured: true };
+  const writes: [string, (docId: string) => Promise<unknown>][] = [
+    ['postDoc', id => postDoc('x', 'r1', shown, undefined, id)],
+    ['postDocEdits', id => postDocEdits('r1', [], 'm', shown, id)],
+    ['postComment', id => postComment('hi', undefined, undefined, undefined, shown, { docId: id })],
+    ['postSuggestion', id => postSuggestion('x', {} as never, shown, {}, id)],
+    ['acceptSuggestion', id => acceptSuggestion('s', id, shown)],
+    ['rejectSuggestion', id => rejectSuggestion('s', id, shown)],
+    ['resolveComment', id => resolveComment('c', shown, id)],
+  ];
+
+  function refuse() {
+    const answer = JSON.stringify({ error: 'x', code: 'AUTHOR_CHANGED', author: bob });
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(answer, { status: 409 }));
+    vi.stubGlobal('fetch', fetchMock);
+    openDoc.set({ content: '', head: 'r1', filename: 'd.md', title: 'd', author: alice });
+    return fetchMock;
+  }
+
+  afterEach(() => {
+    openDoc.set(null);
+    currentDocId.set(null);
+  });
+
+  it.each(writes)('%s says who is shown, and shows the new author when refused', async (_name, write) => {
+    const fetchMock = refuse();
+    currentDocId.set('d1');
+    const error = await write('d1').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AuthorChangedError);
+    expect((error as Error).message).toContain('bob <bob@example.com>, from git config');
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('X-Verso-Shown-Author')).toBe('a1');
+    expect(get(openDoc)?.author).toEqual(bob);
+  });
+
+  it('leaves another document that was opened meanwhile alone', async () => {
+    refuse();
+    currentDocId.set('d2');
+    await expect(resolveComment('c', shown, 'd1')).rejects.toBeInstanceOf(AuthorChangedError);
+    expect(get(openDoc)?.author).toEqual(alice);
+  });
+
+  it('says nothing about it to a hosted server', async () => {
+    const fetchMock = refuse();
+    vi.stubGlobal('__VERSO_API__', '/d/hosted');
+    vi.resetModules();
+    const hosted = await import('./api');
+    await hosted.resolveComment('c', shown).catch(() => {});
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).has('X-Verso-Shown-Author')).toBe(false);
     vi.resetModules();
   });
 });
@@ -356,7 +413,7 @@ describe('postDoc', () => {
       content: 'x', base_rev: 'r1', message: 'Fix intro',
       author_name: 'Dana Writer', author_email: 'dana@example.com',
     });
-    expect(headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(headers).toEqual({ 'Content-Type': 'application/json', 'X-Verso-Shown-Author': 'none' });
   });
 
   it('sends the configured author, who can be gone from the config by now', async () => {

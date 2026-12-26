@@ -5,7 +5,7 @@
 // can be tested without them.
 import { writable, type Readable } from 'svelte/store';
 import { buildAnchorsFromUtf16 } from './anchor';
-import { DocumentFullError, HttpError, writeErrorMessage, type DocEdit, type DocEditsResult, type WriteIdentity } from './api';
+import { AuthorChangedError, DocumentFullError, HttpError, writeErrorMessage, type DocEdit, type DocEditsResult, type WriteIdentity } from './api';
 import type { Doc } from './types';
 import { changeMessage, isChecked, itemCount, markerMap, withChanges, type TaskChange } from './taskList';
 
@@ -368,6 +368,8 @@ export function createTaskToggles(deps: TaskTogglesDeps) {
 
   async function fail(s: Session, batch: Batch, e: unknown) {
     console.error('[verso] Saving ticked items failed', e);
+    // Retry is as the author the message names, also if the document isn't open any more.
+    if (e instanceof AuthorChangedError) s.author = e.author;
     // Unless the server refused it, the batch may have landed with only its answer lost.
     // Newer toggles of the same items can't be compared with the old text then: an
     // untick would look done while the server has the item ticked. The batch stays in

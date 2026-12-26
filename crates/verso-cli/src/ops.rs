@@ -3039,11 +3039,14 @@ fn contributor_display(
 }
 
 /// Where `resolve_author_identity` found the author identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum AuthorSource {
     /// `[author]` in the document's `config.toml`.
+    #[serde(rename = "document")]
     Config,
     /// `VERSO_AUTHOR_NAME` / `VERSO_AUTHOR_EMAIL`.
+    #[serde(rename = "environment")]
     Env,
     /// `[author]` in the user config (`~/.verso/config.toml`).
     UserConfig,
@@ -3052,11 +3055,23 @@ pub(crate) enum AuthorSource {
 }
 
 /// Resolve author name and email from config, env vars, or git config.
-/// Returns (name, email, source). A source with a blank email has no author.
+/// Returns (name, email, source).
 fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSource)> {
-    let config = store.read_config()?;
-    if let Some(a) = &config.author {
-        return Ok((a.name.clone(), a.email.clone(), AuthorSource::Config));
+    match find_author_identity(store, store.read_config()?.author)? {
+        Some(found) => Ok(found),
+        None => fail!(NoAuthor, "author identity not configured (set [author] in this document's Verso config, set VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL, set [author] in ~/.verso/config.toml, or configure git user.name and user.email)"),
+    }
+}
+
+/// [`resolve_author_identity`], given the `[author]` in the document's config,
+/// or `None` if no source has an author. A source with a blank email has none.
+/// Writes nothing.
+pub(crate) fn find_author_identity(
+    store: &Store,
+    config_author: Option<verso_core::store::AuthorConfig>,
+) -> Result<Option<(String, String, AuthorSource)>> {
+    if let Some(a) = config_author {
+        return Ok(Some((a.name, a.email, AuthorSource::Config)));
     }
 
     // Check env vars
@@ -3065,7 +3080,7 @@ fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSourc
     if let (Some(name), Some(email)) = (env_name, env_email) {
         let email = email.trim();
         if !email.is_empty() {
-            return Ok((name, email.to_string(), AuthorSource::Env));
+            return Ok(Some((name, email.to_string(), AuthorSource::Env)));
         }
     }
 
@@ -3073,33 +3088,50 @@ fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSourc
         let name = a.name.as_deref().unwrap_or("").trim();
         let email = a.email.as_deref().unwrap_or("").trim();
         if !name.is_empty() && !email.is_empty() {
-            return Ok((
+            return Ok(Some((
                 name.to_string(),
                 email.to_string(),
                 AuthorSource::UserConfig,
-            ));
+            )));
         }
     }
 
     // Try git config fallback. In the document's directory, as its repository
     // may have an identity of its own: an MCP server is started anywhere.
-    let git_config = |key: &str| {
-        std::process::Command::new("git")
-            .args(["config", "--get", key])
-            .current_dir(&store.root)
-            .output()
-    };
-    if let (Ok(name_out), Ok(email_out)) = (git_config("user.name"), git_config("user.email")) {
-        let name = String::from_utf8_lossy(&name_out.stdout).trim().to_string();
-        let email = String::from_utf8_lossy(&email_out.stdout)
-            .trim()
-            .to_string();
+    let git = std::process::Command::new("git")
+        .args(["config", "-z", "--get-regexp", r"^user\.(name|email)$"])
+        .current_dir(&store.root)
+        .output();
+    if let Ok(out) = git {
+        let settings = String::from_utf8_lossy(&out.stdout);
+        // `<key>\n<value>\0` for each file that has the key, in the order git
+        // reads them: the last one applies.
+        let get = |key: &str| {
+            let mut entries = settings.split('\0').rev();
+            let value = entries.find_map(|e| e.strip_prefix(key)?.strip_prefix('\n'));
+            value.unwrap_or("").trim().to_string()
+        };
+        let (name, email) = (get("user.name"), get("user.email"));
         if !name.is_empty() && !email.is_empty() {
-            return Ok((name, email, AuthorSource::Git));
+            return Ok(Some((name, email, AuthorSource::Git)));
         }
     }
 
-    fail!(NoAuthor, "author identity not configured (set [author] in this document's Verso config, set VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL, set [author] in ~/.verso/config.toml, or configure git user.name and user.email)")
+    Ok(None)
+}
+
+impl AuthorSource {
+    /// The source's name for people, given how to write the paths of the
+    /// document's config and the user's.
+    pub(crate) fn display(self, config: &str, user_config: &str) -> String {
+        match self {
+            AuthorSource::Config => config,
+            AuthorSource::Env => "VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL",
+            AuthorSource::UserConfig => user_config,
+            AuthorSource::Git => "git config",
+        }
+        .to_string()
+    }
 }
 
 /// Who the next write to a document will be recorded as.
@@ -3220,7 +3252,10 @@ fn register_author(store: &Store, author: &str, agent: Agent) -> Result<(String,
 /// name or email changed. An agent keeps the spelling it was first recorded
 /// with (`Claude` and `claude` share an ID), unless that is malformed. Returns
 /// the ID, name and email.
-fn register_contributor(store: &Store, new: Contributor) -> Result<(String, String, String)> {
+pub(crate) fn register_contributor(
+    store: &Store,
+    new: Contributor,
+) -> Result<(String, String, String)> {
     let contributors = store.read_contributors()?;
     let known = contributors.iter().find(|c| c.id == new.id);
     let record = match known {
