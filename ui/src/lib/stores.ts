@@ -1,5 +1,5 @@
 import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
-import type { Doc, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem } from './types';
+import type { Doc, DocAuthor, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem } from './types';
 import { latestWins } from './latestWins';
 import type { RevisionLinkError } from './revisionLink';
 import type { ModeSwitchAnchor } from './modeSwitchAnchor';
@@ -128,22 +128,36 @@ export const titleHeadingInView = writable(true);
 export const contributorIdentity = localStorageJson<ContributorIdentity>('contributorIdentity', null);
 
 /**
- * The identity writes are attributed to. A local server with an `[author]` in
- * its config.toml reports it on the document and attributes every write to
- * it, so it wins over anything the user entered; otherwise it's the identity
- * the user entered (persisted in `contributorIdentity`), or null when the UI
- * must ask.
+ * The identity writes are attributed to. A local server that finds an author
+ * configured, as the CLI does, reports it on the document and attributes every
+ * write to it, so it wins over anything the user entered; otherwise it's the
+ * identity the user entered (persisted in `contributorIdentity`), or null when
+ * the UI must ask.
  */
 export interface EffectiveIdentity extends ContributorIdentity {
-  /** True when the identity comes from the server's config and can't be changed here. */
+  /** True when the server found the identity configured, so it can't be changed here. */
   configured: boolean;
+  /** Where a configured identity comes from, such as `git config`. */
+  source?: string;
+  /** For a configured identity: how to use another one for this document. */
+  howToChange?: string;
+}
+
+function howToChange({ source, document_config }: DocAuthor): string {
+  const edit = source === 'document'
+    ? `edit the name and email under [author] in ${document_config}`
+    : `add an [author] with a name and email to ${document_config}`;
+  return `To use another author for this document, ${edit}. This page shows the change after a reload.`;
 }
 
 export function effectiveIdentityFor(
   d: Pick<Doc, 'author'> | null,
   entered: ContributorIdentity | null,
 ): EffectiveIdentity | null {
-  if (d?.author) return { name: d.author.name, email: d.author.email, configured: true };
+  if (d?.author) {
+    const { name, email, source_name } = d.author;
+    return { name, email, configured: true, source: source_name, howToChange: howToChange(d.author) };
+  }
   if (entered) return { name: entered.name, email: entered.email, configured: false };
   return null;
 }

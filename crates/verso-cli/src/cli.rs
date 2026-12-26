@@ -86,7 +86,7 @@ type UserConfigLoader<'a> = &'a dyn Fn() -> Result<UserConfig>;
 /// Display form of the user config path, for messages.
 const USER_CONFIG_DISPLAY: &str = "~/.verso/config.toml";
 
-fn user_config_path() -> Option<PathBuf> {
+pub(crate) fn user_config_path() -> Option<PathBuf> {
     crate::home::config_path()
 }
 
@@ -1057,12 +1057,7 @@ fn note_next_author(file: &Path) {
     // Not `USER_CONFIG_DISPLAY`: with VERSO_HOME, it is somewhere else.
     let user_config = user_config_path().unwrap_or_default();
     let user_config = crate::terminal::printable_path(&user_config);
-    let source = match next.source {
-        ops::AuthorSource::Config => config.as_str(),
-        ops::AuthorSource::Env => "VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL",
-        ops::AuthorSource::UserConfig => &user_config,
-        ops::AuthorSource::Git => "git config",
-    };
+    let source = next.source.display(&config, &user_config);
     let hint = match next.source {
         ops::AuthorSource::Config => "edit name and email in its [author]".to_string(),
         _ => format!("add an [author] with name and email to {config}"),

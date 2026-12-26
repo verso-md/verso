@@ -629,7 +629,9 @@ describe('switching documents', () => {
     t.setDoc(MD, 'a1');
     t.tick(0);
     t.toggles.switchDoc('B');
-    t.setDoc(MD, 'b1', { id: 'u1', name: 'Bo', email: 'bo@x.org' });
+    t.setDoc(MD, 'b1', {
+      id: 'u1', name: 'Bo', email: 'bo@x.org', source: 'git', source_name: 'git config', document_config: '.verso.b/config.toml',
+    });
     await t.sent[0].fail(new TypeError('Failed to fetch'));
     t.toasts[0].retry!();
     await flushPromises();

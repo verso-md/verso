@@ -183,14 +183,14 @@ export function revisionImageBase(docId: string | null, doc: Doc | null): LinkBa
   return linkBase(docId ?? (BASE ? null : doc?.local_id ?? null), doc);
 }
 
-/** Who a write is from; `configured` marks the local server's config.toml author. */
+/** Who a write is from; `configured` marks the author the local server found. */
 export type WriteIdentity = ContributorIdentity & { configured?: boolean };
 
 /**
  * Identity fields for a write's JSON body. In the body rather than in
  * `X-Contributor-*` headers, because fetch throws on a header value outside
  * Latin-1 (e.g. the name 李雷). Also sent for the author the server configured
- * (`configured: true`): the server uses its config.toml author if there still is
+ * (`configured: true`): the server uses the configured author if there still is
  * one, but that can have been removed since the page got it. The write is then by
  * the author the page shows, not `anonymous`.
  */

@@ -1288,10 +1288,11 @@ struct DocResponse {
     head: Option<String>,
     filename: String,
     title: String,
-    /// The `[author]` from `config.toml`, when set. Writes through this server
-    /// are attributed to it, or to the request's agent acting for it, regardless
-    /// of any name and email the request carries, in `X-Contributor-*` headers
-    /// or in the body, so the UI uses it instead of asking who the user is.
+    /// The author configured on this machine (see [`find_author`]), if any.
+    /// Writes through this server are attributed to it, or to the request's
+    /// agent acting for it, regardless of any name and email the request
+    /// carries, in `X-Contributor-*` headers or in the body, so the UI uses it
+    /// instead of asking who the user is.
     author: Option<DocAuthor>,
 }
 
@@ -1302,6 +1303,13 @@ struct DocAuthor {
     id: String,
     name: String,
     email: String,
+    /// Where the name and email are configured.
+    source: crate::ops::AuthorSource,
+    /// `source` for people: a file, the environment variables or `git config`.
+    source_name: String,
+    /// The document's config, relative to its directory. An `[author]` there
+    /// comes before every other source.
+    document_config: String,
 }
 
 #[derive(Serialize)]
@@ -1479,11 +1487,13 @@ fn resolve_and_register_author(store: &Store, identity: &RequestIdentity) -> Res
     Ok(author.id)
 }
 
-/// Resolve the contributor for a REST write without registering it.
+/// The author configured for `store`'s document, as the CLI finds it, and where.
+/// Writes nothing, so that reading a page can't change the document's config.
 ///
 /// A missing config.toml names no author. One that can't be read may name one,
-/// so it is an error rather than a write under someone else's name.
-fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<Contributor> {
+/// so it is an error rather than a write under someone else's name. So is a
+/// user config that can't be read.
+fn find_author(store: &Store) -> Result<Option<(String, String, crate::ops::AuthorSource)>> {
     let config_author = match store.read_config() {
         Ok(config) => config.author,
         Err(e)
@@ -1494,20 +1504,51 @@ fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<Contribut
         }
         Err(e) => return Err(e),
     };
-    Ok(author_from(config_author.as_ref(), identity))
+    // Unit tests must not depend on the developer's environment and git config.
+    // `tests/browser_author.rs` covers those sources.
+    if cfg!(test) && config_author.is_none() {
+        return Ok(None);
+    }
+    crate::ops::find_author_identity(store, config_author)
 }
 
-/// The contributor for a REST write, given the `[author]` in `config.toml`.
-/// `[author]` overrides the request's name and email; the request's agent is
-/// added to it (CLI reference §8.1).
-fn author_from(
-    config_author: Option<&verso_core::store::AuthorConfig>,
-    identity: &RequestIdentity,
-) -> Contributor {
-    match config_author {
-        Some(author) => author.contributor(identity.agent.clone()),
+/// Resolve the contributor for a REST write without registering it. The
+/// configured author overrides the request's name and email; the request's agent
+/// is added to it. This server's own `VERSO_AGENT` isn't (CLI reference §8.1).
+fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<Contributor> {
+    Ok(match find_author(store)? {
+        Some((name, email, _)) => {
+            verso_core::identity::contributor_for(name, email, identity.agent.clone())
+        }
         None => verso_core::identity::resolve_contributor(identity, None),
-    }
+    })
+}
+
+/// [`find_author`] for the UI.
+fn doc_author(store: &Store) -> Result<Option<DocAuthor>> {
+    let Some((name, email, source)) = find_author(store)? else {
+        return Ok(None);
+    };
+    let person = verso_core::identity::contributor_for(name, email, None);
+    let document_config = format!(".verso.{}/config.toml", store.stem);
+    let user_config = crate::cli::user_config_path().unwrap_or_default();
+    // `display_path` needs a canonical path. Only the directory, so that a
+    // symlinked file is still shown where verso looks for it.
+    let user_config = match (user_config.parent(), user_config.file_name()) {
+        (Some(dir), Some(name)) => dir
+            .canonicalize()
+            .map_or_else(|_| user_config.clone(), |dir| dir.join(name)),
+        _ => user_config,
+    };
+    let user_config = crate::home::display_path(&user_config.to_string_lossy());
+    Ok(Some(DocAuthor {
+        id: person.id,
+        name: person.name,
+        email: person.email,
+        source,
+        source_name: source.display(&document_config, &user_config),
+        document_config,
+    }))
 }
 
 /// Revision message for a web save with no message. Keep in step with the
@@ -3798,25 +3839,16 @@ pub(crate) fn title_of(content: &str) -> Option<String> {
 fn build_doc_response(doc: &DocRuntime) -> Result<DocResponse> {
     let store = &doc.store;
     run_blocking_store(|| {
+        // An unreadable config means no configured author here; the write
+        // handlers report that error themselves. Before taking the lock, as
+        // this can run `git`.
+        let author = doc_author(store).unwrap_or_default();
         let _guard = store.read_lock()?;
         let content = store.read_working_copy()?;
         let head = store.read_head()?;
         let filename = format!("{}.md", store.stem);
 
         let title = title_of(&content).unwrap_or_else(|| filename.clone());
-
-        // A missing or unreadable config.toml means no configured author; the
-        // write handlers report that error themselves.
-        let author = store
-            .read_config()
-            .ok()
-            .and_then(|c| c.author)
-            .map(|a| a.contributor(None))
-            .map(|c| DocAuthor {
-                id: c.id,
-                name: c.name,
-                email: c.email,
-            });
 
         Ok(DocResponse {
             local_id: doc.local_id.clone(),
@@ -13376,6 +13408,8 @@ mod tests {
         let doc = get_doc_json(&state).await;
         assert_eq!(doc["author"]["name"], "Alice Example");
         assert_eq!(doc["author"]["email"], "alice@example.com");
+        assert_eq!(doc["author"]["source"], "document");
+        assert_eq!(doc["author"]["source_name"], ".verso.document/config.toml");
         assert_eq!(
             doc["author"]["id"],
             objects::compute_contributor_id("alice@example.com")

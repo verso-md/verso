@@ -12,17 +12,43 @@
     /** Called when the user asks to change an identity they entered. */
     onChange?: () => void;
   } = $props();
+
+  // A hosted page has only the identity entered in the browser.
+  const isHosted = !!window.__VERSO_API__;
+  const hintId = $props.id();
+  let showHint = $state(false);
 </script>
 
-<div class="identity-note">
-  <span
-    class="identity-note-text"
-    title={identity.configured ? `${identity.email}, from this document's config.toml` : identity.email}
-  >{verb} <strong>{identity.name}</strong></span>
-  {#if !identity.configured && onChange}
-    <button type="button" class="identity-change" onclick={onChange}>change</button>
+{#if isHosted}
+  <div class="identity-note">
+    <span class="identity-note-text one-line" title={identity.email}>{verb} <strong>{identity.name}</strong></span>
+    {#if onChange}
+      <button type="button" class="identity-change" onclick={onChange}>change</button>
+    {/if}
+  </div>
+{:else}
+  <div class="identity-note">
+    <span class="identity-note-text">
+      {verb} <strong><bdi>{identity.name || identity.email}</bdi></strong>
+      {#if identity.name}<bdi>&lt;{identity.email}&gt;</bdi>{/if}
+      from {identity.configured ? identity.source : 'this browser'}
+    </span>
+    {#if identity.configured}
+      <button
+        type="button"
+        class="identity-change"
+        aria-expanded={showHint}
+        aria-controls={hintId}
+        onclick={() => { showHint = !showHint; }}
+      >change</button>
+    {:else if onChange}
+      <button type="button" class="identity-change" onclick={onChange}>change</button>
+    {/if}
+  </div>
+  {#if identity.configured}
+    <p class="identity-hint" id={hintId} hidden={!showHint}>{identity.howToChange}</p>
   {/if}
-</div>
+{/if}
 
 <style>
   .identity-note {
@@ -35,6 +61,12 @@
   }
 
   .identity-note-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+  }
+
+  .one-line {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -43,6 +75,14 @@
   .identity-note-text strong {
     font-weight: 600;
     color: var(--ink);
+  }
+
+  .identity-hint {
+    margin: 4px 0 0;
+    font-size: var(--font-size-xs);
+    line-height: 1.5;
+    color: var(--ink-dim);
+    overflow-wrap: anywhere;
   }
 
   .identity-change {

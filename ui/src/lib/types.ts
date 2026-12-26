@@ -8,8 +8,20 @@ export interface Doc {
   filename: string;
   title: string;
   read_only?: boolean;
-  /** Configured `[author]` of a local server; writes are attributed to it. */
-  author?: { id: string; name: string; email: string } | null;
+  /** Local server: the author configured on this machine; writes are attributed to it. */
+  author?: DocAuthor | null;
+}
+
+export interface DocAuthor {
+  id: string;
+  name: string;
+  email: string;
+  /** Where the name and email are configured. */
+  source: 'document' | 'environment' | 'user_config' | 'git';
+  /** `source` for people, such as `git config` or the path of a file. */
+  source_name: string;
+  /** Path of the document's config, where an `[author]` overrides the other sources. */
+  document_config: string;
 }
 
 export interface Revision {
