@@ -108,6 +108,24 @@ where
     Ok(false)
 }
 
+/// `rev` and all of its ancestors that can be reached. `parents` is `None` for a revision
+/// that isn't here: a history can be incomplete, and unlike for a merge base, that is
+/// fine for knowing what is certainly an ancestor.
+pub(crate) fn known_ancestors(
+    rev: &str,
+    parents: impl Fn(&str) -> Option<Vec<String>>,
+) -> std::collections::HashSet<String> {
+    let mut found = std::collections::HashSet::new();
+    let mut stack = vec![rev.to_string()];
+    while let Some(id) = stack.pop() {
+        if !found.contains(&id) {
+            stack.extend(parents(&id).unwrap_or_default());
+            found.insert(id);
+        }
+    }
+    found
+}
+
 /// Select the `n` revisions nearest `head` in the revision graph, by
 /// breadth-first distance following parent edges (Section 23.5's
 /// `recent:<N>` semantics). Ties at the cutoff distance break by

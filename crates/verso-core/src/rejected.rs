@@ -7,9 +7,10 @@ use std::ops::Range;
 
 use crate::anchor::build_anchor;
 use crate::edit::{moved_span, usv_range_to_bytes};
+use crate::graph::known_ancestors;
 use crate::objects::Anchor;
 use crate::reanchor::{
-    made_on, matches_up_to_two, reanchor, AnchorState, AnchoredText, UnsureAnchor,
+    made_on, matches_up_to_two, normalize_ws, reanchor, AnchorState, AnchoredText, UnsureAnchor,
 };
 
 /// Why [`locate_rejected`] can't tell which text a suggestion would replace.
@@ -39,16 +40,17 @@ pub enum NotCertain {
     Uncommitted,
     #[error("the current revision isn't based on the one the suggestion was made on")]
     NotBasedOn,
-    #[error("some of the revisions since the suggestion was made aren't here")]
+    #[error("some of the revisions since the suggestion was made aren't here or can't be read")]
     MissingRevision,
     #[error("the document has changed too often since the suggestion was made")]
     TooManyRevisions,
 }
 
 /// How much text [`locate_rejected`] compares at most, in bytes, as the caller can hold the
-/// document's lock. It usually takes less than a second, but tens of seconds if each
-/// revision changed most lines of a long document.
-const MAX_COMPARED: usize = 50_000_000;
+/// document's lock. It usually takes less than a second, but can take 20 if each revision
+/// changed most lines of a long document. This doesn't limit how many revisions it reads
+/// the parents of: that is all before the anchor's too, as for a merge base.
+const MAX_COMPARED: usize = 10_000_000;
 
 /// Where the text that a rejected suggestion replaces is in `HEAD`, as a byte range, and
 /// the anchor for it there. An error if it isn't certain that it is the text `anchor`
@@ -57,7 +59,7 @@ const MAX_COMPARED: usize = 50_000_000;
 /// `head` is the ID and the text of `HEAD`. `raw` is the file with that text, as the
 /// offsets of an anchor that names `HEAD` can be for that, or empty if there is none.
 /// `parents` and `text_of` return the parents and the text of a revision, or `None` if
-/// it isn't here.
+/// it isn't here or can't be read.
 ///
 /// If the text was edited since, comparing it with that of the anchor's revision isn't
 /// enough: when a copy was added and then the original removed, it looks as if something
@@ -88,7 +90,7 @@ pub fn locate_rejected(
         return match AnchoredText::new(text, raw, Some(text)).locate(anchor) {
             Ok(Some(at)) => {
                 let mut now = anchor.clone();
-                if made_on(text, anchor).is_none() {
+                if place_in(text, anchor) != Some(at.clone()) {
                     // Its offsets are for `raw`.
                     let offset = |byte: usize| text[..byte].chars().count();
                     now = build_anchor(text, head, offset(at.start), offset(at.end));
@@ -102,7 +104,7 @@ pub fn locate_rejected(
         };
     }
 
-    let was = made_on(&original, anchor).ok_or(NotCertain::Uncommitted)?;
+    let was = place_in(&original, anchor).ok_or(NotCertain::Uncommitted)?;
     let at = only_match(text, &anchor.exact)?;
     let now = reanchor(anchor, text, head);
     let found = usv_range_to_bytes(text, now.anchor.start, now.anchor.end);
@@ -138,7 +140,7 @@ fn follow_back(
         }
         Ok(text)
     };
-    let before = ancestors(&anchor.rev, |rev| parents(rev).ok());
+    let before = known_ancestors(&anchor.rev, |rev| parents(rev).ok());
     let mut origin = None;
     // Those before the anchor's revision that a side with the text branched off from.
     let mut forks = HashSet::new();
@@ -193,17 +195,20 @@ fn follow_back(
     Ok(start)
 }
 
-/// `rev` and its ancestors, as far as they are here.
-fn ancestors(rev: &str, parents: impl Fn(&str) -> Option<Vec<String>>) -> HashSet<String> {
-    let mut found = HashSet::new();
-    let mut stack = vec![rev.to_string()];
-    while let Some(id) = stack.pop() {
-        if !found.contains(&id) {
-            stack.extend(parents(&id).unwrap_or_default());
-            found.insert(id);
-        }
+/// The byte range at the anchor's offsets in `text`, that of its revision, if its text is
+/// there. When only whitespace in the text changed, re-anchoring kept `exact` as it was
+/// (Section 14.2b).
+fn place_in(text: &str, anchor: &Anchor) -> Option<Range<usize>> {
+    let (start, end) = usv_range_to_bytes(text, anchor.start, anchor.end)?;
+    let exact = text[start..end].to_string();
+    if normalize_ws(&exact) != normalize_ws(&anchor.exact) {
+        return None;
     }
-    found
+    let as_there = Anchor {
+        exact,
+        ..anchor.clone()
+    };
+    made_on(text, &as_there)
 }
 
 /// The only place where `exact` occurs in `text`, ignoring differences in whitespace.
@@ -289,6 +294,46 @@ mod tests {
         }
     }
 
+    /// While the suggestion was pending, its text was wrapped differently. Re-anchoring keeps
+    /// `exact` then, so it isn't what is at the offsets.
+    #[test]
+    fn text_that_was_wrapped_before_the_rejection_is_found() {
+        let texts = [
+            "The quick fox ran.\n",
+            "New.\n\nThe quick\nfox ran.\n",
+            "New.\n\nThe quick\nfox ran.\n\nMore.\n",
+            "The quick fox ran.\n\nMore.\n",
+        ];
+        for exact in ["quick fox", "The quick fox ran.", " quick fox "] {
+            let made = anchor_on(texts[0], "0", exact);
+            let wrapped = reanchor(&made, texts[1], "1");
+            assert_eq!(wrapped.state, AnchorState::Attached);
+            assert_eq!(wrapped.anchor.exact, exact);
+            for (head, before) in [(1, "New.\n\n"), (2, "New.\n\n"), (3, "")] {
+                let ids = ["0", "1", "2", "3"];
+                let history: Vec<_> = (0..=head)
+                    .map(|i| (ids[i], &ids[i.saturating_sub(1)..i], texts[i]))
+                    .collect();
+                let (now, at) = locate(&history, &wrapped.anchor).unwrap();
+                let start = before.len() + texts[0].find(exact).unwrap();
+                assert_eq!(at, start..start + exact.len(), "{exact:?} {head}");
+                assert_eq!((now.start, now.end), (at.start, at.end));
+                assert_eq!(now.exact, exact);
+            }
+        }
+        // Other words at the offsets are still other text.
+        let mut other = anchor_on(texts[0], "0", "quick fox");
+        other.exact = "quick cat".into();
+        let history = [
+            ("0", &[][..], texts[0]),
+            ("1", &["0"], "The quick cat ran.\n"),
+        ];
+        assert_eq!(
+            locate(&history, &other).unwrap_err(),
+            NotCertain::Uncommitted
+        );
+    }
+
     #[test]
     fn text_that_may_be_other_text_is_not_found() {
         use NotCertain::*;
@@ -372,6 +417,14 @@ mod tests {
                     ("made", &["base"], original),
                     ("side", &["base"], "New\n\nFox\n"),
                     ("head", &["made", "side"], "New\n\nFox\n\nCat\n"),
+                ],
+                Ok(5..8),
+            ),
+            // What is before the anchor's revision needn't be here.
+            (
+                &[
+                    ("made", &["gone"], original),
+                    ("head", &["made"], "New\n\nFox\n\nCat\n"),
                 ],
                 Ok(5..8),
             ),

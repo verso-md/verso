@@ -3229,6 +3229,23 @@ fn is_author(
     Ok(email.to_lowercase() == sender.email.to_lowercase())
 }
 
+/// What was read from the store, or `None` if that failed. Says why on stderr, unless it is
+/// only missing, as in an incomplete history.
+fn ok_or_warn<T>(read: Result<T>) -> Option<T> {
+    let is_missing = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    read.inspect_err(|e| {
+        if !is_missing(e) {
+            // It can quote what a damaged file has.
+            let why = format!("{e:#}").replace('\n', " ");
+            eprintln!("warning: {}", crate::terminal::printable(&why));
+        }
+    })
+    .ok()
+}
+
 /// Where the text of a rejected suggestion is in `HEAD`, and its anchor there. An error if
 /// that isn't certain, or if `content`, the working copy, has uncommitted changes, which
 /// would be committed with the suggestion.
@@ -3240,11 +3257,20 @@ fn locate_rejected(
 ) -> Result<(Anchor, std::ops::Range<usize>)> {
     let head = head.ok_or_else(|| ConflictError("nothing is committed yet".into()))?;
     crate::ops::check_committed(store, content)?;
-    let parents = |rev: &str| {
-        let is_id = is_well_formed_rev(rev);
-        Some(is_id.then(|| store.read_revision(rev).ok())??.parents)
+    let revision = |rev: &str| {
+        if !is_well_formed_rev(rev) {
+            return None;
+        }
+        ok_or_warn(store.read_revision(rev))
     };
-    let text_of = |rev: &str| crate::ops::revision_text(store, rev);
+    let parents = |rev: &str| Some(revision(rev)?.parents);
+    let text_of = |rev: &str| {
+        let hash = revision(rev)?.content_hash;
+        let text = store.read_object(&hash).and_then(|bytes| {
+            String::from_utf8(bytes).with_context(|| format!("object {hash} is not text"))
+        });
+        ok_or_warn(text)
+    };
     verso_core::rejected::locate_rejected(anchor, head, content, parents, text_of)
         .map_err(|e| ConflictError(format!("{e}; make a new suggestion instead")).into())
 }
@@ -15812,6 +15838,13 @@ mod tests {
         /// Ann, or who `author` says, suggests to replace the first `exact` in `text` with
         /// `new`, and Bob rejects it.
         async fn new(text: &str, exact: &str, new: &str, author: serde_json::Value) -> Self {
+            let doc = Self::pending(text, exact, new, author).await;
+            doc.reject().await;
+            doc
+        }
+
+        /// Like `new`, but not rejected yet.
+        async fn pending(text: &str, exact: &str, new: &str, author: serde_json::Value) -> Self {
             let root = tempfile::tempdir().unwrap();
             let base = init_doc_with_revision(root.path(), text, "testuser");
             let store = Arc::new(Store::open_for_file(&root.path().join("document.md")).unwrap());
@@ -15825,16 +15858,20 @@ mod tests {
             let (status, made) = post_json(&router, "/api/suggestions", &body).await;
             assert_eq!(status, StatusCode::CREATED, "{made}");
             let path = format!("/api/suggestions/{}", made["id"].as_str().unwrap());
-            let mut bob = who("bob@example.com", None);
-            bob["reason"] = serde_json::json!("no");
-            let (status, _) = post_json(&router, &format!("{path}/reject"), &bob).await;
-            assert_eq!(status, StatusCode::OK);
             RejectedSuggestion {
                 root,
                 store,
                 router,
                 path,
             }
+        }
+
+        async fn reject(&self) {
+            let mut bob = who("bob@example.com", None);
+            bob["reason"] = serde_json::json!("no");
+            let path = format!("{}/reject", self.path);
+            let (status, _) = post_json(&self.router, &path, &bob).await;
+            assert_eq!(status, StatusCode::OK);
         }
 
         fn stored(&self) -> serde_json::Value {
@@ -15925,6 +15962,25 @@ mod tests {
             let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
             assert_eq!(reason, "suggestion was already accepted");
         }
+    }
+
+    /// The text was wrapped differently while the suggestion was pending, so its anchor
+    /// has other whitespace than its revision.
+    #[tokio::test]
+    async fn test_undo_accepts_a_suggestion_that_was_wrapped_before_the_rejection() {
+        let doc =
+            RejectedSuggestion::pending("The quick fox ran.\n", "quick fox", "cat", ann()).await;
+        let wrapped = "The quick\nfox ran.\n";
+        doc.commit(wrapped).await;
+        let anchor = &doc.stored()["anchor"];
+        assert_eq!(anchor["rev"], doc.store.read_head().unwrap().unwrap());
+        assert_eq!(anchor["exact"], "quick fox");
+        doc.reject().await;
+        doc.commit(&format!("{wrapped}\nMore.\n")).await;
+        let (status, body) = doc.undo(ann()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let now = doc.store.read_working_copy().unwrap();
+        assert_eq!(now, "The cat ran.\n\nMore.\n");
     }
 
     #[tokio::test]
@@ -16094,6 +16150,21 @@ mod tests {
             let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
             assert!(reason.contains("aren't here"), "{rev}: {reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_undo_is_refused_if_a_revision_since_can_not_be_read() {
+        let doc = RejectedSuggestion::new("one\n", "one", "two", ann()).await;
+        doc.commit("one\n\nMore.\n").await;
+        let between = doc.store.read_head().unwrap().unwrap();
+        doc.commit("one\n\nMore, edited.\n").await;
+        let object = doc.store.verso_dir().join("objects").join(between);
+        let revision = fs::read(&object).unwrap();
+        fs::write(&object, "no revision").unwrap();
+        let reason = doc.assert_refused(ann(), StatusCode::CONFLICT).await;
+        assert!(reason.contains("can't be read"), "{reason}");
+        fs::write(&object, revision).unwrap();
+        assert_eq!(doc.undo(ann()).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
