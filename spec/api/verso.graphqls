@@ -1,0 +1,534 @@
+# The document API of a verso server: reading, editing and reviewing documents.
+# DRAFT: no server has all of this yet. See README.md for the rules around it.
+#
+# This file extends ../sync.graphql, so load the two together. Together they are
+# the whole schema.
+
+extend schema {
+  subscription: SubscriptionRoot
+}
+
+extend type QueryRoot {
+  "What this server supports."
+  capabilities: ServerCapabilities!
+  """
+  The document that a local server shows at `/`, if it has one, as `verso serve`
+  does. Null on a hosted server.
+  """
+  defaultDocument: Document
+  """
+  The documents that the server lists. Empty without the `workspace` capability.
+  """
+  workspaceDocuments: [Document!]!
+}
+
+extend type MutationRoot {
+  """
+  Save the whole text as a new revision. If the current revision is no longer
+  `baseRev`, the two are merged, and nobody's revision is lost.
+  """
+  saveDocument(docId: ID!, input: SaveDocumentInput!): SaveDocumentResult!
+  """
+  Replace some spans of the text, and commit the result as one revision on top of
+  the current one, whichever that is. Edits that can't be placed are left out, and
+  listed in `rejected`.
+
+  A local server edits the file on disk, and commits all of it: changes in it that
+  weren't committed yet become part of the revision.
+  """
+  applyEdits(docId: ID!, input: ApplyEditsInput!): ApplyEditsResult!
+  "Comment on the document or on a span of it, or reply to a comment."
+  addComment(docId: ID!, input: AddCommentInput!): Comment!
+  """
+  Resolve a comment. Fails with `NOT_ACTIVE` if it is deleted. One that is
+  resolved already is returned as it is.
+  """
+  resolveComment(docId: ID!, commentId: ID!, author: AuthorInput): Comment!
+  "Suggest replacing a span of the text."
+  addSuggestion(docId: ID!, input: AddSuggestionInput!): Suggestion!
+  """
+  Apply a suggestion, and commit the result (`appliedInRev`). Pending suggestions
+  that overlap it become `NOT_APPLICABLE`. As with `applyEdits`, a local server also
+  commits what is uncommitted in the file.
+
+  A rejected suggestion can be accepted by its author only (a person and their
+  agents count as the same one, and an anonymous author can't), and only if it is
+  certain which text it replaces.
+  """
+  acceptSuggestion(docId: ID!, suggestionId: ID!, author: AuthorInput): Suggestion!
+  "Reject a pending suggestion. The text stays as it is."
+  rejectSuggestion(
+    docId: ID!
+    suggestionId: ID!
+    "Why. A blank one counts as none."
+    reason: String
+    author: AuthorInput
+  ): Suggestion!
+  """
+  Push a local document to its `origin` remote. Needs the `pushToRemote`
+  capability. Fails with `NO_REMOTE` if the document was never shared.
+  """
+  pushToRemote(docId: ID!): PushToRemoteResult!
+}
+
+type SubscriptionRoot {
+  "Changes to one document."
+  documentEvents(docId: ID!): DocumentEvent!
+}
+
+"""
+What a server supports. Clients hide what isn't there.
+"""
+type ServerCapabilities {
+  "Clients can sync with this server: `createDocument`, `push` and `pull`."
+  sync: Boolean!
+  "Lists its documents in `workspaceDocuments`."
+  workspace: Boolean!
+  "Documents can have a remote: `share`, `syncStatus` and `pushToRemote`."
+  pushToRemote: Boolean!
+  """
+  The address of an image or other asset can name a revision with `?rev=`
+  (protocol §5.6), so an old revision can be shown with its own images.
+  """
+  assetsByRevision: Boolean!
+}
+
+# `id`, `head` and `revisionCount` are in sync.graphql.
+extend type Document {
+  """
+  The text as it is now, canonicalized (spec §3) on a hosted server. A local server
+  gives the file as it is on disk, which can have changes that aren't in `head`.
+  """
+  content: String!
+  """
+  The first line that starts with `# `, which a server may shorten, or else a name
+  for the document, such as its file name or ID.
+  """
+  title: String!
+  filename: String!
+  """
+  Path within the directory that the server serves, without `.md`. For the daemon,
+  that is the whole file system. Relative links to other documents resolve against
+  it. Null on a hosted server.
+  """
+  path: String
+  "Whether every write is refused, with `READ_ONLY`."
+  readOnly: Boolean!
+  """
+  Whom a local server is set up to attribute writes to. If this isn't null, it
+  ignores the name and email in an `AuthorInput`, but not the agent.
+  """
+  configuredAuthor: Contributor
+  "The current revision and its ancestors, nearest first."
+  revisions: [Revision!]!
+  """
+  One revision, by its ID or a prefix of at least 8 characters. Null if the
+  document has none that matches. Fails with `AMBIGUOUS` if several match, and
+  with `INVALID_INPUT` if `rev` can't be a revision ID.
+  """
+  revision(rev: String!): Revision
+  """
+  The people and agents who wrote something here, or changed its state. Can include
+  reserved identities such as `verso-merge` (spec §5.5). A `contributorId` may have
+  no entry here, so a client needs something to show for it.
+  """
+  contributors: [Contributor!]!
+  "All comments and replies, in no particular order. `Comment.threadId` groups them."
+  comments: [Comment!]!
+  "In no particular order."
+  suggestions: [Suggestion!]!
+  "Null without the `pushToRemote` capability."
+  share: ShareInfo
+  "Null without the `pushToRemote` capability."
+  syncStatus: SyncStatus
+}
+
+type Revision {
+  "The revision ID (spec §4.1.1)."
+  id: ID!
+  "The IDs of zero, one or two revisions, sorted."
+  parents: [String!]!
+  "A `Contributor.id`, but see `Document.contributors`."
+  contributorId: ID!
+  message: String
+  "When it was made, as ISO 8601 in UTC, as is every time in this schema."
+  createdAt: String!
+  "SHA256 of `content`, in lowercase hex."
+  contentHash: String!
+  "The canonical text. Select it for one revision, not for all of `revisions`."
+  content: String!
+}
+
+"A person, or an agent acting for a person (spec §5)."
+type Contributor {
+  id: ID!
+  "The person's name. Empty if it isn't known."
+  name: String!
+  "The person's email address. Empty if it isn't known."
+  email: String!
+  "The agent's name, if an agent acted for the person."
+  agent: String
+}
+
+"""
+A span of the text in one revision, with some of the text around it, so that it can
+be found again after changes (spec §13). Offsets count Unicode scalar values, not
+bytes or UTF-16 code units.
+"""
+type Anchor {
+  "The revision that the offsets are for."
+  rev: String!
+  "Where the span starts, from 0."
+  start: Int!
+  "Where it ends, exclusive."
+  end: Int!
+  "The source text of the span."
+  exact: String!
+  "Up to 64 characters before it."
+  prefix: String!
+  "Up to 64 characters after it."
+  suffix: String!
+}
+
+"""
+How well an anchor fits the current revision (spec §15.2). Only kept up to date for
+active comments and pending suggestions. For others, it is from when they were
+closed.
+"""
+enum AnchorState {
+  "The text is there. An anchor that was never re-anchored counts as attached."
+  ATTACHED
+  "The text that was found may not be the same text any more."
+  STALE
+  "The text is gone."
+  ORPHANED
+}
+
+type Comment {
+  id: ID!
+  "The ID of the thread's first comment. The same as `id` for that one."
+  threadId: ID!
+  "The comment that this one replies to."
+  parentCommentId: ID
+  "Null for a record from before this was stored (spec §4.2.1)."
+  contributorId: ID
+  "Name and email as stored in the comment. Null if only `contributors` has them."
+  contributorName: String
+  contributorEmail: String
+  body: String!
+  createdAt: String!
+  lastModified: String!
+  "Null for a comment on the whole document, and for a reply."
+  anchor: Anchor
+  """
+  Null if `anchor` is null. A reply is where its thread's first comment is, and a
+  comment on the whole document is always attached (spec §15.2, §15.3).
+  """
+  anchorState: AnchorState
+  status: CommentStatus!
+  resolvedAt: String
+  "The contributor ID of whoever resolved it."
+  resolvedBy: ID
+  deletedAt: String
+}
+
+enum CommentStatus {
+  ACTIVE
+  RESOLVED
+  DELETED
+}
+
+type Suggestion {
+  id: ID!
+  "Null for a record from before this was stored."
+  contributorId: ID
+  "Name and email as stored in the suggestion. Null if only `contributors` has them."
+  contributorName: String
+  contributorEmail: String
+  createdAt: String!
+  lastModified: String!
+  "The text to replace."
+  anchor: Anchor!
+  "A pending suggestion can only be accepted if it is `ATTACHED`."
+  anchorState: AnchorState!
+  "The text to put there. Empty to delete."
+  replacement: String!
+  status: SuggestionStatus!
+  appliedAt: String
+  "The revision that applied it."
+  appliedInRev: String
+  "The contributor ID of whoever accepted it. Null if not known."
+  acceptedBy: ID
+  "The contributor ID of whoever rejected it. Null if not known."
+  rejectedBy: ID
+  rejectionReason: String
+}
+
+"Spec §16.1."
+enum SuggestionStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  "An overlapping suggestion was accepted."
+  NOT_APPLICABLE
+}
+
+type ShareInfo {
+  "Whether the document has a remote."
+  shared: Boolean!
+  "The command that shares it, ready to paste into a terminal. Null if it is shared."
+  command: String
+}
+
+"Where a local document stands with its remote."
+type SyncStatus {
+  "Whether it is synced in the background."
+  enabled: Boolean!
+  state: SyncStatusState!
+  "Null if the document has no revision."
+  localHead: String
+  "The remote's current revision, as last seen."
+  remoteHead: String
+  lastSyncedAt: String
+  "What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, if the server can say."
+  error: String
+}
+
+enum SyncStatusState {
+  "Not synced in the background."
+  DISABLED
+  SYNCED
+  "There are local revisions to push. Also while both sides have new ones."
+  AHEAD
+  "The remote has revisions that aren't here."
+  BEHIND
+  "The two can't be merged automatically."
+  CONFLICT
+  "The last sync failed."
+  ERROR
+}
+
+"""
+Who a write is from. Leave it out, or leave out all its fields, to write as the
+server's configured author, or anonymously if it has none.
+"""
+input AuthorInput {
+  name: String
+  email: String
+  "The name of the agent that acts for the person."
+  agent: String
+}
+
+"""
+The same as `Anchor`. For text from `Document.content`, `rev` is the `head` that was
+loaded with it, and the offsets are for that `content`, even if it is a file with
+uncommitted changes.
+"""
+input AnchorInput {
+  rev: String!
+  start: Int!
+  end: Int!
+  exact: String!
+  prefix: String!
+  suffix: String!
+}
+
+input SaveDocumentInput {
+  "The whole text."
+  content: String!
+  "The revision that the text was made from: `Document.head` as it was loaded."
+  baseRev: String!
+  """
+  The text that the edit started from: `Document.content` as it was loaded. If the
+  file on disk is different by now, a local server merges those changes into the
+  save, or refuses it with `WORKING_COPY_CONFLICT`. Without this, it overwrites the
+  file, whatever is in it. A hosted server ignores it.
+  """
+  baseContent: String
+  """
+  The file's text from a `WORKING_COPY_CONFLICT`, to save over it. It is only
+  overwritten if it still has this text. Only works together with `baseContent`. A
+  hosted server ignores this.
+  """
+  overwriteDisk: String
+  "One line that describes the change. `edit` if it is missing or blank."
+  message: String
+  author: AuthorInput
+}
+
+type SaveDocumentResult {
+  """
+  Whether a revision was made. False if there was nothing to save, because the text
+  is the same as in the current revision or in `baseRev`, or because the same save
+  was made before, and this is a repeat.
+  """
+  committed: Boolean!
+  "The current revision after the save: the merge, if there was one."
+  head: String!
+  "The document's text after the save."
+  content: String!
+  "SHA256 of `content`."
+  contentHash: String!
+  "Set if the save was merged with revisions made since `baseRev`."
+  merge: SaveMerge
+  "Whether changes to the file on disk were merged into the save."
+  diskMerged: Boolean!
+  """
+  The revision that has exactly the text that was sent, if there is one and it isn't
+  `head`: after a merge, or for a repeated save. Use it as the next `baseRev` if the
+  editor keeps its own text. If `baseContent` wasn't the text of `baseRev`, it has the
+  changes between those two as well.
+  """
+  clientRev: String
+}
+
+type SaveMerge {
+  "Overlapping changes that were settled by keeping the newer revision's text."
+  lwwCount: Int!
+  "The revision that still has the text those changes lost."
+  lwwLoser: String
+  """
+  Too many lines changed to combine the two sides, so one side's whole text was
+  kept (spec §8.2.1). `lwwCount` is then 1.
+  """
+  wholeDocument: Boolean!
+}
+
+input ApplyEditsInput {
+  """
+  The revision that the anchors were made for. If the document doesn't have it, the
+  server has less to go by, and rejects more edits.
+  """
+  baseRev: String!
+  "At least 1, at most 100."
+  edits: [EditInput!]!
+  "One line that describes the change. `edit` if it is missing or blank."
+  message: String
+  author: AuthorInput
+}
+
+"Replace the text at `anchor`."
+input EditInput {
+  anchor: AnchorInput!
+  replacement: String!
+}
+
+type ApplyEditsResult {
+  """
+  Whether a revision was made. False if no edit could be placed, if the edits change
+  nothing, or if the result is the same as the current revision.
+  """
+  committed: Boolean!
+  "The current revision afterwards."
+  head: String!
+  "The document's text afterwards."
+  content: String!
+  "SHA256 of `content`."
+  contentHash: String!
+  "The edits that weren't applied. All others were."
+  rejected: [RejectedEdit!]!
+}
+
+type RejectedEdit {
+  "Its place in `edits`, from 0."
+  index: Int!
+  reason: EditRejection!
+}
+
+enum EditRejection {
+  "The text wasn't found. Read the document again and make a new anchor."
+  NOT_FOUND
+  "It overlaps another edit in the request. Combine them, or send them one by one."
+  OVERLAP
+}
+
+input AddCommentInput {
+  body: String!
+  "Leave it out to comment on the whole document, and for a reply."
+  anchor: AnchorInput
+  "For a reply: `threadId` of the comment that it replies to."
+  threadId: ID
+  "For a reply: `id` of the comment that it replies to."
+  parentCommentId: ID
+  "Fail with `HEAD_MOVED` if this isn't the current revision."
+  fromRev: String
+  """
+  When the comment was written. It is part of the comment's ID, so sending the same
+  comment again with the same time doesn't add another one. The server takes its
+  own time instead if this isn't in the form `2026-01-31T12:00:00.000Z`, or is more
+  than 10 minutes off.
+  """
+  createdAt: String
+  author: AuthorInput
+}
+
+input AddSuggestionInput {
+  "The text to replace. `exact` must be the source text there, and not empty."
+  anchor: AnchorInput!
+  "The text to put there. Empty to delete."
+  replacement: String!
+  "Fail with `HEAD_MOVED` if this isn't the current revision."
+  fromRev: String
+  "As in `AddCommentInput`."
+  createdAt: String
+  author: AuthorInput
+}
+
+type PushToRemoteResult {
+  "The address of the document's page on the remote."
+  url: String!
+}
+
+"A change to a document. One change can send several events."
+type DocumentEvent {
+  type: DocumentEventType!
+  documentId: ID!
+  "The current revision, for `CONTENT_CHANGED`."
+  head: String
+  """
+  The document as it is now, so that a client can select what it shows. Null for
+  `SUBSCRIBED` and `EVENTS_MISSED`.
+  """
+  document: Document
+  "For `REVIEW_CHANGED`: the comment that is new or changed, if it was just one."
+  comment: Comment
+  "For `REVIEW_CHANGED`: the suggestion that is new or changed, if it was just one."
+  suggestion: Suggestion
+  "For `SYNC_MERGED`."
+  syncMerge: SyncMerge
+}
+
+enum DocumentEventType {
+  "Sent first. Later changes are reported, so read the document after this."
+  SUBSCRIBED
+  """
+  The text or the current revision changed. The anchors of comments and suggestions
+  can change with it, so read those again as well.
+  """
+  CONTENT_CHANGED
+  """
+  Comments or suggestions changed. If `comment` and `suggestion` are both null, read
+  them all again.
+  """
+  REVIEW_CHANGED
+  """
+  A background sync brought in the remote's revisions. `CONTENT_CHANGED` is sent as
+  well. Only from a local server.
+  """
+  SYNC_MERGED
+  "Some events were dropped. Read the document again."
+  EVENTS_MISSED
+}
+
+"What a background sync did to a local document."
+type SyncMerge {
+  "The current revision after it."
+  head: String!
+  "What it did, in one line."
+  summary: String!
+  "Set if it merged changes on both sides."
+  merge: SaveMerge
+  "Images and other assets that both sides changed. The later revision's were kept."
+  assetConflictCount: Int!
+  at: String!
+}

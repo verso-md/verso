@@ -48,6 +48,12 @@ struct HasToken(bool);
 
 type DaemonSchema = Schema<Query, Mutation, Subscriptions>;
 
+/// The schema as text, to compare it with the document API in `spec/api/`.
+#[cfg(test)]
+pub(crate) fn sdl() -> String {
+    Schema::build(Query, Mutation, Subscriptions).finish().sdl()
+}
+
 /// `/graphql`, with no access checks: serve it through
 /// [`crate::guard::protect`].
 pub(crate) fn router(

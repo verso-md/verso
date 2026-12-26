@@ -157,6 +157,9 @@ pub(crate) mod check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apollo_compiler::ast::OperationType;
+    use apollo_compiler::validation::Valid;
+    use apollo_compiler::{ExecutableDocument, Schema};
     use serde_json::{json, Value};
 
     /// The contents of the `graphql` code blocks in the spec's section 3.2.
@@ -186,6 +189,160 @@ mod tests {
         for block in &blocks[1..] {
             check::operation(block).unwrap_or_else(|e| panic!("{block}\n{e}"));
         }
+    }
+
+    /// The draft of the document API extends the sync schema. Its examples have to
+    /// be valid too.
+    #[test]
+    fn test_the_document_api_is_valid() {
+        let schema = document_api();
+        let readme = check::read_spec("api/README.md");
+        let examples: Vec<&str> = readme
+            .split("\n```graphql\n")
+            .skip(1)
+            .map(|b| b.split_once("\n```\n").unwrap().0)
+            .collect();
+        assert_eq!(examples.len(), 3, "a query, a mutation and a subscription");
+        for example in examples {
+            ExecutableDocument::parse_and_validate(&schema, example, "example.graphql")
+                .unwrap_or_else(|e| panic!("{example}\n{e}"));
+        }
+    }
+
+    /// The table in the document API's README has every API route of `verso serve`,
+    /// and what it says to use instead is in the schema.
+    #[test]
+    fn test_the_document_api_covers_every_route() {
+        let source = check::read_spec("../crates/verso-cli/src/serve.rs");
+        let (_, routes) = source.split_once("\nfn doc_routes()").unwrap();
+        let (routes, _) = routes.split_once("\n}\n").unwrap();
+        let mut expected = vec!["GET /api/workspace".to_string()];
+        for route in routes.split(".route(").skip(1) {
+            let path = route.split('"').nth(1).unwrap();
+            for (method, call) in [("GET", "get("), ("POST", "post(")] {
+                // Not the names of handlers, such as `get_doc`.
+                let is_call = |at: usize| !route[..at].ends_with(|c: char| c.is_alphanumeric());
+                if route.match_indices(call).any(|(at, _)| is_call(at)) {
+                    expected.push(format!("{method} /api{path}"));
+                }
+            }
+        }
+        expected.sort_unstable();
+        assert!(expected.contains(&"POST /api/suggestions/{id}/accept".to_string()));
+
+        let readme = check::read_spec("api/README.md");
+        let (_, table) = readme
+            .split_once("\n| REST | GraphQL |\n|---|---|\n")
+            .unwrap();
+        let (table, _) = table.split_once("\n\n").unwrap();
+        let schema = document_api();
+        let mut listed = Vec::new();
+        for row in table.lines() {
+            let mut names = row.split('`').skip(1).step_by(2);
+            listed.push(names.next().unwrap().to_string());
+            assert!(
+                names.clone().next().is_some(),
+                "nothing to use instead: {row}"
+            );
+            // `document.comments`, or `document` and then its fields.
+            let mut parent = "";
+            for name in names {
+                let (from, field) = name.split_once('.').unwrap_or((parent, name));
+                let holder = match from {
+                    "document" => "Document",
+                    "capabilities" => "ServerCapabilities",
+                    "" => ["QueryRoot", "MutationRoot", "SubscriptionRoot"]
+                        .into_iter()
+                        .find(|root| schema.type_field(root, field).is_ok())
+                        .unwrap_or_else(|| panic!("no operation `{field}`: {row}")),
+                    _ => panic!("unknown `{from}`: {row}"),
+                };
+                let is_known = schema.type_field(holder, field).is_ok();
+                assert!(is_known, "`{holder}` has no `{field}`: {row}");
+                if field == "document" {
+                    parent = "document";
+                }
+            }
+        }
+        listed.sort_unstable();
+        assert_eq!(listed, expected);
+    }
+
+    /// What the daemon's own schema and the document API both have must be the
+    /// same, so that the daemon can have both.
+    #[test]
+    fn test_the_document_api_fits_the_daemon() {
+        use apollo_compiler::schema::ExtendedType;
+        let api = document_api();
+        let sdl = crate::graphql::sdl();
+        let daemon = Schema::parse_and_validate(sdl, "daemon.graphql").unwrap();
+        let mut shared = Vec::new();
+        for (name, ours) in &api.types {
+            let Some(theirs) = daemon.types.get(name) else {
+                continue;
+            };
+            match (ours, theirs) {
+                (ExtendedType::Object(ours), ExtendedType::Object(theirs)) => {
+                    for (field, theirs) in &theirs.fields {
+                        if let Some(ours) = ours.fields.get(field) {
+                            assert_eq!(ours.ty, theirs.ty, "{name}.{field}");
+                        }
+                    }
+                }
+                (ExtendedType::Enum(ours), ExtendedType::Enum(theirs)) => {
+                    for value in theirs.values.keys() {
+                        assert!(ours.values.contains_key(value), "{name}.{value}");
+                    }
+                }
+                (ExtendedType::Scalar(_), ExtendedType::Scalar(_)) => continue,
+                _ => panic!("{name} is a different kind of type in the daemon"),
+            }
+            if !name.starts_with("__") {
+                shared.push(name.as_str());
+            }
+        }
+        shared.sort_unstable();
+        assert_eq!(
+            shared,
+            ["DocumentEvent", "DocumentEventType", "ServerCapabilities"]
+        );
+        // The root types have different names, which aren't part of the API.
+        let mut shared = Vec::new();
+        for kind in [
+            OperationType::Query,
+            OperationType::Mutation,
+            OperationType::Subscription,
+        ] {
+            let root = |schema: &Valid<Schema>| {
+                let name = schema.root_operation(kind).unwrap().clone();
+                schema.get_object(&name).unwrap().fields.clone()
+            };
+            let ours = root(&api);
+            for (field, theirs) in root(&daemon) {
+                if let Some(ours) = ours.get(&field) {
+                    shared.push(field.to_string());
+                    assert_eq!(ours.ty, theirs.ty, "{kind} {field}");
+                    let args = |f: &apollo_compiler::schema::FieldDefinition| -> Vec<String> {
+                        let args = f.arguments.iter();
+                        args.map(|a| format!("{}: {}", a.name, a.ty)).collect()
+                    };
+                    assert_eq!(args(ours), args(&theirs), "{kind} {field}");
+                }
+            }
+        }
+        assert_eq!(shared, ["capabilities", "documentEvents"]);
+    }
+
+    fn document_api() -> Valid<Schema> {
+        Schema::builder()
+            .parse(check::read_spec("sync.graphql"), "sync.graphql")
+            .parse(check::read_spec("api/verso.graphqls"), "verso.graphqls")
+            .build()
+            .unwrap_or_else(|e| {
+                panic!("spec/api/verso.graphqls doesn't extend spec/sync.graphql:\n{e}")
+            })
+            .validate()
+            .unwrap_or_else(|e| panic!("spec/api/verso.graphqls is not a valid schema:\n{e}"))
     }
 
     /// Their variables are checked by `graphql_post` in every test that sends
