@@ -754,11 +754,17 @@ No copy/paste between systems required. Comments and suggestions travel with the
 
 With `--output <path>`, the bundle is written to `<path>` instead, with any extension. As with the default path, an existing file there is replaced atomically, but `verso pack` MUST refuse a `<path>` that is the document's own working copy or is inside its store.
 
+If the document's `config.toml` isn't valid TOML, `verso pack` MUST fail, as it can't leave out `[author]` (spec §22.5 step 4).
+
 `verso pack` is non-destructive: it does not remove the store or working copy.
 
 ## 14.2 `verso unpack`
 
-`verso unpack <stem>.verso` restores the document as spec §22.6 describes. If `.verso.<stem>/` already exists, `verso unpack` MUST abort unless `--force` is given, in which case the existing store is replaced entirely. If `<stem>.md` already exists and differs from the HEAD blob, `verso unpack` warns but does not overwrite it. This applies even under `--force`; `--force` replaces the store only, not the working copy. If a file that unpacking writes would be the bundle itself, as for a bundle named `<stem>.md`, `verso unpack` MUST abort before writing anything.
+`verso unpack <stem>.verso` restores the document as spec §22.6 describes. If `.verso.<stem>/` already exists, `verso unpack` MUST abort unless `--force` is given, in which case the existing store is replaced entirely, except for the user's own settings below. If `<stem>.md` already exists and differs from the HEAD blob, `verso unpack` warns but does not overwrite it. This applies even under `--force`; `--force` replaces the store only, not the working copy. If a file that unpacking writes would be the bundle itself, as for a bundle named `<stem>.md`, `verso unpack` MUST abort before writing anything.
+
+The sender's cached identity (Section 8) is never used: `verso pack` leaves `[author]` out of the bundle, and `verso unpack` ignores one in a bundle from an older version. A bundle whose `config.toml` isn't valid TOML is refused. With `--force`, the new store keeps the whole `[author]` of the replaced one. If that had none, or its `config.toml` can't be read (spec §22.6 step 4 says when that is), the new store has none. If an `[author]` may have been lost that way, `verso unpack` says so, even with `--quiet`. The new store also keeps `[sync] excluded`, and an `auto_push = false` for the remote it syncs with.
+
+Unless `--quiet` is given, `verso unpack` prints the identity that the next commit will use, where it comes from, and how to change it for this document. That includes the agent given for `verso unpack` itself (Section 8.1), as if it is given for the commit too. If no identity can be resolved, it says so, but still succeeds.
 
 ## 14.3 Merging a Bundle
 

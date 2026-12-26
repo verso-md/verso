@@ -57,6 +57,31 @@ impl ConfigEdit {
         Ok(())
     }
 
+    /// Remove `[author]` with everything in it, however it is written. Comments
+    /// above it stay.
+    pub fn remove_author(&mut self) -> Result<()> {
+        if !self.doc.contains_key("author") {
+            return Ok(());
+        }
+        let marker = self.unused_marker();
+        if let Some(author) = self.doc.get_mut("author") {
+            mark(author, &marker);
+        }
+        self.remove_marked(&marker)
+    }
+
+    /// Replace `[author]` with the one in `other`, or remove it if that has none.
+    /// Everything in it is kept, such as keys that verso doesn't know.
+    pub fn copy_author(&mut self, other: &ConfigEdit) -> Result<()> {
+        self.remove_author()?;
+        if let Some(author) = other.doc.get("author") {
+            let mut author = author.clone();
+            forget_position(&mut author);
+            self.doc.insert("author", author);
+        }
+        Ok(())
+    }
+
     /// Add the remote `name`, or change it to have the URL and document ID of
     /// `remote`. Its `auto_push` is only changed if `remote` has one.
     pub fn set_remote(&mut self, name: &str, remote: &RemoteConfig) -> Result<()> {
@@ -191,12 +216,7 @@ impl ConfigEdit {
         if !self.section(name)?.is_some_and(|s| s.contains_key(key)) {
             return Ok(());
         }
-        let mut marker = "verso-removed".to_string();
-        let text = self.doc.to_string();
-        while text.contains(&marker) {
-            marker.push('-');
-        }
-
+        let marker = self.unused_marker();
         if let Some(section) = self.doc.get_mut(name).and_then(Item::as_inline_table_mut) {
             // Its entries can share a line.
             remove_inline(section, key);
@@ -221,6 +241,18 @@ impl ConfigEdit {
         Ok(())
     }
 
+    /// A text for [`mark`] that isn't in the config yet.
+    fn unused_marker(&self) -> String {
+        let mut marker = "verso-removed".to_string();
+        let text = self.doc.to_string();
+        while text.contains(&marker) {
+            // Doubled, so that a long run of these in someone else's config
+            // doesn't take one search for each.
+            marker.push_str(&"-".repeat(marker.len()));
+        }
+        marker
+    }
+
     /// Remove the lines that contain `marker`.
     fn remove_marked(&mut self, marker: &str) -> Result<()> {
         let marked = self.doc.to_string();
@@ -242,6 +274,17 @@ impl ConfigEdit {
             .parse()
             .context("failed to remove a setting from config.toml")?;
         Ok(())
+    }
+}
+
+/// Let the tables in `item` go where they are inserted, not where they were in
+/// the file they are from.
+fn forget_position(item: &mut Item) {
+    if let Item::Table(table) = item {
+        table.set_position(None);
+        for (_, inner) in table.iter_mut() {
+            forget_position(inner);
+        }
     }
 }
 
@@ -511,6 +554,64 @@ mod tests {
             edited(text, |c| c.set_author(&author)),
             "[author]\nname = \"Bob\"\nemail = \"b@x\"\n# id\nx = 1\n"
         );
+    }
+
+    #[test]
+    fn an_author_is_removed_however_it_is_written() {
+        let before = "# Ours\nspec_version = \"1.0\"\n";
+        let after = "\n# Merges\n[merge]\nauto_resolve = true\n# The end\n";
+        let ann = "name = \"Ann\", email = \"a@x\"";
+        for author in [
+            "\n[author] # who\nname = \"Ann\"\n# work\nemail = \"a@x\"\nx-a = 1\n".to_string(),
+            // Only half of one, and more than verso knows.
+            "\n[author]\nemail = \"a@x\"\n\n[author.x-more]\na = 1\n".to_string(),
+            "\n[author.x-more]\na = 1\n".to_string(),
+            "\n[[author]]\nname = \"Ann\"\n".to_string(),
+            format!("author = {{ {ann} }} # who\n"),
+            "author.name = \"Ann\"\nauthor.email = \"a@x\"\n".to_string(),
+            "author = \"Ann\"\n".to_string(),
+            String::new(),
+        ] {
+            let text = format!("{before}{author}{after}");
+            let removed = edited(&text, |c| c.remove_author());
+            assert_eq!(removed, format!("{before}{after}"), "{author}");
+        }
+        let last = "spec_version = \"1.0\"\n\n# Who\n[author]\nname = \"verso-removed\"\n";
+        assert_eq!(
+            edited(last, |c| c.remove_author()),
+            "spec_version = \"1.0\"\n\n# Who\n"
+        );
+    }
+
+    /// With one search for each `-`, this would take hours.
+    #[test]
+    fn a_text_like_the_marker_does_not_slow_removal_down() {
+        let rest = format!("a = \"verso-removed{}\"\n", "-".repeat(5_000_000));
+        let text = format!("{rest}\n[author]\nname = \"Ann\"\n");
+        assert!(edited(&text, |c| c.remove_author()) == rest);
+    }
+
+    #[test]
+    fn a_copied_author_keeps_all_that_is_in_it() {
+        let to = "spec_version = \"1.0\"\n\n[author]\nname = \"Ann\"\nx-ann = 1\n\n\
+                  [merge]\nauto_resolve = true\n\n[remotes]\na = { url = \"a\" }\n";
+        let without = to.replace("[author]\nname = \"Ann\"\nx-ann = 1\n\n", "");
+        for author in [
+            "\n[author] # me\nname = \"Bob\"\n# work\nemail = \"b@x\"\nx-b = 1\n",
+            "\n[author]\nname = \"Bob\"\n\n[author.x-more]\na = 1\n",
+            "author = { name = \"Bob\", x-b = 1 }\n",
+            "author.name = \"Bob\"\nauthor.x-b = 1\n",
+        ] {
+            let from = format!("spec_version = \"1.0\"\n{author}\n[x-other]\nb = 1\n");
+            let from = ConfigEdit::parse(&from).unwrap();
+            let copied = edited(to, |c| c.copy_author(&from));
+            assert!(copied.contains(author), "{copied}");
+            assert!(!copied.contains("x-other"), "{copied}");
+            // Nor is it in the middle of another section.
+            assert_eq!(edited(&copied, |c| c.remove_author()), without);
+        }
+        let none = ConfigEdit::parse("spec_version = \"1.0\"\n").unwrap();
+        assert_eq!(edited(to, |c| c.copy_author(&none)), without);
     }
 
     #[test]

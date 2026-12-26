@@ -20,6 +20,9 @@ WORK = tempfile.mkdtemp(prefix="verso-draft-e2e-")
 DOC_DIR = os.path.join(WORK, "demo")
 shutil.copytree(os.path.join(REPO, "examples", "demo"), DOC_DIR)
 DOC = os.path.join(DOC_DIR, "demo.md")
+# The demo has no author, and the page would ask for one before the first save.
+with open(os.path.join(DOC_DIR, ".verso.demo", "config.toml"), "a") as f:
+    f.write('\n[author]\nname = "Test"\nemail = "test@example.com"\n')
 URL = f"http://127.0.0.1:{PORT}/"
 KEPT = "Unsaved edits kept"
 DRAFT_DOT = "[aria-label='unsaved changes kept as a draft']"

@@ -1032,6 +1032,52 @@ fn documents_or_inferred(
     Ok(vec![resolve_document(None, DocUsage::new(command))?])
 }
 
+/// Say who the next commit to `file` will be by. A bundle has no author, so on
+/// the user's other computer it can be another one than before.
+fn note_next_author(file: &Path) {
+    let next = Store::open_for_file(file).and_then(|s| ops::next_author(&s, current_agent()));
+    let next = match next {
+        Ok(next) => next,
+        Err(e) => {
+            // One for a config has several lines.
+            let problem = format!("{e:#}");
+            let lines: Vec<_> = problem.lines().map(crate::terminal::printable).collect();
+            eprintln!(
+                "note: you can't commit to this document yet: {}",
+                lines.join("\n")
+            );
+            return;
+        }
+    };
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let config = file
+        .with_file_name(format!(".verso.{stem}"))
+        .join("config.toml");
+    let config = crate::terminal::printable_path(&config);
+    // Not `USER_CONFIG_DISPLAY`: with VERSO_HOME, it is somewhere else.
+    let user_config = user_config_path().unwrap_or_default();
+    let user_config = crate::terminal::printable_path(&user_config);
+    let source = match next.source {
+        ops::AuthorSource::Config => config.as_str(),
+        ops::AuthorSource::Env => "VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL",
+        ops::AuthorSource::UserConfig => &user_config,
+        ops::AuthorSource::Git => "git config",
+    };
+    let hint = match next.source {
+        // Otherwise the new email would keep the old one's ID.
+        ops::AuthorSource::Config if next.has_saved_id => {
+            "edit name and email in its [author], and remove contributor_id".to_string()
+        }
+        ops::AuthorSource::Config => "edit name and email in its [author]".to_string(),
+        _ => format!("add an [author] with name and email to {config}"),
+    };
+    println!(
+        "The next commit will be by {} (from {source})\n  \
+         hint: to use another author for this document, {hint}",
+        crate::terminal::printable(&next.display)
+    );
+}
+
 /// Unpack `bundle`, and record the document in the index. Its remote comes from
 /// whoever made the bundle, so unless this machine has used that one, the
 /// daemon leaves it alone until the user says otherwise ([`crate::consent`]).
@@ -1039,6 +1085,9 @@ fn unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     let file = bundle.with_extension("md");
     cmd_unpack(bundle, force, quiet)?;
     record_write(&file);
+    if !quiet {
+        note_next_author(&file);
+    }
     let Some(target) = SyncTarget::at(&file).filter(|_| !quiet) else {
         return Ok(());
     };
@@ -3937,9 +3986,12 @@ fn cmd_pack(
         header.set_cksum();
         builder.append_data(&mut header, "HEAD", head_bytes.as_slice())?;
 
-        // Write config.toml
-        let config_bytes = std::fs::read(store.verso_dir().join("config.toml"))
+        // Write config.toml, without who the sender is (spec §22.5): the
+        // recipient's revisions would be recorded as theirs.
+        let config = std::fs::read_to_string(store.verso_dir().join("config.toml"))
             .context("failed to read config.toml")?;
+        let config = edited_config(&config, ConfigEdit::remove_author)?.unwrap_or(config);
+        let config_bytes = config.into_bytes();
         let mut header = tar::Header::new_gnu();
         header.set_size(config_bytes.len() as u64);
         header.set_mode(0o644);
@@ -4310,16 +4362,31 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         bail!("invalid bundle: it has no config.toml");
     }
 
-    // The user's own `auto_push = false`, and whether they excluded the document
-    // from background sync, outlive the store they were set in.
+    // The user's own `auto_push = false`, their `[author]`, and whether they
+    // excluded the document from background sync, outlive the store they were set in.
     let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
     // Locked until it is moved away, so that nothing changes this meanwhile.
     let old_lock = match old_store.as_ref().map(Store::lock) {
         Some(Err(e)) if crate::catalog::is_held(&e) => return Err(e),
         lock => lock.and_then(Result::ok),
     };
-    let old_config = old_store.as_ref().and_then(|s| s.read_config().ok());
-    let old_setting = old_config.as_ref().map(|c| c.sync.excluded);
+    let old_text = old_store
+        .as_ref()
+        .and_then(|s| fs::read_to_string(s.verso_dir().join("config.toml")).ok());
+    let old_config = old_text
+        .as_ref()
+        .and_then(|text| toml::from_str::<verso_core::store::Config>(text).ok());
+    // If the config can't be read, there is no author to keep.
+    let old_author = old_config.as_ref().and_then(|c| c.author.clone());
+    let author_from = old_text.as_deref().filter(|_| old_author.is_some());
+    let author_from = ConfigEdit::parse(author_from.unwrap_or(""))?;
+    // One that is there, or could be, in a config that can't be read.
+    let is_author_lost = old_store.is_some()
+        && old_config.is_none()
+        && old_text
+            .as_ref()
+            .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+            .is_none_or(|config| config.contains_key("author"));
     let was_excluded = match (&old_store, &old_config) {
         (None, _) => Some(None),
         (Some(_), None) => None,
@@ -4339,7 +4406,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     });
     for (path, data) in &mut entries_data {
         if is_store_file(path, "config.toml") {
-            if let Some(changed) = set_bundled_exclusion(data, was_excluded)? {
+            if let Some(changed) = own_settings(data, &author_from, was_excluded)? {
                 *data = changed;
             }
         }
@@ -4377,7 +4444,14 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         let first = path.components().next();
         !first.is_some_and(|dir| dir.as_os_str().eq_ignore_ascii_case("lock"))
     });
-    for (path, data) in entries_data.iter().filter(|(p, _)| p != "manifest.json") {
+    // The config goes last. A file system can take other names for the same, such
+    // as one with a ligature, and the sender's settings would replace these.
+    let is_config = |path: &str| store_path(path) == Path::new("config.toml");
+    let (configs, others): (Vec<_>, Vec<_>) = entries_data
+        .iter()
+        .filter(|(path, _)| path != "manifest.json")
+        .partition(|(path, _)| is_config(path));
+    for (path, data) in others.into_iter().chain(configs) {
         let dest = staged_path.join(path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -4444,8 +4518,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // On Windows, it wasn't locked just before the move.
     if let Some(replaced) = replaced.as_ref().filter(|_| cfg!(windows)) {
         let config = fs::read_to_string(replaced.old.join("config.toml")).ok();
-        let config = config.and_then(|c| toml::from_str::<verso_core::store::Config>(&c).ok());
-        if config.map(|c| c.sync.excluded) != old_setting {
+        if config != old_text {
             bail!("the document's settings were just changed; try again");
         }
     }
@@ -4555,6 +4628,12 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     if let Some(replaced) = replaced {
         replaced.delete();
     }
+    // Even with --quiet: the user's next commit can be by someone else.
+    if is_author_lost {
+        eprintln!(
+            "note: the old config.toml can't be read, so its [author], if it had one, wasn't kept"
+        );
+    }
 
     if !quiet {
         let revision_count = manifest
@@ -4604,23 +4683,41 @@ fn keep_auto_push_off(old: &verso_core::store::Config, new: &[u8]) -> Option<Vec
     Some(config.to_string().into_bytes())
 }
 
-/// `config`, the text of a bundle's config, with `[sync] excluded` as the user
-/// had it. Without that, a bundle may exclude the document, but its `false` is
-/// left out: it would override an exclusion in the index. `None` if it can stay
-/// as it is.
-fn set_bundled_exclusion(config: &[u8], was_excluded: Option<bool>) -> Result<Option<Vec<u8>>> {
-    let parse = || ConfigEdit::parse(std::str::from_utf8(config)?);
-    let mut config = match parse() {
-        Err(_) if was_excluded != Some(true) => return Ok(None),
-        config => config.context("the bundle's config.toml can't be read")?,
-    };
-    let bundled = config.excluded()?;
-    let wanted = was_excluded.or(bundled.filter(|excluded| *excluded));
-    if wanted == bundled {
-        return Ok(None);
-    }
-    config.set_excluded(wanted)?;
-    Ok(Some(config.to_string().into_bytes()))
+/// `text`, that of a config, changed by `edit`. `None` if that changes nothing.
+fn edited_config(
+    text: &str,
+    edit: impl FnOnce(&mut ConfigEdit) -> Result<()>,
+) -> Result<Option<String>> {
+    let mut config = ConfigEdit::parse(text)?;
+    let old = config.to_string();
+    edit(&mut config)?;
+    let new = config.to_string();
+    Ok((new != old).then_some(new))
+}
+
+/// `config`, the text of a bundle's config, with the `[author]` in `author_from`
+/// and `[sync] excluded` as the user had them. Bundles from older versions have
+/// the sender's `[author]`, which is never used. So a config that isn't TOML is
+/// an error: it would be the sender's once someone repairs it. If the user had no
+/// `excluded`, a bundle may exclude the document, but its `false` is left out: it
+/// would override an exclusion in the index. `None` if it can stay as it is.
+fn own_settings(
+    config: &[u8],
+    author_from: &ConfigEdit,
+    was_excluded: Option<bool>,
+) -> Result<Option<Vec<u8>>> {
+    let text = std::str::from_utf8(config).context("the bundle's config.toml can't be used")?;
+    let changed = edited_config(text, |config| {
+        config.copy_author(author_from)?;
+        let bundled = config.excluded()?;
+        let wanted = was_excluded.or(bundled.filter(|excluded| *excluded));
+        if wanted != bundled {
+            config.set_excluded(wanted)?;
+        }
+        Ok(())
+    })
+    .context("the bundle's config.toml can't be used")?;
+    Ok(changed.map(String::into_bytes))
 }
 
 /// Check that no record in a bundle's `comments.jsonl` has a key that could make
