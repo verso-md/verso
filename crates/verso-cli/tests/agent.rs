@@ -87,7 +87,7 @@ impl Env {
     /// The config names the person only.
     fn assert_config_has_no_agent(&self) {
         let config = self.read("config.toml");
-        assert!(config.contains(ALICE), "{config}");
+        assert!(config.contains("alice@example.com"), "{config}");
         assert!(!config.contains("claude"), "{config}");
         assert!(!config.contains(CLAUDE), "{config}");
     }
@@ -147,16 +147,21 @@ fn new_by_an_agent_saves_the_person() {
 }
 
 #[test]
-fn a_pinned_contributor_id_is_the_persons_only() {
+fn a_saved_contributor_id_is_ignored() {
     let env = Env::new(&[]);
-    let config = env.read("config.toml").replace(ALICE, "0123456789abcdef");
+    let config = env.read("config.toml");
+    let config = config.replace(
+        "[author]\n",
+        "[author]\ncontributor_id = \"0123456789abcdef\"\n",
+    );
+    assert!(config.contains("0123456789abcdef"), "{config}");
     std::fs::write(env.store("config.toml"), &config).unwrap();
     env.write("one\n");
     env.ok_with_env("claude", &["commit", "-m", "agent"]);
     assert_eq!(env.head_contributor(), CLAUDE);
     env.write("two\n");
     env.ok(&["commit", "-m", "person"]);
-    assert_eq!(env.head_contributor(), "0123456789abcdef");
+    assert_eq!(env.head_contributor(), ALICE);
     assert_eq!(env.read("config.toml"), config);
 }
 

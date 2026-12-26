@@ -1695,7 +1695,6 @@ async fn a_rename_of_this_replicas_author_is_pushed() {
     config.author = Some(verso_core::store::AuthorConfig {
         name: renamed.name.clone(),
         email: renamed.email.clone(),
-        contributor_id: Some(renamed.id.clone()),
     });
     a.write_config(&config).unwrap();
     a.append_contributor(&renamed).unwrap();
@@ -1709,6 +1708,74 @@ async fn a_rename_of_this_replicas_author_is_pushed() {
     assert_eq!(name(&a), "Ann Smith");
     assert_eq!(name(&remote.store()), "Ann Smith");
     assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+}
+
+/// Write `[author]` to `store`'s config as a user or an older version would,
+/// with a `contributor_id` if there is one.
+fn write_author(store: &Store, name: &str, email: &str, saved_id: Option<&str>) {
+    let path = store.verso_dir().join("config.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut text = text.split("\n[author]").next().unwrap().to_string();
+    text += &format!("\n[author]\nname = {name:?}\nemail = {email:?}\n");
+    if let Some(id) = saved_id {
+        text += &format!("contributor_id = {id:?}\n");
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// Someone who changes their email is a second contributor. The first one's
+/// record isn't changed, here or in another replica, and both replicas settle
+/// though one still has the `contributor_id` that older versions saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_email_leaves_the_old_contributor_alone() {
+    let (tmp, a, remote) = setup().await;
+    let b = clone(&a, tmp.path(), "b");
+    same_remotes(&a, &b);
+    let old = contributor("Ann");
+    let new = Contributor {
+        name: "Ann".to_string(),
+        ..contributor("Ann.Smith")
+    };
+    write_author(&a, "Ann", &new.email, Some(&old.id));
+    write_author(&b, "Ann", &new.email, None);
+    let record = |store: &Store, id: &str| {
+        let all = store.read_contributors().unwrap();
+        all.into_iter().find(|c| c.id == id)
+    };
+
+    // Before anything is written with the new email.
+    assert!(!sync_document(&a, "origin", None).await.unwrap().pushed);
+    assert_eq!(record(&a, &old.id).as_ref(), Some(&old));
+    assert_eq!(record(&remote.store(), &old.id).as_ref(), Some(&old));
+
+    for (store, more) in [(&a, "From a"), (&b, "From b")] {
+        let text = store.read_working_copy().unwrap() + &format!("\n{more}.\n");
+        std::fs::write(store.working_copy_path(), text).unwrap();
+        ops::commit(store, None, ops::Agent(None)).unwrap();
+        let head = store.read_head().unwrap().unwrap();
+        assert_eq!(store.read_revision(&head).unwrap().contributor, new.id);
+        assert!(sync_document(store, "origin", None).await.unwrap().pushed);
+    }
+    sync_document(&a, "origin", None).await.unwrap();
+    for store in [&a, &b, &a, &b] {
+        assert!(!sync_document(store, "origin", None).await.unwrap().pushed);
+    }
+    for store in [&a, &b, &remote.store()] {
+        assert_eq!(record(store, &old.id).as_ref(), Some(&old));
+        assert_eq!(record(store, &new.id).as_ref(), Some(&new));
+    }
+}
+
+/// An `[author]` with a blank email is nobody's, so there is no record to
+/// protect from the remote's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_author_with_a_blank_email_is_no_author() {
+    let (_tmp, a, _remote) = setup().await;
+    let ann = contributor("Ann");
+    write_author(&a, "Someone", " ", Some(&ann.id));
+    let report = sync_document(&a, "origin", None).await.unwrap();
+    assert_eq!((report.author, report.pushed), (None, false));
+    assert!(a.read_contributors().unwrap().contains(&ann));
 }
 
 /// A record for a reserved identity is never sent, as the server would refuse
@@ -1761,7 +1828,7 @@ async fn agent_survives_sync_in_either_direction() {
         for local_has_it in [false, true] {
             let (_tmp, a, remote) = setup().await;
             let without = Contributor {
-                id: "fa72eac7a672613c".to_string(),
+                id: "ff8d9819fc0e12bf".to_string(),
                 name: "Alice".to_string(),
                 email: "alice@example.com".to_string(),
                 agent: None,
@@ -1775,7 +1842,6 @@ async fn agent_survives_sync_in_either_direction() {
                 config.author = Some(verso_core::store::AuthorConfig {
                     name: without.name.clone(),
                     email: without.email.clone(),
-                    contributor_id: Some(without.id.clone()),
                 });
                 a.write_config(&config).unwrap();
             }
@@ -1804,7 +1870,7 @@ async fn agent_survives_sync_in_either_direction() {
 async fn agent_spelling_of_own_author_settles_on_the_remotes() {
     let (_tmp, a, remote) = setup().await;
     let record = |name: &str, agent: &str| Contributor {
-        id: "fa72eac7a672613c".to_string(),
+        id: "ff8d9819fc0e12bf".to_string(),
         name: name.to_string(),
         email: "alice@example.com".to_string(),
         agent: Some(agent.to_string()),
@@ -1813,7 +1879,6 @@ async fn agent_spelling_of_own_author_settles_on_the_remotes() {
     config.author = Some(verso_core::store::AuthorConfig {
         name: "Alice".to_string(),
         email: "alice@example.com".to_string(),
-        contributor_id: Some("fa72eac7a672613c".to_string()),
     });
     a.write_config(&config).unwrap();
     a.append_contributor(&record("Alice", "Claude")).unwrap();
@@ -1848,7 +1913,6 @@ async fn another_contributors_rename_arrives() {
     config.author = Some(verso_core::store::AuthorConfig {
         name: bob.name,
         email: bob.email,
-        contributor_id: Some(bob.id),
     });
     a.write_config(&config).unwrap();
 
@@ -2190,7 +2254,6 @@ async fn a_new_name_is_pushed_once_pushing_is_allowed_again() {
         config.author = Some(verso_core::store::AuthorConfig {
             name: name.into(),
             email: ann.email,
-            contributor_id: None,
         });
         config.sync.auto_push = Some(auto_push);
         a.write_config(&config).unwrap();

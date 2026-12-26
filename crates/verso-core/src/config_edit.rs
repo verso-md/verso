@@ -44,17 +44,13 @@ impl ConfigEdit {
         })
     }
 
-    /// Set the name, email and contributor ID in `[author]`. Without an ID, one
-    /// that is there is removed, as it can be another author's.
+    /// Set the name and email in `[author]`. A `contributor_id` that an older
+    /// version saved there is removed, as it can be another author's.
     pub fn set_author(&mut self, author: &AuthorConfig) -> Result<()> {
         let table = self.section_mut("author")?;
         set(table, "name", author.name.as_str());
         set(table, "email", author.email.as_str());
-        match &author.contributor_id {
-            Some(id) => set(table, "contributor_id", id.as_str()),
-            None => self.remove("author", "contributor_id")?,
-        }
-        Ok(())
+        self.remove("author", "contributor_id")
     }
 
     /// Remove `[author]` with everything in it, however it is written. Comments
@@ -71,7 +67,8 @@ impl ConfigEdit {
     }
 
     /// Replace `[author]` with the one in `other`, or remove it if that has none.
-    /// Everything in it is kept, such as keys that verso doesn't know.
+    /// Everything in it is kept, such as keys that verso doesn't know, except for
+    /// a `contributor_id` that an older version saved.
     pub fn copy_author(&mut self, other: &ConfigEdit) -> Result<()> {
         self.remove_author()?;
         if let Some(author) = other.doc.get("author") {
@@ -79,7 +76,7 @@ impl ConfigEdit {
             forget_position(&mut author);
             self.doc.insert("author", author);
         }
-        Ok(())
+        self.remove("author", "contributor_id")
     }
 
     /// Add the remote `name`, or change it to have the URL and document ID of
@@ -407,7 +404,6 @@ mod tests {
         let author = AuthorConfig {
             name: "Ann".into(),
             email: "ann@example.com".into(),
-            contributor_id: Some("id".into()),
         };
         let new = edited(text, |c| {
             c.set_author(&author)?;
@@ -418,7 +414,7 @@ mod tests {
         assert_eq!(
             new,
             "# Ours\nspec_version = '1.0' # quoted\n\n[x-team]\nowner = \"docs\"\n\n\
-             [author]\nname = \"Ann\"\nemail = \"ann@example.com\"\ncontributor_id = \"id\"\n\n\
+             [author]\nname = \"Ann\"\nemail = \"ann@example.com\"\n\n\
              [remotes]\norigin = { url = \"https://a\", doc_id = \"d1\" }\n\
              local = { url = \"https://b\" }\n\n[sync]\nexcluded = true\n# end\n"
         );
@@ -542,17 +538,21 @@ mod tests {
     }
 
     #[test]
-    fn an_author_without_an_id_does_not_get_the_old_one() {
+    fn a_saved_contributor_id_is_removed() {
         let text =
             "[author]\nname = \"Ann\"\nemail = \"a@x\"\n# id\ncontributor_id = \"1\"\nx = 1\n";
         let author = AuthorConfig {
             name: "Bob".into(),
             email: "b@x".into(),
-            contributor_id: None,
         };
         assert_eq!(
             edited(text, |c| c.set_author(&author)),
             "[author]\nname = \"Bob\"\nemail = \"b@x\"\n# id\nx = 1\n"
+        );
+        let from = ConfigEdit::parse(text).unwrap();
+        assert_eq!(
+            edited("", |c| c.copy_author(&from)),
+            "[author]\nname = \"Ann\"\nemail = \"a@x\"\n# id\nx = 1\n"
         );
     }
 

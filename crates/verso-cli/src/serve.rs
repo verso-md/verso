@@ -1297,8 +1297,8 @@ struct DocResponse {
 
 #[derive(Serialize)]
 struct DocAuthor {
-    /// Contributor ID writes are recorded under: `contributor_id` from the
-    /// config when set, else derived from the email (as `resolve_author` does).
+    /// Contributor ID the person's writes are recorded under, as
+    /// `resolve_author` computes it.
     id: String,
     name: String,
     email: String,
@@ -1499,32 +1499,15 @@ fn resolve_author(store: &Store, identity: &RequestIdentity) -> Result<Contribut
 
 /// The contributor for a REST write, given the `[author]` in `config.toml`.
 /// `[author]` overrides the request's name and email; the request's agent is
-/// added to it. As in the CLI, a pinned `contributor_id` is the person's, not
-/// their agent's (CLI reference §8.1).
-///
-/// If `[author]` has a blank email there is no person to tie an agent to, so
-/// its write is `anonymous`, as it is when a request has no email. Registering
-/// it would add a record that servers reject on push.
+/// added to it (CLI reference §8.1).
 fn author_from(
     config_author: Option<&verso_core::store::AuthorConfig>,
     identity: &RequestIdentity,
 ) -> Contributor {
-    let Some(config) = config_author else {
-        return verso_core::identity::resolve_contributor(identity, None);
-    };
-    if identity.agent.is_some() && config.email.trim().is_empty() {
-        let nobody = RequestIdentity::default();
-        return verso_core::identity::resolve_contributor(&nobody, Some(config.name.clone()));
+    match config_author {
+        Some(author) => author.contributor(identity.agent.clone()),
+        None => verso_core::identity::resolve_contributor(identity, None),
     }
-    let mut author = verso_core::identity::contributor_for(
-        config.name.clone(),
-        config.email.clone(),
-        identity.agent.clone(),
-    );
-    if let (None, Some(pinned)) = (&author.agent, &config.contributor_id) {
-        author.id = pinned.clone();
-    }
-    author
 }
 
 /// Revision message for a web save with no message. Keep in step with the
@@ -3828,12 +3811,11 @@ fn build_doc_response(doc: &DocRuntime) -> Result<DocResponse> {
             .read_config()
             .ok()
             .and_then(|c| c.author)
-            .map(|a| DocAuthor {
-                id: a
-                    .contributor_id
-                    .unwrap_or_else(|| objects::compute_contributor_id(&a.email)),
-                name: a.name,
-                email: a.email,
+            .map(|a| a.contributor(None))
+            .map(|c| DocAuthor {
+                id: c.id,
+                name: c.name,
+                email: c.email,
             });
 
         Ok(DocResponse {
@@ -9254,7 +9236,6 @@ mod tests {
             config.author = Some(verso_core::store::AuthorConfig {
                 name: "Ann".to_string(),
                 email: "ann@example.com".to_string(),
-                contributor_id: None,
             });
             store.write_config(&config).unwrap();
             let made = ops::create_suggestion(&store, &target, "X", None, ops::Agent(None));
@@ -9439,7 +9420,6 @@ mod tests {
             config.author = Some(verso_core::store::AuthorConfig {
                 name: "Ann".to_string(),
                 email: "ann@example.com".to_string(),
-                contributor_id: None,
             });
             store.write_config(&config).unwrap();
             store.overwrite_working_copy(head).unwrap();
@@ -9707,7 +9687,6 @@ mod tests {
         config.author = Some(verso_core::store::AuthorConfig {
             name: "Ann".to_string(),
             email: "ann@example.com".to_string(),
-            contributor_id: None,
         });
         store.write_config(&config).unwrap();
         store.overwrite_working_copy("Same.\n").unwrap();
@@ -12007,7 +11986,6 @@ mod tests {
             config.author = Some(verso_core::store::AuthorConfig {
                 name: name.to_string(),
                 email: who.email,
-                contributor_id: Some(who.id),
             });
             store.write_config(&config).unwrap();
         }
@@ -13392,7 +13370,6 @@ mod tests {
         config.author = Some(verso_core::store::AuthorConfig {
             name: "Alice Example".to_string(),
             email: "alice@example.com".to_string(),
-            contributor_id: None,
         });
         store.write_config(&config).unwrap();
 
@@ -15245,7 +15222,6 @@ mod tests {
         config.author = Some(verso_core::store::AuthorConfig {
             name: "Alice Example".to_string(),
             email: "alice@example.com".to_string(),
-            contributor_id: None,
         });
         store.write_config(&config).unwrap();
         let router = build_router(edits_state(store.clone()));
@@ -15425,8 +15401,22 @@ mod tests {
         fetch_json(router, req).await.as_array().unwrap().clone()
     }
 
+    /// Add `id` to `[author]`, as older versions did.
+    fn save_contributor_id(store: &Store, id: Option<&str>) {
+        let Some(id) = id else { return };
+        let path = store.verso_dir().join("config.toml");
+        let text = fs::read_to_string(&path).unwrap();
+        let text = text.replace(
+            "[author]\n",
+            &format!("[author]\ncontributor_id = {id:?}\n"),
+        );
+        assert!(text.contains(id), "{text}");
+        fs::write(path, text).unwrap();
+    }
+
     /// A person and their agent are two contributors, however the agent is
-    /// named. An `[author]`, even with a pinned ID, is who the agent acts for.
+    /// named. An `[author]` is who the agent acts for, and its email gives both
+    /// IDs, whatever ID an older version saved.
     #[tokio::test]
     async fn test_agent_is_recorded_on_every_write() {
         let alice = objects::compute_contributor_id("alice@example.com");
@@ -15451,7 +15441,6 @@ mod tests {
         let dana = serde_json::json!({"author_name": "Dana", "author_email": "dana@example.com"});
         let dana_agent = with_fields(dana.clone(), &serde_json::json!({"author_agent": "claude"}));
         let own = serde_json::json!({"author_name": "Alice", "author_email": "alice@example.com"});
-        let pinned = "0123456789abcdef";
         let mut cases = Vec::new();
         for (headers, fields) in forms {
             cases.push((None, headers, fields, own.clone(), alice.as_str()));
@@ -15463,7 +15452,13 @@ mod tests {
             dana.clone(),
             &alice,
         ));
-        cases.push((Some(Some(pinned)), &[][..], dana_agent, dana, pinned));
+        cases.push((
+            Some(Some("0123456789abcdef")),
+            &[][..],
+            dana_agent,
+            dana,
+            &alice,
+        ));
 
         for (config_id, headers, fields, own, person) in cases {
             let root = tmp_dir();
@@ -15474,13 +15469,19 @@ mod tests {
                 config.author = Some(verso_core::store::AuthorConfig {
                     name: "Alice".to_string(),
                     email: "alice@example.com".to_string(),
-                    contributor_id: id.map(str::to_string),
                 });
                 store.write_config(&config).unwrap();
+                save_contributor_id(&store, id);
             }
             let router = build_router(edits_state(store.clone()));
             for (what, id) in write_everything(&router, "/api", &base, headers, &fields).await {
                 assert_eq!(id, claude, "{what} {config_id:?} {headers:?}");
+            }
+            if config_id.is_some() {
+                let req = axum::http::Request::get("/api/doc")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                assert_eq!(fetch_json(&router, req).await["author"]["id"], person);
             }
             let body = with_fields(serde_json::json!({"body": "me"}), &own);
             let (_, comment) = post_json(&router, "/api/comments", &body).await;
@@ -15554,7 +15555,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_agent_for_an_author_with_a_blank_email_is_anonymous() {
+    async fn test_an_author_with_a_blank_email_is_no_author() {
         for email in ["", " "] {
             let root = tmp_dir();
             init_doc_with_revision(&root, "one\n", "testuser");
@@ -15563,24 +15564,26 @@ mod tests {
             config.author = Some(verso_core::store::AuthorConfig {
                 name: "Alice".to_string(),
                 email: email.to_string(),
-                contributor_id: Some("0123456789abcdef".to_string()),
             });
             store.write_config(&config).unwrap();
+            save_contributor_id(&store, Some("0123456789abcdef"));
             let before = store.read_contributors().unwrap();
             let router = build_router(edits_state(store.clone()));
-            let body = serde_json::json!({
-                "body": "hi", "author_agent": "claude", "author_email": "dana@example.com",
-            });
+            let req = axum::http::Request::get("/api/doc")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert!(fetch_json(&router, req).await["author"].is_null());
+            let body = serde_json::json!({"body": "hi", "author_agent": "claude"});
             let (status, comment) = post_json(&router, "/api/comments", &body).await;
             assert_eq!(status, StatusCode::CREATED);
             assert_eq!(comment["contributor"], "anonymous");
-            assert_eq!(comment["contributor_name"], "Alice");
             assert_eq!(store.read_contributors().unwrap(), before);
 
-            // Without an agent, the write is still the author's.
-            let body = serde_json::json!({"body": "hi"});
+            // The request's own identity is used, as without an `[author]`.
+            let body = serde_json::json!({"body": "hi", "author_email": "dana@example.com"});
             let (_, comment) = post_json(&router, "/api/comments", &body).await;
-            assert_eq!(comment["contributor"], "0123456789abcdef");
+            let dana = objects::compute_contributor_id("dana@example.com");
+            assert_eq!(comment["contributor"], dana);
             fs::remove_dir_all(&root).unwrap();
         }
     }
@@ -16046,10 +16049,11 @@ mod tests {
             let author = format!("\n[author]\nname = \"A\"\nemail = \"{email}\"\n");
             fs::write(&config, format!("spec_version = \"1.0\"\n{author}")).unwrap();
         };
-        for email in ["bob@example.com", ""] {
-            configured(email);
-            doc.assert_refused(ann(), StatusCode::FORBIDDEN).await;
-        }
+        configured("bob@example.com");
+        doc.assert_refused(ann(), StatusCode::FORBIDDEN).await;
+        // One with a blank email is no author.
+        configured("");
+        doc.assert_refused(anonymous(), StatusCode::FORBIDDEN).await;
         configured("ann@example.com");
         assert_eq!(doc.undo(anonymous()).await.0, StatusCode::OK);
     }

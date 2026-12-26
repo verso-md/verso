@@ -629,6 +629,34 @@ fn author_is_registered_but_not_saved() {
     }
 }
 
+/// The ID is the edited email's, not the one that older versions saved.
+#[test]
+fn an_edited_email_is_a_new_contributor() {
+    use verso_core::objects::{compute_agent_contributor_id, compute_contributor_id};
+    let env = Env::new();
+    let (old, new) = ("git@example.com", "new@example.com");
+    let config = format!(
+        "{}\n[author]\nname = \"Git User\"\nemail = {new:?}\ncontributor_id = {:?}\n",
+        env.read("config.toml"),
+        compute_contributor_id(old)
+    );
+    std::fs::write(env.store("config.toml"), config).unwrap();
+    let agent = compute_agent_contributor_id(new, "claude");
+    for (args, id) in [
+        (&[][..], compute_contributor_id(new)),
+        (&["--agent", "claude"][..], agent),
+    ] {
+        let mut client = env.serve(args);
+        client.ok("comment", json!({ "path": "doc.md", "text": "Hi" }));
+        client.close();
+        let comments = env.read("comments.jsonl");
+        let last: Value = serde_json::from_str(comments.lines().last().unwrap()).unwrap();
+        assert_eq!(last["contributor"], id);
+    }
+    let old = format!("\"email\":{old:?}");
+    assert_eq!(env.read("contributors.jsonl").matches(&old).count(), 1);
+}
+
 #[test]
 fn concurrent_writes_are_all_kept() {
     const EACH: usize = 10;

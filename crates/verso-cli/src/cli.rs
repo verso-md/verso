@@ -1064,10 +1064,6 @@ fn note_next_author(file: &Path) {
         ops::AuthorSource::Git => "git config",
     };
     let hint = match next.source {
-        // Otherwise the new email would keep the old one's ID.
-        ops::AuthorSource::Config if next.has_saved_id => {
-            "edit name and email in its [author], and remove contributor_id".to_string()
-        }
         ops::AuthorSource::Config => "edit name and email in its [author]".to_string(),
         _ => format!("add an [author] with name and email to {config}"),
     };
@@ -8737,7 +8733,6 @@ mod tests {
         config.author = Some(verso_core::store::AuthorConfig {
             name: "Bob".to_string(),
             email: "bob@example.com".to_string(),
-            contributor_id: None,
         });
         store_b.write_config(&config).unwrap();
         store_b
@@ -13366,7 +13361,6 @@ mod tests {
         config.author = Some(verso_core::store::AuthorConfig {
             name: name.to_string(),
             email: email.to_string(),
-            contributor_id: None,
         });
         store.write_config(&config).unwrap();
         compute_contributor_id(email)
