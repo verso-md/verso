@@ -21,8 +21,8 @@
 3. A server MAY have more types and fields, as the daemon does. An argument or input field that it adds MUST be optional.
 4. The names of the three root types aren't part of the API. All other names are.
 5. Old or damaged records can lack fields that can't be null here. A server fills them in where that is safe: `threadId` with `id`, unless it is a reply, `lastModified` with `createdAt`, and a missing anchor state with `ATTACHED`, if there is an anchor. A record that still doesn't fit, for example without a status or with one that isn't in the schema, is left out of lists, and the server SHOULD log that. Otherwise one such record would take the whole list with it. It stays in the document, and sync still transfers it. In the same way, a document that can't be read is left out of `workspaceDocuments`.
-6. A mutation that fails MUST change nothing in the document. One that made its change MUST NOT fail because the `document` in its result can't be read: that is null then, with an error. So a write was made if its result isn't null, even if there are errors.
-7. A response MUST follow GraphQL's rules for null: if a field that can't be null fails, the closest parent that can be null becomes null. Not every library does this. async-graphql 7, for one, leaves out the field that failed and keeps the parent, and leaves out a parent whose own resolver returns an error. With it, before returning an object, load those of its selected fields that can't be null (`ctx.look_ahead()` tells which). If one fails, call `ctx.add_error` and return `None`.
+6. A mutation that fails MUST change nothing in the document. One that made its change MUST NOT fail because the `document` in its result can't be read: that is null then, with an error. So if the result isn't null, the mutation didn't fail, even if there are errors. Whether `saveDocument` and `applyEdits` changed anything is in `outcome` and `committed`.
+7. A response MUST follow GraphQL's rules for null: if a field that can't be null fails, the closest parent that can be null becomes null. Not every library does this. async-graphql 7, for one, leaves out the field that failed and keeps the parent, and leaves out a parent whose own resolver returns an error. With it, before returning an object, load those of its selected fields that can't be null (`ctx.look_ahead()` tells which). If one fails, call `ctx.add_error` and return `None` for the closest parent that can be null.
 8. A server MAY refuse a query that is too expensive, such as the `content` of every revision, with `QUERY_TOO_COMPLEX`. It MUST NOT shorten a list instead. It MUST accept the `content` of a single revision.
 
 ## Documents
@@ -42,7 +42,7 @@ new InMemoryCache({
 });
 ```
 
-This needs `docId` in every selection of these types, and `id` in every selection of a document, or a change isn't seen as one to the document on the page. Also set `errorPolicy: "all"`. By default, Apollo Client drops the whole answer if one part of it failed, and reports a write that was made as failed.
+This needs `docId` in every selection of these types, and `id` in every selection of a document, or a change isn't seen as one to the document on the page. Also set `errorPolicy: "all"`. By default, Apollo Client drops the whole answer if one part of it failed, and reports a write that was made as failed. With this setting, a mutation that failed doesn't throw, so check whether its result is null.
 
 Relay always uses `id` alone, so it needs a `getDataID` that does the same.
 
@@ -61,18 +61,18 @@ If the answer to a write is lost, a client can't tell whether it was made.
 
 | Mutation | Sending it again |
 |---|---|
-| `saveDocument` | Safe with the same `requestId`. Without one, nobody's text is lost, but the outcome can be `DISK_CONFLICT` although the first one was saved |
+| `saveDocument` | Safe with the same `requestId`. Without one, the outcome can be `DISK_CONFLICT` although the first one was saved, so read the document before offering to overwrite the file |
 | `applyEdits` | Safe with the same `requestId`. Without one, an edit can be applied twice, so a client MUST NOT send it again by itself |
 | `addComment`, `addSuggestion` | Safe with the same input, if that has `createdAt`. Without it, it adds another one |
 | `resolveComment` | Safe |
 | `acceptSuggestion`, `rejectSuggestion` | Changes nothing if the first one was made: it fails with `NOT_PENDING`, and `status` says what happened. Accepting may fail with `NOT_AUTHOR` instead if the suggestion was rejected meanwhile |
 | `pushToRemote` | Safe |
 
-A server only has to know a `requestId` for 10 minutes. A client MUST NOT send the request again by itself after that, for example when a laptop wakes up. It reads the document instead.
+A server only has to know a `requestId` for 10 minutes. After that, for example when a laptop wakes up, a client MUST NOT send `applyEdits` again by itself, and reads the document instead. It can still send `saveDocument`, which is then like one without a `requestId`.
 
 For `requestId`, a server MUST:
 
-- keep the result for at least 10 minutes, and give it for a repeat. `document`, `head` and `content` are then as they are now
+- keep the result for at least 10 minutes, and give it for a repeat. `document`, `head`, `content` and `contentHash` are then as they are now, and `clientRev` is worked out again: the revision that the text stood for the first time, unless that is `head` now
 - know the ID on every machine that serves the document, and store it together with the revision, so that a crash can't leave one without the other
 - hold a repeat back until the first request is done
 - keep nothing for a request that failed or ended in `DISK_CONFLICT`, so that it can be tried again

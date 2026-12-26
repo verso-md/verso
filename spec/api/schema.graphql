@@ -116,9 +116,13 @@ type Document {
     """
     since: String,
     """
-    Start from these revisions instead of the current one. To get a long history in
-    parts, use the `parentIds` that weren't in the parts so far, and skip revisions
-    that come twice. Fails with `INVALID_INPUT` if the document doesn't have one.
+    Start from these revisions instead of the current one. The order is then by the
+    fewest steps from the nearest of them, and `since` and `first` apply as usual.
+    Fails with `INVALID_INPUT` if the document doesn't have one of them.
+
+    To get a long history in parts, pass the `parentIds` that weren't in the parts so
+    far, and skip revisions that come twice. Stop when there are none left, or when
+    the list is empty. An empty `from` gives an empty list.
     """
     from: [String!],
   ): [Revision!]
@@ -294,6 +298,7 @@ than those in `Document.contributors`.
 type WriteIdentity {
   """
   A `Contributor.id`, though there may be no such contributor in the document yet.
+  Writes with an `agent` have another one.
   """
   contributorId: ID!
   """Empty if it isn't known."""
@@ -512,6 +517,8 @@ input SaveDocumentInput {
   file on disk is different by now, a local server merges those changes into the
   save, or doesn't save, and the outcome is `DISK_CONFLICT`. Without this, that is
   the outcome whenever the file has uncommitted changes. A hosted server ignores it.
+
+  After a save, an editor that keeps its own text sends the text that it sent then.
   """
   baseContent: String
   """
@@ -521,7 +528,10 @@ input SaveDocumentInput {
   overwriteDisk: String
   """One line that describes the change. `edit` if it is missing or blank."""
   message: String
-  """As in `ApplyEditsInput`. The outcome of a repeat is `ALREADY_SAVED`."""
+  """
+  As in `ApplyEditsInput`. The outcome of a repeat is `ALREADY_SAVED`, or `UNCHANGED`
+  if that was the first one.
+  """
   requestId: String
   author: AuthorInput
 }
@@ -549,10 +559,11 @@ type SaveDocumentResult {
   """
   The revision that the text sent stands for, if that isn't `head`:
 
-  - after a merge, and for `ALREADY_SAVED`: the revision that was made of that text. If
+  - after a merge, with other revisions or with the file, and for `ALREADY_SAVED`: the revision that was made of that text. If
     `baseContent` wasn't the text of `baseRev`, it has the changes between those two as
     well.
-  - for `UNCHANGED`: `baseRev`, if the text is the same as there but not as in `head`.
+  - for `UNCHANGED`: `baseRev`, or for a repeat the revision that was `head` the first
+    time, if the text is the same as there but not as in `head`.
 
   An editor that keeps its own text MUST use this as its next `baseRev`, or `head` if
   this is null. With `head` alone, its next save would undo what others wrote. After
