@@ -1037,7 +1037,8 @@ pub(crate) fn list_comments(store: &Store, all: bool) -> OpResult<Vec<CommentInf
             .iter()
             .filter(|obj| is_type(obj, "comment"))
             .map(|obj| CommentInfo::read(obj, &contributors))
-            .filter(|comment| all || open.contains(&comment.id))
+            // By status too, as records without an ID all have the same one here.
+            .filter(|comment| all || comment.status == "active" && open.contains(&comment.id))
             .collect())
     })
 }
@@ -4565,6 +4566,18 @@ pub(crate) mod tests {
         let all = list_annotations(&store, true).unwrap().value.threads;
         assert_eq!(all[0].comment.id, "aa-done");
         assert_eq!(all[0].replies.len(), 4);
+    }
+
+    #[test]
+    fn list_comments_leaves_out_a_resolved_one_without_an_id() {
+        let (_dir, store) = doc("One\n");
+        for status in ["active", "resolved"] {
+            let record = json!({ "type": "comment", "status": status, "body": status });
+            store.append_comment(&record.to_string()).unwrap();
+        }
+        let listed = list_comments(&store, false).unwrap().value;
+        let bodies: Vec<&str> = listed.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, ["active"]);
     }
 
     #[test]
