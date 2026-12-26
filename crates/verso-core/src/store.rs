@@ -571,8 +571,9 @@ fn write_atomic_if(dest: &Path, bytes: &[u8], check: impl FnOnce() -> Result<()>
 
 /// Change settings in the `config.toml` of the store directory `verso_dir`, under
 /// its lock and atomically. Everything that `edit` doesn't change is kept.
-/// Returns whether the file changed. For a directory that isn't a [`Store`], such
-/// as one that is still to be migrated.
+/// Returns whether the file changed. Fails without changing it if the result isn't
+/// a valid [`Config`]. For a directory that isn't a [`Store`], such as one that is
+/// still to be migrated.
 pub fn edit_config_in(
     verso_dir: &Path,
     edit: impl FnOnce(&mut ConfigEdit) -> Result<()>,
@@ -584,6 +585,7 @@ pub fn edit_config_in(
     let old = config.to_string();
     edit(&mut config)?;
     let new = config.to_string();
+    toml::from_str::<Config>(&new).context("failed to parse config.toml")?;
     if new == old {
         return Ok(false);
     }
@@ -1381,23 +1383,18 @@ impl Store {
     }
 
     /// Replace `.verso.<stem>/config.toml` with `config`. This loses comments and
-    /// settings that [`Config`] doesn't have, so it is only for new stores and
-    /// tests. To change a setting, use the methods below.
+    /// settings that [`Config`] doesn't have, so it is only for tests. To change a
+    /// setting, use the methods below.
+    #[doc(hidden)]
     pub fn write_config(&self, config: &Config) -> Result<()> {
         let _guard = self.lock()?;
         let content = toml::to_string_pretty(config).context("failed to serialize config.toml")?;
         write_atomic(&self.config_path(), content.as_bytes()).context("failed to write config.toml")
     }
 
-    /// [`edit_config_in`] for this store. Fails without changing anything if the
-    /// result isn't a valid [`Config`].
+    /// [`edit_config_in`] for this store.
     fn edit_config(&self, edit: impl FnOnce(&mut ConfigEdit) -> Result<()>) -> Result<()> {
-        edit_config_in(&self.verso_dir(), |config| {
-            edit(config)?;
-            toml::from_str::<Config>(&config.to_string()).context("failed to parse config.toml")?;
-            Ok(())
-        })?;
-        Ok(())
+        edit_config_in(&self.verso_dir(), edit).map(|_| ())
     }
 
     /// Set the name, email and contributor ID in `[author]`.

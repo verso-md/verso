@@ -7520,7 +7520,8 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
         verso_core::store::edit_config_in(&legacy_dir, |config| {
             config.rename_assets_dir()?;
             config.migrate_legacy(&remotes)
-        })?;
+        })
+        .context("failed to migrate the settings, so .verso/ was left as it is")?;
     }
 
     // Rename .verso/ -> .verso.<stem>/

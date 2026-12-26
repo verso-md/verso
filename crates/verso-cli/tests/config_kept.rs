@@ -162,18 +162,32 @@ fn migrating_an_old_store_keeps_the_rest() {
 /// One that can't be migrated is left as it is, for another try.
 #[test]
 fn a_failed_migration_does_not_move_the_store() {
-    let env = Env::new();
-    let legacy = env.tmp.path().join(".verso");
-    std::fs::rename(env.tmp.path().join(".verso.doc"), &legacy).unwrap();
-    let text = "spec_version = \"1.0\"\nremotes = 1\n";
-    std::fs::write(legacy.join("config.toml"), text).unwrap();
-    std::fs::create_dir(legacy.join("remotes")).unwrap();
-    std::fs::write(legacy.join("remotes/a.toml"), "url = \"a\"\n").unwrap();
-    let mut migrate = env.verso(&["migrate", "doc.md"]);
-    assert!(!migrate.status().unwrap().success());
-    let config = std::fs::read_to_string(legacy.join("config.toml")).unwrap();
-    assert_eq!(config, text);
-    assert!(!env.config_path().exists());
+    let valid = "spec_version = \"1.0\"\n";
+    let not_a_table = format!("{valid}remotes = 1\n");
+    for (config, remote) in [
+        (not_a_table.as_str(), "url = \"a\"\n"),
+        // Without its URL, no command could read the new config.
+        (valid, "doc_id = \"x\"\n"),
+    ] {
+        let env = Env::new();
+        let legacy = env.tmp.path().join(".verso");
+        std::fs::rename(env.tmp.path().join(".verso.doc"), &legacy).unwrap();
+        std::fs::write(legacy.join("config.toml"), config).unwrap();
+        std::fs::create_dir(legacy.join("remotes")).unwrap();
+        std::fs::write(legacy.join("remotes/a.toml"), remote).unwrap();
+        let out = env.verso(&["migrate", "doc.md"]).output().unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(".verso/ was left as it is"), "{err}");
+        let after = std::fs::read_to_string(legacy.join("config.toml")).unwrap();
+        assert_eq!(after, config);
+        assert!(!env.config_path().exists());
+
+        std::fs::write(legacy.join("config.toml"), valid).unwrap();
+        std::fs::write(legacy.join("remotes/a.toml"), "url = \"a\"\n").unwrap();
+        env.run(&["migrate", "doc.md"]);
+        env.run(&["status", "doc.md"]);
+    }
 }
 
 /// Checking an up-to-date store needs no lock, so it can be read-only.

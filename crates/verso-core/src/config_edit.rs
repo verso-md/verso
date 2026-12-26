@@ -58,10 +58,19 @@ impl ConfigEdit {
     /// Add the remote `name`, or change it to have the URL and document ID of
     /// `remote`. Its `auto_push` is only changed if `remote` has one.
     pub fn set_remote(&mut self, name: &str, remote: &RemoteConfig) -> Result<()> {
+        // If the others are `[remotes.<name>]` tables, so is a new one: otherwise it
+        // would need a `[remotes]` header, which would go between the first table
+        // and the comments above it.
+        let remotes = self.doc.get("remotes").and_then(Item::as_table);
+        let has_header = !remotes.is_some_and(|t| t.is_implicit() && !t.is_dotted());
         let remotes = self.section_mut("remotes")?;
-        let entry = remotes
-            .entry(name)
-            .or_insert_with(|| Item::Value(InlineTable::new().into()));
+        let entry = remotes.entry(name).or_insert_with(|| {
+            if has_header {
+                Item::Value(InlineTable::new().into())
+            } else {
+                Item::Table(Table::new())
+            }
+        });
         let entry = entry
             .as_table_like_mut()
             .with_context(|| format!("remote '{name}' is not a table"))?;
@@ -129,7 +138,8 @@ impl ConfigEdit {
     /// Bring the config of a store from before `.verso.<stem>/` up to date.
     /// `remotes` are the names and texts of its `remotes/<name>.toml` files.
     /// Those that aren't valid TOML, or that the config already has, are
-    /// skipped.
+    /// skipped. Their comments are left out, as they become inline tables; the
+    /// files stay where they are.
     pub fn migrate_legacy(&mut self, remotes: &[(String, String)]) -> Result<()> {
         if self.doc.get("document").is_some_and(Item::is_table_like) {
             // Added first, so that the section stays where it is.
@@ -353,16 +363,11 @@ mod tests {
     /// What older versions wrote: a table for each remote.
     #[test]
     fn a_remote_is_added_next_to_tables() {
-        let text = "[remotes.a]\nurl = \"a\"\n\n[x-team]\nk = 1\n";
+        let text = "# Ours\n\n# main\n[remotes.a]\nurl = \"a\"\n\n# Team\n[x-team]\nk = 1\n";
         let new = edited(text, |c| c.set_remote("b", &remote("b", "d")));
-        let table: toml::Table = toml::from_str(&new).unwrap();
-        assert_eq!(table["remotes"]["a"]["url"].as_str(), Some("a"), "{new}");
-        assert_eq!(table["remotes"]["b"]["doc_id"].as_str(), Some("d"), "{new}");
-        assert_eq!(table["x-team"]["k"].as_integer(), Some(1), "{new}");
-        assert_eq!(
-            edited(&new, |c| c.remove_remote("a")).matches("a]").count(),
-            0
-        );
+        let added = "[remotes.b]\nurl = \"b\"\ndoc_id = \"d\"\n\n";
+        assert_eq!(new, text.replace("# Team", &format!("{added}# Team")));
+        assert_eq!(edited(&new, |c| c.remove_remote("b")), text);
     }
 
     #[test]
