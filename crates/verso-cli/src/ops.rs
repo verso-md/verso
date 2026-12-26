@@ -3101,7 +3101,15 @@ pub(crate) fn find_author_identity(
     if let Some(a) = config_author {
         return Ok(Some((a.name, a.email, AuthorSource::Config)));
     }
+    if let Some(found) = find_verso_identity()? {
+        return Ok(Some(found));
+    }
+    // If git can't read its config, that is the same as having no author there.
+    Ok(git_identity(store).unwrap_or_default())
+}
 
+/// The author that the environment or the user config gives.
+fn find_verso_identity() -> Result<Option<(String, String, AuthorSource)>> {
     // Check env vars
     let env_name = std::env::var("VERSO_AUTHOR_NAME").ok();
     let env_email = std::env::var("VERSO_AUTHOR_EMAIL").ok();
@@ -3124,13 +3132,23 @@ pub(crate) fn find_author_identity(
         }
     }
 
-    // Try git config fallback. In the document's directory, as its repository
-    // may have an identity of its own: an MCP server is started anywhere.
+    Ok(None)
+}
+
+/// The author in git config, in the document's directory, as its repository may
+/// have an identity of its own: an MCP server is started anywhere. `None` also if
+/// git can't be run. An error if git fails, such as for an invalid config.
+fn git_identity(store: &Store) -> Result<Option<(String, String, AuthorSource)>> {
     let git = std::process::Command::new("git")
         .args(["config", "-z", "--get-regexp", r"^user\.(name|email)$"])
         .current_dir(&store.root)
         .output();
     if let Ok(out) = git {
+        // 1 is for no such setting.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            let problem = String::from_utf8_lossy(&out.stderr);
+            bail!("git config failed: {}", printable(problem.trim()));
+        }
         let settings = String::from_utf8_lossy(&out.stdout);
         // `<key>\n<value>\0` for each file that has the key, in the order git
         // reads them: the last one applies.
@@ -3211,7 +3229,11 @@ fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
     let config = store.verso_dir().join("config.toml");
     let config = crate::terminal::printable_path(&config);
     let saved = printable(&format!("{name} <{email}>"));
-    let message = match find_author_identity(store, None) {
+    let usual = find_verso_identity().and_then(|found| match found {
+        Some(found) => Ok(Some(found)),
+        None => git_identity(store),
+    });
+    let message = match usual {
         Ok(None) => return None,
         // IDs ignore case.
         Ok(Some((_, usual, _)))

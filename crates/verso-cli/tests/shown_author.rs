@@ -323,6 +323,33 @@ fn an_invalid_user_config_stops_nothing() {
     assert!(stderr.contains("invalid user config"), "{stderr}");
 }
 
+/// Unlike without git, it isn't known then whether there is another author.
+#[test]
+fn an_invalid_git_config_warns_only_about_a_saved_author() {
+    let env = Env::new();
+    std::fs::write(env.path("home/.gitconfig"), "[user\n").unwrap();
+    env.edit("alice");
+    let commit = ["commit", "-m", "edit"];
+    let (stdout, stderr) = env.ok(&mut env.verso_as_nobody("alice", &commit));
+    assert!(stdout.contains("] edit (as "), "{stdout}");
+    assert!(stderr.contains("could not check whether"), "{stderr}");
+    assert!(stderr.contains("git config failed: "), "{stderr}");
+
+    // Git isn't asked if something before it gives an author.
+    env.edit("alice");
+    let (_, stderr) = env.ok(&mut env.verso("Alice", "alice", &commit));
+    assert_eq!(stderr, "");
+
+    // Without a saved author, it counts as having none, as before.
+    env.forget_author("bob");
+    let (stdout, stderr) = env.ok(&mut env.verso_as_nobody("bob", &["status"]));
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("(none: author identity not configured"),
+        "{stdout}"
+    );
+}
+
 /// The results of an MCP session that calls `tools`, and its stderr.
 fn mcp(mut cmd: Command, tools: &[(&str, Value)]) -> (Vec<Value>, String) {
     let mut child = cmd
