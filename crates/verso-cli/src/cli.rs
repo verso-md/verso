@@ -1060,7 +1060,8 @@ fn note_next_author(file: &Path) {
     let source = next.source.display(&config, &user_config);
     let hint = match next.source {
         ops::AuthorSource::Config => "edit name and email in its [author]".to_string(),
-        _ => format!("add an [author] with name and email to {config}"),
+        // Not "add an [author]": there can be one with a blank email.
+        _ => format!("set name and email under [author] in {config}"),
     };
     println!(
         "The next commit will be by {} (from {source})\n  \

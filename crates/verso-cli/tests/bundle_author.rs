@@ -313,7 +313,7 @@ fn unpack_says_who_commits_and_how_to_change_it() {
     let text = stdout(&succeed(&mut env.verso(&unpack)));
     let by = "by Git Bob <git@example.com> (from git config)";
     assert!(text.contains(by), "{text}");
-    let hint = format!("add an [author] with name and email to {config}\n");
+    let hint = format!("set name and email under [author] in {config}\n");
     assert!(text.contains(&hint), "{text}");
 
     let user = "[author]\nname = \"User Bob\"\nemail = \"user@example.com\"\n";

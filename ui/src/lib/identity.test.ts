@@ -31,11 +31,9 @@ describe('effectiveIdentityFor', () => {
       .toMatchObject({ name: 'Alice Example', email: 'alice@example.com', configured: true, source: 'git config' });
   });
 
-  it('says how to change a configured author, by where it is configured', () => {
-    const hint = (author: DocAuthor) => effectiveIdentityFor({ ...baseDoc, author }, null)?.howToChange;
-    expect(hint(alice)).toContain('add an [author] with a name and email to .verso.d/config.toml');
-    expect(hint({ ...alice, source: 'document', source_name: '.verso.d/config.toml' }))
-      .toContain('edit the name and email under [author] in .verso.d/config.toml');
+  it('says how to change a configured author', () => {
+    expect(effectiveIdentityFor({ ...baseDoc, author: alice }, null)?.howToChange)
+      .toContain('set the name and email under [author] in .verso.d/config.toml');
   });
 });
 

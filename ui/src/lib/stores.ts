@@ -143,11 +143,10 @@ export interface EffectiveIdentity extends ContributorIdentity {
   howToChange?: string;
 }
 
-function howToChange({ source, document_config }: DocAuthor): string {
-  const edit = source === 'document'
-    ? `edit the name and email under [author] in ${document_config}`
-    : `add an [author] with a name and email to ${document_config}`;
-  return `To use another author for this document, ${edit}. This page shows the change after a reload.`;
+function howToChange({ document_config }: DocAuthor): string {
+  // Not "add an [author]": there can be one with a blank email, which counts as none.
+  return `To use another author for this document, set the name and email under [author] in ${document_config}. `
+    + 'This page shows the change after a reload.';
 }
 
 export function effectiveIdentityFor(

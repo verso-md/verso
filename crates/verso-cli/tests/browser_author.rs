@@ -56,7 +56,8 @@ impl Env {
             // Only in the document's repository, where no server is started.
             for args in [
                 &["init", "-q"][..],
-                &["config", "user.name", "From git"],
+                &["config", "user.name", "Not the last"],
+                &["config", "--add", "user.name", "From git"],
                 &["config", "user.email", "git@example.com"],
             ] {
                 let mut git = Command::new("git");
@@ -177,6 +178,26 @@ impl Env {
         self.writers()
     }
 
+    /// The name in the last record of contributor `id`.
+    fn recorded_name(&self, id: &str) -> String {
+        let path = self.path("docs/.verso.doc/contributors.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut records = text
+            .lines()
+            .rev()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let record = records.find(|r| r["id"] == id).unwrap();
+        record["name"].as_str().unwrap().to_string()
+    }
+
+    /// Record contributor `id` with an earlier name.
+    fn record_old_name(&self, id: &str, email: &str) {
+        let path = self.path("docs/.verso.doc/contributors.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let old = json!({"id": id, "name": "Old Name", "email": email});
+        std::fs::write(path, format!("{text}{old}\n")).unwrap();
+    }
+
     fn write_with_the_cli(&self) -> [String; 3] {
         let file = "docs/doc.md";
         let text = std::fs::read_to_string(self.path(file)).unwrap();
@@ -267,9 +288,11 @@ fn writes_are_by_the_configured_author(server: Server) {
         assert_eq!(author["source_name"], name);
         assert_eq!(env.config(), config, "reading must not save the author");
 
+        env.record_old_name(&person, &email);
         let mut identity = dana();
         let by = env.write_over_http(port, &page, &identity);
         assert_eq!(by, [(); 3].map(|()| person.clone()), "{source}");
+        assert_eq!(env.recorded_name(&person), format!("From {source}"));
         identity["author_agent"] = json!("claude");
         let by = env.write_over_http(port, &page, &identity);
         let agent = compute_agent_contributor_id(&email, "claude");
@@ -298,9 +321,12 @@ fn without_a_configured_author_the_browser_says_who_it_is() {
         let (_server, port, page) = env.start(server);
         let doc = request(port, "GET", &format!("{page}/api/doc"), &Value::Null);
         assert_eq!(doc["author"], Value::Null);
+        let id = compute_contributor_id("dana@example.com");
+        env.record_old_name(&id, "dana@example.com");
         let by = env.write_over_http(port, &page, &dana());
-        let dana = compute_contributor_id("dana@example.com");
-        assert_eq!(by, [(); 3].map(|()| dana.clone()));
+        assert_eq!(by, [(); 3].map(|()| id.clone()));
+        // Only a configured author renames a known contributor.
+        assert_eq!(env.recorded_name(&id), "Old Name");
     }
 }
 
