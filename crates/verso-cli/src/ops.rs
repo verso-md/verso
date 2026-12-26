@@ -685,9 +685,10 @@ pub(crate) struct Status {
     pub(crate) message: Option<String>,
     /// Whether the text differs from `head`, or `assets` has changes to commit.
     pub(crate) modified: bool,
-    /// Replies included.
-    pub(crate) active_comments: usize,
-    pub(crate) resolved_comments: usize,
+    /// As in [`ReviewStatus`].
+    pub(crate) open_threads: usize,
+    /// Threads whose first comment is resolved, whatever the status of its replies.
+    pub(crate) resolved_threads: usize,
     pub(crate) pending_suggestions: usize,
     pub(crate) accepted_suggestions: usize,
     /// `None` if the assets can't be checked, for the reason in `assets_error`.
@@ -719,9 +720,10 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
         let text_modified = head_rev.content_hash != canon::content_hash(&canonical);
 
         let comments = store.read_comments()?;
-        let count = |obj_type: &str, status: &str| {
+        let roots = thread_roots(&comments);
+        let count_suggestions = |status: &str| {
             let counted = |obj: &&serde_json::Value| {
-                is_type(obj, obj_type) && obj.get("status").and_then(|v| v.as_str()) == Some(status)
+                is_type(obj, "suggestion") && text(obj, "status").as_deref() == Some(status)
             };
             comments.iter().filter(counted).count()
         };
@@ -737,10 +739,10 @@ pub(crate) fn status(store: &Store) -> OpResult<Status> {
             head,
             author: format_contributor_display(store, &head_rev.contributor),
             modified,
-            active_comments: count("comment", "active"),
-            resolved_comments: count("comment", "resolved"),
-            pending_suggestions: count("suggestion", "pending"),
-            accepted_suggestions: count("suggestion", "accepted"),
+            open_threads: count_threads(&comments, &roots, "active"),
+            resolved_threads: count_threads(&comments, &roots, "resolved"),
+            pending_suggestions: count_suggestions("pending"),
+            accepted_suggestions: count_suggestions("accepted"),
             assets,
             assets_error,
             message: head_rev.message,
@@ -1016,17 +1018,19 @@ pub(crate) fn log(store: &Store, limit: Option<usize>) -> OpResult<Log> {
     })
 }
 
-/// The active comments, or with `all` the resolved and deleted ones too.
+/// The active comments in open threads, or with `all` every comment, in the order
+/// they are stored.
 pub(crate) fn list_comments(store: &Store, all: bool) -> OpResult<Vec<CommentInfo>> {
     run(|_| {
         let _guard = store.read_lock()?;
         let comments = store.read_comments()?;
         let contributors = store.read_contributors().unwrap_or_default();
-        Ok(comments
-            .iter()
-            .filter(|obj| is_type(obj, "comment"))
-            .map(|obj| CommentInfo::read(obj, &contributors))
-            .filter(|comment| all || comment.status == "active")
+        let roots = thread_roots(&comments);
+        let is_active = |i: usize| text(&comments[i], "status").as_deref() == Some("active");
+        Ok((0..comments.len())
+            .filter(|&i| is_type(&comments[i], "comment"))
+            .filter(|&i| all || is_active(i) && is_active(roots[i].unwrap_or(i)))
+            .map(|i| CommentInfo::read(&comments[i], &contributors))
             .collect())
     })
 }
@@ -1073,77 +1077,100 @@ pub(crate) struct Location {
     pub(crate) line: usize,
 }
 
-/// The first comment of the thread that the comment `id` is in: itself, if it
-/// isn't a reply. `None` if that comment is missing. `comments` has each
-/// comment's `parent_comment_id` and `thread_id`, by ID.
+/// For each of `records`, the index of the first comment of the thread it is in:
+/// its own, if it isn't a reply. `None` if that comment is missing, and for what
+/// isn't a comment.
 ///
 /// `thread_id` is only trusted if it names a comment that isn't a reply. Old
 /// records have none, and replies to those can have the ID of another reply.
-fn thread_root<'a>(
-    comments: &HashMap<&'a str, (Option<&'a str>, Option<&'a str>)>,
-    id: &'a str,
-) -> Option<&'a str> {
-    let mut id = id;
-    // At most as many steps as there are comments, if replies go in a circle.
-    for _ in 0..comments.len() {
-        let (parent, thread) = *comments.get(id)?;
-        let Some(parent) = parent else {
-            return Some(id);
+fn thread_roots(records: &[serde_json::Value]) -> Vec<Option<usize>> {
+    let field = |i: usize, name: &str| records[i].get(name).and_then(|v| v.as_str());
+    let comments = || (0..records.len()).filter(|&i| is_type(&records[i], "comment"));
+    let by_id: HashMap<&str, usize> = comments()
+        .filter_map(|i| Some((field(i, "id")?, i)))
+        .collect();
+
+    let mut roots = vec![None; records.len()];
+    // Each comment is looked at once, however long the chains of replies are.
+    let mut visited = vec![false; records.len()];
+    for start in comments() {
+        let mut path = Vec::new();
+        let mut at = start;
+        let root = loop {
+            if visited[at] {
+                // Still `None` if it is on this path: the replies go in a circle.
+                break roots[at];
+            }
+            visited[at] = true;
+            path.push(at);
+            let Some(parent) = field(at, "parent_comment_id") else {
+                break Some(at);
+            };
+            let thread = field(at, "thread_id").and_then(|id| by_id.get(id));
+            if let Some(&root) = thread.filter(|&&i| field(i, "parent_comment_id").is_none()) {
+                break Some(root);
+            }
+            match by_id.get(parent) {
+                Some(&parent) => at = parent,
+                None => break None,
+            }
         };
-        let is_root = |id: &&str| comments.get(id).is_some_and(|(parent, _)| parent.is_none());
-        if let Some(root) = thread.filter(is_root) {
-            return Some(root);
+        for i in path {
+            roots[i] = root;
         }
-        id = parent;
     }
-    None
+    roots
 }
 
-/// What [`thread_root`] needs to know about the comments in `records`.
-fn thread_links(records: &[serde_json::Value]) -> HashMap<&str, (Option<&str>, Option<&str>)> {
-    fn field<'a>(obj: &'a serde_json::Value, name: &str) -> Option<&'a str> {
-        obj.get(name).and_then(|v| v.as_str())
-    }
-    records
-        .iter()
-        .filter(|obj| is_type(obj, "comment"))
-        .filter_map(|obj| {
-            let links = (field(obj, "parent_comment_id"), field(obj, "thread_id"));
-            Some((field(obj, "id")?, links))
-        })
-        .collect()
+/// The ID of the first comment of the thread that the comment `id` is in, see
+/// [`thread_roots`].
+fn thread_root<'a>(records: &'a [serde_json::Value], id: &str) -> Option<&'a str> {
+    let has_id = |obj: &serde_json::Value| {
+        is_type(obj, "comment") && obj.get("id").and_then(|v| v.as_str()) == Some(id)
+    };
+    let at = records.iter().position(has_id)?;
+    records[thread_roots(records)[at]?].get("id")?.as_str()
+}
+
+/// How many threads have a first comment with this status. A reply whose thread is
+/// missing is one by itself, as in [`threads`].
+fn count_threads(records: &[serde_json::Value], roots: &[Option<usize>], status: &str) -> usize {
+    let counted = |&(i, obj): &(usize, &serde_json::Value)| {
+        is_type(obj, "comment")
+            && roots[i].unwrap_or(i) == i
+            && obj.get("status").and_then(|v| v.as_str()) == Some(status)
+    };
+    records.iter().enumerate().filter(counted).count()
 }
 
 /// The comments in `records` by thread: the open threads with their active
 /// replies or, with `all`, everything there is. Resolving a thread only changes
 /// its first comment, so that says whether the thread is open.
 fn threads(records: &[serde_json::Value], contributors: &[Contributor], all: bool) -> Vec<Thread> {
-    let links = thread_links(records);
-    let (replies, roots): (Vec<CommentInfo>, Vec<CommentInfo>) = records
-        .iter()
-        .filter(|obj| is_type(obj, "comment"))
-        .map(|obj| CommentInfo::read(obj, contributors))
-        .partition(|comment| comment.parent_comment_id.is_some());
-    let mut threads: Vec<Thread> = roots
-        .into_iter()
-        .map(|comment| Thread {
-            comment,
-            replies: Vec::new(),
-        })
-        .collect();
-    let by_id: HashMap<String, usize> = threads
-        .iter()
-        .enumerate()
-        .map(|(i, thread)| (thread.comment.id.clone(), i))
-        .collect();
-    for reply in replies {
-        match thread_root(&links, &reply.id).and_then(|root| by_id.get(root)) {
-            Some(&i) => threads[i].replies.push(reply),
+    let thread = |obj| Thread {
+        comment: CommentInfo::read(obj, contributors),
+        replies: Vec::new(),
+    };
+    let roots = thread_roots(records);
+    let mut threads = Vec::new();
+    // Where in `threads` each first comment is, by its index in `records`.
+    let mut places = HashMap::new();
+    for (i, obj) in records.iter().enumerate() {
+        if roots[i] == Some(i) {
+            places.insert(i, threads.len());
+            threads.push(thread(obj));
+        }
+    }
+    for (i, obj) in records.iter().enumerate() {
+        match roots[i] {
+            Some(root) if root == i => {}
+            Some(root) => {
+                let reply = CommentInfo::read(obj, contributors);
+                threads[places[&root]].replies.push(reply);
+            }
             // Its thread is missing. Listed by itself rather than left out.
-            None => threads.push(Thread {
-                comment: reply,
-                replies: Vec::new(),
-            }),
+            None if is_type(obj, "comment") => threads.push(thread(obj)),
+            None => {}
         }
     }
     if !all {
@@ -1265,7 +1292,7 @@ pub(crate) fn review_status(store: &Store) -> OpResult<ReviewStatus> {
         Ok(ReviewStatus {
             head,
             modified: head_rev.content_hash != canon::content_hash(&canonical),
-            open_threads: threads(&records, &[], false).len(),
+            open_threads: count_threads(&records, &thread_roots(&records), "active"),
             pending_suggestions: records.iter().filter(pending).count(),
         })
     })
@@ -1323,7 +1350,7 @@ pub(crate) fn add_comment(store: &Store, new: NewComment, agent: Agent) -> OpRes
             let parent_id = text(parent, "id").context("parent comment has no id")?;
             // Inherit thread root; fall back to parent's own thread, or its own id,
             // or for a thread whose first comment is missing.
-            let thread = thread_root(&thread_links(&existing), &parent_id)
+            let thread = thread_root(&existing, &parent_id)
                 .map(String::from)
                 .or_else(|| text(parent, "thread_id"))
                 .unwrap_or_else(|| parent_id.clone());
@@ -1421,7 +1448,7 @@ fn resolve_comment_as(
         let matched = resolve_comment_by_id(&comments, comment_id)?;
         if only_threads {
             let id = text(matched, "id").context("comment has no id")?;
-            if let Some(root) = thread_root(&thread_links(&comments), &id).filter(|r| *r != id) {
+            if let Some(root) = thread_root(&comments, &id).filter(|r| *r != id) {
                 fail!(
                     InvalidInput,
                     "comment {id} is a reply; to resolve its thread, pass the ID of the \
@@ -4504,6 +4531,16 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(review_status(&store).unwrap().value.open_threads, 2);
+
+        // `status` and `list_comments` go by thread too.
+        let status = status(&store).unwrap().value;
+        assert_eq!((status.open_threads, status.resolved_threads), (2, 1));
+        let listed = |all| -> Vec<String> {
+            let comments = list_comments(&store, all).unwrap().value;
+            comments.into_iter().map(|c| c.id).collect()
+        };
+        assert_eq!(listed(false), ["late", "b", "a", "open", "lost"]);
+        assert_eq!(listed(true).len(), 8);
     }
 
     /// Records from before `type` and `thread_id`, and from other programs.
@@ -4544,6 +4581,61 @@ pub(crate) mod tests {
         let all = list_annotations(&store, true).unwrap().value.threads;
         assert_eq!(all[0].comment.id, "aa-done");
         assert_eq!(all[0].replies.len(), 4);
+    }
+
+    #[test]
+    fn list_comments_leaves_out_a_resolved_one_without_an_id() {
+        let (_dir, store) = doc("One\n");
+        for status in ["active", "resolved"] {
+            let record = json!({ "type": "comment", "status": status, "body": status });
+            store.append_comment(&record.to_string()).unwrap();
+        }
+        let listed = list_comments(&store, false).unwrap().value;
+        let bodies: Vec<&str> = listed.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, ["active"]);
+    }
+
+    #[test]
+    fn a_reply_without_an_id_is_in_its_thread() {
+        let (_dir, store) = doc("One\n");
+        let add = |record: serde_json::Value| store.append_comment(&record.to_string()).unwrap();
+        add(json!({ "id": "done", "status": "resolved", "body": "done" }));
+        add(json!({ "status": "active", "body": "by parent", "parent_comment_id": "done" }));
+        add(json!({
+            "status": "active", "body": "by thread", "parent_comment_id": "missing",
+            "thread_id": "done",
+        }));
+
+        let status = status(&store).unwrap().value;
+        assert_eq!((status.open_threads, status.resolved_threads), (0, 1));
+        assert_eq!(review_status(&store).unwrap().value.open_threads, 0);
+        assert!(list_comments(&store, false).unwrap().value.is_empty());
+        assert_eq!(list_comments(&store, true).unwrap().value.len(), 3);
+        let threads = |all| list_annotations(&store, all).unwrap().value.threads;
+        assert!(threads(false).is_empty());
+        assert_eq!(threads(true).len(), 1);
+        assert_eq!(threads(true)[0].replies.len(), 2);
+    }
+
+    /// Takes minutes if each reply's chain is followed separately.
+    #[test]
+    fn thread_roots_follows_long_chains_of_old_replies() {
+        let count = 50_000;
+        let mut records: Vec<serde_json::Value> = (0..count)
+            .map(|i: usize| {
+                let parent = i.checked_sub(1).map(|parent| parent.to_string());
+                json!({ "id": i.to_string(), "parent_comment_id": parent })
+            })
+            .collect();
+        assert_eq!(thread_roots(&records), vec![Some(0); count]);
+        records.reverse();
+        assert_eq!(thread_roots(&records), vec![Some(count - 1); count]);
+        // Without its first comment, and then in a circle.
+        let first = records.pop().unwrap();
+        assert_eq!(thread_roots(&records), vec![None; count - 1]);
+        records.push(first);
+        records[count - 1]["parent_comment_id"] = json!((count - 1).to_string());
+        assert_eq!(thread_roots(&records), vec![None; count]);
     }
 
     #[test]
@@ -5528,6 +5620,7 @@ pub(crate) mod tests {
         }
         assert_eq!(list_comments(&store, false).unwrap().value.len(), 3);
         resolve_thread(&store, &root, AGENT).unwrap();
+        assert!(list_comments(&store, false).unwrap().value.is_empty());
 
         // Without its thread, it is listed as one.
         let path = store.verso_dir().join("comments.jsonl");
