@@ -95,7 +95,7 @@ verso new draft.md
 
 This creates a `.verso.draft/` directory alongside your file (the suffix matches the document's filename stem), stores the initial revision, and sets `draft.md` as your working copy.
 
-> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves.
+> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`. With another email you count as another contributor, and earlier revisions keep the old one. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves.
 
 ### Edit and commit
 

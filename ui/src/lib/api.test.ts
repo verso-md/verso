@@ -359,10 +359,12 @@ describe('postDoc', () => {
     expect(headers).toEqual({ 'Content-Type': 'application/json' });
   });
 
-  it('sends no identity for the configured author', async () => {
+  it('sends the configured author, who can be gone from the config by now', async () => {
     const fetchMock = mockSave();
     await postDoc('x', 'r1', { name: '李雷', email: 'li@example.com', configured: true });
-    expect(sent(fetchMock).body).toEqual({ content: 'x', base_rev: 'r1' });
+    expect(sent(fetchMock).body).toEqual({
+      content: 'x', base_rev: 'r1', author_name: '李雷', author_email: 'li@example.com',
+    });
   });
 
   it('omits a blank message so the server records its default', async () => {

@@ -28,9 +28,9 @@ use verso_core::assets::{references, without_dot_segments, Scope};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
 use verso_core::edit::{accept_span, moved_span, occurrences, usv_range_to_bytes, MAX_EDITS};
+use verso_core::identity::contributor_for;
 use verso_core::objects::{
-    self, compute_agent_contributor_id, compute_contributor_id, compute_suggestion_id, Anchor,
-    Comment, Contributor, Revision, Suggestion,
+    self, compute_suggestion_id, Anchor, Comment, Contributor, Revision, Suggestion,
 };
 use verso_core::reanchor::{self, AnchoredText, UnsureAnchor};
 use verso_core::store::{Store, WorkingCopyChanged};
@@ -3052,7 +3052,7 @@ pub(crate) enum AuthorSource {
 }
 
 /// Resolve author name and email from config, env vars, or git config.
-/// Returns (name, email, source).
+/// Returns (name, email, source). A source with a blank email has no author.
 fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSource)> {
     let config = store.read_config()?;
     if let Some(a) = &config.author {
@@ -3063,7 +3063,10 @@ fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSourc
     let env_name = std::env::var("VERSO_AUTHOR_NAME").ok();
     let env_email = std::env::var("VERSO_AUTHOR_EMAIL").ok();
     if let (Some(name), Some(email)) = (env_name, env_email) {
-        return Ok((name, email, AuthorSource::Env));
+        let email = email.trim();
+        if !email.is_empty() {
+            return Ok((name, email.to_string(), AuthorSource::Env));
+        }
     }
 
     if let Some(a) = crate::cli::load_user_config()?.author {
@@ -3104,32 +3107,15 @@ pub(crate) struct NextAuthor {
     /// As in `verso log`, such as "Name <email>".
     pub(crate) display: String,
     pub(crate) source: AuthorSource,
-    /// Whether the document's config has a `contributor_id`, which is used
-    /// whatever the email is.
-    pub(crate) has_saved_id: bool,
 }
 
 /// What [`ensure_contributor`] would use, without writing anything.
 pub(crate) fn next_author(store: &Store, agent: Agent) -> Result<NextAuthor> {
     let agent = agent.name()?;
     let (name, email, source) = resolve_author_identity(store)?;
-    let saved = store.read_config()?.author;
-    let author = Contributor {
-        id: String::new(),
-        name,
-        email,
-        agent,
-    };
-    let display = match format_contributor_record(&author) {
-        Some(display) => display,
-        None if author.email.is_empty() => "an author without a name or email".to_string(),
-        None => author.email,
-    };
-    Ok(NextAuthor {
-        display,
-        source,
-        has_saved_id: saved.is_some_and(|a| a.contributor_id.is_some()),
-    })
+    let author = contributor_for(name, email, agent);
+    let display = format_contributor_record(&author).unwrap_or(author.email);
+    Ok(NextAuthor { display, source })
 }
 
 /// The notice given when a git-config identity is first saved to a
@@ -3197,37 +3183,17 @@ pub(crate) fn ensure_contributor(
 ) -> Result<(String, String, String)> {
     // First, so that a malformed name fails before the config is written.
     let agent = agent.name()?;
-    let mut config = store.read_config()?;
-    let has_id = |config: &verso_core::store::Config| {
-        let author = config.author.as_ref();
-        author.is_some_and(|a| a.contributor_id.is_some())
-    };
     // Held until the author is saved, so that one that another command saves
     // meanwhile is used rather than replaced.
-    let mut _guard = None;
-    if !has_id(&config) {
-        _guard = Some(store.lock()?);
-        config = store.read_config()?;
-    }
-
-    let (name, email, source) = if let Some(ref a) = config.author {
-        (a.name.clone(), a.email.clone(), AuthorSource::Config)
-    } else {
-        resolve_author_identity(store)?
+    let _guard = match store.read_config()?.author {
+        Some(_) => None,
+        None => Some(store.lock()?),
     };
-
-    let cid = config
-        .author
-        .as_ref()
-        .and_then(|a| a.contributor_id.clone())
-        .unwrap_or_else(|| compute_contributor_id(&email));
-
-    // Persist contributor_id to config if not already set
-    if !has_id(&config) {
+    let (name, email, source) = resolve_author_identity(store)?;
+    if source != AuthorSource::Config {
         store.set_author(&verso_core::store::AuthorConfig {
             name: name.clone(),
             email: email.clone(),
-            contributor_id: Some(cid.clone()),
         })?;
         // Privacy notice: the git identity has been recorded in the
         // document (and published by a later push/share). Shown regardless of
@@ -3240,46 +3206,23 @@ pub(crate) fn ensure_contributor(
             notices.push(Notice::new(NoticeKind::Identity, message));
         }
     }
-
-    let cid = match agent.as_deref() {
-        Some(agent) => compute_agent_contributor_id(&email, agent),
-        None => cid,
-    };
-    register_contributor(store, &cid, &name, &email, agent)?;
-    Ok((cid, name, email))
+    register_contributor(store, contributor_for(name, email, agent))
 }
 
 /// [`ensure_contributor`] for an `author` (`Name <email>`) given for one
 /// operation, so without writing them to the config.
 fn register_author(store: &Store, author: &str, agent: Agent) -> Result<(String, String, String)> {
     let (name, email) = parse_author_string(author)?;
-    let agent = agent.name()?;
-    let cid = match agent.as_deref() {
-        Some(agent) => compute_agent_contributor_id(&email, agent),
-        None => compute_contributor_id(&email),
-    };
-    register_contributor(store, &cid, &name, &email, agent)?;
-    Ok((cid, name, email))
+    register_contributor(store, contributor_for(name, email, agent.name()?))
 }
 
 /// Add a contributor to `contributors.jsonl`, or update its record if the
 /// name or email changed. An agent keeps the spelling it was first recorded
-/// with (`Claude` and `claude` share an ID), unless that is malformed.
-fn register_contributor(
-    store: &Store,
-    id: &str,
-    name: &str,
-    email: &str,
-    agent: Option<String>,
-) -> Result<()> {
+/// with (`Claude` and `claude` share an ID), unless that is malformed. Returns
+/// the ID, name and email.
+fn register_contributor(store: &Store, new: Contributor) -> Result<(String, String, String)> {
     let contributors = store.read_contributors()?;
-    let known = contributors.iter().find(|c| c.id == id);
-    let new = Contributor {
-        id: id.to_string(),
-        name: name.to_string(),
-        email: email.to_string(),
-        agent,
-    };
+    let known = contributors.iter().find(|c| c.id == new.id);
     let record = match known {
         Some(known) => Contributor {
             agent: known.clone().merged_with(&new).agent,
@@ -3290,7 +3233,7 @@ fn register_contributor(
     if known != Some(&record) {
         store.append_contributor(&record)?;
     }
-    Ok(())
+    Ok((record.id, record.name, record.email))
 }
 
 // ---------------------------------------------------------------------------
@@ -4485,7 +4428,6 @@ pub(crate) mod tests {
         let author = AuthorConfig {
             name: "Ann".to_string(),
             email: "ann@example.com".to_string(),
-            contributor_id: None,
         };
         let config = Config {
             author: Some(author),

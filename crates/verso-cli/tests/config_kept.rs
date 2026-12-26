@@ -77,11 +77,7 @@ fn commands_keep_comments_and_unknown_settings() {
 
     std::fs::write(&doc, "one\n").unwrap();
     env.run(&["commit", "doc.md", "-m", "one"]);
-    let id = env.config();
-    let id = id.lines().find(|l| l.starts_with("contributor_id"));
-    let author_end = "x-pronouns = \"they\"\n";
-    let with_id = format!("{author_end}{}\n", id.expect("no contributor_id"));
-    let mut expected = CONFIG.replace(author_end, &with_id);
+    let mut expected = CONFIG.to_string();
     assert_eq!(env.config(), expected);
 
     env.run(&["remote", "doc.md", "add", "new", "https://new.example"]);

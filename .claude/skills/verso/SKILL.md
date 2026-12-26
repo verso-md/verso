@@ -206,7 +206,6 @@ assets_dirs = ["assets"]   # list, relative to the .md file; default ["assets"]
 [author]
 name = "Your Name"
 email = "you@example.com"
-contributor_id = "546e981eb985c243"   # generated on first commit
 
 [merge]
 auto_resolve = true   # set to false to disable automatic conflict resolution

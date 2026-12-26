@@ -330,9 +330,9 @@ fn unpack_says_who_commits_and_how_to_change_it() {
     blank
         .env("VERSO_AUTHOR_NAME", "")
         .env("VERSO_AUTHOR_EMAIL", "");
+    // A blank email is no author, so the next source is used.
     let text = stdout(&succeed(&mut blank));
-    let by = "by an author without a name or email (from VERSO_AUTHOR_NAME";
-    assert!(text.contains(by), "{text}");
+    assert!(text.contains(&by), "{text}");
 
     let mut as_agent = env.verso_as("Bob", &unpack);
     let text = stdout(&succeed(as_agent.env("VERSO_AGENT", "claude")));
@@ -341,14 +341,17 @@ fn unpack_says_who_commits_and_how_to_change_it() {
         "{text}"
     );
 
-    // The first commit saves the author and their ID.
+    // The first commit saves the author.
     env.commit_as_bob("bob/doc.md");
     let text = stdout(&succeed(&mut env.verso(&unpack)));
     assert!(
         text.contains(&format!("by {BOB} (from {config})")),
         "{text}"
     );
-    assert!(text.contains("and remove contributor_id\n"), "{text}");
+    assert!(
+        text.contains("edit name and email in its [author]\n"),
+        "{text}"
+    );
 
     let quiet = env.ok("Bob", &["unpack", "--force", "--quiet", "bob/doc.verso"]);
     assert_eq!(stdout(&quiet) + &stderr(&quiet), "");

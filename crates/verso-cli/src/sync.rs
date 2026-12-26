@@ -500,15 +500,13 @@ fn apply_locked(
     // This replica's own author keeps the name and email it has here, so a
     // rename made here is pushed rather than undone by the remote's record.
     let config = store.read_config()?;
-    let own = config.author.as_ref().map(|a| {
-        let id = a.contributor_id.clone();
-        id.unwrap_or_else(|| verso_core::objects::compute_contributor_id(&a.email))
-    });
-    let annotations = cli::accept_pulled_records(store, pulled, own.as_deref())?;
-    let author = config.author.map(|a| (a.name, a.email));
-    if let (Some(id), Some(author)) = (&own, &author) {
-        reconcile_author(store, id, author)?;
+    let own = config.author.as_ref().map(|a| a.contributor(None));
+    let own_id = own.as_ref().map(|own| own.id.as_str());
+    let annotations = cli::accept_pulled_records(store, pulled, own_id)?;
+    if let Some(own) = &own {
+        reconcile_author(store, own)?;
     }
+    let author = config.author.map(|a| (a.name, a.email));
     let blobs = pulled
         .get("assetBlobs")
         .and_then(Value::as_array)
@@ -676,20 +674,20 @@ fn restore_assets(store: &Store, old_head: Option<&str>, new_head: &str, report:
     });
 }
 
-/// Bring the contributor record `id` up to `author`, `[author]` in the
-/// config, which may have been edited since the last commit. No record is
-/// added: one that has written nothing here isn't published.
-fn reconcile_author(store: &Store, id: &str, author: &(String, String)) -> Result<()> {
-    let (name, email) = author;
+/// Bring the record of `own`, the contributor of `[author]` in the config, up
+/// to it: the name may have been edited since the last commit. After an edit of
+/// the email, `own` is another contributor (spec §5.1.1), and the old one's
+/// record stays as it is. No record is added: one that has written nothing here
+/// isn't published.
+fn reconcile_author(store: &Store, own: &verso_core::objects::Contributor) -> Result<()> {
     let contributors = store.read_contributors()?;
-    let Some(known) = contributors.iter().find(|c| c.id == id) else {
+    let Some(known) = contributors.iter().find(|c| c.id == own.id) else {
         return Ok(());
     };
-    if known.name != *name || known.email != *email {
+    if known.name != own.name || known.email != own.email {
         store.append_contributor(&verso_core::objects::Contributor {
-            name: name.clone(),
-            email: email.clone(),
-            ..known.clone()
+            agent: known.agent.clone(),
+            ..own.clone()
         })?;
     }
     Ok(())

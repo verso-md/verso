@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config_edit::ConfigEdit;
+use crate::identity::contributor_for;
 use crate::objects::{Contributor, Revision};
 
 // ---------------------------------------------------------------------------
@@ -626,7 +627,8 @@ pub struct Config {
     pub spec_version: String,
     #[serde(default)]
     pub document: DocumentConfig,
-    #[serde(default)]
+    /// `None` if its email is blank, as that names nobody.
+    #[serde(default, deserialize_with = "author_with_email")]
     pub author: Option<AuthorConfig>,
     #[serde(default)]
     pub merge: MergeConfig,
@@ -743,9 +745,27 @@ fn validate_assets_dir_entry(dir: &str) -> Result<()> {
 pub struct AuthorConfig {
     pub name: String,
     pub email: String,
-    /// Contributor ID persisted once generated (SHA256 of lowercase email, first 16 hex chars).
-    #[serde(default)]
-    pub contributor_id: Option<String>,
+}
+
+impl AuthorConfig {
+    /// The contributor that writes are recorded as: this person, or `agent`
+    /// acting for them. The ID always comes from the email. Older versions saved
+    /// one as `contributor_id`, which is the old email's once the email is edited.
+    pub fn contributor(&self, agent: Option<String>) -> Contributor {
+        contributor_for(self.name.clone(), self.email.clone(), agent)
+    }
+}
+
+fn author_with_email<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<AuthorConfig>, D::Error> {
+    let author = Option::<AuthorConfig>::deserialize(deserializer)?;
+    // Trimmed as in the other sources: a stray space would make another ID.
+    let author = author.map(|a| AuthorConfig {
+        email: a.email.trim().to_string(),
+        ..a
+    });
+    Ok(author.filter(|a| !a.email.is_empty()))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1397,8 +1417,8 @@ impl Store {
         edit_config_in(&self.verso_dir(), edit).map(|_| ())
     }
 
-    /// Set the name, email and contributor ID in `[author]`. Without an ID, one
-    /// that is there is removed.
+    /// Set the name and email in `[author]`, and remove a `contributor_id` that
+    /// an older version saved.
     pub fn set_author(&self, author: &AuthorConfig) -> Result<()> {
         self.edit_config(|config| config.set_author(author))
     }
@@ -1927,7 +1947,6 @@ mod tests {
         config.author = Some(AuthorConfig {
             name: "Test".to_string(),
             email: "test@test.com".to_string(),
-            contributor_id: None,
         });
         store.write_config(&config).unwrap();
         let config2 = store.read_config().unwrap();
