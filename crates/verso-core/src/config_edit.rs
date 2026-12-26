@@ -60,11 +60,13 @@ impl ConfigEdit {
     /// Remove `[author]` with everything in it, however it is written. Comments
     /// above it stay.
     pub fn remove_author(&mut self) -> Result<()> {
-        let marker = self.unused_marker();
-        let Some(author) = self.doc.get_mut("author") else {
+        if !self.doc.contains_key("author") {
             return Ok(());
-        };
-        mark(author, &marker);
+        }
+        let marker = self.unused_marker();
+        if let Some(author) = self.doc.get_mut("author") {
+            mark(author, &marker);
+        }
         self.remove_marked(&marker)
     }
 
@@ -244,7 +246,9 @@ impl ConfigEdit {
         let mut marker = "verso-removed".to_string();
         let text = self.doc.to_string();
         while text.contains(&marker) {
-            marker.push('-');
+            // Doubled, so that a long run of these in someone else's config
+            // doesn't take one search for each.
+            marker.push_str(&"-".repeat(marker.len()));
         }
         marker
     }
@@ -577,6 +581,14 @@ mod tests {
             edited(last, |c| c.remove_author()),
             "spec_version = \"1.0\"\n\n# Who\n"
         );
+    }
+
+    /// With one search for each `-`, this would take hours.
+    #[test]
+    fn a_text_like_the_marker_does_not_slow_removal_down() {
+        let rest = format!("a = \"verso-removed{}\"\n", "-".repeat(5_000_000));
+        let text = format!("{rest}\n[author]\nname = \"Ann\"\n");
+        assert!(edited(&text, |c| c.remove_author()) == rest);
     }
 
     #[test]

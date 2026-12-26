@@ -298,7 +298,9 @@ fn a_forced_unpack_says_if_an_author_is_lost() {
 fn unpack_says_who_commits_and_how_to_change_it() {
     let env = Env::new();
     env.send();
-    let config = Path::new("bob/.verso.doc").join("config.toml");
+    let config = Path::new("bob/doc.md")
+        .with_file_name(".verso.doc")
+        .join("config.toml");
     let config = config.display();
     let unpack = ["unpack", "--force", "bob/doc.verso"];
 
@@ -317,8 +319,12 @@ fn unpack_says_who_commits_and_how_to_change_it() {
     let user = "[author]\nname = \"User Bob\"\nemail = \"user@example.com\"\n";
     std::fs::write(env.path("home/config.toml"), user).unwrap();
     let text = stdout(&succeed(&mut env.verso(&unpack)));
-    let by = "by User Bob <user@example.com> (from ~/.verso/config.toml)";
-    assert!(text.contains(by), "{text}");
+    let user_config = env.path("home").join("config.toml");
+    let by = format!(
+        "by User Bob <user@example.com> (from {})",
+        user_config.display()
+    );
+    assert!(text.contains(&by), "{text}");
 
     let mut blank = env.verso(&unpack);
     blank

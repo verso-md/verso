@@ -1050,12 +1050,17 @@ fn note_next_author(file: &Path) {
         }
     };
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-    let config = file.with_file_name(format!(".verso.{stem}/config.toml"));
+    let config = file
+        .with_file_name(format!(".verso.{stem}"))
+        .join("config.toml");
     let config = crate::terminal::printable_path(&config);
+    // Not `USER_CONFIG_DISPLAY`: with VERSO_HOME, it is somewhere else.
+    let user_config = user_config_path().unwrap_or_default();
+    let user_config = crate::terminal::printable_path(&user_config);
     let source = match next.source {
         ops::AuthorSource::Config => config.as_str(),
         ops::AuthorSource::Env => "VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL",
-        ops::AuthorSource::UserConfig => USER_CONFIG_DISPLAY,
+        ops::AuthorSource::UserConfig => &user_config,
         ops::AuthorSource::Git => "git config",
     };
     let hint = match next.source {
