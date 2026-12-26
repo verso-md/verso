@@ -8997,7 +8997,8 @@ mod tests {
     }
 
     /// Accepting or rejecting a suggestion that is no longer pending is 409
-    /// naming its status, not 500; an unknown id is 404.
+    /// naming its status, not 500; an unknown id is 404. Only its author can accept
+    /// a rejected one, so for a request without an identity that is 403.
     #[tokio::test]
     async fn test_accept_or_reject_resolved_suggestion_returns_409() {
         use axum::body::to_bytes;
@@ -9041,7 +9042,11 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert_eq!(resp.status(), StatusCode::CONFLICT, "{action} {status}");
+                let (code, expected) = match (action, status) {
+                    ("accept", "rejected") => (StatusCode::FORBIDDEN, "only its author"),
+                    _ => (StatusCode::CONFLICT, expected),
+                };
+                assert_eq!(resp.status(), code, "{action} {status}");
                 let body: serde_json::Value =
                     serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
                         .unwrap();
