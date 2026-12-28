@@ -144,10 +144,10 @@ Only `complete`, an `error` message or a closed connection ends a subscription. 
 | `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `NOT_SUPPORTED`, `QUERY_TOO_COMPLEX`, or close code 4403 | No. Show the message |
 | `UNAUTHENTICATED`, or close code 4401 | After logging in |
 | `RATE_LIMITED` | After `retryAfter` |
-| An error with another code or none, before the first event | No. Show the message. For example, the server doesn't know a field |
-| `BUSY`, a lost connection, `complete` without an error, or, after the first event, an error with another code or none | Yes, with a delay that grows each time |
+| `BUSY`, `errorType` `UNAVAILABLE` without a code, a lost connection, or `complete` without an error | Yes, with a delay that grows each time |
+| An error with another code or none | Yes, in the same way, if this query has had an event from this server before, also in an earlier subscription. Otherwise no: show the message, as the server may not know a field, for example |
 
-By `errorType`, that is: again for `UNAVAILABLE`, and for `INTERNAL` and `UNKNOWN` after the first event. After logging in for `UNAUTHENTICATED`. Not for the others.
+By `errorType`, that is: again for `UNAVAILABLE`, and for `INTERNAL` and `UNKNOWN` if the query has had an event before. After logging in for `UNAUTHENTICATED`. Not for the others.
 
 - **A server that ends a subscription for good MUST say so with an error,** not only with `complete`: for example, when the document is deleted or the user loses access. A client that can't keep up gets `EVENTS_MISSED` and stays subscribed.
 - **It MUST also end it then.** In some libraries an error doesn't: async-graphql 7 sends an `Err` in the stream as a `next`, and goes on.

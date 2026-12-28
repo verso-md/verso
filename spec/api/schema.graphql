@@ -554,9 +554,8 @@ type SaveDocumentResult {
   """
   outcome: SaveOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null for `COMMITTED`,
-  `UNCHANGED` and `ALREADY_SAVED`,
-  and set for all other outcomes.
+  Why the change wasn't made, and what to do about it, for people to read.
+  Null for `COMMITTED`, `UNCHANGED` and `ALREADY_SAVED`, and set for all other outcomes.
   """
   problem: String
   """Set if the outcome is `DISK_CONFLICT`."""
@@ -673,9 +672,8 @@ type ApplyEditsResult {
   """A client MUST treat a value it doesn't know as not applied."""
   outcome: ApplyEditsOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null for `COMMITTED`,
-  `UNCHANGED` and `FILE_RESTORED`,
-  and set for all other outcomes.
+  Why the change wasn't made, and what to do about it, for people to read.
+  Null for `COMMITTED`, `UNCHANGED` and `FILE_RESTORED`, and set for all other outcomes.
   """
   problem: String
   """The current revision afterwards."""
@@ -685,8 +683,9 @@ type ApplyEditsResult {
   """SHA256 of `content`."""
   contentHash: String!
   """
-  The edits that couldn't be placed. For `COMMITTED`, all others were applied. Empty for
-  `HEAD_MOVED`, as no edit was tried then.
+  The edits that couldn't be placed. A client MUST look at this even if `problem` is null.
+  For `COMMITTED`, all others were applied. Empty for `HEAD_MOVED`, as no edit was tried
+  then.
   """
   rejected: [RejectedEdit!]!
   """
@@ -696,10 +695,7 @@ type ApplyEditsResult {
 }
 
 enum ApplyEditsOutcome {
-  """
-  A revision was made. Edits that aren't in it are in `rejected`, also if `problem` is
-  null.
-  """
+  """A revision was made. Edits that aren't in it are in `rejected`."""
   COMMITTED
   """
   The edits that could be placed don't change the text, so nothing was done. The file on
@@ -783,9 +779,8 @@ type AddCommentResult {
   """A client MUST treat a value it doesn't know as not added."""
   outcome: AddCommentOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null for `ADDED` and
-  `ALREADY_ADDED`,
-  and set for all other outcomes.
+  Why the change wasn't made, and what to do about it, for people to read.
+  Null for `ADDED` and `ALREADY_ADDED`, and set for all other outcomes.
   """
   problem: String
   """Set if the outcome is `ADDED` or `ALREADY_ADDED`."""
@@ -816,9 +811,8 @@ type ResolveCommentResult {
   """A client MUST treat a value it doesn't know as not resolved."""
   outcome: ResolveCommentOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null for `RESOLVED` and
-  `ALREADY_RESOLVED`,
-  and set for all other outcomes.
+  Why the change wasn't made, and what to do about it, for people to read.
+  Null for `RESOLVED` and `ALREADY_RESOLVED`, and set for all other outcomes.
   """
   problem: String
   """The comment afterwards."""
@@ -841,9 +835,8 @@ type AddSuggestionResult {
   """A client MUST treat a value it doesn't know as not added."""
   outcome: AddSuggestionOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null for `ADDED` and
-  `ALREADY_ADDED`,
-  and set for all other outcomes.
+  Why the change wasn't made, and what to do about it, for people to read.
+  Null for `ADDED` and `ALREADY_ADDED`, and set for all other outcomes.
   """
   problem: String
   """Set if the outcome is `ADDED` or `ALREADY_ADDED`."""
@@ -884,9 +877,8 @@ type AcceptSuggestionResult {
   """A client MUST treat a value it doesn't know as not accepted."""
   outcome: AcceptSuggestionOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null for `ACCEPTED` and
-  `ALREADY_ACCEPTED`,
-  and set for all other outcomes.
+  Why the change wasn't made, and what to do about it, for people to read.
+  Null for `ACCEPTED` and `ALREADY_ACCEPTED`, and set for all other outcomes.
   """
   problem: String
   """The suggestion afterwards."""
@@ -935,9 +927,8 @@ type RejectSuggestionResult {
   """A client MUST treat a value it doesn't know as not rejected."""
   outcome: RejectSuggestionOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null for `REJECTED` and
-  `ALREADY_REJECTED`,
-  and set for all other outcomes.
+  Why the change wasn't made, and what to do about it, for people to read.
+  Null for `REJECTED` and `ALREADY_REJECTED`, and set for all other outcomes.
   """
   problem: String
   """The suggestion afterwards."""
