@@ -59,8 +59,8 @@ type Mutation {
   nothing is changed: look at `outcome`.
 
   A rejected suggestion can be accepted by its author only (a person and their
-  agents count as the same one, and an anonymous author can't). For anyone else, this
-  fails with `NOT_AUTHOR`.
+  agents count as the same one, and an anonymous author can't). For anyone else, the
+  outcome is `NOT_AUTHOR`.
   """
   acceptSuggestion(docId: ID!, suggestionId: ID!, author: AuthorInput): AcceptSuggestionResult
   """
@@ -554,8 +554,9 @@ type SaveDocumentResult {
   """
   outcome: SaveOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null if it
-  was made, or if there was nothing to do.
+  Why the change wasn't made, and what to do about it, for people to read. Null for `COMMITTED`,
+  `UNCHANGED` and `ALREADY_SAVED`,
+  and set for all other outcomes.
   """
   problem: String
   """Set if the outcome is `DISK_CONFLICT`."""
@@ -597,7 +598,8 @@ enum SaveOutcome {
   COMMITTED
   """
   There was nothing to save: the text is the same as in the current revision or in
-  `baseRev`.
+  `baseRev`. A file on disk with other text can have been replaced by it, or by the text
+  of the current revision.
   """
   UNCHANGED
   """
@@ -671,8 +673,9 @@ type ApplyEditsResult {
   """A client MUST treat a value it doesn't know as not applied."""
   outcome: ApplyEditsOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null if it
-  was made, or if there was nothing to do.
+  Why the change wasn't made, and what to do about it, for people to read. Null for `COMMITTED`,
+  `UNCHANGED` and `FILE_RESTORED`,
+  and set for all other outcomes.
   """
   problem: String
   """The current revision afterwards."""
@@ -682,8 +685,8 @@ type ApplyEditsResult {
   """SHA256 of `content`."""
   contentHash: String!
   """
-  The edits that couldn't be placed, for `COMMITTED` and `UNCHANGED`. All others were
-  applied. Empty for other outcomes, for which no edit was tried.
+  The edits that couldn't be placed. For `COMMITTED`, all others were applied. Empty for
+  `HEAD_MOVED`, as no edit was tried then.
   """
   rejected: [RejectedEdit!]!
   """
@@ -693,18 +696,31 @@ type ApplyEditsResult {
 }
 
 enum ApplyEditsOutcome {
-  """A revision was made. Look at `rejected` for edits that aren't in it."""
+  """
+  A revision was made. Edits that aren't in it are in `rejected`, also if `problem` is
+  null.
+  """
   COMMITTED
   """
-  There was nothing to commit: no edit could be placed, or the result is the same as
-  the current revision.
+  The edits that could be placed don't change the text, so nothing was done. The file on
+  disk can have uncommitted changes, and keeps them.
   """
   UNCHANGED
+  """
+  The edits were made, but no revision: the file on disk had uncommitted changes, and now
+  has the text of the current revision again. Not with `expectedHead`.
+  """
+  FILE_RESTORED
+  """
+  No edit could be placed, so nothing was changed. `rejected` has all of them.
+  """
+  NOT_PLACED
   """`expectedHead` isn't the current revision."""
   HEAD_MOVED
   """
-  Only with `expectedHead`: the edits would only undo uncommitted changes in the file on
-  disk. Commit, then try again.
+  Only with `expectedHead`, and instead of `FILE_RESTORED`: nothing was changed, as the
+  edits would only undo uncommitted changes in the file on disk. Commit those, or make
+  the edits again without `expectedHead`.
   """
   UNCOMMITTED_CHANGES
 }
@@ -767,8 +783,9 @@ type AddCommentResult {
   """A client MUST treat a value it doesn't know as not added."""
   outcome: AddCommentOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null if it
-  was made, or if there was nothing to do.
+  Why the change wasn't made, and what to do about it, for people to read. Null for `ADDED` and
+  `ALREADY_ADDED`,
+  and set for all other outcomes.
   """
   problem: String
   """Set if the outcome is `ADDED` or `ALREADY_ADDED`."""
@@ -790,7 +807,7 @@ enum AddCommentOutcome {
   """`expectedHead` isn't the current revision."""
   HEAD_MOVED
   """
-  `createdAt` is too far off. Send it with `serverTime`, or without a time.
+  `createdAt` is too far off. Send the request again with `serverTime` as `createdAt`.
   """
   CLOCK_SKEW
 }
@@ -799,8 +816,9 @@ type ResolveCommentResult {
   """A client MUST treat a value it doesn't know as not resolved."""
   outcome: ResolveCommentOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null if it
-  was made, or if there was nothing to do.
+  Why the change wasn't made, and what to do about it, for people to read. Null for `RESOLVED` and
+  `ALREADY_RESOLVED`,
+  and set for all other outcomes.
   """
   problem: String
   """The comment afterwards."""
@@ -823,8 +841,9 @@ type AddSuggestionResult {
   """A client MUST treat a value it doesn't know as not added."""
   outcome: AddSuggestionOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null if it
-  was made, or if there was nothing to do.
+  Why the change wasn't made, and what to do about it, for people to read. Null for `ADDED` and
+  `ALREADY_ADDED`,
+  and set for all other outcomes.
   """
   problem: String
   """Set if the outcome is `ADDED` or `ALREADY_ADDED`."""
@@ -846,7 +865,7 @@ enum AddSuggestionOutcome {
   """`expectedHead` isn't the current revision."""
   HEAD_MOVED
   """
-  `createdAt` is too far off. Send it with `serverTime`, or without a time.
+  `createdAt` is too far off. Send the request again with `serverTime` as `createdAt`.
   """
   CLOCK_SKEW
   """
@@ -865,8 +884,9 @@ type AcceptSuggestionResult {
   """A client MUST treat a value it doesn't know as not accepted."""
   outcome: AcceptSuggestionOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null if it
-  was made, or if there was nothing to do.
+  Why the change wasn't made, and what to do about it, for people to read. Null for `ACCEPTED` and
+  `ALREADY_ACCEPTED`,
+  and set for all other outcomes.
   """
   problem: String
   """The suggestion afterwards."""
@@ -878,8 +898,9 @@ type AcceptSuggestionResult {
 }
 
 """
-All but `ACCEPTED` mean that nothing was changed. If several fit, `ALREADY_ACCEPTED` and
-`NOT_PENDING` go before the others.
+All but `ACCEPTED` mean that nothing was changed. If several fit, it is the first one in
+this order. But a pending suggestion whose `anchorState` is `STALE` or `ORPHANED` already
+gets that outcome rather than `UNCOMMITTED_CHANGES`.
 """
 enum AcceptSuggestionOutcome {
   ACCEPTED
@@ -888,8 +909,17 @@ enum AcceptSuggestionOutcome {
   in `acceptedById`.
   """
   ALREADY_ACCEPTED
-  """It can't be accepted any more, as an overlapping one was."""
+  """
+  It can't be accepted any more, as an overlapping suggestion was accepted.
+  """
   NOT_PENDING
+  """It was rejected, maybe only just now, and this isn't its author."""
+  NOT_AUTHOR
+  """
+  The file on disk has changes that would be committed with it, or the document has no
+  revision yet. Commit, then try again.
+  """
+  UNCOMMITTED_CHANGES
   """The text that it replaces, or the text around it, has changed."""
   STALE
   """
@@ -899,18 +929,15 @@ enum AcceptSuggestionOutcome {
   ORPHANED
   """It isn't certain which text it replaces."""
   AMBIGUOUS
-  """
-  The file on disk has changes that would be committed with it. Commit, then try again.
-  """
-  UNCOMMITTED_CHANGES
 }
 
 type RejectSuggestionResult {
   """A client MUST treat a value it doesn't know as not rejected."""
   outcome: RejectSuggestionOutcome!
   """
-  Why the change wasn't made, and what to do about it, for people to read. Null if it
-  was made, or if there was nothing to do.
+  Why the change wasn't made, and what to do about it, for people to read. Null for `REJECTED` and
+  `ALREADY_REJECTED`,
+  and set for all other outcomes.
   """
   problem: String
   """The suggestion afterwards."""

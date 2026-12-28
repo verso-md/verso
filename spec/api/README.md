@@ -20,8 +20,8 @@
 2. `createDocument`, `push` and `pull` MAY be missing from a server that clients can't sync with (`capabilities.sync` is false). `documentSyncStates` MAY be missing from any server, as in the sync protocol.
 3. A server MAY have more types and fields, as the daemon does. An argument or input field that it adds MUST be optional.
 4. The names of the three root types aren't part of the API. All other names are.
-5. Old or damaged records can lack fields that can't be null here. A server fills them in where that is safe: `threadId` with `id`, unless it is a reply, `lastModified` with `createdAt`, and a missing anchor state with `ATTACHED`, if there is an anchor. A record that still doesn't fit, for example without a status or with one that isn't in the schema, is left out of lists, and the server SHOULD log that. For mutations, it is `NOT_FOUND`. Otherwise one such record would take the whole list with it. It stays in the document, and sync still transfers it. In the same way, a document that can't be read is left out of `workspaceDocuments`.
-6. A mutation that fails MUST change nothing in the document. One that made its change MUST NOT fail because the `document` in its result can't be read: that is null then, with an error. So if the result isn't null, the mutation didn't fail, even if there are errors. Whether anything was changed is in `outcome`.
+5. Old or damaged records can lack fields that can't be null here. A server fills them in where that is safe: `threadId` with `id`, unless it is a reply, `lastModified` with `createdAt`, and a missing anchor state with `ATTACHED`, if there is an anchor. A record that still doesn't fit, for example without a status or with one that isn't in the schema, is left out of lists, and the server SHOULD log that. Otherwise one such record would take the whole list with it. It stays in the document, and sync still transfers it. In the same way, a document that can't be read is left out of `workspaceDocuments`. Mutations fail with `NOT_FOUND` for a record that is left out.
+6. A mutation that fails MUST change nothing in the document. One that made its change MUST NOT fail because the `document` in its result can't be read: that is null then, with an error. Everything else in the result MUST be ready before the change is made, or come from what was written, so that it can't fail afterwards: a client takes a result that is null to mean that nothing changed. So if the result isn't null, the mutation didn't fail, even if there are errors. Whether anything was changed is in `outcome`.
 7. A response MUST follow GraphQL's rules for null: if a field that can't be null fails, the closest parent that can be null becomes null. Not every library does this. async-graphql 7, for one, leaves out the field that failed and keeps the parent, and leaves out a parent whose own resolver returns an error. With it, before returning an object, load those of its selected fields that can't be null (`ctx.look_ahead()` tells which). If one fails, call `ctx.add_error` and return `None` for the closest parent that can be null.
 8. A server MAY refuse a query that is too expensive, such as the `content` of every revision, with `QUERY_TOO_COMPLEX`. It MUST NOT shorten a list instead. It MUST accept the `content` of a single revision.
 
@@ -61,11 +61,11 @@ If the answer to a write is lost, a client can't tell whether it was made.
 
 | Mutation | Sending it again |
 |---|---|
-| `saveDocument` | Safe with the same input. The outcome is `ALREADY_SAVED`, or `UNCHANGED` if there was nothing to save the first time. **Send it again before any newer text,** and take the next `baseRev` from its result. Newer text with the old `baseRev` is merged with the first save as if somebody else had made that, which can leave both versions in the document |
+| `saveDocument` | Safe with the same input and author. The outcome is `ALREADY_SAVED`, or `UNCHANGED` if there was nothing to save the first time. **Send it again before any newer text,** and take the next `baseRev` from its result. Newer text with the old `baseRev` is merged with the first save as if somebody else had made that, which can leave both versions in the document |
 | `applyEdits` | Safe if the first one had `expectedHead`, and the repeat has the same. Without it, an edit can be applied twice, so a client MUST NOT send it again by itself |
-| `addComment`, `addSuggestion` | Safe with the same input, if that has `createdAt`: the outcome is `ALREADY_ADDED` if the first one was made. Without it, it adds another one |
+| `addComment`, `addSuggestion` | Safe with the same input and author, if that has `createdAt`: the outcome is `ALREADY_ADDED` if the first one was made. Without it, it adds another one |
 | `resolveComment` | Safe |
-| `acceptSuggestion`, `rejectSuggestion` | Safe: the outcome is `ALREADY_ACCEPTED` or `ALREADY_REJECTED` if the first one was made, or somebody else did the same. Accepting may fail with `NOT_AUTHOR` instead if the suggestion was rejected meanwhile |
+| `acceptSuggestion`, `rejectSuggestion` | Safe: the outcome is `ALREADY_ACCEPTED` or `ALREADY_REJECTED` if the first one was made, or somebody else did the same. For accepting, it can be `NOT_AUTHOR` if the suggestion was rejected meanwhile |
 | `pushToRemote` | Safe |
 
 **If the outcome of `applyEdits` is `HEAD_MOVED`** when it is sent again, the first one was made, or somebody else changed the document. Ask for `revisions(since: <expectedHead>)`, and look for a revision that has `expectedHead` as its only parent. Its contributor and text show whether it is this edit. A client MUST NOT make new anchors and send the edit again before it has checked that.
@@ -79,22 +79,25 @@ A server compares `createdAt` with its clock only if there is no such comment or
 
 ## Results and errors
 
-**What a client may have to act on is in the result of the mutation, not in an error:** the document has moved on, a suggestion doesn't fit the text any more, or the clock is wrong. `outcome` says what happened, and `problem` says it for people, with what to do about it. `problem` MUST be set if the change that was asked for wasn't made, except for `UNCHANGED`, and MUST be null otherwise. A client that gets an `outcome` that it doesn't know treats the change as not made, and shows `problem`.
+**What a client may have to act on is in the result of the mutation, not in an error:** the document has moved on, a suggestion doesn't fit the text any more, or the clock is wrong. `outcome` says what happened, and `problem` says it for people, with what to do about it. `problem` MUST be null if the change was made, now or before, or if there was nothing to change, and MUST be set otherwise. The schema lists the outcomes for each. A client that gets an `outcome` that it doesn't know treats the change as not made, and shows `problem`.
 
 **Anchors have one rule.** One that can't be right for any text is an error, `INVALID_INPUT`. One that doesn't fit the text is a result: an entry in `rejected`, or `TEXT_MISMATCH`. A comment is added even then, and its `anchorState` says so once a later revision is made.
 
-These outcomes are errors in REST:
+In REST, most of these are errors:
 
 | Outcome | Of | REST today |
 |---|---|---|
-| `HEAD_MOVED` | `applyEdits`, `addComment`, `addSuggestion` | 409 `stale_revision` |
+| `HEAD_MOVED` | `applyEdits`, `addComment`, `addSuggestion` | 409 `stale_revision`. Not for edits, which have no `expectedHead` |
 | `DISK_CONFLICT` | `saveDocument` | 409 `WORKING_COPY_CONFLICT` |
-| `UNCHANGED` | `saveDocument`, `applyEdits` | 400 `no changes`, or 409 if no edit could be placed |
+| `UNCHANGED` | `saveDocument`, `applyEdits` | 400 `no changes` |
+| `NOT_PLACED` | `applyEdits` | 409 |
+| `FILE_RESTORED` | `applyEdits` | None: 200, like a commit |
 | `TEXT_MISMATCH` | `addSuggestion` | 422 |
 | `UNCOMMITTED_COPY` | `addSuggestion` | 409 `UNCOMMITTED_COPY` |
 | `CLOCK_SKEW` | `addComment`, `addSuggestion` | None: it takes its own time |
 | `DELETED` | `resolveComment` | 409 or 404 |
 | `NOT_PENDING`, `ALREADY_ACCEPTED`, `ALREADY_REJECTED` | `acceptSuggestion`, `rejectSuggestion` | 409 or 404 |
+| `NOT_AUTHOR` | `acceptSuggestion` | 403 |
 | `STALE`, `ORPHANED`, `AMBIGUOUS` | `acceptSuggestion` | 409 or 422 |
 | `UNCOMMITTED_CHANGES` | `acceptSuggestion`, `applyEdits` | 409, for a rejected suggestion |
 
@@ -117,8 +120,7 @@ All other codes are for logs and metrics. A client MUST treat an error with an u
 | `UNAUTHENTICATED` | The server needs to know who this is | | `UNAUTHENTICATED` | |
 | `FORBIDDEN` | This user has no access to do this | | `PERMISSION_DENIED` | |
 | `READ_ONLY` | The document accepts no writes | 403 | `PERMISSION_DENIED` | `READ_ONLY` |
-| `NOT_AUTHOR` | Only its author can do this: accepting someone else's rejected suggestion | 403 | `PERMISSION_DENIED` | `NOT_AUTHOR` |
-| `BUSY` | Others were writing at the same time. Try again | 409 | `UNAVAILABLE` | `BUSY` |
+| `BUSY` | Others were writing at the same time, or the file on disk kept changing. For `saveDocument`, the latter is `DISK_CONFLICT`. Try again | 409 | `UNAVAILABLE` | `BUSY` |
 | `NO_REMOTE` | The document was never shared. `Document.share` has the command that shares it | 409 `no_remote` | `FAILED_PRECONDITION` | `NO_REMOTE` |
 | `REMOTE_FAILED` | The remote couldn't be reached, refused the push, or isn't set up properly | 409 or 500 | `FAILED_PRECONDITION` | `REMOTE_FAILED` |
 | `DOCUMENT_FULL` | As in the sync protocol | | `FAILED_PRECONDITION` | `DOCUMENT_FULL` |
@@ -129,24 +131,26 @@ A document that doesn't exist is null in the `document` query, and `NOT_FOUND` i
 
 A server can also refuse access before it gets to GraphQL, with HTTP 401 or 403. It MAY say `NOT_FOUND` for a document that a user has no access to.
 
-**`errorType` and `errorDetail`** are how [DGS](https://netflix.github.io/dgs/error-handling/) classifies errors, and some gateways and clients rely on them. A server MAY add them to `extensions`, next to `code`, and then MUST use the values in the table. Details that DGS doesn't have are named like the code. An error without a code is `INTERNAL`. A client for any server goes by `code`, as the other two can be missing.
+**`errorType` and `errorDetail`** are how [DGS](https://netflix.github.io/dgs/error-handling/) classifies errors, and some gateways and clients rely on them. A server MAY add them to `extensions`, next to `code`, and then MUST use the values in the table. Details that DGS doesn't have are named like the code. For an error without a code, it uses `BAD_REQUEST` if the query isn't valid, and otherwise `INTERNAL`. A client for any server goes by `code`, as the other two can be missing.
 
 An error that isn't from the server itself, such as `UNAVAILABLE` from a gateway after a timeout, doesn't say whether a write was made. A client MUST only send that again as described in [Sending a request again](#sending-a-request-again).
 
 ### When a subscription ends
 
-An event with `document: null` and an error doesn't end the subscription. An answer without an event does.
+Only `complete`, an `error` message or a closed connection ends a subscription. **A `next` with errors doesn't, even if it has no event:** a client that subscribed again then could get every event twice. If `complete` follows such a `next`, its errors are the reason.
 
 | It ended with | Subscribe again |
 |---|---|
-| `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `NOT_SUPPORTED` | No. Show the message |
-| `UNAUTHENTICATED` | After logging in |
+| `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `NOT_SUPPORTED`, `QUERY_TOO_COMPLEX`, or close code 4403 | No. Show the message |
+| `UNAUTHENTICATED`, or close code 4401 | After logging in |
 | `RATE_LIMITED` | After `retryAfter` |
-| `BUSY`, another code or none, a lost connection, or `complete` without an error | Yes, with a delay that grows each time |
+| An error with another code or none, before the first event | No. Show the message. For example, the server doesn't know a field |
+| `BUSY`, a lost connection, `complete` without an error, or, after the first event, an error with another code or none | Yes, with a delay that grows each time |
 
-By `errorType`, that is: again for `UNAVAILABLE`, `INTERNAL` and `UNKNOWN`, after logging in for `UNAUTHENTICATED`, and not for the others.
+By `errorType`, that is: again for `UNAVAILABLE`, and for `INTERNAL` and `UNKNOWN` after the first event. After logging in for `UNAUTHENTICATED`. Not for the others.
 
 - **A server that ends a subscription for good MUST say so with an error,** not only with `complete`: for example, when the document is deleted or the user loses access. A client that can't keep up gets `EVENTS_MISSED` and stays subscribed.
+- **It MUST also end it then.** In some libraries an error doesn't: async-graphql 7 sends an `Err` in the stream as a `next`, and goes on.
 - **One that can't start** is reported in different ways, depending on the server's library: with an `error` message, or with a `next` that has `errors`, and then `complete`. A client MUST handle both.
 - **After it subscribes again,** the `document` in the `SUBSCRIBED` event has what it missed.
 
@@ -187,7 +191,7 @@ Also not in the API yet:
 - **Every write returns the document,** next to its own result. Accepting a suggestion, for example, changes the text and other suggestions too.
 - **Accepting a suggestion never commits anything else.** REST commits other changes in the file along with a pending suggestion.
 - **What a client may have to act on isn't an error,** but an `outcome`. See the [table](#results-and-errors).
-- **An edit with an empty anchor** is `INVALID_INPUT`, as it is for a suggestion. REST lists it as one that couldn't be placed.
+- **An empty anchor** is always `INVALID_INPUT`, as it is for a suggestion in REST. There, an edit with one is listed as one that couldn't be placed, and a comment only needs offsets that aren't empty.
 - **A save without `baseContent`** doesn't overwrite uncommitted changes in the file. REST does.
 - **A reply names one comment,** `replyTo`. REST takes `thread_id` and `parent_comment_id`, and doesn't check that they fit.
 - **A wrong `createdAt` is refused.** REST takes its own time instead, so that a repeat can add a second comment.
@@ -258,6 +262,7 @@ Use [`schema.graphql`](schema.graphql).
 The schema has no version number. It changes only by additions: new types, fields, enum values and optional arguments. Something that has to go is marked `@deprecated` first.
 
 - **A client MUST accept enum values that it doesn't know.**
+- **A new `outcome` MUST mean that the change wasn't made,** as that is what older clients take it for. One that means anything else is only sent to clients that ask for it, with a new input field.
 - **Before it uses a newer feature,** a client looks for its name in `capabilities.features`. A server refuses a whole query that names a field it doesn't have.
 - **A new type of event** is only sent to clients that ask for it.
 
