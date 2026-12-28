@@ -61,17 +61,19 @@ If the answer to a write is lost, a client can't tell whether it was made.
 
 | Mutation | Sending it again |
 |---|---|
-| `saveDocument` | Safe. The outcome is normally `ALREADY_SAVED` or `UNCHANGED` if the first one was saved. With a local server it can also be `DISK_CONFLICT`, so read the document before offering to overwrite the file |
-| `applyEdits` | Safe if the first one had `expectedHead`, and the repeat has the same. If it fails with `HEAD_MOVED`, the first one was made, or somebody else changed the document: read it to find out. Without `expectedHead`, an edit can be applied twice, so a client MUST NOT send it again by itself |
+| `saveDocument` | Safe with the same input. The outcome is `ALREADY_SAVED`, or `UNCHANGED` if there was nothing to save the first time. **Send it again before any newer text,** and take the next `baseRev` from its result. Newer text with the old `baseRev` is merged with the first save as if somebody else had made that, which can leave both versions in the document |
+| `applyEdits` | Safe if the first one had `expectedHead`, and the repeat has the same. Without it, an edit can be applied twice, so a client MUST NOT send it again by itself |
 | `addComment`, `addSuggestion` | Safe with the same input, if that has `createdAt`. Without it, it adds another one |
 | `resolveComment` | Safe |
 | `acceptSuggestion`, `rejectSuggestion` | Changes nothing if the first one was made: it fails with `NOT_PENDING`, and `status` says what happened. Accepting may fail with `NOT_AUTHOR` instead if the suggestion was rejected meanwhile |
 | `pushToRemote` | Safe |
 
-A server doesn't have to remember requests for this. It MUST do two things:
+**If `applyEdits` fails with `HEAD_MOVED`** when it is sent again, the first one was made, or somebody else changed the document. Ask for `revisions(since: <expectedHead>)`, and look for a revision that has `expectedHead` as its only parent. Its contributor and text show whether it is this edit. A client MUST NOT make new anchors and send the edit again before it has checked that.
 
-- **For `expectedHead`:** compare it with the current revision and make the new one in one step, also if several machines serve the document. Otherwise two requests could both find the revision they expect.
-- **For `saveDocument`:** before anything else, look in the history since `baseRev` for a revision that has `baseRev` as its only parent, and the same text, contributor and message. If there is one, this is a repeat.
+A server doesn't have to remember requests for this. It MUST do the following, each in one step with making the new revision, also if several machines serve the document. If the current revision changed meanwhile, it starts over.
+
+- **For `expectedHead`:** compare it with the current revision. A change then always makes a new revision: if the edits would only make the file on disk the same as the current revision, fail with `UNCOMMITTED_CHANGES` and change nothing.
+- **For `saveDocument`:** before anything else, look in the history since `baseRev` for a revision that has `baseRev` as its only parent, the same contributor and message, and the text that was sent. If there is one, this is a repeat. If `baseContent` isn't the text of `baseRev`, look also for the text that was sent with the changes between those two merged in, as that is what the first save would have made.
 
 A server compares `createdAt` with its clock only if there is no such comment or suggestion yet, so a late repeat works. It looks for that one before all other checks, such as `HEAD_MOVED`.
 
@@ -94,7 +96,7 @@ From the sync protocol (Section 3.4), with the same meaning: `DOCUMENT_FULL`, `S
 | `QUERY_TOO_COMPLEX` | The query asks for too much at once. Ask for less | | |
 | `HEAD_MOVED` | `expectedHead` isn't the current revision | `head` | 409 `stale_revision` |
 | `TEXT_MISMATCH` | A new suggestion's `exact` isn't the source text at its offsets. Only checked if the server has the revision | | 422 |
-| `UNCOMMITTED_CHANGES` | The file on disk has changes that would be committed with the suggestion. Commit, then try again | | 409, for a rejected one |
+| `UNCOMMITTED_CHANGES` | The file on disk has changes that would be committed with the suggestion, or edits with `expectedHead` would only undo such changes. Commit, then try again | | 409, for a rejected one |
 | `UNCOMMITTED_COPY` | The text to replace has a copy that isn't committed. Commit, then try again | | 409 `UNCOMMITTED_COPY` |
 | `NOT_ACTIVE` | The comment is deleted | | 409 or 404 |
 | `NOT_PENDING` | The suggestion was already accepted, rejected or superseded | `status`, a `SuggestionStatus` | 409 or 404 |

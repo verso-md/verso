@@ -629,7 +629,9 @@ input ApplyEditsInput {
   """
   Fail with `HEAD_MOVED`, and change nothing, if this isn't the current revision. The
   request can then be sent again safely: if it was made the first time, the current
-  revision is another one. Without this, a repeat can apply an edit twice.
+  revision is another one. For that, it fails with `UNCOMMITTED_CHANGES` if the edits
+  would only make a file with uncommitted changes the same as the current revision.
+  Without `expectedHead`, a repeat can apply an edit twice.
   """
   expectedHead: String
   """One line that describes the change. `edit` if it is missing or blank."""
