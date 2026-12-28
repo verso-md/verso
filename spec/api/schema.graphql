@@ -38,26 +38,35 @@ type Mutation {
   weren't committed yet become part of the revision.
   """
   applyEdits(docId: ID!, input: ApplyEditsInput!): ApplyEditsResult
-  """Comment on the document or on a span of it, or reply to a comment."""
+  """
+  Comment on the document or on a span of it, or reply to a comment. The text of the
+  span isn't checked: if it isn't there, the comment is added all the same.
+  """
   addComment(docId: ID!, input: AddCommentInput!): AddCommentResult
   """
-  Resolve a comment. Fails with `NOT_ACTIVE` if it is deleted. One that is
-  resolved already is returned as it is.
+  Resolve a comment. One that is resolved already stays as it is, and one that is
+  deleted can't be resolved: look at `outcome`.
   """
   resolveComment(docId: ID!, commentId: ID!, author: AuthorInput): ResolveCommentResult
-  """Suggest replacing a span of the text."""
+  """
+  Suggest replacing a span of the text. If the text there isn't what the anchor says,
+  nothing is added: look at `outcome`.
+  """
   addSuggestion(docId: ID!, input: AddSuggestionInput!): AddSuggestionResult
   """
   Apply a suggestion, and commit the result (`appliedInRev`). Pending suggestions
-  that overlap it become `NOT_APPLICABLE`. Fails with `UNCOMMITTED_CHANGES` if the
-  file on disk has changes that would be committed with it.
+  that overlap it become `NOT_APPLICABLE`. If the text has changed too much for it,
+  nothing is changed: look at `outcome`.
 
   A rejected suggestion can be accepted by its author only (a person and their
-  agents count as the same one, and an anonymous author can't), and only if it is
-  certain which text it replaces.
+  agents count as the same one, and an anonymous author can't). For anyone else, this
+  fails with `NOT_AUTHOR`.
   """
   acceptSuggestion(docId: ID!, suggestionId: ID!, author: AuthorInput): AcceptSuggestionResult
-  """Reject a pending suggestion. The text stays as it is."""
+  """
+  Reject a pending suggestion. The text stays as it is. One that isn't pending any more
+  isn't changed: look at `outcome`.
+  """
   rejectSuggestion(
     docId: ID!,
     suggestionId: ID!,
@@ -67,7 +76,8 @@ type Mutation {
   ): RejectSuggestionResult
   """
   Push a local document to its `origin` remote. Needs the `remotes` capability.
-  Fails with `NO_REMOTE` if the document was never shared.
+  Fails with `NO_REMOTE` if the document was never shared, which `Document.share` says
+  beforehand, and with `REMOTE_FAILED` if the remote didn't take it.
   """
   pushToRemote(docId: ID!): PushToRemoteResult
 }
@@ -128,7 +138,7 @@ type Document {
   ): [Revision!]
   """
   One revision, by its ID or a prefix of at least 8 characters. Null if the
-  document has none that matches. Fails with `AMBIGUOUS` if several match, and
+  document has none that matches. Fails with `AMBIGUOUS_REVISION` if several match, and
   with `INVALID_INPUT` if `rev` can't be a revision ID.
   """
   revision(rev: String!): Revision
@@ -246,7 +256,10 @@ type AssetBlobOutput {
 }
 
 type Subscription {
-  """Changes to one document."""
+  """
+  Changes to one document. README.md says which errors end this, and when to subscribe
+  again.
+  """
   documentEvents(docId: ID!): DocumentEvent!
 }
 
@@ -495,6 +508,10 @@ input AuthorInput {
 The same as `Anchor`, with `exact` as the source text of the span. For text from
 `Document.content`, `rev` is the `head` that was loaded with it, and the offsets are
 for that `content`, even if it is a file with uncommitted changes.
+
+An anchor that can't be right for any text makes the mutation fail with `INVALID_INPUT`:
+`start` is negative, `end` isn't after `start`, or `exact` is empty. One that just doesn't
+fit the text never does: the result says so.
 """
 input AnchorInput {
   rev: String!
@@ -536,6 +553,11 @@ type SaveDocumentResult {
   A client MUST treat a value it doesn't know as not saved, and keep the user's text.
   """
   outcome: SaveOutcome!
+  """
+  Why the change wasn't made, and what to do about it, for people to read. Null if it
+  was made, or if there was nothing to do.
+  """
+  problem: String
   """Set if the outcome is `DISK_CONFLICT`."""
   conflictReason: DiskConflictReason
   """The current revision afterwards: the merge, if there was one."""
@@ -627,9 +649,9 @@ input ApplyEditsInput {
   """At least 1, at most 100."""
   edits: [EditInput!]!
   """
-  Fail with `HEAD_MOVED`, and change nothing, if this isn't the current revision. The
-  request can then be sent again safely: if it was made the first time, the current
-  revision is another one. For that, it fails with `UNCOMMITTED_CHANGES` if the edits
+  Change nothing if this isn't the current revision. The outcome is `HEAD_MOVED` then.
+  The request can so be sent again safely: if it was made the first time, the current
+  revision is another one. For that, the outcome is `UNCOMMITTED_CHANGES` if the edits
   would only make a file with uncommitted changes the same as the current revision.
   Without `expectedHead`, a repeat can apply an edit twice.
   """
@@ -646,23 +668,45 @@ input EditInput {
 }
 
 type ApplyEditsResult {
+  """A client MUST treat a value it doesn't know as not applied."""
+  outcome: ApplyEditsOutcome!
   """
-  Whether a revision was made. False if no edit could be placed, if the edits change
-  nothing, or if the result is the same as the current revision.
+  Why the change wasn't made, and what to do about it, for people to read. Null if it
+  was made, or if there was nothing to do.
   """
-  committed: Boolean!
+  problem: String
   """The current revision afterwards."""
   head: String!
   """The document's text afterwards."""
   content: String!
   """SHA256 of `content`."""
   contentHash: String!
-  """The edits that weren't applied. All others were."""
+  """
+  The edits that couldn't be placed, for `COMMITTED` and `UNCHANGED`. All others were
+  applied. Empty for other outcomes, for which no edit was tried.
+  """
   rejected: [RejectedEdit!]!
   """
-  The document afterwards. Null if it couldn't be read: the edits were still made.
+  The document afterwards. Null if it couldn't be read: the outcome still holds.
   """
   document: Document
+}
+
+enum ApplyEditsOutcome {
+  """A revision was made. Look at `rejected` for edits that aren't in it."""
+  COMMITTED
+  """
+  There was nothing to commit: no edit could be placed, or the result is the same as
+  the current revision.
+  """
+  UNCHANGED
+  """`expectedHead` isn't the current revision."""
+  HEAD_MOVED
+  """
+  Only with `expectedHead`: the edits would only undo uncommitted changes in the file on
+  disk. Commit, then try again.
+  """
+  UNCOMMITTED_CHANGES
 }
 
 type RejectedEdit {
@@ -689,28 +733,30 @@ input AddCommentInput {
   with `NOT_FOUND` if there is none, and with `INVALID_INPUT` if `anchor` is set too.
   """
   replyTo: ID
-  """Fail with `HEAD_MOVED` if this isn't the current revision."""
+  """
+  Add nothing if this isn't the current revision. The outcome is `HEAD_MOVED` then.
+  """
   expectedHead: String
   """
   When the comment was written. It is part of the comment's ID, so sending the same
   comment again with the same time gives the one that is there, however late.
   Without it, the server takes its own time, and a repeat adds another comment.
 
-  Fails with `INVALID_INPUT` if this isn't in the form `2026-01-31T12:00:00.000Z`,
-  and with `CLOCK_SKEW` if a new comment's is more than 10 minutes off.
+  Fails with `INVALID_INPUT` if this isn't in the form `2026-01-31T12:00:00.000Z`. If
+  a new comment's is more than 10 minutes off, the outcome is `CLOCK_SKEW`.
   """
   createdAt: String
   author: AuthorInput
 }
 
 input AddSuggestionInput {
-  """
-  The text to replace. `exact` must be the source text there, and not empty.
-  """
+  """The text to replace. `exact` must be the source text there."""
   anchor: AnchorInput!
   """The text to put there. Empty to delete."""
   replacement: String!
-  """Fail with `HEAD_MOVED` if this isn't the current revision."""
+  """
+  Add nothing if this isn't the current revision. The outcome is `HEAD_MOVED` then.
+  """
   expectedHead: String
   """As in `AddCommentInput`."""
   createdAt: String
@@ -718,43 +764,175 @@ input AddSuggestionInput {
 }
 
 type AddCommentResult {
-  comment: Comment!
+  """A client MUST treat a value it doesn't know as not added."""
+  outcome: AddCommentOutcome!
   """
-  The document afterwards. Null if it couldn't be read: the comment was still added.
+  Why the change wasn't made, and what to do about it, for people to read. Null if it
+  was made, or if there was nothing to do.
+  """
+  problem: String
+  """Set if the outcome is `ADDED` or `ALREADY_ADDED`."""
+  comment: Comment
+  """
+  The server's time, in the form of `createdAt`. Set if the outcome is `CLOCK_SKEW`.
+  """
+  serverTime: String
+  """
+  The document afterwards. Null if it couldn't be read: the outcome still holds.
   """
   document: Document
+}
+
+enum AddCommentOutcome {
+  ADDED
+  """The same comment was added before, and this is a repeat."""
+  ALREADY_ADDED
+  """`expectedHead` isn't the current revision."""
+  HEAD_MOVED
+  """
+  `createdAt` is too far off. Send it with `serverTime`, or without a time.
+  """
+  CLOCK_SKEW
 }
 
 type ResolveCommentResult {
+  """A client MUST treat a value it doesn't know as not resolved."""
+  outcome: ResolveCommentOutcome!
+  """
+  Why the change wasn't made, and what to do about it, for people to read. Null if it
+  was made, or if there was nothing to do.
+  """
+  problem: String
+  """The comment afterwards."""
   comment: Comment!
   """
-  The document afterwards. Null if it couldn't be read: the comment is still resolved.
+  The document afterwards. Null if it couldn't be read: the outcome still holds.
   """
   document: Document
+}
+
+enum ResolveCommentOutcome {
+  RESOLVED
+  """It was resolved before, by this request or by somebody else."""
+  ALREADY_RESOLVED
+  """It is deleted, so it wasn't resolved."""
+  DELETED
 }
 
 type AddSuggestionResult {
-  suggestion: Suggestion!
+  """A client MUST treat a value it doesn't know as not added."""
+  outcome: AddSuggestionOutcome!
   """
-  The document afterwards. Null if it couldn't be read: the suggestion was still added.
+  Why the change wasn't made, and what to do about it, for people to read. Null if it
+  was made, or if there was nothing to do.
+  """
+  problem: String
+  """Set if the outcome is `ADDED` or `ALREADY_ADDED`."""
+  suggestion: Suggestion
+  """
+  The server's time, in the form of `createdAt`. Set if the outcome is `CLOCK_SKEW`.
+  """
+  serverTime: String
+  """
+  The document afterwards. Null if it couldn't be read: the outcome still holds.
   """
   document: Document
+}
+
+enum AddSuggestionOutcome {
+  ADDED
+  """The same suggestion was added before, and this is a repeat."""
+  ALREADY_ADDED
+  """`expectedHead` isn't the current revision."""
+  HEAD_MOVED
+  """
+  `createdAt` is too far off. Send it with `serverTime`, or without a time.
+  """
+  CLOCK_SKEW
+  """
+  `exact` isn't the source text at the offsets. Read the document again and make a new
+  anchor. Only checked if the document has the revision `rev`.
+  """
+  TEXT_MISMATCH
+  """
+  The text to replace has a copy that isn't committed, so it isn't certain which of the
+  two is meant. Commit, then try again.
+  """
+  UNCOMMITTED_COPY
 }
 
 type AcceptSuggestionResult {
+  """A client MUST treat a value it doesn't know as not accepted."""
+  outcome: AcceptSuggestionOutcome!
+  """
+  Why the change wasn't made, and what to do about it, for people to read. Null if it
+  was made, or if there was nothing to do.
+  """
+  problem: String
+  """The suggestion afterwards."""
   suggestion: Suggestion!
   """
-  The document afterwards. Null if it couldn't be read: the suggestion was still accepted.
+  The document afterwards. Null if it couldn't be read: the outcome still holds.
   """
   document: Document
 }
 
+"""
+All but `ACCEPTED` mean that nothing was changed. If several fit, `ALREADY_ACCEPTED` and
+`NOT_PENDING` go before the others.
+"""
+enum AcceptSuggestionOutcome {
+  ACCEPTED
+  """
+  It was accepted before, by this request or by somebody else. `suggestion` says by whom,
+  in `acceptedById`.
+  """
+  ALREADY_ACCEPTED
+  """It can't be accepted any more, as an overlapping one was."""
+  NOT_PENDING
+  """The text that it replaces, or the text around it, has changed."""
+  STALE
+  """
+  The text that it replaces is gone, or can't be looked for, as its anchor is empty or
+  for a revision that isn't there.
+  """
+  ORPHANED
+  """It isn't certain which text it replaces."""
+  AMBIGUOUS
+  """
+  The file on disk has changes that would be committed with it. Commit, then try again.
+  """
+  UNCOMMITTED_CHANGES
+}
+
 type RejectSuggestionResult {
+  """A client MUST treat a value it doesn't know as not rejected."""
+  outcome: RejectSuggestionOutcome!
+  """
+  Why the change wasn't made, and what to do about it, for people to read. Null if it
+  was made, or if there was nothing to do.
+  """
+  problem: String
+  """The suggestion afterwards."""
   suggestion: Suggestion!
   """
-  The document afterwards. Null if it couldn't be read: the suggestion was still rejected.
+  The document afterwards. Null if it couldn't be read: the outcome still holds.
   """
   document: Document
+}
+
+enum RejectSuggestionOutcome {
+  REJECTED
+  """
+  It was rejected before, by this request or by somebody else. Its `rejectionReason`
+  stays as it was.
+  """
+  ALREADY_REJECTED
+  """
+  It was accepted, or an overlapping one was. Nothing was changed. `suggestion` says
+  which, in `status`.
+  """
+  NOT_PENDING
 }
 
 type PushToRemoteResult {
