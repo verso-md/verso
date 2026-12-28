@@ -61,22 +61,17 @@ If the answer to a write is lost, a client can't tell whether it was made.
 
 | Mutation | Sending it again |
 |---|---|
-| `saveDocument` | Safe with the same `requestId`. Without one, the outcome can be `DISK_CONFLICT` although the first one was saved, so read the document before offering to overwrite the file |
-| `applyEdits` | Safe with the same `requestId`. Without one, an edit can be applied twice, so a client MUST NOT send it again by itself |
+| `saveDocument` | Safe. The outcome is normally `ALREADY_SAVED` or `UNCHANGED` if the first one was saved. With a local server it can also be `DISK_CONFLICT`, so read the document before offering to overwrite the file |
+| `applyEdits` | Safe if the first one had `expectedHead`, and the repeat has the same. If it fails with `HEAD_MOVED`, the first one was made, or somebody else changed the document: read it to find out. Without `expectedHead`, an edit can be applied twice, so a client MUST NOT send it again by itself |
 | `addComment`, `addSuggestion` | Safe with the same input, if that has `createdAt`. Without it, it adds another one |
 | `resolveComment` | Safe |
 | `acceptSuggestion`, `rejectSuggestion` | Changes nothing if the first one was made: it fails with `NOT_PENDING`, and `status` says what happened. Accepting may fail with `NOT_AUTHOR` instead if the suggestion was rejected meanwhile |
 | `pushToRemote` | Safe |
 
-A server only has to know a `requestId` for 10 minutes. After that, for example when a laptop wakes up, a client MUST NOT send `applyEdits` again by itself, and reads the document instead. It can still send `saveDocument`, which is then like one without a `requestId`.
+A server doesn't have to remember requests for this. It MUST do two things:
 
-For `requestId`, a server MUST:
-
-- keep the result for at least 10 minutes, and give it for a repeat. `document`, `head`, `content` and `contentHash` are then as they are now, and `clientRev` is worked out again: the revision that the text stood for the first time, unless that is `head` now
-- know the ID on every machine that serves the document, and store it together with the revision, so that a crash can't leave one without the other
-- hold a repeat back until the first request is done
-- keep nothing for a request that failed or ended in `DISK_CONFLICT`, so that it can be tried again
-- fail with `INVALID_INPUT` if the ID comes with a different input, or is empty or too long
+- **For `expectedHead`:** compare it with the current revision and make the new one in one step, also if several machines serve the document. Otherwise two requests could both find the revision they expect.
+- **For `saveDocument`:** before anything else, look in the history since `baseRev` for a revision that has `baseRev` as its only parent, and the same text, contributor and message. If there is one, this is a repeat.
 
 A server compares `createdAt` with its clock only if there is no such comment or suggestion yet, so a late repeat works. It looks for that one before all other checks, such as `HEAD_MOVED`.
 
