@@ -209,6 +209,18 @@ email = "alice@work.example"
 
 New documents anywhere under `~/work/` then get the work email. The name is that of `[author]` unless the rule has a `name`. If several rules match, the one with the longest path wins. `VERSO_AUTHOR_*` comes before the rules, and so does the author that a document already has saved. `verso config draft.md list` shows which one applies.
 
+To switch documents that you already have, run `verso config authors`. It lists the ones whose saved author differs from what the rules give, and asks before it changes them:
+
+```
+$ cd ~/work
+$ verso config authors --under .
+budget.md    alice@personal.example -> alice@work.example
+plan.md      alice@personal.example -> alice@work.example
+Switch these 2 documents? Past revisions keep their author. [y/N]
+```
+
+To switch only some, name them: `verso config authors plan.md`.
+
 If a document's saved author is deliberately not your usual one, a rule for that document with the same email stops the warning about it.
 
 ### Servers
@@ -334,6 +346,7 @@ The changes are recorded as yours. Use `"args": ["mcp", "--agent", "claude"]` to
 | `verso search <QUERY> [--dir <PATH>] [--json]` | Search the text of the documents you've used on this machine, or of those under a directory. Tolerates typos and shows the matching section and line. Quote phrases: `verso search '"token refresh"'` |
 | `verso config [FILE] list [--json]` | Show the settings in effect, where each comes from and what it overrides. Outside a document, shows your own settings |
 | `verso config [FILE] set author "<NAME> <<EMAIL>>"` | Set who the document's next revisions, comments and suggestions are by. Past ones keep their author |
+| `verso config authors [FILE]... [--under <DIR>] [--yes]` | List the documents whose saved author isn't the one that [`author_rules`](#another-author-for-some-folders) give, and switch them if you say yes |
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |
 | `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge`, `mcp` |
 | `verso licenses` | Print verso's license, and those of the other projects' code in it |

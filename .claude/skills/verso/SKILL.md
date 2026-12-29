@@ -189,6 +189,8 @@ If the saved `[author]` has another email than sources 2–5 give, writes warn o
 
 `verso config [file] list` shows every setting in effect, its source and what it overrides (`--json` for scripts). Outside a document it shows the user's settings.
 
+`verso config authors [file...] [--under <dir>]` lists the documents used on this machine whose saved author differs from what `[[author_rules]]` give. Without a terminal it changes nothing. Show the user the list, and add `--yes` only if they want those documents switched.
+
 An agent name from `--agent` or `VERSO_AGENT` is added to whichever identity that gives. It is never saved to a config file.
 
 The user config `~/.verso/config.toml` is shared by every document. Besides `[author]` it can name servers, set the default for `verso share`, and give the documents in a folder another author:

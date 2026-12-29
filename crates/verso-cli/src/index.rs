@@ -143,7 +143,15 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// Only the parent directory is canonicalized; the final filename is preserved
 /// so symlinked working copies (`demo.md -> source.md` with `.verso.demo/`)
 /// keep their store identity.
+///
+/// The index has only valid Unicode, so other bytes are replaced, and the result can
+/// then be the path of another file. To open the file, use [`canonicalize_path`].
 pub(crate) fn canonicalize_index_path(file_path: &Path) -> std::io::Result<String> {
+    Ok(canonicalize_path(file_path)?.to_string_lossy().into_owned())
+}
+
+/// [`canonicalize_index_path`], but with the path as it is on disk.
+pub(crate) fn canonicalize_path(file_path: &Path) -> std::io::Result<PathBuf> {
     let abs = if file_path.is_absolute() {
         file_path.to_path_buf()
     } else {
@@ -152,10 +160,10 @@ pub(crate) fn canonicalize_index_path(file_path: &Path) -> std::io::Result<Strin
 
     if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
         if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return Ok(canon_parent.join(name).to_string_lossy().into_owned());
+            return Ok(canon_parent.join(name));
         }
     }
-    Ok(lexical_normalize(&abs).to_string_lossy().into_owned())
+    Ok(lexical_normalize(&abs))
 }
 
 /// Canonical form of an indexed path, for telling apart two spellings of one
@@ -731,7 +739,7 @@ pub(crate) fn is_at(entry: &IndexEntry, store: &Store) -> Result<bool> {
 
 /// Whether two canonical paths lead to the same document. On a disk that
 /// ignores case, they can differ in the case of the file name.
-fn is_same_document(a: &str, b: &str) -> bool {
+pub(crate) fn is_same_document(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }

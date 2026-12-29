@@ -338,7 +338,7 @@ List remotes, one per line: the name, a tab, and the URL. If the remote has a `d
 
 ## `verso config [<stem>.md] list [--json]`
 
-List the settings in effect, where each one comes from, and what it overrides. For both `verso config` actions, `<stem>.md` comes before the action and MAY be omitted as for `verso remote`. If `list` has no `<stem>.md` and the current directory contains no verso document, it lists the user's settings: the author that a document there would get, and the settings of Section 9. For a document, it lists its own settings (spec Appendix E) first, and then the user's.
+List the settings in effect, where each one comes from, and what it overrides. For `list` and `set author`, `<stem>.md` comes before the action and MAY be omitted as for `verso remote`. If `list` has no `<stem>.md` and the current directory contains no verso document, it lists the user's settings: the author that a document there would get, and the settings of Section 9. For a document, it lists its own settings (spec Appendix E) first, and then the user's.
 
 **Output:** a line per value, in columns: the key, the value and the source. Values that are overridden follow the one in effect, without the key, from the one that would be used next, with ` (overridden)` after the source:
 
@@ -367,6 +367,25 @@ Set `name` and `email` in `[author]` of the document's `config.toml`, the cached
 
 **Output:** `The next changes to <file> will be by <name> <<email>>`, and that past revisions keep their author. If the document has a contributor with this email and another name, also that theirs will show the new name.
 **Errors:** No name or no email, an email without text on both sides of an `@` or with whitespace, or a control character in either (also one that changes the direction of text) → exit 1, and nothing is written.
+
+## `verso config authors [<file>.md...] [--under <dir>] [--yes]`
+
+Switch documents that already have a cached identity (Section 8) to the author that `[[author_rules]]` give them (Section 9). It lists the documents in the index whose saved author isn't that one, and then asks whether to switch them, which does the same as `verso config set author` for each. `--under` leaves out those that aren't in the folder `<dir>`, at any depth. Naming documents considers only those, also ones that aren't in the index; this can't be combined with `--under`.
+
+- Left out are documents that no rule is for, and those without a saved author. Emails that differ only in case count as the same, as they give the same contributor ID. `VERSO_AUTHOR_*` have no influence.
+- Without `--yes`, it MUST NOT change a document unless the user answers `y` or `yes`. If stdin, stdout or stderr isn't a terminal, it doesn't ask, and changes nothing. `--yes` switches the listed documents without asking.
+- A document is skipped, with a warning that has the reason, if it is gone, if its path isn't valid Unicode, if its config can't be read, if its lock can't be had in time, if its saved author changed after it was listed, or if `verso config set author` wouldn't take the rule's author. The others are still switched.
+
+**Output:** a line per document, sorted by path: the path, relative to the current directory if the document is in there, the saved email and the new one. If the names differ too, the line has both names and emails, as the document can be a copy of someone else's:
+
+```
+plan.md         alice@personal.example -> alice@work.example
+q1/budget.md    Bob <bob@example.com> -> Alice <alice@work.example>
+```
+
+If a name changes, a note on stderr says that past revisions by the new email will show the new name. The question goes to stderr. Then `Switched <N> documents`. With `--quiet`, the list is left out if `--yes` is given.
+
+**Errors:** A listed document couldn't be switched, or a named one was skipped → exit 1, after the others are switched. Other documents that are skipped don't change the exit code, as the index keeps documents that are gone. `<dir>` isn't a folder, or documents are named and there is no usable rule → exit 1. Both `--under` and names → exit 2.
 
 ## `verso pack [<stem>.md] [--output <path>] [--force] [--assets <all|recent:N|head>]`
 

@@ -1,6 +1,8 @@
 //! `verso config`: which settings are in effect and where they come from, and
 //! changing a document's author.
 
+pub(crate) mod authors;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -334,20 +336,26 @@ fn read_table(store: &Store) -> Result<toml::Table> {
 fn read_config(store: &Store, file: &Path) -> Result<Config> {
     store.read_config().map_err(|e| {
         let table = read_table(store).unwrap_or_default();
-        let author = table.get("author").and_then(|author| author.as_table());
-        let is_incomplete = |author: &toml::Table| {
-            let mut keys = ["name", "email"].iter();
-            keys.any(|key| !author.contains_key(*key))
-        };
-        if !author.is_some_and(is_incomplete) {
-            return e;
+        match incomplete_author(&table, file) {
+            Some(problem) => e.context(problem),
+            None => e,
         }
-        e.context(format!(
-            "[author] in {} needs a name and an email; to set both, {}",
-            cli::config_display(file),
-            ops::set_author_template(&relative(file))
-        ))
     })
+}
+
+/// If `[author]` in `table`, the config of the document at `file`, lacks a name or
+/// an email: that, and how to set both.
+fn incomplete_author(table: &toml::Table, file: &Path) -> Option<String> {
+    let author = table.get("author")?.as_table()?;
+    let mut keys = ["name", "email"].iter();
+    if keys.all(|key| author.contains_key(*key)) {
+        return None;
+    }
+    Some(format!(
+        "[author] in {} needs a name and an email; to set both, {}",
+        cli::config_display(file),
+        ops::set_author_template(&relative(file))
+    ))
 }
 
 /// `verso config list`, for the document at `file` or, without one, for the
