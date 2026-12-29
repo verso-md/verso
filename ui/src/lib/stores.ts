@@ -1,3 +1,4 @@
+import type { UnconfirmedSave } from './unconfirmedSave';
 import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
 import type { Doc, DocAuthor, Revision, Comment, Contributor, Suggestion, SyncStatus, WorkspaceDoc, OutlineItem } from './types';
 import { latestWins } from './latestWins';
@@ -235,6 +236,12 @@ export const editorBaseRev = writable<string | null>(null);
  * whether the file changed on disk since. Null when the editor is not mounted.
  */
 export const editorBaseContent = writable<string | null>(null);
+
+/**
+ * A save of the source editor's text that the server hasn't answered: sent again before
+ * any newer text (see unconfirmedSave.ts). Null when there is none.
+ */
+export const editorUnconfirmedSave = writable<UnconfirmedSave | null>(null);
 
 /**
  * Whether the file changed on disk (without a new revision) while the editor
