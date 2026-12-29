@@ -56,14 +56,15 @@ Format: `Name <email>` (e.g., `Alice Author <alice@example.com>`)
 Resolution order:
 1. `.verso.<stem>/config.toml` `[author]` section
 2. `VERSO_AUTHOR_NAME` + `VERSO_AUTHOR_EMAIL` env vars
-3. `[author]` in the user config `~/.verso/config.toml`
-4. `git config user.name` + `git config user.email`
+3. The `[[author_rules]]` entry in the user config `~/.verso/config.toml` with the longest `path` that the document is in
+4. `[author]` in the user config
+5. `git config user.name` + `git config user.email`
 
 `--agent <name>`, or else `VERSO_AGENT`, adds an agent name to that identity. The contributor ID is then computed from the email and agent name, and shown as `claude for Alice <alice@example.com>`. Blank means no agent. Never saved to `config.toml`.
 
 ## User Config (`~/.verso/config.toml`)
 
-Keys: `default_server` (URL or `[servers]` name), `[servers]` (`name = "url"`), `[author]`.
+Keys: `default_server` (URL or `[servers]` name), `[servers]` (`name = "url"`), `[author]`, `[[author_rules]]` (`path`, a folder or a single `.md` file, absolute or starting with `~/`; `email`; and `name`, by default that of `[author]`). A rule that can't be used is skipped with a warning.
 
 `verso share` server order: `--server`/server argument > document remote > `VERSO_SERVER` > `default_server` > built-in `https://vso.pub`. Values without `://` are `[servers]` names; unknown names are an error. Both defaults require confirmation (or `--yes`).
 
