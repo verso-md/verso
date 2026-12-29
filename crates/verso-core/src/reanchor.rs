@@ -540,10 +540,18 @@ impl<'a> NewText<'a> {
         self.tables.get_or_init(|| Tables::new(&self.chars))
     }
 
-    /// Whether `exact` is in the text more than once, any run of whitespace matching any other.
+    fn plaintext(&self) -> &(String, Vec<PlainTextMapEntry>) {
+        self.plaintext
+            .get_or_init(|| markdown_plaintext_ws_map(self.text))
+    }
+
+    /// Whether `exact` is more than once in the text, or in what it renders to, any run of
+    /// whitespace matching any other.
     fn has_copies_of(&self, exact: &str) -> bool {
-        let text = self.normalized.get_or_init(|| normalize_ws(self.text));
-        find_all_overlapping(text, &normalize_ws(exact), 2).len() > 1
+        let exact = normalize_ws(exact);
+        let is_repeated_in = |text| find_all_overlapping(text, &exact, 2).len() > 1;
+        is_repeated_in(self.normalized.get_or_init(|| normalize_ws(self.text)))
+            || is_repeated_in(&self.plaintext().0)
     }
 }
 
@@ -1027,9 +1035,7 @@ fn search_text(
             // and retry the whitespace-normalized search against that.
             let normalized_exact = normalize_ws(&anchor.exact);
             if !normalized_exact.trim().is_empty() {
-                let (plain, map) = new
-                    .plaintext
-                    .get_or_init(|| markdown_plaintext_ws_map(new_content));
+                let (plain, map) = new.plaintext();
                 // Overlapping occurrences count: with block separators,
                 // `"a a"` occurs twice in the render `"a a a"`.
                 let md_matches = find_all_overlapping(plain, &normalized_exact, 2);

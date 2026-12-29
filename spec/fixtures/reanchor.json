@@ -3533,6 +3533,220 @@
       ]
     },
     {
+      "id": "commits/stale-and-there-twice-with-markup",
+      "section": "14.9",
+      "description": "the anchored text is without the `*` of the source, so only the plain text of Step 2c has it twice. Once the text moves, Step 4 finds the other line: STALE",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 80,
+        "end": 148,
+        "exact": "The limit is ten requests for each user in every minute of the day",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nThe limit is ten requests for each *user* in every minute of the day\n\n# B\n\nThe limit is ten requests for each *user* in every minute of the daytime\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 80,
+              "end": 148,
+              "exact": "The limit is ten requests for each user in every minute of the day",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New intro. New intro. New intro. New intro. New intro. New intro. \n\n# A\n\nThe limit is ten requests for each *user* in every minute of the day\n\n# B\n\nThe limit is ten requests for each *user* in every minute of the daytime\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 80,
+              "end": 148,
+              "exact": "The limit is ten requests for each user in every minute of the day",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-until-back-after-non-ascii",
+      "section": "14.9",
+      "description": "offsets count USVs, so the line is back at its old ones",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 23,
+        "end": 32,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 23,
+              "end": 32,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "\u00e9\n\n# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 23,
+              "end": 32,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\nLimit: 10\n\n\ud83d\ude00\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 23,
+              "end": 32,
+              "exact": "Limit: 10",
+              "prefix": "# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\n",
+              "suffix": "\n\n\ud83d\ude00\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-other-copy-at-old-offsets",
+      "section": "14.9",
+      "description": "the other line moves to the old offsets of the edited one. Nothing shows that it isn't the same, so it is ATTACHED",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 21,
+        "end": 30,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 21,
+              "end": 30,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New first line\n\n# A\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 21,
+              "end": 30,
+              "exact": "Limit: 10",
+              "prefix": "New first line\n\n# A\n\n",
+              "suffix": "\n\n# B\n\nLimit: 100\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-table-cell",
+      "section": "14.9",
+      "description": "the cell is edited, and that is undone after the table has moved. Its row would tell it from the other `No`, but it is only ATTACHED at its old offsets",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 59,
+        "end": 61,
+        "exact": "No",
+        "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+        "suffix": " |"
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | Now |\n| export | Yes |\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 59,
+              "end": 61,
+              "exact": "No",
+              "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+              "suffix": " |"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New.\n\n| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | No |\n| export | Yes |\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 59,
+              "end": 61,
+              "exact": "No",
+              "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+              "suffix": " |"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | No |\n| export | Yes |\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 59,
+              "end": 61,
+              "exact": "No",
+              "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+              "suffix": " |\n| export | Yes |\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "commits/stale-then-out-of-reach",
       "section": "14.9",
       "description": "the edited text moves out of the search window of Step 4, and back",

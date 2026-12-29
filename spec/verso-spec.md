@@ -1402,10 +1402,11 @@ Conformance cases are in `spec/fixtures/reanchor.json`.
 
 Re-anchoring starts from the stored anchor each time, so what is stored decides how the edits of several revisions are judged. Implementations MUST always store the new anchor state (Section 15.2), and the anchor as said below.
 
-**Repeated text.** If the anchor state was STALE before, and the result is ATTACHED, the new anchor state MUST be **STALE** instead if both of these are true:
+**Repeated text.** If the anchor state was STALE before, and the result is ATTACHED, the new anchor state MUST be **STALE** instead if all of these are true:
 
 - the match is not at the old offsets: its source span is not `[A.start, A.end)`;
-- `normalize_ws(A.exact)` occurs more than once in `normalize_ws(R_new content)`, counted as in Step 2b (Section 14.2b), including occurrences inside words and in tables.
+- `A.exact` is not empty;
+- `normalize_ws(A.exact)` occurs more than once in `normalize_ws(R_new content)`, counted as in Step 2b (Section 14.2b), or more than once in the normalized plain text of **R_new**, counted as in Step 2c (Section 14.2c). Occurrences inside words and in tables count too.
 
 The anchor is stored as follows:
 
@@ -1429,7 +1430,7 @@ Conformance cases are in `spec/fixtures/reanchor.json`, under `commitCases`.
 >
 > Edits elsewhere can still change its state, as they could in a single revision. If edited text moves out of the search window of Step 4, the anchor becomes ORPHANED. And if the anchored text was edited and only one other copy of it is left, the anchor can become ATTACHED to that copy.
 >
-> If the text is there several times, such as in two lines `Limit: 10`, often nothing in the stored context tells the copies apart. If the anchored one was edited and then moved, the anchor would become ATTACHED to the other, and nobody would be told. So a STALE anchor is only ATTACHED to such text at its old offsets. An occurrence inside a word counts, because the edit may have put the anchored text there, as in `Limit: 100`. The price is that the anchor stays STALE if the edit is undone after the text has moved, even where the context would tell the copies apart.
+> If the text is there several times, such as in two lines `Limit: 10`, often nothing in the stored context tells the copies apart. If the anchored one was edited and then moved, the anchor would become ATTACHED to the other, and nobody would be told. So a STALE anchor is only ATTACHED to such text at its old offsets. An occurrence inside a word counts, because the edit may have put the anchored text there, as in `Limit: 100`. The price is that the anchor stays STALE if the edit is undone after the text has moved, even where the context would tell the copies apart. And if another copy moves to exactly the old offsets, the anchor can still become ATTACHED to that.
 >
 > A suggestion can only be applied if its anchor is for the current revision, so that is always stored.
 >
