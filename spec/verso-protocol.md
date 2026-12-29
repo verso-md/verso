@@ -94,7 +94,7 @@ The wire protocol uses GraphQL over HTTP. All operations are sent as POST reques
 
 The schema below is also in [`sync.graphql`](sync.graphql); the two are identical. It covers only the operations in this section.
 
-- A server MUST have every field, argument and input field in this schema, with the type given here, including whether it can be `null`. It MAY leave out `documentSyncStates` (see "What a server needs" in Known gaps), and the parts for owner keys (Section 3.6).
+- A server MUST have every field, argument and input field in this schema, with the type given here, including whether it can be `null`. It MAY leave out `documentSyncStates` (see "What a server needs" in Known gaps), the parts for owner keys (Section 3.6), and `capabilities` if it would list nothing there.
 - The names of input types and scalars are part of the protocol, because operations name them (`$input: PushInput!`). The names of the output types and of the two root types are not, so a client MUST NOT use them, for example in a fragment.
 - A server MAY have more types, fields and arguments. An argument or input field it adds MUST be optional.
 
@@ -452,7 +452,7 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 1. Limits are optional. A server that enforces one of these SHOULD use its code. For `PULL_TOO_LARGE` and `TOO_MANY_IDS`, Sections 5.2 and 3.2 require it. `CONFLICT` is not a limit, and Section 3.2 requires it. Neither are the codes for deleted documents and owner keys, which Section 3.6 requires. A `RATE_LIMITED` error SHOULD carry `retryAfter`; without it, the client chooses how long to wait.
 2. When a server rejects a `push` or `createDocument` with a code from this table, it MUST store nothing from that mutation. The only exception is for `push`: Section 3.2 allows leftover asset blobs that are not part of the document.
 3. The message of a `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED` error SHOULD tell the user what to do next, since `verso push`, `verso pull` and `verso share` show it unchanged. It SHOULD be short: the daemon shows errors on one line, cut to 500 characters, and puts `push failed: ` before the message when a push fails.
-4. The message of an error with a code from this table SHOULD NOT contain `documentSyncStates` or `capabilities`. A client takes an error that names `capabilities` to mean that the server has no owner keys (Section 3.6). The daemon takes any error that names it to mean that the server doesn't have the query (see "What a server needs" in Known gaps), and then asks for each recently used document in full.
+4. The message of an error with a code from this table SHOULD NOT contain `documentSyncStates` or `capabilities`. A client can take an error that names `capabilities` to mean that the server has no owner keys (Section 3.6). The daemon takes any error that names `documentSyncStates` to mean that the server doesn't have that query (see "What a server needs" in Known gaps), and then asks for each recently used document in full.
 5. Errors with a code SHOULD be returned as HTTP 200 with an `errors` array. The CLI reads codes only from successful responses (Section 3.3).
 6. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
 
@@ -507,8 +507,8 @@ The key changes nothing about who can read or edit. The operations for it are in
 **What a server supports.** Owner keys are optional, for servers and clients.
 
 - A server that has them MUST list `ownerKeys` in `capabilities.features`. It MUST then have the input field `ownerKey` of `createDocument`, `documentByOwnerKey` and `deleteDocument`, and follow this section. A server without them MAY leave out all three.
-- A client MUST ask for `capabilities.features` before it sends a key, and MUST NOT send one to a server that doesn't list `ownerKeys`. Such a server would refuse the whole request, and could repeat the key in its error message or log.
-- A server doesn't have owner keys if `features` doesn't list them, if `capabilities` is missing from the response, or if the response is an error whose text names `capabilities`, as an older server's does. The client can then share without a key, and SHOULD say that the document can't be deleted with one. After any other failure, the client doesn't know. It MUST NOT share without a key then, unless the user agrees.
+- A client MUST ask for `capabilities.features` before it sends a key, in any operation, and MUST NOT send one to a server that doesn't list `ownerKeys`. Such a server would refuse the whole request, and could repeat the key in its error message or log.
+- A server doesn't have owner keys if `features` doesn't list them, if `capabilities` is missing from the response, or if the response has HTTP status 200 or 400 and a GraphQL error whose `message` names `capabilities` and that has no code from Section 3.4, as an older server's does. The client can then share without a key, and SHOULD say that the document can't be deleted with one. After any other failure, such as an error page of a proxy that repeats the request, the client doesn't know. It MUST NOT share without a key then, unless the user agrees.
 - `createDocument` without a key works as before, so older clients can share on a server with owner keys. The document then has no key and can't get one later. In particular, a server MUST NOT give a key to, or accept one from, somebody because they have the link. The same goes for documents from before the server had owner keys.
 
 **The key.** `verso_owner_` followed by 64 lowercase hexadecimal digits, which are 32 bytes from a cryptographically secure random number generator. A server MUST reject a `createDocument` whose key has another form. The client MUST make a new key for each document it creates, so that a server learns only the keys of its own documents.
@@ -519,18 +519,20 @@ The key changes nothing about who can read or edit. The operations for it are in
 2. Once it has the reply, it saves the returned `id` with the key. From then on the key is found by server and document ID, never by the path of a file.
 3. If the reply is lost, the key stays saved without an ID. Before the client creates a document on that server again, it looks for such keys whose `initialHead` is the document's `HEAD` or an ancestor of it, and asks `documentByOwnerKey` for each. If there is a document, that is the one: the client uses its `id` as if the reply had arrived. If there is none, the client sends `createDocument` with the same key. The server takes a key only once, so this can't make a second document, even if the first request is still on its way.
 4. Keys MUST be kept in files that only the user can read (`0600`), outside the `.verso.<stem>/` directory. A client MUST NOT put a key in a document, a bundle, a URL, a log or an error message. Errors from the server can repeat the request, so the client MUST remove the key from them.
-5. A key MUST only be sent to the server it was made for, and in the body of a request. The client MUST NOT follow a redirect with it.
+5. A key MUST only be sent to the server it was made for, and in the body of a request. The client MUST NOT follow a redirect with it, or when it asks for `capabilities.features` to decide whether to send one.
+6. After the document is deleted, the client SHOULD keep the key and note the deletion with it. If the server is wrong about that, or loses its memory of it, the key is still the only way to delete the document.
 
 **In the server.**
 
 1. It MUST store only a cryptographic hash of the key, such as SHA-256, and MUST NOT return the key or the hash in any response. A fast hash without a salt is enough, as the key is random and long. It SHOULD compare hashes in constant time.
 2. It MUST NOT log a key or put one in an error message. This includes logs of whole requests, and the messages of a GraphQL library, which can repeat the variables.
 3. No two documents can have the same key. A `createDocument` with one that is in use, or was used by a document that has been deleted, MUST fail with `OWNER_KEY_IN_USE`. It MUST check that in one step with creating the document.
+4. `documentByOwnerKey` returns the document's ID, and whoever has the ID can read and edit the document. So a leaked key gives away the document too, not only the right to delete it.
 
 **Deleted documents.** These rules hold however a document was deleted, also on a server without owner keys.
 
-1. Once a document is deleted, the server MUST NOT give out any of it: not through the operations in Section 3.2, its links (Section 3.5), its assets (Section 5.6), or an open WebSocket. It MUST delete the revisions, comments, suggestions, contributors, and the asset blobs that no other document uses. Backups MAY keep them for a limited time.
-2. It MUST remember that the document was deleted, by keeping its ID, and the hash of its key if it had one. It MUST NOT use the ID again.
+1. Once a document is deleted, the server MUST NOT give out any of it: not through the operations in Section 3.2, its links (Section 3.5), its assets (Section 5.6), or an open WebSocket. It MUST delete the revisions, comments, suggestions, contributors, and the asset blobs that no other document uses. Backups MAY keep them for a limited time. Before it deletes an asset blob, it MUST make sure that no `push` or `createDocument` that is under way relies on the blob being there. Otherwise another document could lose an image.
+2. It MUST remember that the document was deleted, by keeping its ID, and the hash of its key if it had one. It MUST NOT use the ID again. A restore from a backup MUST NOT bring a deleted document back, so the server has to keep the list of deleted documents apart from the backup, or apply it again after the restore. A development server that keeps documents only in memory MAY forget them, and which were deleted, when it stops.
 3. `document`, `push`, `pull` and `deleteDocument` for its ID, and `documentByOwnerKey` for its key, MUST fail with `DOCUMENT_DELETED`. For an ID that never existed they MUST NOT, so a client can tell the two apart. `documentSyncStates` leaves out both, and a client learns the reason from a `pull`.
 4. So a push from an old copy MUST NOT bring the document back. That also holds for a push that arrives while the document is being deleted: the server does one after the other, and a push that comes second fails with `DOCUMENT_DELETED`.
 5. The document's page SHOULD answer with HTTP status 410.

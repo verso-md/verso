@@ -5588,6 +5588,34 @@ impl std::fmt::Display for OwnerKeyRefused {
 
 impl std::error::Error for OwnerKeyRefused {}
 
+/// Any other error in a server's answer.
+#[derive(Debug)]
+pub(crate) struct ServerError {
+    text: String,
+    /// The messages of the GraphQL errors, except those with a code of ours. Only
+    /// from an answer with status 200 or 400, as anything can write the others.
+    pub(crate) messages: Vec<String>,
+}
+
+impl ServerError {
+    fn new(text: String, errors: &[serde_json::Value]) -> Self {
+        let uncoded = errors.iter().filter(|e| ErrorCode::of(e).is_none());
+        let messages = uncoded.filter_map(|e| Some(e.get("message")?.as_str()?.to_string()));
+        ServerError {
+            text,
+            messages: messages.collect(),
+        }
+    }
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
 /// How to go on with the document at `file` after [`DocumentDeleted`]. Other
 /// errors stay as they are.
 fn deleted_hint(e: anyhow::Error, file: &Path, remote: &str) -> anyhow::Error {
@@ -5643,9 +5671,11 @@ pub(crate) async fn graphql_post(
         panic!("request doesn't match spec/sync.graphql: {e}\n{operation:?}\n{variables}");
     }
     // Only the server that the user chose may get a secret, so no redirects, and
-    // it must not come back in an error message, which can end up in a log.
-    let has_secret = owner_keys::is_in(&variables);
-    let client = http_client(!has_secret)?;
+    // it must not come back in an error message, which can end up in a log. Nor
+    // may another server say whether that one has owner keys.
+    let secret = owner_keys::in_variables(&variables);
+    let is_for_keys = secret.is_some() || operation == remote_api::GET_FEATURES;
+    let client = http_client(!is_for_keys)?;
     let body = serde_json::json!({
         "query": operation.text(),
         "variables": variables,
@@ -5659,21 +5689,28 @@ pub(crate) async fn graphql_post(
 
     let status = resp.status();
     let mut text = resp.text().await.context("failed to read response")?;
-    if has_secret {
-        text = owner_keys::redact(&text);
-        if status.is_redirection() {
-            bail!(
-                "the server redirects to another address ({status}), but the document's owner key \
-                 is only sent to the server you gave; use the address it redirects to"
-            );
+    if is_for_keys && status.is_redirection() {
+        bail!(
+            "the server redirects to another address ({status}), but a document's owner key is \
+             only sent to the server you gave; use the address it redirects to"
+        );
+    }
+    let mut json = serde_json::from_str::<serde_json::Value>(&text);
+    if let Some(key) = secret {
+        text = owner_keys::redact(&text, key);
+        if let Ok(json) = &mut json {
+            owner_keys::redact_json(json, key);
         }
     }
 
     if !status.is_success() {
-        bail!("server returned {}: {}", status, text);
+        let errors = json.ok().filter(|_| status.as_u16() == 400);
+        let errors = errors.as_ref().and_then(|j| j["errors"].as_array());
+        let text = format!("server returned {status}: {text}");
+        return Err(ServerError::new(text, errors.map_or(&[], Vec::as_slice)).into());
     }
 
-    let json: serde_json::Value = serde_json::from_str(&text).context("invalid JSON response")?;
+    let json = json.context("invalid JSON response")?;
 
     if let Some(errors) = json.get("errors") {
         if let Some(arr) = errors.as_array() {
@@ -5721,7 +5758,7 @@ pub(crate) async fn graphql_post(
                         return Err(OwnerKeyRefused { code, message }.into());
                     }
                 }
-                bail!(message);
+                return Err(ServerError::new(message, arr).into());
             }
         }
     }
@@ -6326,10 +6363,8 @@ async fn cmd_share_inner(
     let server_url = resolved.url;
     let graphql_url = graphql_url(&server_url);
 
-    let key = match owner_key {
-        true => prepare_owner_key(&store, &server_url, &head).await?,
-        false => ShareKey::None,
-    };
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let key = prepare_owner_key(&store, &server_url, &head, &name, owner_key).await?;
     if let ShareKey::Used(key, doc_id) = key {
         if !quiet {
             eprintln!(
@@ -6388,8 +6423,13 @@ async fn cmd_share_inner(
         .context("missing id in response")?;
     validate_doc_id(doc_id).with_context(|| {
         format!(
-            "{server_url} created the document, but with an ID that can't be used; \
-             running `verso share` again would create another copy there"
+            "{server_url} created the document, but with an ID that can't be used; {}",
+            match key {
+                Some(_) =>
+                    "`verso share` would only find it again, except with --no-owner-key, \
+                            which creates another copy there",
+                None => "running `verso share` again would create another copy there",
+            }
         )
     })?;
 
@@ -6406,6 +6446,13 @@ async fn cmd_share_inner(
         )
     })?;
 
+    if key.is_none() && owner_key {
+        // Also with `--quiet`: what the user would expect isn't so.
+        eprintln!(
+            "warning: this server doesn't have owner keys, so `verso unshare` can't delete the \
+             document from it"
+        );
+    }
     if !quiet {
         print!("{}", format_first_share_result(&url, &file, remote_name));
         if key.is_some() {
@@ -6419,11 +6466,6 @@ async fn cmd_share_inner(
                 "note: you can delete it from the server with `{unshare}`. The key for that is in \
                  {}; nobody can recover it if you lose it",
                 owner_keys::display_path()
-            );
-        } else if owner_key {
-            eprintln!(
-                "note: this server doesn't have owner keys, so `verso unshare` can't delete the \
-                 document from it"
             );
         }
     }
@@ -6440,36 +6482,84 @@ enum ShareKey {
     Used(OwnerKey, String),
 }
 
-/// Find or make the owner key to share `store`, whose HEAD is `head`, on the
-/// server `url` with, and save it. A key that was sent before without an answer
-/// is used again, so that the document isn't created twice (protocol §3.6).
-async fn prepare_owner_key(store: &Store, url: &str, head: &str) -> Result<ShareKey> {
+/// Find or make the owner key to share the file `name`, whose HEAD is `head`, on
+/// the server `url` with, and save it. Without `is_wanted`, only looks whether an
+/// earlier `verso share` had arrived.
+async fn prepare_owner_key(
+    store: &Store,
+    url: &str,
+    head: &str,
+    name: &str,
+    is_wanted: bool,
+) -> Result<ShareKey> {
+    let earlier = find_earlier_share(store, url, head, is_wanted).await;
+    if !is_wanted {
+        return Ok(match earlier {
+            Ok(Some(ShareKey::Used(key, doc_id))) => ShareKey::Used(key, doc_id),
+            Ok(_) => ShareKey::None,
+            Err(e) => {
+                eprintln!(
+                    "warning: could not find out whether an earlier `verso share` had created the \
+                     document: {e:#}\n  If it had, this makes another copy on the server"
+                );
+                ShareKey::None
+            }
+        });
+    }
     let hint = "nothing was shared\n  hint: to share all the same, with no way to delete the \
                 document from the server later, pass --no-owner-key";
-    let graphql_url = graphql_url(url);
-    let is_supported = owner_keys::is_supported(&graphql_url).await;
-    if !is_supported.map_err(|e| anyhow::anyhow!("{e:#}; {hint}"))? {
-        return Ok(ShareKey::None);
-    }
-    let unmatched = owner_keys::unmatched(url).map_err(|e| anyhow::anyhow!("{e:#}; {hint}"))?;
-    let mut unused = None;
-    for sent in unmatched {
-        if !is_ancestor(store, &sent.initial_head, head)? {
-            continue;
+    match earlier.map_err(|e| anyhow::anyhow!("{e:#}; {hint}"))? {
+        None => Ok(ShareKey::None),
+        Some(ShareKey::None) => {
+            let key = owner_keys::create(url, head, name).map_err(|e| {
+                anyhow::anyhow!("could not save the document's owner key: {e:#}; {hint}")
+            })?;
+            Ok(ShareKey::New(key))
         }
-        match owner_keys::document_of(&graphql_url, &sent.key).await {
-            Ok(Some(doc_id)) => return Ok(ShareKey::Used(sent.key, doc_id)),
-            Ok(None) => unused = Some(sent.key),
-            Err(e) if e.is::<DocumentDeleted>() => owner_keys::forget(&sent.key)?,
+        Some(found) => Ok(found),
+    }
+}
+
+/// Look for a key that was sent before without an answer, so that the document
+/// isn't created twice (protocol §3.6). `ShareKey::New` is one that no document
+/// has. `None` if the server doesn't have owner keys, which it is asked if there
+/// is a key to send, or if `is_wanted` says that there will be.
+async fn find_earlier_share(
+    store: &Store,
+    url: &str,
+    head: &str,
+    is_wanted: bool,
+) -> Result<Option<ShareKey>> {
+    let mut earlier = Vec::new();
+    for sent in owner_keys::unmatched(url)? {
+        let initial_head = sent.initial_head.as_deref();
+        if initial_head.map_or(Ok(false), |initial| is_ancestor(store, initial, head))? {
+            earlier.push(sent.key);
+        }
+    }
+    if earlier.is_empty() && !is_wanted {
+        return Ok(Some(ShareKey::None));
+    }
+    let graphql_url = graphql_url(url);
+    if !owner_keys::is_supported(&graphql_url).await? {
+        return Ok(None);
+    }
+    let mut found = ShareKey::None;
+    for key in earlier {
+        match owner_keys::document_of(&graphql_url, &key).await {
+            Ok(Some(doc_id)) => return Ok(Some(ShareKey::Used(key, doc_id))),
+            Ok(None) => found = ShareKey::New(key),
+            Err(e) if e.is::<DocumentDeleted>() => {
+                eprintln!(
+                    "note: an earlier `verso share` had created the document, but it was deleted \
+                     from the server since. This shares it as a new document"
+                );
+                owner_keys::note_deleted(&key)?;
+            }
             Err(e) => return Err(e.context("could not ask the server about an earlier share")),
         }
     }
-    if let Some(key) = unused {
-        return Ok(ShareKey::New(key));
-    }
-    let key = owner_keys::create(url, head)
-        .map_err(|e| anyhow::anyhow!("could not save the document's owner key: {e:#}; {hint}"))?;
-    Ok(ShareKey::New(key))
+    Ok(Some(found))
 }
 
 /// Record that `store` is now shared as the document `doc_id` on the server
@@ -17233,7 +17323,8 @@ mod tests {
             cmd_share_inner(doc, opts, &mut std::io::empty())
                 .await
                 .unwrap_or_else(|e| panic!("{}: {}", case, e));
-            assert_eq!(hits.load(Ordering::SeqCst), 1, "{}", case);
+            // It is asked what it supports first.
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{}", case);
             let remote = read_remote(&store, "origin").unwrap();
             assert_eq!(remote.url, url, "{}", case);
             assert_eq!(remote.doc_id, "mockdoc12345", "{}", case);
@@ -19332,14 +19423,13 @@ mod tests {
         cmd_share_inner(doc, opts, &mut std::io::empty())
             .await
             .unwrap();
-        let key = owner_keys::find(&url, "new123456789").unwrap().unwrap();
+        let key = owner_keys::find(&url, "new123456789").unwrap().unwrap().key;
         let found = owner_keys::document_of(&graphql_url(&url), &key).await;
         assert_eq!(found.unwrap().as_deref(), Some("new123456789"));
         let target = format!("{url}/d/new123456789");
         crate::unshare::run(&target, None, true, true)
             .await
             .unwrap();
-        assert!(owner_keys::find(&url, "new123456789").unwrap().is_none());
         push_to_remote(&src, "origin").await.unwrap();
         let ids = std::collections::HashSet::from(["doc123456789"]);
         let states = crate::coordinator::fetch_states(&url, &ids).await.unwrap();

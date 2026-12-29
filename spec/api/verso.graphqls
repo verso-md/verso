@@ -358,7 +358,10 @@ type SyncStatus {
   "The remote's current revision, as last seen."
   remoteHead: String
   lastSyncedAt: String
-  "What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, if the server can say."
+  """
+  What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, or why syncing stopped, for
+  `DISABLED`, if the server can say.
+  """
   error: String
 }
 

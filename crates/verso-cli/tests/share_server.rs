@@ -359,7 +359,10 @@ fn quiet_suppresses_server_line() {
     let server = MockServer::start();
     let out = env.run_ok(&["--quiet", "share", "doc.md", "--server", &server.url]);
     assert_eq!(server.creates(), 1);
-    assert_eq!(stderr(&out), "");
+    // Only what must always be said, as this server has no owner keys.
+    let err = stderr(&out);
+    assert!(err.starts_with("warning: this server doesn't have owner keys"));
+    assert_eq!(err.lines().count(), 1, "{err}");
 }
 
 #[test]

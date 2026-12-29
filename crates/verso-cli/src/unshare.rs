@@ -6,10 +6,10 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use verso_core::store::Store;
+use verso_core::store::{RemoteConfig, Store};
 
 use crate::cli::{self, DocumentDeleted, OwnerKeyRefused};
-use crate::owner_keys::{self, OwnerKey};
+use crate::owner_keys::{self, OwnerKey, Saved};
 use crate::serve::redact_url_userinfo;
 use crate::terminal::printable;
 use crate::{index, remote_api};
@@ -36,7 +36,13 @@ impl Shared {
             let entry = index::find_local_copy(&url, &doc_id, &mut Vec::new());
             let path = entry.ok().flatten().map(|e| PathBuf::from(e.path));
             let copy = path.and_then(|p| Some((Store::open_for_file(&p).ok()?, p)));
-            return Ok(Shared { url, doc_id, copy });
+            let mut shared = Shared { url, doc_id, copy };
+            // It can be a document of another server with the same ID.
+            let remotes = |store: &Store| shared.remotes(store).unwrap_or_default();
+            if (shared.copy.as_ref()).is_some_and(|(store, _)| remotes(store).is_empty()) {
+                shared.copy = None;
+            }
+            return Ok(shared);
         }
         let file = PathBuf::from(target);
         let store = Store::open_for_file(&file)?;
@@ -60,21 +66,38 @@ impl Shared {
     }
 
     /// The document's owner key, if it is on this machine.
-    async fn key(&self) -> Result<Option<OwnerKey>> {
-        if let Some(key) = owner_keys::find(&self.url, &self.doc_id)? {
-            return Ok(Some(key));
+    async fn key(&self) -> Result<Option<Saved>> {
+        let known = owner_keys::find(&self.url, &self.doc_id)?;
+        let unmatched = match known {
+            Some(_) => Vec::new(),
+            None => owner_keys::unmatched(&self.url)?,
+        };
+        if known.is_none() && unmatched.is_empty() {
+            return Ok(None);
+        }
+        // Before any key is sent.
+        let url = cli::graphql_url(&self.url);
+        if !owner_keys::is_supported(&url).await? {
+            bail!(
+                "the server doesn't have owner keys, so verso can't delete {} from it",
+                self.display()
+            );
         }
         // One whose reply was lost: the server knows its document.
-        for sent in owner_keys::unmatched(&self.url)? {
-            let found = owner_keys::document_of(&cli::graphql_url(&self.url), &sent.key).await;
-            match found {
-                Ok(Some(id)) if id == self.doc_id => return Ok(Some(sent.key)),
+        for sent in unmatched {
+            match owner_keys::document_of(&url, &sent.key).await {
+                Ok(Some(id)) if id == self.doc_id => {
+                    // Before the deletion, whose reply can be lost too. The
+                    // server then no longer says which document it was.
+                    owner_keys::set_document(&sent.key, &id)?;
+                    return Ok(Some(sent));
+                }
                 Ok(_) => {}
                 Err(e) if e.is::<DocumentDeleted>() => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(None)
+        Ok(known)
     }
 
     /// Delete it from the server. Returns false if it already was.
@@ -102,7 +125,7 @@ impl Shared {
         }
     }
 
-    /// Stop syncing the copies here, and forget the key.
+    /// Stop syncing the copies here, and note that the key is used up.
     fn clean_up(&self, key: &OwnerKey) -> Result<()> {
         // For other copies on this machine.
         cli::note_deleted(&self.url, &self.doc_id);
@@ -111,39 +134,53 @@ impl Shared {
                 .context("the document was deleted, but its remote is still in the config")?;
             index::upsert(&store.working_copy_path(), &store.stem, None, None);
         }
-        owner_keys::forget(key).context("the document was deleted, but its key is still there")
+        if let Err(e) = owner_keys::note_deleted(key) {
+            // Harmless: only this document has the key.
+            eprintln!("warning: could not save that the document was deleted: {e:#}");
+        }
+        Ok(())
     }
 
     fn remove_remotes(&self, store: &Store) -> Result<()> {
         let _guard = store.lock()?;
-        for (name, remote) in store.read_config()?.remotes {
-            if remote.doc_id == self.doc_id && cli::same_server_url(&remote.url, &self.url) {
-                store.remove_remote(&name)?;
-            }
+        for name in self.remotes(store)? {
+            store.remove_remote(&name)?;
         }
         Ok(())
+    }
+
+    /// The names of the remotes of `store` that are this document.
+    fn remotes(&self, store: &Store) -> Result<Vec<String>> {
+        let remotes = store.read_config()?.remotes.into_iter();
+        let is_this = |remote: &RemoteConfig| {
+            remote.doc_id == self.doc_id && cli::same_server_url(&remote.url, &self.url)
+        };
+        let of_this = remotes.filter(|(_, remote)| is_this(remote));
+        Ok(of_this.map(|(name, _)| name).collect())
     }
 }
 
 pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bool) -> Result<()> {
     let shared = Shared::find(target, remote)?;
     let name = shared.display();
-    let Some(key) = shared.key().await? else {
+    let Some(saved) = shared.key().await? else {
         bail!(
             "the owner key of {name} isn't in {}. Only whoever shared a document has its key, and \
-             nobody can delete it without\n  hint: if you shared it from another computer, run \
-             this there, or copy the key from that computer's file",
+             verso can't delete it without. Documents that were shared with an older verso, or \
+             on a server without owner keys, have no key\n  hint: if you shared it from another \
+             computer, run this there, or copy the key from that computer's file",
             owner_keys::display_path()
         );
     };
+    let key = &saved.key;
     if !yes {
         let stdin = std::io::stdin();
         let is_tty = stdin.is_terminal() && std::io::stderr().is_terminal();
         let file = shared.copy.as_ref().map(|(_, file)| file.as_path());
-        confirm(&name, file, is_tty, &mut stdin.lock())?;
+        confirm(&name, &shared_as(&saved), file, is_tty, &mut stdin.lock())?;
     }
-    let was_there = shared.delete(&key).await?;
-    shared.clean_up(&key)?;
+    let was_there = shared.delete(key).await?;
+    shared.clean_up(key)?;
     if !quiet {
         match was_there {
             true => println!("Deleted {name}"),
@@ -157,12 +194,29 @@ pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bo
     Ok(())
 }
 
-/// Ask before the document `name` is deleted.
-fn confirm(name: &str, file: Option<&Path>, is_tty: bool, input: &mut dyn BufRead) -> Result<()> {
+/// What was shared, from the key's entry. The file at hand can't be trusted for
+/// that: a folder from somebody else can name any document in its config.
+fn shared_as(saved: &Saved) -> String {
+    let name = saved.name.as_deref().map(|name| format!(" as {name}"));
+    let date = saved.created_at.as_deref().and_then(|at| at.get(..10));
+    let date = date.map(|date| format!(" on {date}"));
+    let how = name.unwrap_or_default() + &date.unwrap_or_default();
+    printable(&format!("You shared it{how}.")).to_string()
+}
+
+/// Ask before the document `name`, which was `shared_as`, is deleted.
+fn confirm(
+    name: &str,
+    shared_as: &str,
+    file: Option<&Path>,
+    is_tty: bool,
+    input: &mut dyn BufRead,
+) -> Result<()> {
     if !is_tty {
         bail!("refusing to delete {name} without confirmation; pass --yes to delete it");
     }
     eprintln!("This deletes {name} for everyone, and can't be undone.");
+    eprintln!("{shared_as}");
     eprintln!("{COPIES_REMAIN}.");
     if let Some(file) = file {
         eprintln!("{} and its history stay here.", file.display());
@@ -182,10 +236,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_the_question_says_what_was_shared() {
+        let key = owner_keys::create("https://x", "head", "plan.md").unwrap();
+        let saved = |name: Option<&str>, at: Option<&str>| Saved {
+            key: key.clone(),
+            initial_head: None,
+            name: name.map(String::from),
+            created_at: at.map(String::from),
+        };
+        let text = shared_as(&saved(Some("plan.md"), Some("2026-12-29T10:00:00Z")));
+        assert_eq!(text, "You shared it as plan.md on 2026-12-29.");
+        assert!(!shared_as(&saved(Some("a\x1b[2J.md"), None)).contains('\x1b'));
+        assert_eq!(shared_as(&saved(None, Some("é"))), "You shared it.");
+    }
+
+    #[test]
     fn test_only_a_yes_deletes() {
         let ask = |is_tty, answer: &str| {
             confirm(
                 "https://x/d/1",
+                "You shared it.",
                 None,
                 is_tty,
                 &mut answer.to_string().as_bytes(),

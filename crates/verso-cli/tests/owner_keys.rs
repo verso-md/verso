@@ -54,6 +54,8 @@ struct State {
     trouble: Trouble,
     /// Whether it can't say what it supports.
     is_unwell: bool,
+    /// Whether the next answer to `deleteDocument` is lost.
+    is_deletion_lost: bool,
     /// The body of every request.
     requests: Vec<Value>,
 }
@@ -131,8 +133,8 @@ impl Server {
 
     fn delete(&self, id: &str, key: &str) -> Value {
         let query =
-            "mutation D($id: ID!, $k: String!) { deleteDocument(id: $id, ownerKey: $k) { id } }";
-        self.post(query, json!({ "id": id, "k": key }))
+            "mutation D($id: ID!, $ownerKey: String!) { deleteDocument(id: $id, ownerKey: $ownerKey) { id } }";
+        self.post(query, json!({ "id": id, "ownerKey": key }))
     }
 
     /// The only document's ID.
@@ -165,7 +167,9 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
     let vars = &req["variables"];
     if query.contains("capabilities") {
         if state.is_unwell {
-            return (StatusCode::BAD_GATEWAY, "try later").into_response();
+            // Like a proxy that shows the request, or says where it failed.
+            let page = json!({ "errors": [{ "message": query, "path": ["capabilities"] }] });
+            return (StatusCode::BAD_GATEWAY, page.to_string()).into_response();
         }
         let data = json!({ "capabilities": { "features": ["ownerKeys"] } });
         return axum::Json(json!({ "data": data })).into_response();
@@ -234,6 +238,9 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
             let doc = state.docs.remove(&id).unwrap();
             state.deleted.insert(id.clone());
             state.spent.extend(doc.key_hash);
+            if std::mem::take(&mut state.is_deletion_lost) {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
             json!({ "deleteDocument": { "id": id } })
         }
     };
@@ -423,12 +430,14 @@ fn whoever_shared_a_document_can_delete_it() {
     assert_eq!(std::fs::read(user.path("work/doc.md")).unwrap(), before);
     assert_eq!(user.ok(&["log", "doc.md"]), log);
     assert!(!user.config().contains(&id), "{}", user.config());
-    assert_eq!(user.key_file(), "");
+    // The key is kept, as the server could be wrong.
+    assert_eq!(user.keys()[0]["key"], keys[0]["key"]);
+    assert!(user.keys()[0]["deleted_at"].is_string());
 
     // Sharing again makes another document, with another key.
     user.share(&server);
     assert_ne!(server.only_doc(), id);
-    assert_ne!(user.keys()[0]["key"], keys[0]["key"]);
+    assert_ne!(user.keys()[1]["key"], keys[0]["key"]);
 
     // Moving the document doesn't matter.
     std::fs::rename(user.path("work"), user.path("moved")).unwrap();
@@ -474,8 +483,11 @@ fn a_document_that_is_already_deleted_is_cleaned_up() {
     server.delete(&id, user.keys()[0]["key"].as_str().unwrap());
     let out = user.ok(&["unshare", "doc.md", "--yes"]);
     assert!(out.contains("already been deleted"), "{out}");
-    assert_eq!(user.key_file(), "");
+    assert!(user.keys()[0]["deleted_at"].is_string());
     assert!(!user.config().contains(&id));
+    // Also by its link, with nothing left to clean up.
+    let out = user.ok(&["unshare", &format!("{}/d/{id}", server.url), "--yes"]);
+    assert!(out.contains("already been deleted"), "{out}");
 }
 
 // ---------------------------------------------------------------------------
@@ -494,7 +506,34 @@ fn a_server_without_owner_keys_never_gets_one() {
     let sent = json!(server.state().requests).to_string();
     assert!(!sent.contains("verso_owner_"), "{sent}");
     let out = user.fails(&["unshare", "doc.md", "--yes"]);
-    assert!(out.contains("owner key"), "{out}");
+    assert!(out.contains("with an older verso"), "{out}");
+    assert!(user
+        .ok(&["share", "doc.md", "--server", &server.url])
+        .contains(&server.url));
+
+    // Not even if there is a key, such as from before the server was replaced.
+    let id = server.only_doc();
+    let entry = json!({
+        "key": format!("verso_owner_{}", "5".repeat(64)), "url": server.url, "doc_id": id,
+        "initial_head": "x", "created_at": "2026-01-01T00:00:00Z",
+    });
+    let mut unknown = entry.clone();
+    unknown["doc_id"] = Value::Null;
+    for entry in [entry, unknown] {
+        std::fs::write(user.path(KEY_FILE), entry.to_string()).unwrap();
+        let out = user.fails(&["unshare", "doc.md", "--yes"]);
+        assert!(out.contains("doesn't have owner keys"), "{out}");
+    }
+    let sent = json!(server.state().requests).to_string();
+    assert!(!sent.contains("verso_owner_"), "{sent}");
+}
+
+/// Also with `--quiet`, as it can't be made up for later.
+#[test]
+fn a_missing_key_is_always_mentioned() {
+    let (server, user) = (Server::old(), User::with_doc());
+    let out = user.ok(&["--quiet", "share", "doc.md", "--server", &server.url]);
+    assert!(out.contains("doesn't have owner keys"), "{out}");
 }
 
 /// What a client from before owner keys sends still works, and gives the
@@ -535,11 +574,8 @@ fn a_server_that_cannot_answer_does_not_count_as_one_without_keys() {
     assert!(out.contains("nothing was shared"), "{out}");
     assert_eq!(server.state().created, 0);
     user.ok(&[&share[..], &["--no-owner-key"]].concat());
-    assert_eq!(server.state().docs[&server_id(&server)].key_hash, None);
-}
-
-fn server_id(server: &Server) -> String {
-    format!("document{:04}", server.state.lock().unwrap().created)
+    let id = server.only_doc();
+    assert_eq!(server.state().docs[&id].key_hash, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +602,7 @@ fn a_lost_reply_loses_neither_the_key_nor_the_document() {
         assert_eq!(user.keys().len(), 1);
         assert_eq!(user.keys()[0]["key"], key);
         assert_eq!(user.keys()[0]["doc_id"], id.as_str());
-        let head = &server.state().docs[&id].head;
+        let head = server.state().docs[&id].head.clone();
         assert!(user.ok(&["log", "doc.md"]).contains(&head[..8]));
         user.ok(&["unshare", "doc.md", "--yes"]);
         assert!(server.state().docs.is_empty());
@@ -580,11 +616,55 @@ fn a_document_with_a_lost_reply_can_be_deleted() {
     server.state().trouble = Trouble::LostReply;
     user.fails(&["share", "doc.md", "--server", &server.url]);
     let link = format!("{}/d/{}", server.url, server.only_doc());
-    user.ok(&["unshare", &link, "--yes"]);
+    // Not even if the reply to that is lost as well.
+    server.state().is_deletion_lost = true;
+    let out = user.fails(&["unshare", &link, "--yes"]);
+    assert!(out.contains("again to find out"), "{out}");
+    let out = user.ok(&["unshare", &link, "--yes"]);
+    assert!(out.contains("already been deleted"), "{out}");
     assert!(server.state().docs.is_empty());
     // Its key is of no more use.
     user.share(&server);
     server.only_doc();
+}
+
+/// `--no-owner-key` is what an error message suggests, so it doesn't make a
+/// second copy either.
+#[test]
+fn a_lost_reply_is_also_found_without_wanting_a_key() {
+    let (server, user) = (Server::new(), User::with_doc());
+    server.state().trouble = Trouble::LostReply;
+    let share = ["share", "doc.md", "--server", &server.url];
+    user.fails(&share);
+    let without = [&share[..], &["--no-owner-key"]].concat();
+    let out = user.ok(&without);
+    assert!(out.contains("an earlier `verso share`"), "{out}");
+    assert_eq!(server.state().created, 1);
+
+    // If the server can't say, the user has decided.
+    let user = User::with_doc();
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&share);
+    server.state().is_unwell = true;
+    let out = user.ok(&without);
+    assert!(out.contains("another copy"), "{out}");
+    assert_eq!(server.state().created, 3);
+}
+
+/// Somebody with the key can have deleted it since.
+#[test]
+fn a_document_deleted_after_a_lost_reply_is_shared_anew() {
+    let (server, user) = (Server::new(), User::with_doc());
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&["share", "doc.md", "--server", &server.url]);
+    let key = user.keys()[0]["key"].clone();
+    server.delete(&server.only_doc(), key.as_str().unwrap());
+    let out = user.share(&server);
+    assert!(out.contains("was deleted from the server since"), "{out}");
+    server.only_doc();
+    let keys = user.keys();
+    assert!(keys[0]["deleted_at"].is_string() && keys[0]["key"] == key);
+    assert_ne!(keys[1]["key"], key);
 }
 
 /// Another document doesn't take the key, or the document, of a lost reply.
@@ -662,8 +742,8 @@ fn the_daemon_stops_syncing_a_deleted_document() {
     user.share(&server);
     let id = server.only_doc();
     user.ok(&["daemon", "start"]);
-    user.commit("Sent by the daemon.");
     let head = server.state().docs[&id].head.clone();
+    user.commit("Sent by the daemon.");
     wait_for("the daemon's push", || {
         server.state().docs[&id].head != head
     });
@@ -693,13 +773,18 @@ fn the_daemon_stops_syncing_a_deleted_document() {
     assert!(user.ok(&["log", "doc.md"]).contains("edit"));
 }
 
-/// Same for `verso serve --sync`.
+/// Same for `verso serve --sync`, whoever deletes it.
 #[test]
 fn serve_stops_syncing_a_deleted_document() {
+    for is_here in [true, false] {
+        serve_stops_syncing(is_here);
+    }
+}
+
+fn serve_stops_syncing(is_deleted_here: bool) {
     let (server, user) = (Server::new(), User::with_doc());
     user.share(&server);
     let id = server.only_doc();
-    server.delete(&id, user.keys()[0]["key"].as_str().unwrap());
     let log_path = user.path("serve.log");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_verso"));
     let args = ["serve", "doc.md", "--no-open", "--port", "0", "--sync"];
@@ -723,9 +808,25 @@ fn serve_stops_syncing_a_deleted_document() {
     }
     let mut child = Killed(child);
     let log = || std::fs::read_to_string(&log_path).unwrap();
+    wait_for("a sync", || {
+        let requests = &server.state().requests;
+        let is_pull = |r: &Value| r["query"].as_str().unwrap().contains("pull(");
+        requests.iter().any(is_pull)
+    });
+    let why = match is_deleted_here {
+        true => {
+            user.ok(&["unshare", "doc.md", "--yes"]);
+            // One that was under way can still hear it from the server.
+            "sync: stopped: the "
+        }
+        false => {
+            server.delete(&id, user.keys()[0]["key"].as_str().unwrap());
+            "sync: stopped: the document was deleted"
+        }
+    };
     wait_for("the log", || {
         assert!(child.0.try_wait().unwrap().is_none(), "{}", log());
-        log().contains("sync: stopped: the document was deleted")
+        log().contains(why)
     });
     let count = server.state().requests.len();
     std::thread::sleep(Duration::from_secs(3));
@@ -767,8 +868,8 @@ fn the_key_is_only_in_its_file() {
     let key = user.keys()[0]["key"].as_str().unwrap().to_string();
     let id = server.only_doc();
     user.ok(&["daemon", "start"]);
-    user.commit("More.");
     let head = server.state().docs[&id].head.clone();
+    user.commit("More.");
     wait_for("the daemon's push", || {
         server.state().docs[&id].head != head
     });

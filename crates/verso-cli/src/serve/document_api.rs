@@ -4,6 +4,8 @@
 //! use the functions here too.
 
 use super::*;
+use crate::consent;
+use crate::sync::SyncTarget;
 use async_graphql::{EmptyMutation, EmptySubscription, Schema};
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
@@ -362,7 +364,12 @@ pub(super) async fn sync_status(
         // In the daemon, whether it syncs can change at any time.
         let is_synced = doc.is_background_synced.load(Ordering::Relaxed);
         if !is_synced {
-            snapshot = SyncStatus::Disabled { reason: None };
+            snapshot = match run_blocking_store(|| is_deleted(&doc.store)) {
+                true => SyncStatus::Stopped {
+                    reason: DELETED_REASON.to_string(),
+                },
+                false => SyncStatus::Disabled { reason: None },
+            };
         } else if matches!(snapshot, SyncStatus::Disabled { .. }) {
             snapshot = SyncStatus::Idle {
                 interval_millis: 0,
@@ -375,6 +382,7 @@ pub(super) async fn sync_status(
 
     let (state, last_synced_at, error) = match snapshot {
         SyncStatus::Disabled { .. } => (SyncStatusState::Disabled, None, None),
+        SyncStatus::Stopped { reason } => (SyncStatusState::Disabled, None, Some(reason)),
         SyncStatus::Idle { last_sync_at, .. } | SyncStatus::Synced { last_sync_at, .. } => {
             let compared = match &local_head {
                 Ok(local) => run_blocking_store(|| {
@@ -416,6 +424,13 @@ pub(super) async fn sync_status(
         last_synced_at,
         error,
     }
+}
+
+/// Whether the server said that the document was deleted from it. False if that
+/// can't be read, as it only explains why there is no sync.
+fn is_deleted(store: &Store) -> bool {
+    let target = store.read_config().ok().as_ref().and_then(SyncTarget::of);
+    target.is_some_and(|t| consent::of(&t.url, &t.doc_id).is_ok_and(|c| c.is_deleted))
 }
 
 /// The state of a sync that went well, going by the two heads: there can be commits to

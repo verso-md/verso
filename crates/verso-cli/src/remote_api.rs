@@ -41,7 +41,7 @@ operations! {
     "#;
 
     /// Has a secret in its variables, as `DELETE_DOCUMENT` and, with an owner
-    /// key, `CREATE_DOCUMENT` do (`owner_keys::is_in`).
+    /// key, `CREATE_DOCUMENT` do (`owner_keys::in_variables`).
     GET_DOCUMENT_BY_OWNER_KEY = r#"
         query GetDocumentByOwnerKey($ownerKey: String!) {
             documentByOwnerKey(ownerKey: $ownerKey) { id }

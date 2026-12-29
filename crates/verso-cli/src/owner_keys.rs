@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::cli::{graphql_post, same_server_url, validate_doc_id};
+use crate::cli::{graphql_post, same_server_url, validate_doc_id, warn_once, ServerError};
 use crate::serve::redact_url_userinfo;
 use crate::{home, remote_api};
 
@@ -59,8 +59,23 @@ impl std::fmt::Debug for OwnerKey {
     }
 }
 
-/// `text` without any owner key, whole or cut short.
-pub(crate) fn redact(text: &str) -> String {
+/// `text` without any owner key, whole or cut short, and without any longer
+/// part of `key` on its own.
+pub(crate) fn redact(text: &str, key: &str) -> String {
+    hide_digits(&hide_prefixed(text), key.trim_start_matches(PREFIX))
+}
+
+/// [`redact`] for every string in `value`: there, nothing is escaped.
+pub(crate) fn redact_json(value: &mut Value, key: &str) {
+    match value {
+        Value::String(text) => *text = redact(text, key),
+        Value::Array(items) => items.iter_mut().for_each(|v| redact_json(v, key)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| redact_json(v, key)),
+        _ => {}
+    }
+}
+
+fn hide_prefixed(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(PREFIX) {
@@ -71,21 +86,59 @@ pub(crate) fn redact(text: &str) -> String {
     out + rest
 }
 
-/// Whether the variables of a request have an owner key.
-pub(crate) fn is_in(variables: &Value) -> bool {
-    variables.get("ownerKey").is_some() || variables.pointer("/input/ownerKey").is_some()
+fn hide_digits(text: &str, digits: &str) -> String {
+    /// So many digits in a row are the same only if they are from the key.
+    const PART: usize = 12;
+    let is_part = |run: &str| {
+        let run = run.to_ascii_lowercase();
+        let mut parts = run.as_bytes().windows(PART);
+        parts.any(|part| digits.as_bytes().windows(PART).any(|d| d == part))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+        let (before, run) = rest.split_at(at);
+        let end = run.find(|c: char| !c.is_ascii_hexdigit());
+        let (run, after) = run.split_at(end.unwrap_or(run.len()));
+        out.push_str(before);
+        out.push_str(if is_part(run) { "<owner key>" } else { run });
+        rest = after;
+    }
+    out + rest
+}
+
+/// The owner key in the variables of a request, if they have one.
+pub(crate) fn in_variables(variables: &Value) -> Option<&str> {
+    let key = variables.get("ownerKey");
+    key.or_else(|| variables.pointer("/input/ownerKey"))?
+        .as_str()
 }
 
 // ---------------------------------------------------------------------------
 // The file
 // ---------------------------------------------------------------------------
 
-/// A key whose document isn't known: the server's reply is still to come, or
-/// was lost.
-pub(crate) struct Unmatched {
+/// A key and what is saved with it.
+pub(crate) struct Saved {
     pub(crate) key: OwnerKey,
     /// The revision that was shared.
-    pub(crate) initial_head: String,
+    pub(crate) initial_head: Option<String>,
+    /// The name of the file that was shared.
+    pub(crate) name: Option<String>,
+    /// When it was shared.
+    pub(crate) created_at: Option<String>,
+}
+
+impl Saved {
+    fn of(entry: &Value) -> Option<Self> {
+        let text = |field: &str| entry[field].as_str().map(String::from);
+        Some(Saved {
+            key: key_of(entry)?,
+            initial_head: text("initial_head"),
+            name: text("name"),
+            created_at: text("created_at"),
+        })
+    }
 }
 
 /// Where the keys are, for people to read.
@@ -94,8 +147,9 @@ pub(crate) fn display_path() -> String {
 }
 
 /// Make a key for a document about to be created on the server `url` with the
-/// revision `initial_head`, and save it.
-pub(crate) fn create(url: &str, initial_head: &str) -> Result<OwnerKey> {
+/// revision `initial_head`, and save it. `name` is the document's file name, for
+/// the user to recognize it by.
+pub(crate) fn create(url: &str, initial_head: &str, name: &str) -> Result<OwnerKey> {
     let key = OwnerKey::generate()?;
     let line = json!({
         "key": key.expose(),
@@ -103,6 +157,7 @@ pub(crate) fn create(url: &str, initial_head: &str) -> Result<OwnerKey> {
         "url": redact_url_userinfo(url),
         "doc_id": null,
         "initial_head": initial_head,
+        "name": name,
         "created_at": crate::time::now_iso8601(),
     });
     edit(|lines| lines.push(line.to_string()))?;
@@ -111,52 +166,52 @@ pub(crate) fn create(url: &str, initial_head: &str) -> Result<OwnerKey> {
 
 /// Save that `key` is for the document `doc_id`.
 pub(crate) fn set_document(key: &OwnerKey, doc_id: &str) -> Result<()> {
+    set(key, "doc_id", doc_id)
+}
+
+/// Save that the server says the document of `key` was deleted. The key stays:
+/// a server that is wrong about that, or restored from a backup, must not cost
+/// the user their only way to delete the document.
+pub(crate) fn note_deleted(key: &OwnerKey) -> Result<()> {
+    set(key, "deleted_at", &crate::time::now_iso8601())
+}
+
+fn set(key: &OwnerKey, field: &str, text: &str) -> Result<()> {
     edit(|lines| {
         for line in lines {
             if let Some(mut value) = value_with(line, key) {
-                value["doc_id"] = doc_id.into();
+                value[field] = text.into();
                 *line = value.to_string();
             }
         }
     })
 }
 
-/// Delete `key`, whose document is gone.
-pub(crate) fn forget(key: &OwnerKey) -> Result<()> {
-    edit(|lines| lines.retain(|line| value_with(line, key).is_none()))
-}
-
 /// The key of the document `doc_id` on the server `url`, if it is here.
-pub(crate) fn find(url: &str, doc_id: &str) -> Result<Option<OwnerKey>> {
+pub(crate) fn find(url: &str, doc_id: &str) -> Result<Option<Saved>> {
     let entries = read()?;
-    let found = entries.into_iter().find(|(key_url, entry)| {
+    let mut of_document = entries.iter().filter(|(key_url, entry)| {
         entry["doc_id"] == doc_id && same_server_url(key_url, &redact_url_userinfo(url))
     });
-    Ok(found.and_then(|(_, entry)| key_of(&entry)))
+    Ok(of_document.find_map(|(_, entry)| Saved::of(entry)))
 }
 
-/// The keys for the server `url` whose documents aren't known.
-pub(crate) fn unmatched(url: &str) -> Result<Vec<Unmatched>> {
+/// The keys for the server `url` whose documents aren't known: the reply is
+/// still to come, or was lost.
+pub(crate) fn unmatched(url: &str) -> Result<Vec<Saved>> {
     let entries = read()?;
     let is_known = |key: &OwnerKey| {
         let mut entries = entries.iter();
-        entries.any(|(_, e)| e["doc_id"].is_string() && key_of(e).as_ref() == Some(key))
+        entries.any(|(_, e)| {
+            let is_settled = e["doc_id"].is_string() || e["deleted_at"].is_string();
+            is_settled && key_of(e).as_ref() == Some(key)
+        })
     };
-    let mut found = Vec::new();
-    for (key_url, entry) in &entries {
-        let Some(key) = key_of(entry).filter(|key| !is_known(key)) else {
-            continue;
-        };
-        if let Some(head) = entry["initial_head"].as_str() {
-            if same_server_url(key_url, &redact_url_userinfo(url)) {
-                found.push(Unmatched {
-                    key,
-                    initial_head: head.to_string(),
-                });
-            }
-        }
-    }
-    Ok(found)
+    let of_server = entries
+        .iter()
+        .filter(|(key_url, _)| same_server_url(key_url, &redact_url_userinfo(url)));
+    let saved = of_server.filter_map(|(_, entry)| Saved::of(entry));
+    Ok(saved.filter(|saved| !is_known(&saved.key)).collect())
 }
 
 fn key_of(entry: &Value) -> Option<OwnerKey> {
@@ -183,18 +238,41 @@ fn read() -> Result<Vec<(String, Value)>> {
 
 /// Never shows what is in the file, not even in an error.
 fn read_file(path: &Path) -> Result<String> {
-    // It may have been copied here from another computer.
-    #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(path) {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(0o600));
-        }
-    }
-    match std::fs::read_to_string(path) {
+    let read = || {
+        let file = std::fs::File::open(path)?;
+        #[cfg(unix)]
+        keep_private(path, &file)?;
+        std::io::read_to_string(file)
+    };
+    match read() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         result => result.with_context(|| format!("failed to read {}", display_path())),
     }
+}
+
+/// Let only the user read `file`, opened at `path`: it may have been copied here
+/// from another computer.
+#[cfg(unix)]
+fn keep_private(path: &Path, file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let is_open = |meta: &std::fs::Metadata| meta.permissions().mode() & 0o077 != 0;
+    let meta = file.metadata()?;
+    if !is_open(&meta) {
+        return Ok(());
+    }
+    // Not through a link, which could lead root to any file.
+    let entry = std::fs::symlink_metadata(path)?;
+    if (entry.dev(), entry.ino()) == (meta.dev(), meta.ino()) {
+        let _ = file.set_permissions(PermissionsExt::from_mode(0o600));
+    }
+    if is_open(&file.metadata()?) {
+        warn_once(format!(
+            "other users of this computer may be able to read {}, whose keys can delete your \
+             shared documents; run `chmod 600` on it",
+            display_path()
+        ));
+    }
+    Ok(())
 }
 
 /// Change the lines of the file. What isn't changed is kept as it is, also
@@ -207,8 +285,26 @@ fn edit(change: impl FnOnce(&mut Vec<String>)) -> Result<()> {
 
 fn write_in(dir: &Path, change: impl FnOnce(&mut Vec<String>)) -> Result<()> {
     home::create_state_dir(dir)?;
-    let _lock = verso_core::store::lock_file(&dir.join(LOCK_FILE))?;
+    let lock = dir.join(LOCK_FILE);
+    // Only a new file, which can't be a link to another.
+    let new = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock);
+    if let Ok(file) = new {
+        home::give_to_owner_of(dir, &file);
+    }
+    let _lock = verso_core::store::lock_file(&lock)?;
     let path = dir.join(FILE);
+    #[cfg(unix)]
+    if path.is_symlink() {
+        use std::os::unix::fs::MetadataExt;
+        // Root must not write wherever the directory's owner says.
+        let me = tempfile::tempfile_in(dir)?.metadata()?.uid();
+        if std::fs::metadata(dir)?.uid() != me {
+            bail!("it is a link, and the directory it is in belongs to another user");
+        }
+    }
     let mut lines: Vec<String> = read_file(&path)?.lines().map(String::from).collect();
     change(&mut lines);
     let mut text = lines.join("\n");
@@ -243,7 +339,7 @@ pub(crate) async fn is_supported(graphql_url: &str) -> Result<bool> {
     let answer = graphql_post(graphql_url, remote_api::GET_FEATURES, json!({})).await;
     let data = match answer {
         // As from any server that doesn't know the field.
-        Err(e) if format!("{e:#}").contains("capabilities") => return Ok(false),
+        Err(e) if e.downcast_ref().is_some_and(is_unknown_field) => return Ok(false),
         answer => answer.context("could not ask the server whether it has owner keys")?,
     };
     let features = data.pointer("/capabilities/features");
@@ -251,7 +347,12 @@ pub(crate) async fn is_supported(graphql_url: &str) -> Result<bool> {
     Ok(features.is_some_and(|names| names.iter().any(|name| name == FEATURE)))
 }
 
-/// The ID of the document that was created with `key`, if there is one.
+fn is_unknown_field(e: &ServerError) -> bool {
+    e.messages.iter().any(|m| m.contains("capabilities"))
+}
+
+/// The ID of the document that was created with `key`, if there is one. Only for
+/// a server that [`is_supported`].
 pub(crate) async fn document_of(graphql_url: &str, key: &OwnerKey) -> Result<Option<String>> {
     let variables = json!({ "ownerKey": key.expose() });
     let data = graphql_post(
@@ -284,15 +385,16 @@ mod tests {
     #[test]
     fn test_keys_are_found_by_server_and_document() {
         const URL: &str = "https://me:password@keys.example/";
-        let key = create(URL, "head1").unwrap();
+        let key = create(URL, "head1", "doc.md").unwrap();
         assert!(find(URL, "doc1").unwrap().is_none());
         let waiting = unmatched("https://keys.example").unwrap();
         assert_eq!(waiting.len(), 1);
-        assert!(waiting[0].key == key && waiting[0].initial_head == "head1");
+        assert!(waiting[0].key == key && waiting[0].initial_head.as_deref() == Some("head1"));
         assert!(unmatched("https://other.example").unwrap().is_empty());
 
         set_document(&key, "doc1").unwrap();
-        assert!(find("https://KEYS.example", "doc1").unwrap() == Some(key.clone()));
+        let saved = find("https://KEYS.example", "doc1").unwrap().unwrap();
+        assert!(saved.key == key && saved.name.as_deref() == Some("doc.md"));
         assert!(find("https://keys.example", "doc2").unwrap().is_none());
         assert!(find("http://keys.example", "doc1").unwrap().is_none());
         assert!(unmatched(URL).unwrap().is_empty());
@@ -306,13 +408,17 @@ mod tests {
         let early = text.replace("\"doc1\"", "null");
         std::fs::write(path(), format!("{early}{text}{{\"new\":1}}\nnot JSON")).unwrap();
         assert!(unmatched(URL).unwrap().is_empty());
-        let other = create(URL, "head2").unwrap();
+        let other = create(URL, "head2", "doc.md").unwrap();
         assert!(other != key);
-        forget(&key).unwrap();
-        assert!(find(URL, "doc1").unwrap().is_none());
+        assert_eq!(unmatched(URL).unwrap().len(), 1);
+        // Kept, but not used for another document.
+        note_deleted(&other).unwrap();
+        assert!(unmatched(URL).unwrap().is_empty());
+        note_deleted(&key).unwrap();
+        assert!(find(URL, "doc1").unwrap().unwrap().key == key);
         let text = std::fs::read_to_string(path()).unwrap();
         assert!(text.contains("{\"new\":1}\nnot JSON\n"), "{text}");
-        forget(&other).unwrap();
+        assert!(text.contains(other.expose()));
     }
 
     #[cfg(unix)]
@@ -335,6 +441,10 @@ mod tests {
         write_in(tmp.path(), |lines| lines.push("{}".into())).unwrap();
         assert!(file.is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}\n{}\n");
+        // Only its owner says who can read a file elsewhere.
+        std::fs::set_permissions(&real, PermissionsExt::from_mode(0o644)).unwrap();
+        read_file(&file).unwrap();
+        assert_eq!(mode(), 0o644);
     }
 
     #[test]
@@ -345,7 +455,20 @@ mod tests {
         assert!(OwnerKey::parse(&key.expose()[1..]).is_none());
         assert_eq!(format!("{key:?}"), "OwnerKey(hidden)");
         let text = format!("bad \"{}\", or {}", key.expose(), &key.expose()[..30]);
-        assert_eq!(redact(&text), "bad \"<owner key>\", or <owner key>");
-        assert_eq!(redact("nothing"), "nothing");
+        let hidden = |text: &str| redact(text, key.expose());
+        assert_eq!(hidden(&text), "bad \"<owner key>\", or <owner key>");
+        // Digits without the prefix, whatever is around them.
+        let digits = &key.expose()[PREFIX.len()..];
+        let text = format!("é{}é, 0x{}, {}", &digits[20..40], digits, &digits[..4]);
+        let shown = format!("é<owner key>é, 0x<owner key>, {}", &digits[..4]);
+        assert_eq!(hidden(&text), shown);
+        assert_eq!(hidden(&digits.to_uppercase()), "<owner key>");
+        for text in ["nothing", "", &"0123456789abcdef".repeat(4)] {
+            assert_eq!(hidden(text), text);
+        }
+        let mut answer = json!({ "errors": [{ "message": key.expose() }], "n": 1 });
+        redact_json(&mut answer, key.expose());
+        let shown = json!({ "errors": [{ "message": "<owner key>" }], "n": 1 });
+        assert_eq!(answer, shown);
     }
 }

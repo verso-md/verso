@@ -42,6 +42,9 @@ the owner key, in `~/.verso/owner-keys.jsonl`. Nobody can recover a lost key, so
 back the file up, and add its lines to the same file on another computer to
 delete documents from there. Don't pass it on.
 
+Documents that were shared with an older verso, or on a server without owner
+keys, have no key, so `unshare` can't delete them.
+
 ## Send and fetch changes
 
 ```

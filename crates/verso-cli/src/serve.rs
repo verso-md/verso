@@ -818,6 +818,8 @@ pub(crate) enum SyncStatus {
         /// Optional human-readable reason (e.g. "no remote configured").
         reason: Option<String>,
     },
+    /// Sync ended, as it can't work any more. Pages show the reason.
+    Stopped { reason: String },
     /// Sync is running normally.
     Idle {
         interval_millis: u64,
@@ -4123,7 +4125,8 @@ async fn start_sync_task(
 }
 
 /// Sync `doc` every `interval`, and when `head_changed_rx` says HEAD changed.
-/// Ends if the document was deleted from the remote.
+/// Ends if the document was deleted from the remote, or the remote was removed
+/// from its config, as `verso unshare` does.
 async fn run_sync_loop(
     doc: Arc<DocRuntime>,
     remote_name: String,
@@ -4149,7 +4152,7 @@ async fn run_sync_loop(
             }
         }
         sync_once(&doc, &remote_name, interval, &mut progress).await;
-        if progress.is_deleted {
+        if progress.is_stopped {
             return;
         }
     }
@@ -4166,8 +4169,8 @@ struct SyncProgress {
     /// Why the last sync was held back, so that is logged once, not on every
     /// poll.
     held: Option<String>,
-    /// The remote says that the document was deleted, so no other sync can work.
-    is_deleted: bool,
+    /// No other sync can work.
+    is_stopped: bool,
 }
 
 /// Sync `doc` with its remote, and record and broadcast the outcome.
@@ -4234,10 +4237,16 @@ async fn sync_once(
         }
         Err(e) if e.is::<crate::cli::DocumentDeleted>() => {
             eprintln!("sync: stopped: {}", crate::cli::DocumentDeleted);
-            progress.is_deleted = true;
-            SyncStatus::Disabled {
-                reason: Some("the document was deleted from the remote".to_string()),
+            progress.is_stopped = true;
+            SyncStatus::Stopped {
+                reason: DELETED_REASON.to_string(),
             }
+        }
+        Err(_) if is_remote_gone(&doc.store, remote_name) => {
+            let reason = format!("the remote '{remote_name}' was removed from the document");
+            eprintln!("sync: stopped: {reason}");
+            progress.is_stopped = true;
+            SyncStatus::Stopped { reason }
         }
         Err(e) => {
             // Log the full chained error for operators, but only expose a
@@ -4258,6 +4267,15 @@ async fn sync_once(
         }
     };
     *doc.sync.write().await = status;
+}
+
+/// Why a deleted document isn't synced, for its page.
+const DELETED_REASON: &str =
+    "the document was deleted from its server. This copy and its history stay here";
+
+fn is_remote_gone(store: &Store, name: &str) -> bool {
+    let config = store.read_config();
+    config.is_ok_and(|config| !config.remotes.contains_key(name))
 }
 
 /// What a sync did to HEAD, in a line. `None` if it didn't move.

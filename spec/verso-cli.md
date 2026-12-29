@@ -96,8 +96,8 @@ It comes from the document's config and `state.db` alone. `verso status` MUST NO
 |--------|-------|---------|
 | No remote, or the one it would sync with has no `doc_id` | `not syncing` | `verso share`, with `--remote` unless that remote is `origin` |
 | Archived | `not syncing` | `verso open`, for the home page |
-| Excluded | `paused` | `verso daemon include` |
 | The document was deleted from its server | `not syncing` | |
+| Excluded | `paused` | `verso daemon include` |
 | The user chose to keep it local | `not uploading`, or `not syncing` if this machine hasn't used the remote | `verso daemon allow` |
 | This machine hasn't used the remote | `not syncing` | `verso daemon allow` |
 | `auto_push = false`, for the document or the remote | `not uploading` | `verso push`, which sends the changes once; the line names the config that has the setting |
@@ -188,24 +188,24 @@ Servers chosen by rules 1–3 are explicit choices and MUST NOT prompt. `--quiet
 
 After the document is created, implementations MUST record the server URL and returned `doc_id` in the remote (spec §6.3). If the returned `doc_id` is not valid (protocol §3.1), they MUST instead fail without writing the remote, and the error SHOULD say that the document was created and that sharing again would create another. If the returned `head` is missing or isn't the revision sent (protocol §3.2), they MUST write the remote and then fail, so that sharing again pushes to the same document. If the remote already existed without a `doc_id`, its `url` is replaced by the server the document was created on.
 
-**Owner key.** If the server has owner keys (protocol §3.6), `verso share` makes one for each document it creates, so that the user can delete the document later with `verso unshare`. It asks the server first, saves the key, and only then creates the document. Unless `--quiet` is given, it then says on stderr where the key is, or that the server doesn't have owner keys.
+**Owner key.** If the server has owner keys (protocol §3.6), `verso share` makes one for each document it creates, so that the user can delete the document later with `verso unshare`. It asks the server first, saves the key, and only then creates the document. It then says on stderr where the key is, unless `--quiet` is given, or that the server doesn't have owner keys, also with `--quiet`.
 
 - If the key can't be saved, or the server can't say whether it has owner keys, implementations MUST fail without sharing anything, and the error MUST say so. With `--no-owner-key`, the document is shared without a key, and can't be deleted with `verso unshare`.
-- If the reply to an earlier `verso share` was lost, the next one to the same server finds the document by its key, and pushes to it instead of creating another (protocol §3.6).
+- If the reply to an earlier `verso share` was lost, the next one to the same server finds the document by its key, and pushes to it instead of creating another (protocol §3.6). So does one with `--no-owner-key`, but if it can't find out, it warns and shares the document.
 - A document that already has a `doc_id` never gets a key.
 
 ## `verso unshare <target> [--remote <name>] [--yes]`
 
 Delete a shared document from its server. `<target>` is `<stem>.md` or the document's share URL. `--remote` names the remote to delete it from (default: `origin`), and MUST NOT be given with a URL.
 
-This needs the document's owner key (protocol §3.6), which `verso share` saved. Without it, the command fails: having the link, or a copy, is not enough. Documents that were shared before the server or the CLI had owner keys don't have one.
+This needs the document's owner key (protocol §3.6), which `verso share` saved. Without it, the command fails: having the link, or a copy, is not enough. Documents that were shared before the server or the CLI had owner keys don't have one, and can't get one. The command also fails, without sending the key, if the server doesn't have owner keys.
 
-- **It asks first,** and says that copies that other people have pulled remain. With `--yes` (`-y`) it doesn't ask. If stdin or stderr is not a terminal, it MUST fail without `--yes`.
+- **It asks first,** and says that copies that other people have pulled remain. It MUST also show the file name and date the document was shared with, from the key's entry: a folder from somebody else can name any document in its `config.toml`. With `--yes` (`-y`) it doesn't ask. If stdin or stderr is not a terminal, it MUST fail without `--yes`.
 - **What stays:** the file, its history, comments and suggestions, on this computer and wherever the document was pulled.
-- **What goes:** the document on the server, for everyone. Its link stops working. On this computer, the remotes that name the document are removed from its `config.toml`, so `verso share` can share it again, as a new document with a new link. The key is deleted.
+- **What goes:** the document on the server, for everyone. Its link stops working. On this computer, the remotes that name the document are removed from its `config.toml`, so `verso share` can share it again, as a new document with a new link. The key stays, marked as used up (`deleted_at`).
 - If the document had already been deleted, the command says so, and cleans up in the same way. So after a lost reply, run it again.
 
-**Where the keys are.** In `~/.verso/owner-keys.jsonl`, which only the user can read (`0600`). They are never in the `.verso.<stem>/` directory, a bundle, a log, an error message or a URL. Each line is a JSON object for one document, with its `key`, the server's `url`, the `doc_id`, the revision that was first shared (`initial_head`) and `created_at`. `doc_id` is `null` until the server's reply arrives. The document's path isn't in it, so moving or renaming the file changes nothing.
+**Where the keys are.** In `~/.verso/owner-keys.jsonl`, which only the user can read (`0600`). They are never in the `.verso.<stem>/` directory, a bundle, a log, an error message or a URL. Each line is a JSON object for one document, with its `key`, the server's `url`, the `doc_id`, the revision that was first shared (`initial_head`), the file name it had then (`name`) and `created_at`. Once the document is deleted, `deleted_at` is added. `doc_id` is `null` until the server's reply arrives. The name is only for people to recognize the document by: moving or renaming the file changes nothing. If other users can read the file, implementations MUST take that permission away, or warn if they can't.
 
 **Moving keys to another computer.** Copy the file, or add its lines to the file that is there:
 
@@ -217,7 +217,7 @@ scp ~/.verso/owner-keys.jsonl other-computer:keys.tmp
 
 Whoever has the file can delete these documents, so treat it like a password. Include it in your backups: **nobody can recover a lost key**, not even whoever runs the server, which has only a hash of it.
 
-**Deleted documents.** When the server says that a document was deleted (`DOCUMENT_DELETED`), `verso push`, `verso pull` and `verso share` fail and say so, and the daemon and `verso serve --sync` stop syncing it. The local copy and its history are kept. To share it again as a new document, remove the remote (`verso remote <stem>.md remove <name>`) and run `verso share`.
+**Deleted documents.** When the server says that a document was deleted (`DOCUMENT_DELETED`), `verso push`, `verso pull` and `verso share` fail and say so, and the daemon and `verso serve --sync` stop syncing it and say why in the browser. `verso serve --sync` also stops when the remote is removed, as `verso unshare` does. The local copy and its history are kept. To share it again as a new document, remove the remote (`verso remote <stem>.md remove <name>`) and run `verso share`.
 
 ## `verso push <stem>.md [<remote>]`
 

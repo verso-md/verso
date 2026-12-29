@@ -59,16 +59,17 @@ fn describe(store: &Store, file: &Path) -> Result<String> {
             "not syncing. Archived. To unarchive it, open the home page with: verso open".into(),
         );
     }
-    if index::is_excluded(store, Some(&config))? {
+    let url = redacted(&target.url);
+    let consent = consent::of(&target.url, &target.doc_id)?;
+    let state = UploadState::of(&target, consent);
+    if state != UploadState::Deleted && index::is_excluded(store, Some(&config))? {
         let include = command(&["daemon", "include"]);
         return Ok(format!(
             "paused. Excluded from syncing. To sync it again, run: {include}"
         ));
     }
-    let url = redacted(&target.url);
     let allow = command(&["daemon", "allow"]);
-    let consent = consent::of(&target.url, &target.doc_id)?;
-    Ok(match UploadState::of(&target, consent) {
+    Ok(match state {
         UploadState::Allowed => {
             format!("on. While the daemon runs, it syncs the document with {url}")
         }

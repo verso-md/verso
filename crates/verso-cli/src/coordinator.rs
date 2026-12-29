@@ -50,6 +50,8 @@ use crate::watch::{is_store_noise, DirWatch};
 const MAX_BATCH: usize = 100;
 /// How many documents sync at once, not counting ones the user asked for.
 const MAX_SYNCS: usize = 4;
+/// How many documents to ask one server about at once.
+const MAX_QUERIES: usize = 8;
 /// How long a remote may take to answer a query or a handshake.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a socket may be silent. The hosted server pings every 30 seconds.
@@ -143,6 +145,9 @@ pub(crate) struct Coordinator {
     /// Signalled after the machine was asleep.
     woke: Notify,
     permits: Semaphore,
+    /// When a server that left a document out of its answer was asked whether it
+    /// was deleted, by server and document ID. Not again until the next sweep.
+    asked_if_deleted: Mutex<HashMap<(String, String), Instant>>,
     /// Problems already logged, by what they are about.
     logged: Mutex<HashMap<String, String>>,
 }
@@ -162,6 +167,7 @@ impl Coordinator {
             check_soon: Notify::new(),
             woke: Notify::new(),
             permits: Semaphore::new(MAX_SYNCS),
+            asked_if_deleted: Mutex::default(),
             logged: Mutex::default(),
         }
     }
@@ -646,14 +652,13 @@ impl Coordinator {
                 return;
             }
         };
+        let missing = doc_ids.into_iter().filter(|id| !states.contains_key(*id));
+        let deleted = self.ask_if_deleted(server, missing).await;
         for (id, local) in docs {
             let Some(remote) = states.get(&local.target.doc_id) else {
-                // It says if the document was deleted, which is then recorded.
-                let target = &local.target;
-                let head = in_time(cli::query_server_head(&target.url, &target.doc_id)).await;
-                let error = match head {
-                    Err(e) if e.is::<cli::DocumentDeleted>() => e.to_string(),
-                    _ => "the server doesn't have this document".to_string(),
+                let error = match deleted.contains(&local.target.doc_id) {
+                    true => cli::DocumentDeleted.to_string(),
+                    false => "the server doesn't have this document".to_string(),
                 };
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
                 self.note_checked(id, local, since, Err(error));
@@ -685,6 +690,35 @@ impl Coordinator {
                 }
             }
         }
+    }
+
+    /// Which of the documents `ids` were deleted, going by what `server` says.
+    /// Asking also records that.
+    async fn ask_if_deleted(
+        &self,
+        server: &str,
+        ids: impl Iterator<Item = &str>,
+    ) -> HashSet<String> {
+        let mut queries = Vec::new();
+        {
+            let mut asked = self.asked_if_deleted.lock().unwrap();
+            asked.retain(|_, at| at.elapsed() < self.timing.sweep / 2);
+            for id in ids {
+                let key = (server.to_string(), id.to_string());
+                if asked.contains_key(&key) {
+                    continue;
+                }
+                asked.insert(key.clone(), Instant::now());
+                queries.push(async move {
+                    let (server, id) = key;
+                    let head = in_time(cli::query_server_head(&server, &id)).await;
+                    let is_deleted = head.is_err_and(|e| e.is::<cli::DocumentDeleted>());
+                    is_deleted.then_some(id)
+                });
+            }
+        }
+        let answers = futures_util::stream::iter(queries).buffer_unordered(MAX_QUERIES);
+        answers.filter_map(std::future::ready).collect().await
     }
 
     // -- Syncing -------------------------------------------------------------
