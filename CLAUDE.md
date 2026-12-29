@@ -57,6 +57,8 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 - `src/daemon.rs` — The local daemon behind `verso open` and `verso daemon`
 - `src/guard.rs` — Host, origin, token and session checks for both local servers
 - `src/consent.rs` — Which remotes the daemon may contact and upload to, as the user decided
+- `src/owner_keys.rs` — The owner keys of shared documents, in `~/.verso/owner-keys.jsonl` (protocol §3.6). They must not get anywhere else, so nothing may print one
+- `src/unshare.rs` — `verso unshare`: deletes a document from its server with its owner key
 - `src/coordinator.rs` — The daemon's background sync: which documents to sync and when (Active sockets, Cold sweeps, retries)
 - `src/sync.rs` — Syncs one document with its remote, safely enough to run unattended
 - `src/sync_line.rs` — The `Sync:` line of `verso status`: why background sync is held back, in the words of the home page

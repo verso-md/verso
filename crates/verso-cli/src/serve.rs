@@ -4123,6 +4123,7 @@ async fn start_sync_task(
 }
 
 /// Sync `doc` every `interval`, and when `head_changed_rx` says HEAD changed.
+/// Ends if the document was deleted from the remote.
 async fn run_sync_loop(
     doc: Arc<DocRuntime>,
     remote_name: String,
@@ -4148,6 +4149,9 @@ async fn run_sync_loop(
             }
         }
         sync_once(&doc, &remote_name, interval, &mut progress).await;
+        if progress.is_deleted {
+            return;
+        }
     }
 }
 
@@ -4162,6 +4166,8 @@ struct SyncProgress {
     /// Why the last sync was held back, so that is logged once, not on every
     /// poll.
     held: Option<String>,
+    /// The remote says that the document was deleted, so no other sync can work.
+    is_deleted: bool,
 }
 
 /// Sync `doc` with its remote, and record and broadcast the outcome.
@@ -4225,6 +4231,13 @@ async fn sync_once(
                 progress.held = report.message.clone();
             }
             SyncStatus::after(&report, interval_millis, last_sync_at, Some(last_event))
+        }
+        Err(e) if e.is::<crate::cli::DocumentDeleted>() => {
+            eprintln!("sync: stopped: {}", crate::cli::DocumentDeleted);
+            progress.is_deleted = true;
+            SyncStatus::Disabled {
+                reason: Some("the document was deleted from the remote".to_string()),
+            }
         }
         Err(e) => {
             // Log the full chained error for operators, but only expose a
@@ -5763,6 +5776,8 @@ impl IntoResponse for AppError {
             || crate::ops::is_dirty_working_copy(&self.0)
         {
             StatusCode::CONFLICT
+        } else if self.0.is::<crate::cli::DocumentDeleted>() {
+            StatusCode::GONE
         } else if self.0.downcast_ref::<ForbiddenError>().is_some() {
             StatusCode::FORBIDDEN
         } else if self.0.downcast_ref::<NotFoundError>().is_some() {

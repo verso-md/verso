@@ -54,9 +54,8 @@ pub struct ServerCapabilities(CapabilityFields);
 /// these and its own into a type with that name.
 #[derive(SimpleObject)]
 pub struct CapabilityFields {
-    /// The names of the features that this server has: those below that are true, and any
-    /// that were added to the API later. Clients can ask any server for this list,
-    /// whereas asking for a field that a server doesn't know makes the whole query fail.
+    /// The names of the features that this server has. Clients can ask any server for this
+    /// list, whereas asking for a field that a server doesn't know makes the whole query fail.
     features: Vec<String>,
     /// Clients can sync with this server: `createDocument`, `push` and `pull`.
     sync: bool,

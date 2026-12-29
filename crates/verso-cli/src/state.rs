@@ -49,6 +49,10 @@ CREATE TABLE remotes (
     PRIMARY KEY (url, doc_id)
 ) WITHOUT ROWID;
 ",
+    "
+ALTER TABLE remotes ADD COLUMN
+    is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1));
+",
 ];
 
 /// Commands on this machine have used the remotes of the documents that are in
@@ -163,16 +167,8 @@ fn create_file(home_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     match options.open(&path) {
-        Ok(_file) => {
-            // Root running verso on a user's state directory must not lock
-            // the user out of it.
-            #[cfg(unix)]
-            if let (Ok(dir), Ok(file)) = (std::fs::metadata(home_dir), _file.metadata()) {
-                use std::os::unix::fs::{fchown, MetadataExt};
-                if dir.uid() != file.uid() {
-                    let _ = fchown(&_file, Some(dir.uid()), Some(dir.gid()));
-                }
-            }
+        Ok(file) => {
+            home::give_to_owner_of(home_dir, &file);
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),

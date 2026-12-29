@@ -302,6 +302,9 @@ pub(crate) async fn sync_document_with(
         let remote = cli::read_remote(store, remote_name)?;
         if options.local_id.is_some() {
             let consent = consent::of(&remote.url, &remote.doc_id)?;
+            if consent.is_deleted {
+                return Err(cli::DocumentDeleted.into());
+            }
             // Without a `doc_id` there is no document to sync with, which the
             // fetch reports.
             anyhow::ensure!(

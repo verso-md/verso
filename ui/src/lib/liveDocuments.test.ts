@@ -32,6 +32,7 @@ describe('syncStatusOf', () => {
     ['conflict settled since', { syncState: 'CONFLICT', matchesRemote: true }, 'synced'],
     ['unreachable', { syncState: 'SYNCED', matchesRemote: true, syncError: 'x' }, 'offline'],
     ['excluded', { excluded: true, state: 'EXCLUDED', matchesRemote: true }, 'paused'],
+    ['deleted from its server', { upload: 'DELETED', syncError: 'x', matchesRemote: true }, 'deleted'],
     ['never used remote', { upload: 'UNKNOWN_REMOTE' }, 'unknown-remote'],
   ])('%s', (_, over, kind) => {
     expect(syncStatusOf(docOf(over))?.kind).toBe(kind);

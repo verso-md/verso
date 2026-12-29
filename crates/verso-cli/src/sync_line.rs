@@ -88,6 +88,9 @@ fn describe(store: &Store, file: &Path) -> Result<String> {
                  To allow uploads, run: {allow}"
             )
         }
+        UploadState::Deleted => format!(
+            "not syncing. The document was deleted from {url}. This copy and its history stay here"
+        ),
         UploadState::Off => {
             let push = verso_command(
                 &["push"],

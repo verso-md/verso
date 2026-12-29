@@ -34,6 +34,9 @@ error_codes! {
     RateLimited => "RATE_LIMITED",
     PullTooLarge => "PULL_TOO_LARGE",
     Conflict => "CONFLICT",
+    DocumentDeleted => "DOCUMENT_DELETED",
+    OwnerKeyRejected => "OWNER_KEY_REJECTED",
+    OwnerKeyInUse => "OWNER_KEY_IN_USE",
 }
 
 impl ErrorCode {

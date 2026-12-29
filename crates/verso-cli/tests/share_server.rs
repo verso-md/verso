@@ -136,6 +136,10 @@ impl MockServer {
                             let mut shared = shared.lock().unwrap();
                             let query = req["query"].as_str().unwrap();
                             let input = &req["variables"]["input"];
+                            if query.contains("capabilities") {
+                                // A server without owner keys (see owner_keys.rs).
+                                return axum::Json(json!({ "data": {} }));
+                            }
                             if query.contains("pull(") {
                                 return axum::Json(json!({ "data": { "pull": *shared } }));
                             }
@@ -278,7 +282,7 @@ fn server_flag_publishes_without_prompt() {
     let env = Env::new();
     let server = MockServer::start();
     let out = env.run_ok(&["share", "doc.md", "--server", &server.url]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     let err = stderr(&out);
     assert!(
         err.contains(&format!("Server: {} (from --server)", server.url)),
@@ -321,7 +325,7 @@ fn positional_url_publishes_without_prompt() {
     let env = Env::new();
     let server = MockServer::start();
     let out = env.run_ok(&["share", "doc.md", &server.url]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     assert!(stderr(&out).contains("(from the URL argument)"));
 }
 
@@ -331,7 +335,7 @@ fn configured_remote_publishes_without_prompt() {
     let server = MockServer::start();
     env.run_ok(&["remote", "doc.md", "add", "origin", &server.url]);
     let out = env.run_ok(&["share", "doc.md"]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     assert!(stderr(&out).contains("(from remote 'origin')"));
 }
 
@@ -345,7 +349,7 @@ fn verso_server_env_publishes_without_prompt() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     assert!(stderr(&out).contains("(from VERSO_SERVER)"));
 }
 
@@ -354,7 +358,7 @@ fn quiet_suppresses_server_line() {
     let env = Env::new();
     let server = MockServer::start();
     let out = env.run_ok(&["--quiet", "share", "doc.md", "--server", &server.url]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     assert_eq!(stderr(&out), "");
 }
 
@@ -396,7 +400,7 @@ fn server_flag_resolves_a_named_server() {
     let server = MockServer::start();
     env.user_config(&format!("[servers]\nlocal = \"{}\"\n", server.url));
     let out = env.run_ok(&["share", "doc.md", "--server", "local"]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     let err = stderr(&out);
     assert!(
         err.contains(&format!(
@@ -416,7 +420,7 @@ fn positional_name_resolves_a_named_server() {
     let server = MockServer::start();
     env.user_config(&format!("[servers]\nlocal = \"{}\"\n", server.url));
     let out = env.run_ok(&["share", "doc.md", "local"]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     assert!(stderr(&out).contains("(from the URL argument, server 'local')"));
 }
 
@@ -472,7 +476,7 @@ fn default_server_overrides_builtin_and_still_needs_confirmation() {
     assert_eq!(server.hits(), 0);
 
     let out = env.run_ok(&["share", "doc.md", "--yes"]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     assert!(
         stderr(&out).contains("(default_server in ~/.verso/config.toml, server 'local')"),
         "{}",
@@ -495,7 +499,7 @@ fn verso_server_env_beats_default_server() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(from_env.hits(), 1);
+    assert_eq!(from_env.creates(), 1);
     assert_eq!(default.hits(), 0);
     assert!(stderr(&out).contains("(from VERSO_SERVER, server 'envsrv')"));
 }
@@ -513,7 +517,7 @@ fn remote_beats_verso_server_and_default_server() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(remote.hits(), 1);
+    assert_eq!(remote.creates(), 1);
     assert_eq!(other.hits(), 0);
 }
 
@@ -529,7 +533,7 @@ fn server_flag_beats_default_server() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(flag.hits(), 1);
+    assert_eq!(flag.creates(), 1);
     assert_eq!(default.hits(), 0);
 }
 
@@ -571,7 +575,7 @@ fn positional_share_url_is_normalized_and_non_http_rejected() {
     let server = MockServer::start();
     let share_url = format!("{}/d/abc123/doc", server.url);
     let out = env.run_ok(&["share", "doc.md", &share_url]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     assert!(
         stderr(&out).contains(&format!("Server: {} (from the URL argument)", server.url)),
         "{}",
@@ -610,7 +614,7 @@ fn share_takes_only_the_server_from_a_link() {
     let server = MockServer::start();
     let link = format!("{}/base/d/a.b/doc", server.url);
     env.run_ok(&["share", "doc.md", &link]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
 }
 
 #[test]
@@ -654,14 +658,14 @@ fn malformed_user_config_is_not_read_when_not_needed() {
     env.user_config("default_server = \n");
     let server = MockServer::start();
     env.run_ok(&["share", "doc.md", "--server", &server.url]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
 
     let env = Env::new();
     env.user_config("default_server = \n");
     let server = MockServer::start();
     env.run_ok(&["remote", "doc.md", "add", "origin", &server.url]);
     env.run_ok(&["share", "doc.md"]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
 
     // A name does need it.
     let out = env.run(&["share", "doc.md", "--server", "local", "--remote", "other"]);
@@ -693,7 +697,7 @@ fn push_without_doc_id_names_the_remote_and_a_runnable_share() {
     assert_eq!(server.hits(), 0);
 
     env.run_ok(&["share", "doc.md", "--remote=work"]);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.creates(), 1);
     let config = std::fs::read_to_string(env.work.join(".verso.doc/config.toml")).unwrap();
     assert!(config.contains("mockdoc12345"), "{}", config);
 }

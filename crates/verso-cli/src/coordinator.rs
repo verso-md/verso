@@ -648,7 +648,13 @@ impl Coordinator {
         };
         for (id, local) in docs {
             let Some(remote) = states.get(&local.target.doc_id) else {
-                let error = "the server doesn't have this document".to_string();
+                // It says if the document was deleted, which is then recorded.
+                let target = &local.target;
+                let head = in_time(cli::query_server_head(&target.url, &target.doc_id)).await;
+                let error = match head {
+                    Err(e) if e.is::<cli::DocumentDeleted>() => e.to_string(),
+                    _ => "the server doesn't have this document".to_string(),
+                };
                 self.log_once(id, &format!("{}: {error}", self.name(id)));
                 self.note_checked(id, local, since, Err(error));
                 continue;

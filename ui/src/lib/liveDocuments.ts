@@ -170,7 +170,7 @@ export function followDocuments(
 const ITEMS_DELAY_MS = 500;
 
 export interface DocSyncStatus {
-  kind: 'synced' | 'syncing' | 'offline' | 'remote-ahead' | 'conflict' | 'not-uploaded' | 'paused' | 'unknown-remote' | 'unchecked';
+  kind: 'synced' | 'syncing' | 'offline' | 'remote-ahead' | 'conflict' | 'not-uploaded' | 'paused' | 'unknown-remote' | 'deleted' | 'unchecked';
   label: string;
   /** What it means, or what to do about it. */
   detail: string;
@@ -181,6 +181,9 @@ export interface DocSyncStatus {
 export function syncStatusOf(d: DaemonDocument): DocSyncStatus | null {
   if (!d.remoteUrl || listOf(d) !== 'documents') return null;
   const command = (name: string) => `verso ${name} ${d.shellPath}`;
+  if (d.upload === 'DELETED') {
+    return { kind: 'deleted', label: 'deleted from server', detail: `The document was deleted from ${d.remoteUrl}. This copy and its history stay here` };
+  }
   if (d.syncing) return { kind: 'syncing', label: 'syncing', detail: `Syncing with ${d.remoteUrl}` };
   if (d.excluded) {
     return { kind: 'paused', label: 'sync paused', detail: `Excluded from syncing. To sync it again, run: ${command('daemon include')}` };
