@@ -40,6 +40,7 @@ verso is a Cargo workspace with two Rust crates plus a Svelte SPA:
 - `spec/CHANGES.md` — change history of the format specification
 - `spec/verso-protocol.md` — sync protocol (GraphQL wire protocol, authorization, live sessions)
 - `spec/sync.graphql` — the sync schema, identical to the block in the protocol's section 3.2
+- `spec/api/` — draft of the document API, as a GraphQL schema that extends the sync schema
 - `spec/verso-cli.md` — CLI reference
 
 For an orientation of the codebase and key implementation details, see [`CLAUDE.md`](CLAUDE.md). For the document format itself, see [`spec/verso-spec.md`](spec/verso-spec.md).
