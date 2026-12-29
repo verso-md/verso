@@ -100,6 +100,8 @@ Two conformant implementations given the same logical Markdown input MUST produc
 
 The canonical form MUST be encoded as UTF-8. The canonical form MUST NOT begin with a byte order mark (BOM, U+FEFF). If one or more BOMs are encountered at the start of input, implementations MUST strip all of them (every leading U+FEFF) before proceeding, so that the output never begins with U+FEFF and canonicalization is idempotent. A U+FEFF anywhere else is ordinary content and is preserved.
 
+Input that is not well-formed UTF-8 has no canonical form. Implementations MUST refuse it, and MUST NOT remove the invalid bytes or replace them, for example with U+FFFD.
+
 ## 3.2 Line Ending Normalization
 
 All line endings MUST be LF (`U+000A`). Implementations MUST convert:
@@ -158,6 +160,8 @@ The canonical form is the byte sequence produced after applying steps 3.1 throug
 
 Step ordering is normative, not incidental. In particular, §3.4 (Trailing Newline at EOF) is applied before §3.6 (Consecutive Blank Line Collapsing): for a document consisting only of blank lines, §3.4 reduces the entire content to a single LF before §3.6 runs, so §3.6 has nothing left to collapse. Applying these two steps in the reverse order would produce a different result for such documents.
 
+Conformance cases are in `spec/fixtures/canonicalization.json`.
+
 ---
 
 # 4. Canonical Serialization Format
@@ -203,6 +207,8 @@ Rules:
 > message:Initial draft
 > content-hash:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 > ```
+
+Conformance cases, with the preimage of each, are in `spec/fixtures/revision-ids.json`.
 
 ### 4.1.2 Storage Format (on disk)
 
@@ -400,6 +406,8 @@ verso-suggestion-v1\n
 
 The 16-character (64-bit) truncated ID provides sufficient collision resistance for the expected scale per document. In the unlikely event of a collision, implementations MUST reject the second object and require the user to modify the `created_at` timestamp and retry.
 
+Conformance cases for comment and suggestion IDs are in `spec/fixtures/object-ids.json`.
+
 ---
 
 # 5. Contributor Identity
@@ -441,6 +449,8 @@ contributor_id = lowercase_hex(SHA256(lowercase(email) + "\n" + lowercase(agent)
 > **Unicode versions:** as with NFC (Section 3.7), the Unicode version of the lowercase mapping is not fixed. Implementations with different Unicode versions can compute different IDs for an agent name containing characters whose lowercase mapping differs between those versions, such as cased characters that only the newer version defines. Such an agent then has two contributor records with the same email. An ID already in a record or revision is used as stored, not recomputed.
 
 A person and each of their agents are separate contributors with different IDs. To find all of one person's contributors, compare the records' `email` values case-insensitively, not their IDs.
+
+Conformance cases are in `spec/fixtures/object-ids.json`, under `contributorCases`.
 
 ### 5.1.2 Contributor Record
 
@@ -835,6 +845,8 @@ Additional constraints:
 - Merge MUST be commutative: swapping **A** and **C**, together with their revision IDs and `created_at` values, MUST produce byte-identical output, provided the two revision IDs differ. Two clients can therefore merge the same pair without agreeing on argument order. Every tie-break in Section 8.3 (8.3.4 longer side, 8.3.5 lexicographically smaller `rev_id`) is a function of the unordered pair, never of argument position.
 - Merging with an unchanged side yields the other side (`merge(B, B, C) = C`), and merging identical sides yields that side (`merge(B, A, A) = A`). Neither law depends on the revision IDs or `created_at` values: neither side's hunks conflict, so no tie-break is consulted.
 
+Conformance cases for Section 8 are in `spec/fixtures/merge.json`.
+
 ---
 
 # 9. Merge Base (LCA) Algorithm
@@ -865,6 +877,8 @@ If a revision reachable from A or B is missing or cannot be read, implementation
 | No common ancestor (disjoint histories) | Empty document (zero lines), only if the user opted in (below) |
 
 The merge base is a function of the unordered pair: the LCA set (Section 9.2) is symmetric in A and B, and the tiebreak depends only on the `rev_id`s, so swapping A and B yields the same base. Two clients merging the same pair in opposite order therefore select the same base (Section 8.4).
+
+Conformance cases are in `spec/fixtures/merge-base.json`.
 
 ### 9.3.1 Disjoint Histories
 
@@ -1796,6 +1810,8 @@ These sections moved to the [CLI Reference](verso-cli.md): §25 is now CLI §2�
 # Appendix A: Conformance Test Vectors
 
 All SHA256 values are lowercase hexadecimal. String literals use `\n` for LF, `\r` for CR, `\xNN` for arbitrary bytes.
+
+The examples in A.1, A.2, A.3 and A.5 are also in `spec/fixtures/`, as JSON that any language can run, with many more cases. `spec/fixtures/README.md` describes the files.
 
 ## A.1 Markdown Canonicalization
 
