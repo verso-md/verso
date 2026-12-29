@@ -2,7 +2,7 @@
 // as it was, the server recognizes it and names the revision that holds it. Other text
 // sent with the same base would be merged with it, as if someone else had written it.
 import { canonicalize } from './canon';
-import { AuthorChangedError, DiskConflictError, DocumentFullError, HttpError, getDoc, postDoc } from './api';
+import { DiskConflictError, DocumentFullError, HttpError, getDoc, getRevision, getRevisions, postDoc } from './api';
 import type { CommitDocResponse, WriteIdentity } from './api';
 
 /** Everything a save sends. */
@@ -42,30 +42,46 @@ export function mayHaveSaved(err: unknown): boolean {
   return err.status >= 500 && !(err instanceof DocumentFullError);
 }
 
-/**
- * Whether `err`, from sending a save again, shows that it was never committed: the
- * server looks for it first, and only then reports these. It refuses a write for its
- * author, its rate or a full document before it looks, so those say nothing.
- */
-function showsNotSaved(err: unknown): boolean {
-  if (err instanceof DiskConflictError) return true;
-  if (!(err instanceof HttpError) || err instanceof AuthorChangedError || err instanceof DocumentFullError) return false;
-  // With a reason, a 500 is about this text (an image it shows can't be read, say).
-  // Sending it again would fail forever.
-  return err.status === 400 || err.status === 409 || (err.status === 500 && err.reason !== null);
+/** The revision in HEAD's history that `save` made, or null if there is none. */
+async function findSaved(save: UnconfirmedSave, docId: string | null): Promise<string | null> {
+  const sent = canonicalize(save.content);
+  for (const { rev_id, parents } of await getRevisions(docId)) {
+    if (parents.length !== 1 || parents[0] !== save.baseRev) continue;
+    if ((await getRevision(rev_id, docId)).content === sent) return rev_id;
+  }
+  return null;
 }
 
 /**
- * Send `save` again. Resolves as `postDoc` does, or to `'not saved'` if it wasn't
- * committed and can't be. Rejects if that is still unknown.
+ * Send `save` again. Resolves to the revision that holds it (null: unknown) and the
+ * server's answer, null as for `postDoc`. Resolves to `'not saved'` if it wasn't
+ * committed and the server won't take it. Rejects if that is still unknown.
  */
-export async function sendAgain(save: UnconfirmedSave, docId: string | null): Promise<CommitDocResponse | null | 'not saved'> {
+export async function sendAgain(
+  save: UnconfirmedSave,
+  docId: string | null,
+): Promise<{ rev: string | null; result: CommitDocResponse | null } | 'not saved'> {
+  let result: CommitDocResponse | null;
   try {
-    return await sendSave(save, docId);
+    result = await sendSave(save, docId);
   } catch (err) {
-    if (showsNotSaved(err)) return 'not saved';
-    throw err;
+    // A conflict is reported only for a save that isn't in the history. Any other refusal
+    // can come before the server looks for it (too large, say, or the author changed), and
+    // sending it again could be refused forever. So look for it here.
+    if (err instanceof DiskConflictError) return 'not saved';
+    if (!(err instanceof HttpError) || [502, 503, 504].includes(err.status)) throw err;
+    let rev: string | null;
+    try {
+      rev = await findSaved(save, docId);
+    } catch {
+      throw err;
+    }
+    return rev === null ? 'not saved' : { rev, result: null };
   }
+  if (result) return { rev: savedRevision(result), result };
+  // "No changes" doesn't say which revision has the text.
+  const rev = await findSaved(save, docId).catch(() => null) ?? await headHolding(save.content, docId);
+  return { rev, result };
 }
 
 /** The revision holding exactly the text a save sent: what the next save is based on. */
@@ -74,7 +90,7 @@ export function savedRevision(result: CommitDocResponse): string {
 }
 
 /** HEAD, if its text is `content`; null if not, or if that can't be found out. */
-export async function headHolding(content: string, docId: string | null): Promise<string | null> {
+async function headHolding(content: string, docId: string | null): Promise<string | null> {
   try {
     const { content: now, head } = await getDoc(docId);
     return canonicalize(now) === canonicalize(content) ? head : null;

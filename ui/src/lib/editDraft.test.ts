@@ -94,6 +94,18 @@ describe('saveDraft / loadDraft / clearDraft', () => {
     expect(loadDraft(key)).toEqual({ content: 'x', baseRev: 'rev1', savedAt: 1 });
   });
 
+  it('stores the text without an unanswered save if both do not fit', () => {
+    const save = { content: 'sent', baseRev: 'rev1', baseContent: 'old', message: '', identity: { name: 'Ann', email: 'ann@example.com' } };
+    const setItem = Storage.prototype.setItem;
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k, v) {
+      if (v.includes('unconfirmedSave')) throw new DOMException('full', 'QuotaExceededError');
+      setItem.call(this, k, v);
+    });
+    expect(saveDraft(key, 'typed', 'rev1', 42, undefined, undefined, 'old', save)).toBe(true);
+    spy.mockRestore();
+    expect(loadDraft(key)?.content).toBe('typed');
+  });
+
   describe('when storage refuses the write (e.g. full)', () => {
     beforeEach(() => {
       vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {

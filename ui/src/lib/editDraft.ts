@@ -277,16 +277,17 @@ export function saveDraft(
     ...(adoptedFrom !== undefined ? { adoptedFrom } : {}),
     ...(unconfirmedSave ? { unconfirmedSave } : {}),
   };
-  let stored = false;
-  try {
-    const s = storage();
-    if (s) {
-      s.setItem(key, JSON.stringify(draft));
-      stored = true;
+  const store = (d: EditDraft) => {
+    try {
+      const s = storage();
+      s?.setItem(key, JSON.stringify(d));
+      return !!s;
+    } catch {
+      return false;
     }
-  } catch {
-    stored = false;
-  }
+  };
+  // The save holds the document up to twice more. If that doesn't fit, the text matters most.
+  const stored = store(draft) || (!!unconfirmedSave && store({ ...draft, unconfirmedSave: undefined }));
   if (stored) unpersisted.delete(key);
   else unpersisted.set(key, draft);
   draftVersion.update(n => n + 1);

@@ -20,6 +20,7 @@ let revs: Rev[];
 let sent: Save[];
 /** What happens to each save in turn: answered (the default), its reply lost, or never received. */
 let network: ('reply lost' | 'not received' | Response)[];
+let lookupFails: boolean;
 let apps: object[];
 
 const head = () => revs.at(-1)!;
@@ -63,10 +64,14 @@ beforeEach(() => {
   sent = [];
   network = [];
   apps = [];
+  lookupFails = false;
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const rev = /\/api\/revisions\/(.+)$/.exec(url)?.[1];
+    if (rev) return reply({ rev_id: rev, content: revs.find(r => r.id === rev)!.text });
+    if (url.endsWith('/api/revisions')) return lookupFails ? reply({}, 500) : reply(revs.map(r => ({ rev_id: r.id, parents: r.parents })));
     if (init?.method !== 'POST') return reply(url.endsWith('/api/doc') ? { content: head().text, head: head().id } : []);
     const save = JSON.parse(init.body as string) as Save;
     sent.push(save);
@@ -220,25 +225,54 @@ it('saves the newer text if the server refuses the first one when it is sent aga
   expect(head().text).toBe(SECOND);
 });
 
-it('keeps the save when the server refuses it without looking for it', async () => {
-  network = ['reply lost', reply({ error: 'Slow down.', code: 'RATE_LIMITED' }, 429)];
+it.each([
+  ['fails', { error: 'timed out waiting for the store lock' }, 500],
+  ['refuses its size', { error: 'too large', code: 'DOCUMENT_FULL' }, 413],
+])('finds the first save itself if the server %s when it is sent again', async (_, body, status) => {
+  network = ['reply lost', reply(body, status)];
   type(FIRST);
   await save();
   type(SECOND);
   await save();
+  expect(sent.at(-1)).toMatchObject({ content: SECOND, base_rev: 'r1' });
+  expect(head().text).toBe(SECOND);
+});
+
+it('keeps the save while it cannot find out whether it was made', async () => {
+  network = ['reply lost', reply({ error: 'broken config' }, 500)];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  lookupFails = true;
+  await save();
   expect(sent).toHaveLength(2);
+  lookupFails = false;
   await save();
   expect(head().text).toBe(SECOND);
 });
 
-it('sends the save as the new author if the configured one changed', async () => {
+it('goes on as the new author if the configured one changed', async () => {
   const author = { id: 'bo', name: 'Bo', email: 'bo@example.com', source: 'git', source_name: 'git config', document_config: 'c' };
-  network = ['reply lost', reply({ error: 'x', code: 'AUTHOR_CHANGED', author }, 409)];
+  const changed = () => reply({ error: 'x', code: 'AUTHOR_CHANGED', author }, 409);
+  network = ['reply lost', changed(), changed()];
   type(FIRST);
   await save();
   type(SECOND);
   await save();
   await save();
-  expect(sent.map(s => s.author_name)).toEqual(['Ann', 'Ann', 'Bo', 'Bo']);
+  expect(sent.at(-1)).toMatchObject({ content: SECOND, base_rev: 'r1', author_name: 'Bo' });
+  expect(head().text).toBe(SECOND);
+});
+
+it('saves the newer text on the first after the editor closed while saving', async () => {
+  network = ['reply lost'];
+  type(FIRST);
+  window.dispatchEvent(new CustomEvent('verso:save-request', { detail: { auto: true } }));
+  type(SECOND);
+  await unmount(apps.pop()!);
+  await vi.waitFor(() => expect(revs).toHaveLength(2));
+  await new Promise(r => setTimeout(r));
+  open(SourceEditor);
+  await save();
   expect(head().text).toBe(SECOND);
 });

@@ -8,7 +8,7 @@
   import { clearRevisionSelection, liveDocument } from '../lib/revisionView';
   import { postPush, getDoc, AuthorChangedError, HttpError, NoRemoteError, DiskConflictError } from '../lib/api';
   import type { SaveMerge, CommitDocResponse, DiskConflictReason } from '../lib/api';
-  import { headHolding, mayHaveSaved, savedRevision, sendAgain, sendSave, type UnconfirmedSave } from '../lib/unconfirmedSave';
+  import { mayHaveSaved, savedRevision, sendAgain, sendSave, type UnconfirmedSave } from '../lib/unconfirmedSave';
   import { loadCommittedHead } from '../lib/committedHead';
   import { taskSaved, taskToggles } from '../lib/taskSaving';
   import { chronologicalOrder } from '../lib/diffOrder';
@@ -691,20 +691,12 @@
       const earlier = overwrite ? null : get(editorUnconfirmedSave);
       let result: CommitDocResponse | null | 'not saved' = 'not saved';
       if (earlier) {
-        try {
-          result = await sendAgain(earlier, docId);
-        } catch (err) {
-          // The server takes no more saves from the author it was sent as.
-          if (err instanceof AuthorChangedError) {
-            const { id, name, email } = err.author;
-            setUnconfirmed({ ...earlier, identity: { id, name, email, configured: true } });
-          }
-          throw err;
-        }
-        if (result !== 'not saved' && earlier.content !== content) {
+        const again = await sendAgain(earlier, docId);
+        if (again !== 'not saved' && earlier.content === content) {
+          result = again.result;
+        } else if (again !== 'not saved') {
           const earlierBase = baseRev;
-          // "No changes" doesn't say which revision has the text; it is probably HEAD.
-          baseRev = result ? savedRevision(result) : await headHolding(earlier.content, docId) ?? baseRev;
+          baseRev = again.rev ?? baseRev;
           baseContent = isHosted ? null : earlier.content;
           if (sameEditor()) {
             window.dispatchEvent(new CustomEvent('verso:earlier-saved', { detail: earlier.content }));
@@ -716,8 +708,7 @@
             }
           }
           // Say so if it was merged only now and replaced someone's text.
-          if (result?.merge && !stale()) void reconcileHead(result, earlierBase);
-          result = 'not saved';
+          if (again.result?.merge && !stale()) void reconcileHead(again.result, earlierBase);
         }
       }
       if (result === 'not saved') {
