@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use verso_core::canon::{canonicalize, content_hash};
 use verso_core::graph::merge_base_with;
@@ -188,6 +189,17 @@ fn comment_suggestion_and_contributor_ids() {
     }
 }
 
+/// The revision that loses by spec §8.3.5: the earlier one, or at the same time the one
+/// with the larger ID.
+fn lww_loser(case: &Value) -> &str {
+    let key = |side: &str| {
+        let created_at: DateTime<Utc> = s(&case[side], "createdAt").parse().unwrap();
+        (created_at, std::cmp::Reverse(s(&case[side], "rev")))
+    };
+    let (left, right) = (key("left"), key("right"));
+    left.min(right).1 .0
+}
+
 /// Merge `left` and `right`, also the other way round (spec §8.4), and compare the text
 /// and what was resolved.
 fn check_merge(case: &Value, base: &str, left: &str, right: &str, merged: &str) {
@@ -222,12 +234,11 @@ fn check_merge(case: &Value, base: &str, left: &str, right: &str, merged: &str) 
             sub_line: count("subLine"),
             superset: count("superset"),
             lww: count("lww"),
-            // Not part of the cases.
-            lww_loser: stats.lww_loser.clone(),
-            whole_document: stats.whole_document,
+            lww_loser: (count("lww") > 0).then(|| lww_loser(case).to_string()),
+            // The cases for the cap (§8.2.1) have no other conflicts.
+            whole_document: s(case, "section") == "8.2.1" && count("lww") > 0,
         };
         assert_eq!(stats, expected, "{id}{order}");
-        assert_eq!(stats.lww_loser.is_some(), stats.lww > 0, "{id}{order}");
     }
 }
 
