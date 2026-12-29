@@ -845,7 +845,7 @@ Additional constraints:
 - Merge MUST be commutative: swapping **A** and **C**, together with their revision IDs and `created_at` values, MUST produce byte-identical output, provided the two revision IDs differ. Two clients can therefore merge the same pair without agreeing on argument order. Every tie-break in Section 8.3 (8.3.4 longer side, 8.3.5 lexicographically smaller `rev_id`) is a function of the unordered pair, never of argument position.
 - Merging with an unchanged side yields the other side (`merge(B, B, C) = C`), and merging identical sides yields that side (`merge(B, A, A) = A`). Neither law depends on the revision IDs or `created_at` values: neither side's hunks conflict, so no tie-break is consulted.
 
-Conformance cases for this section are in `spec/fixtures/merge.json`.
+Conformance cases for Section 8 are in `spec/fixtures/merge.json`.
 
 ---
 

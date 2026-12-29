@@ -14,8 +14,11 @@ use verso_core::objects::{
     compute_agent_contributor_id, compute_comment_id, compute_contributor_id,
     compute_suggestion_id, Anchor, AssetEntry, Revision,
 };
+use verso_core::store::Store;
 
-fn load(name: &str) -> Value {
+/// Read a file and check that it has these lists of cases, and no others that a test
+/// would miss.
+fn load(name: &str, lists: &[&str]) -> Value {
     let path = format!(
         "{}/../../spec/fixtures/{name}.json",
         env!("CARGO_MANIFEST_DIR")
@@ -25,9 +28,10 @@ fn load(name: &str) -> Value {
     assert_eq!(fixture["specVersion"], "1.0");
     assert!(fixture["fixtureSetVersion"].is_u64());
 
-    let lists = fixture.as_object().unwrap().values();
+    let fields = fixture.as_object().unwrap();
+    assert_eq!(fields.len(), lists.len() + 2, "{name}: unknown list");
     let mut ids = HashSet::new();
-    for case in lists.filter_map(Value::as_array).flatten() {
+    for case in lists.iter().flat_map(|list| cases(&fixture, list)) {
         let id = s(case, "id");
         assert!(ids.insert(id), "duplicate case id {id}");
         assert!(!s(case, "section").is_empty() && !s(case, "description").is_empty());
@@ -70,14 +74,20 @@ fn text<'a>(id: &str, v: &'a Value, key: &str) -> &'a str {
 
 #[test]
 fn canonicalization() {
-    for case in cases(&load("canonicalization"), "cases") {
+    let dir = std::env::temp_dir().join(format!("verso_conformance_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::init(&dir, "document").unwrap();
+    for case in cases(&load("canonicalization", &["cases"]), "cases") {
         let id = s(case, "id");
         let expected = &case["expected"];
         let input = String::from_utf8(hex::decode(s(case, "inputHex")).unwrap());
         if let Some(error) = expected.get("error") {
-            // `canonicalize` takes a `&str`, so this is where such input stops.
+            // `canonicalize` takes a `&str`, so such input stops where the file is read.
             assert_eq!(error, "invalid-utf8", "{id}");
             assert!(input.is_err(), "{id}: valid UTF-8");
+            std::fs::write(store.working_copy_path(), input.unwrap_err().as_bytes()).unwrap();
+            assert!(store.read_working_copy().is_err(), "{id}");
+            assert!(store.read_working_copy_if_exists().is_err(), "{id}");
             continue;
         }
         let input = input.unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -88,17 +98,20 @@ fn canonicalization() {
         assert_eq!(canonicalize(content), content, "{id}: again");
         assert_eq!(content_hash(content), s(expected, "contentHash"), "{id}");
     }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn revision_ids() {
-    for case in cases(&load("revision-ids"), "cases") {
+    for case in cases(&load("revision-ids", &["cases"]), "cases") {
         let id = s(case, "id");
         let expected = &case["expected"];
         let hash = s(case, "contentHash");
         // One example in the spec has only the hash.
         if case.get("content").is_some() {
-            assert_eq!(content_hash(&canonicalize(s(case, "content"))), hash);
+            let content = s(case, "content");
+            assert_eq!(canonicalize(content), content, "{id}: not canonical");
+            assert_eq!(content_hash(content), hash, "{id}");
         }
         let parents = strings(&case["parents"]);
         let (contributor, message) = (s(case, "contributor"), optional(case, "message"));
@@ -142,7 +155,10 @@ fn anchor(case: &Value) -> Option<Anchor> {
 
 #[test]
 fn comment_suggestion_and_contributor_ids() {
-    let fixture = load("object-ids");
+    let fixture = load(
+        "object-ids",
+        &["commentCases", "suggestionCases", "contributorCases"],
+    );
     for case in cases(&fixture, "commentCases") {
         let id = compute_comment_id(
             s(case, "contributor"),
@@ -211,6 +227,7 @@ fn check_merge(case: &Value, base: &str, left: &str, right: &str, merged: &str) 
             whole_document: stats.whole_document,
         };
         assert_eq!(stats, expected, "{id}{order}");
+        assert_eq!(stats.lww_loser.is_some(), stats.lww > 0, "{id}{order}");
     }
 }
 
@@ -232,7 +249,7 @@ fn generate(id: &str, v: &Value) -> String {
 
 #[test]
 fn merge() {
-    let fixture = load("merge");
+    let fixture = load("merge", &["cases", "generatedCases"]);
     for case in cases(&fixture, "cases") {
         let part = |key: &str| text(s(case, "id"), &case[key], "content");
         check_merge(
@@ -282,7 +299,7 @@ fn lowest_common_ancestors(graph: &Graph, a: &str, b: &str) -> Option<Vec<String
 
 #[test]
 fn merge_base() {
-    for case in cases(&load("merge-base"), "cases") {
+    for case in cases(&load("merge-base", &["cases"]), "cases") {
         let id = s(case, "id");
         let expected = &case["expected"];
         let revisions = case["revisions"].as_array().unwrap().iter();

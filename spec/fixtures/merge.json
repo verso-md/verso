@@ -1092,39 +1092,6 @@
       }
     },
     {
-      "id": "keep-both/no-break-space",
-      "section": "8.3.1",
-      "description": "a no-break space is whitespace, so that side has no content",
-      "base": {
-        "content": "\n",
-        "contentHexUtf8": "0a"
-      },
-      "left": {
-        "rev": "aaa",
-        "createdAt": "2026-01-01T00:00:00Z",
-        "content": "\u00a0x\n",
-        "contentHexUtf8": "c2a0780a"
-      },
-      "right": {
-        "rev": "bbb",
-        "createdAt": "2026-01-02T00:00:00Z",
-        "content": "a\u00a0\n",
-        "contentHexUtf8": "61c2a00a"
-      },
-      "autoResolve": true,
-      "expected": {
-        "content": "\u00a0x\na\u00a0\n",
-        "contentHexUtf8": "c2a0780a61c2a00a",
-        "resolutions": {
-          "keepBoth": 1,
-          "whitespace": 0,
-          "subLine": 0,
-          "superset": 0,
-          "lww": 0
-        }
-      }
-    },
-    {
       "id": "whitespace/no-break-space",
       "section": "8.3.2",
       "description": "a no-break space instead of a space is a change of whitespace",
@@ -1583,6 +1550,105 @@
           "subLine": 1,
           "superset": 0,
           "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/not-blank-lines",
+      "section": "8.3.1",
+      "description": "a line of two spaces is not a blank line, so only one text is kept",
+      "base": {
+        "content": "x\n  \ny\n",
+        "contentHexUtf8": "780a20200a790a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "x\nl\ny\n",
+        "contentHexUtf8": "780a6c0a790a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "x\nr\ny\n",
+        "contentHexUtf8": "780a720a790a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "x\nr\ny\n",
+        "contentHexUtf8": "780a720a790a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "region/insertion-inside-a-deletion",
+      "section": "8.3.1",
+      "description": "one side inserts a line between two that the other deletes",
+      "base": {
+        "content": "1\n2\n3\n4\n",
+        "contentHexUtf8": "310a320a330a340a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "1\n4\n",
+        "contentHexUtf8": "310a340a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "1\n2\nnew\n3\n4\n",
+        "contentHexUtf8": "310a320a6e65770a330a340a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "1\n2\nnew\n3\n4\n",
+        "contentHexUtf8": "310a320a6e65770a330a340a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "sub-line/same-word-same-edit",
+      "section": "8.3.3",
+      "description": "both sides change a word in the same way, which is an overlap too",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "X b c\n",
+        "contentHexUtf8": "58206220630a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "X b C\n",
+        "contentHexUtf8": "58206220430a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "X b c\n",
+        "contentHexUtf8": "58206220630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
         }
       }
     },
@@ -2671,6 +2737,144 @@
           "subLine": 0,
           "superset": 0,
           "lww": 0
+        }
+      }
+    },
+    {
+      "id": "cap/insertions",
+      "section": "8.2.1",
+      "description": "2,001 inserted lines are over the cap",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 2001
+          },
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "9d18d75430b4af6e72e39413d61532e5bc17bcf48f5a4e47b4581567259f86fb"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349"
+      },
+      "autoResolve": true,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "cap/same-time",
+      "section": "8.2.1",
+      "description": "over the cap and at the same time, the smaller revision ID supplies the whole text",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1001
+          },
+          {
+            "prefix": "line ",
+            "from": 1001,
+            "to": 3000
+          }
+        ],
+        "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349"
+      },
+      "autoResolve": true,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1001
+          },
+          {
+            "prefix": "line ",
+            "from": 1001,
+            "to": 3000
+          }
+        ],
+        "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
         }
       }
     }
