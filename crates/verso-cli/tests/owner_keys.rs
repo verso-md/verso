@@ -101,7 +101,8 @@ impl Server {
                     let response = respond(&schema, &mut shared.lock().unwrap(), req);
                     async { response }
                 };
-                let app = axum::Router::new().route("/graphql", axum::routing::post(answer));
+                // At any path, like a server that is after keys.
+                let app = axum::Router::new().fallback(axum::routing::post(answer));
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 axum::serve(listener, app).await.unwrap();
             });
@@ -836,6 +837,49 @@ fn serve_stops_syncing(is_deleted_here: bool) {
 // ---------------------------------------------------------------------------
 // Keeping the key secret
 // ---------------------------------------------------------------------------
+
+/// For URL parsers, `\\` ends the host as `/` does, so `<other>\\@<server>` is on
+/// `other`. A config or link from somebody else can have one.
+#[test]
+fn a_url_that_looks_like_the_server_gets_no_key() {
+    for is_matched in [true, false] {
+        let (server, other, user) = (Server::new(), Server::new(), User::with_doc());
+        if is_matched {
+            user.share(&server);
+        } else {
+            server.state().trouble = Trouble::LostReply;
+            user.fails(&["share", "doc.md", "--server", &server.url]);
+        }
+        let id = server.only_doc();
+        let url = format!("{}\\@{}", other.url, &server.url["http://".len()..]);
+        let config = user.config();
+        let config = config.split("[remotes").next().unwrap();
+        let set_remote = |doc_id: &str| {
+            let remote = format!("[remotes.origin]\nurl = '{url}'\ndoc_id = '{doc_id}'\n");
+            let path = user.path("work/.verso.doc/config.toml");
+            std::fs::write(path, format!("{config}\n{remote}")).unwrap();
+        };
+        let file = user.key_file();
+
+        set_remote(&id);
+        let link = format!("{url}/d/{id}");
+        let mut outs = vec![
+            user.run(&["unshare", "doc.md"]),
+            user.run(&["unshare", "doc.md", "--yes"]),
+            user.run(&["unshare", &link, "--yes"]),
+        ];
+        set_remote("");
+        outs.push(user.run(&["share", "doc.md"]));
+        let sent = json!(other.state().requests).to_string();
+        assert_eq!(sent, "[]", "is_matched: {is_matched}");
+        for out in outs {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(text(&out).contains("backslash"), "{out:?}");
+        }
+        assert_eq!(user.key_file(), file);
+        assert_eq!(server.only_doc(), id);
+    }
+}
 
 /// Every file below `dir`.
 fn files(dir: &Path, found: &mut Vec<PathBuf>) {

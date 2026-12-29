@@ -204,6 +204,7 @@ pub(crate) fn is_verso_url(s: &str) -> bool {
 /// using it as a filename or path component.
 pub(crate) fn parse_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
     let parts = split_verso_url(url)?;
+    reject_misleading_url(&parts.0, "the URL")?;
     validate_doc_id(&parts.1)?;
     Ok(parts)
 }
@@ -5931,10 +5932,39 @@ pub(crate) fn same_server_url(a: &str, b: &str) -> bool {
     }
 }
 
-/// Reject a server URL with a query string or fragment. The GraphQL
+/// The server base URL `url` as requests to it are sent, but without a user name
+/// and password, and without a `/` at the end. `None` if it can't be parsed.
+///
+/// Parsed, not cut out of the text, for showing or saving which server gets a
+/// secret: that has to be the one that is contacted.
+pub(crate) fn url_without_userinfo(url: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(url.trim()).ok()?;
+    url.host_str()?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Reject a URL whose server isn't the one it seems to be. For URL parsers, `\`
+/// ends the host as `/` does, so `https://a\@b` is on `a`, and they leave out
+/// line breaks and tabs. `label` names where the URL came from.
+fn reject_misleading_url(url: &str, label: &str) -> Result<()> {
+    let what = match (url.contains('\\'), url.contains(char::is_control)) {
+        (true, _) => "a backslash",
+        (_, true) => "a control character",
+        _ => return Ok(()),
+    };
+    bail!(
+        "invalid server URL '{}' for {label}: it contains {what}",
+        crate::serve::redact_url_userinfo(url).escape_debug()
+    )
+}
+
+/// Reject a server URL that is misleading, or has a query string or fragment. The GraphQL
 /// endpoint is built as `<server>/graphql`, so `https://host?x=1` would
 /// become `https://host?x=1/graphql`. `label` names where the URL came from.
 pub(crate) fn validate_server_url(url: &str, label: &str) -> Result<()> {
+    reject_misleading_url(url, label)?;
     let what = match (url.contains('?'), url.contains('#')) {
         (true, true) => "a query string and a fragment",
         (true, false) => "a query string",
@@ -5963,6 +5993,9 @@ fn share_server_override(
         (Some(u), None) => {
             // Users often paste this form from a browser, so say how to fix it.
             validate_server_url(&u, "the URL argument").map_err(|e| {
+                if !u.contains(['?', '#']) {
+                    return e;
+                }
                 anyhow::anyhow!(
                     "{}; if you pasted a share link, drop the `?` or `#` and everything after it",
                     e
@@ -7827,7 +7860,7 @@ fn cmd_remote_add(
     quiet: bool,
 ) -> Result<()> {
     validate_server_url(url, "`remote add`").map_err(|e| {
-        if url.contains("/d/") {
+        if url.contains("/d/") && url.contains(['?', '#']) {
             // A pasted document link: say how to fix it rather than only
             // steering toward a base URL.
             anyhow::anyhow!(
@@ -16276,6 +16309,41 @@ mod tests {
             server_url_from_arg("https://vso.pub#section").unwrap(),
             "https://vso.pub"
         );
+    }
+
+    #[test]
+    fn test_url_without_userinfo() {
+        for (url, shown) in [
+            ("https://me:pw@host:8443/base/", "https://host:8443/base"),
+            (" http://token@HOST ", "http://host"),
+            ("https://vso.pub", "https://vso.pub"),
+            (r"https://evil\@vso.pub", "https://evil/@vso.pub"),
+            ("https://evil\n/@vso.pub", "https://evil/@vso.pub"),
+        ] {
+            assert_eq!(url_without_userinfo(url).as_deref(), Some(shown), "{url:?}");
+        }
+        for url in ["", "vso.pub", "https://", "mailto:me@host"] {
+            assert_eq!(url_without_userinfo(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn test_misleading_urls_are_rejected() {
+        for (url, what) in [
+            (r"https://evil\@vso.pub", "a backslash"),
+            ("https://evil\t/@vso.pub", "a control character"),
+            ("https://vso\n.pub", "a control character"),
+        ] {
+            let errors = [
+                validate_server_url(url, "--server").unwrap_err(),
+                parse_verso_url(&format!("{url}/d/abc")).unwrap_err(),
+            ];
+            for err in errors {
+                let err = err.to_string();
+                assert!(err.contains(what), "{url:?}: {err}");
+                assert!(!err.contains(char::is_control), "{err:?}");
+            }
+        }
     }
 
     #[test]

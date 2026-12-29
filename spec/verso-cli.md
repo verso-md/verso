@@ -796,7 +796,7 @@ pinned = ["~/notes/plan.md"]
 
 Server values (`--server`, the positional server argument of `verso share`, `VERSO_SERVER`, `default_server`) are resolved the same way:
 
-1. A value containing `://` is a URL. It MUST start with `http://` or `https://`, and it MUST NOT contain a query string (`?`) or fragment (`#`); implementations MUST reject any other URL with an error rather than repair it. For the positional argument only, implementations MAY use just the scheme, host and port of an otherwise valid URL, so a document URL such as `https://example.com/d/DOC_ID/slug` names its server.
+1. A value containing `://` is a URL. It MUST start with `http://` or `https://`, and it MUST NOT contain a query string (`?`), a fragment (`#`), a backslash or a control character; implementations MUST reject any other URL with an error rather than repair it. The last two also apply to share URLs, and to the URL of a remote that a command sends to: `https://a\@b` looks like the server `b`, but requests to it go to `a`. For the positional argument only, implementations MAY use just the scheme, host and port of an otherwise valid URL, so a document URL such as `https://example.com/d/DOC_ID/slug` names its server.
 2. Otherwise it is a name, and implementations MUST look it up in `[servers]`.
 3. A name not in `[servers]` MUST be an error. Implementations MUST NOT fall back to another source, so a mistyped name never publishes to a different server.
 

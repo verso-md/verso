@@ -908,9 +908,10 @@ pub(crate) fn redact_url_userinfo(url: &str) -> String {
         return url.to_string();
     };
     let authority_start = scheme_end + 3;
-    // Authority ends at the first '/', '?', or '#' — or end of string.
+    // Authority ends at the first '/', '\\', '?', or '#' — or end of string. URL
+    // parsers take '\\' for '/', so what is before it is the host, not userinfo.
     let authority_end = url[authority_start..]
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map(|i| authority_start + i)
         .unwrap_or(url.len());
     let authority = &url[authority_start..authority_end];
@@ -12242,6 +12243,11 @@ mod tests {
         assert_eq!(
             redact_url_userinfo("https://example.com/a@b"),
             "https://example.com/a@b"
+        );
+        // Nor one after a '\\': the request goes to the host before it.
+        assert_eq!(
+            redact_url_userinfo(r"https://me:pw@evil.example\@example.com"),
+            r"https://evil.example\@example.com"
         );
         // Non-URL input degrades gracefully.
         assert_eq!(redact_url_userinfo("not a url"), "not a url");

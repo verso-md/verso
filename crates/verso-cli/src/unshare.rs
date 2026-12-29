@@ -10,7 +10,6 @@ use verso_core::store::{RemoteConfig, Store};
 
 use crate::cli::{self, DocumentDeleted, OwnerKeyRefused};
 use crate::owner_keys::{self, OwnerKey, Saved};
-use crate::serve::redact_url_userinfo;
 use crate::terminal::printable;
 use crate::{index, remote_api};
 
@@ -59,9 +58,10 @@ impl Shared {
         })
     }
 
-    /// The share URL, for people to read.
+    /// The share URL, for people to read. Its server is the one that requests go
+    /// to; no request can go to a URL that can't be parsed.
     fn display(&self) -> String {
-        let url = redact_url_userinfo(self.url.trim_end_matches('/'));
+        let url = cli::url_without_userinfo(&self.url).unwrap_or_default();
         printable(&format!("{url}/d/{}", self.doc_id)).to_string()
     }
 

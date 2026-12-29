@@ -16,8 +16,9 @@ use serde_json::{json, Value};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::cli::{graphql_post, same_server_url, validate_doc_id, warn_once, ServerError};
-use crate::serve::redact_url_userinfo;
+use crate::cli::{
+    graphql_post, same_server_url, url_without_userinfo, validate_doc_id, warn_once, ServerError,
+};
 use crate::{home, remote_api};
 
 /// One JSON object per line, so that the files of two computers can be joined.
@@ -150,11 +151,12 @@ pub(crate) fn display_path() -> String {
 /// revision `initial_head`, and save it. `name` is the document's file name, for
 /// the user to recognize it by.
 pub(crate) fn create(url: &str, initial_head: &str, name: &str) -> Result<OwnerKey> {
+    // A password in the URL has no use here.
+    let url = url_without_userinfo(url).context("the server's URL is not valid")?;
     let key = OwnerKey::generate()?;
     let line = json!({
         "key": key.expose(),
-        // A password in the URL has no use here.
-        "url": redact_url_userinfo(url),
+        "url": url,
         "doc_id": null,
         "initial_head": initial_head,
         "name": name,
@@ -190,9 +192,9 @@ fn set(key: &OwnerKey, field: &str, text: &str) -> Result<()> {
 /// The key of the document `doc_id` on the server `url`, if it is here.
 pub(crate) fn find(url: &str, doc_id: &str) -> Result<Option<Saved>> {
     let entries = read()?;
-    let mut of_document = entries.iter().filter(|(key_url, entry)| {
-        entry["doc_id"] == doc_id && same_server_url(key_url, &redact_url_userinfo(url))
-    });
+    let mut of_document = entries
+        .iter()
+        .filter(|(key_url, entry)| entry["doc_id"] == doc_id && same_server_url(key_url, url));
     Ok(of_document.find_map(|(_, entry)| Saved::of(entry)))
 }
 
@@ -209,7 +211,7 @@ pub(crate) fn unmatched(url: &str) -> Result<Vec<Saved>> {
     };
     let of_server = entries
         .iter()
-        .filter(|(key_url, _)| same_server_url(key_url, &redact_url_userinfo(url)));
+        .filter(|(key_url, _)| same_server_url(key_url, url));
     let saved = of_server.filter_map(|(_, entry)| Saved::of(entry));
     Ok(saved.filter(|saved| !is_known(&saved.key)).collect())
 }
@@ -419,6 +421,30 @@ mod tests {
         let text = std::fs::read_to_string(path()).unwrap();
         assert!(text.contains("{\"new\":1}\nnot JSON\n"), "{text}");
         assert!(text.contains(other.expose()));
+    }
+
+    /// Whatever a URL looks like, its keys are those of the server that a request
+    /// to it goes to.
+    #[test]
+    fn test_a_key_belongs_to_the_server_that_is_contacted() {
+        const REAL: &str = "https://real.example";
+        const CRAFTED: &str = r"https://evil.example\@real.example";
+        let matched = create(REAL, "head", "doc.md").unwrap();
+        set_document(&matched, "crafted").unwrap();
+        create(REAL, "head", "doc.md").unwrap();
+        assert!(find(REAL, "crafted").unwrap().is_some());
+        assert_eq!(unmatched(REAL).unwrap().len(), 1);
+        assert!(find(CRAFTED, "crafted").unwrap().is_none());
+        assert!(unmatched(CRAFTED).unwrap().is_empty());
+
+        create(CRAFTED, "head", "doc.md").unwrap();
+        assert_eq!(unmatched(REAL).unwrap().len(), 1);
+        assert_eq!(
+            unmatched("https://evil.example/@real.example")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[cfg(unix)]
