@@ -94,16 +94,20 @@ describe('saveDraft / loadDraft / clearDraft', () => {
     expect(loadDraft(key)).toEqual({ content: 'x', baseRev: 'rev1', savedAt: 1 });
   });
 
-  it('stores the text without an unanswered save if both do not fit', () => {
+  it('stores only the text if an unanswered save does not fit, and holds both in memory', () => {
     const save = { content: 'sent', baseRev: 'rev1', baseContent: 'old', message: '', identity: { name: 'Ann', email: 'ann@example.com' } };
     const setItem = Storage.prototype.setItem;
     const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k, v) {
       if (v.includes('unconfirmedSave')) throw new DOMException('full', 'QuotaExceededError');
       setItem.call(this, k, v);
     });
-    expect(saveDraft(key, 'typed', 'rev1', 42, undefined, undefined, 'old', save)).toBe(true);
+    // False, so that a reload warns.
+    expect(saveDraft(key, 'typed', 'rev1', 42, undefined, undefined, 'old', save)).toBe(false);
     spy.mockRestore();
-    expect(loadDraft(key)?.content).toBe('typed');
+    expect(draftPersisted(key)).toBe(false);
+    expect(loadDraft(key)).toMatchObject({ content: 'typed', unconfirmedSave: save });
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ content: 'typed', baseRev: 'rev1', baseContent: 'old', savedAt: 42 });
+    clearDraft(key);
   });
 
   describe('when storage refuses the write (e.g. full)', () => {

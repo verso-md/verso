@@ -4,10 +4,10 @@ import { get } from 'svelte/store';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import SourceEditor from '../components/SourceEditor.svelte';
 import TopBar from '../components/TopBar.svelte';
-import { connectionStatus, contributorIdentity, doc, editMode, editorBaseRev, editorUnconfirmedSave } from './stores';
+import { connectionStatus, contributorIdentity, doc, editMode, editorBaseRev, editorUnconfirmedSave, isDirty, savingContent } from './stores';
 import type { Doc } from './types';
 
-interface Save { content: string; base_rev: string; base_content: string; message?: string; author_name: string }
+interface Save { content: string; base_rev: string; base_content: string; message?: string; author_name: string; author_email?: string }
 interface Rev extends Save { id: string; parents: string[]; text: string }
 
 const BASE = 'Plan.\n';
@@ -23,6 +23,8 @@ let network: ('reply lost' | 'not received' | Response)[];
 let lookupFails: boolean;
 /** A save of this text never gets an answer, and isn't made. */
 let cutOff: string | null;
+/** Saves are answered once this is done. */
+let held: Promise<void> | null;
 let apps: object[];
 
 const head = () => revs.at(-1)!;
@@ -68,16 +70,21 @@ beforeEach(() => {
   apps = [];
   lookupFails = false;
   cutOff = null;
+  held = null;
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const rev = /\/api\/revisions\/(.+)$/.exec(url)?.[1];
     if (rev) return reply({ rev_id: rev, content: revs.find(r => r.id === rev)!.text });
-    if (url.endsWith('/api/revisions')) return lookupFails ? reply({}, 500) : reply(revs.map(r => ({ rev_id: r.id, parents: r.parents })));
+    if (url.endsWith('/api/revisions')) return lookupFails ? reply({}, 500) : reply(revs.map(r => (
+      { rev_id: r.id, parents: r.parents, message: r.message ?? 'edit', contributor: r.author_name }
+    )));
+    if (url.endsWith('/api/contributors')) return reply(['Ann', 'Bob'].map(name => ({ id: name, name, email: `${name.toLowerCase()}@example.com` })));
     if (init?.method !== 'POST') return reply(url.endsWith('/api/doc') ? { content: head().text, head: head().id } : []);
     const save = JSON.parse(init.body as string) as Save;
     sent.push(save);
+    await held;
     const fate = save.content === cutOff ? 'not received' : network.shift();
     if (fate instanceof Response) return fate;
     if (fate === 'not received') throw new TypeError('Failed to fetch');
@@ -334,4 +341,114 @@ it('saves the newer text on the first after the editor closed while saving', asy
   open(SourceEditor);
   await save();
   expect(head().text).toBe(SECOND);
+});
+
+/** Start a save, do `meanwhile` before it is answered, and wait for the end. */
+async function saveAnd(meanwhile: () => void | Promise<void>) {
+  let release!: () => void;
+  held = new Promise(r => { release = r; });
+  window.dispatchEvent(new CustomEvent('verso:save-request', { detail: { auto: true } }));
+  flushSync();
+  await meanwhile();
+  release();
+  await vi.waitFor(() => expect(get(savingContent)).toBeNull());
+  flushSync();
+}
+
+it('can save the old text again after a lost reply', async () => {
+  network = ['reply lost'];
+  type(FIRST);
+  await save();
+  type(BASE);
+  expect(get(isDirty)).toBe(true);
+  await save();
+  expect(head().text).toBe(BASE);
+  expect(get(isDirty)).toBe(false);
+});
+
+it('keeps text put back while a newer one is saved, also if the editor closes', async () => {
+  network = ['reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await saveAnd(async () => {
+    type(FIRST);
+    await unmount(apps.pop()!);
+  });
+  expect(head().text).toBe(SECOND);
+  open(SourceEditor);
+  expect(get(isDirty)).toBe(true);
+  await save();
+  expect(head().text).toBe(FIRST);
+});
+
+it.each([['once', 1], ['twice', 2]])('goes on in an editor reopened %s while saving', async (_, times) => {
+  network = ['reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await saveAnd(async () => {
+    for (let i = 0; i < times; i++) {
+      await unmount(apps.pop()!);
+      open(SourceEditor);
+    }
+    type('Plan.\n\nThird.\n');
+  });
+  expect(get(editorBaseRev)).toBe('r2');
+  await save();
+  expect(head().text).toBe('Plan.\n\nThird.\n');
+});
+
+it('moves on the draft of an editor that was reopened and closed while saving', async () => {
+  network = ['reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await saveAnd(async () => {
+    await unmount(apps.pop()!);
+    open(SourceEditor);
+    type('Plan.\n\nThird.\n');
+    await unmount(apps.pop()!);
+  });
+  open(SourceEditor);
+  expect(get(editorBaseRev)).toBe('r2');
+  await save();
+  expect(head().text).toBe('Plan.\n\nThird.\n');
+});
+
+it('uses the revision it found for text typed during the retry', async () => {
+  network = ['reply lost', reply({ error: 'timed out' }, 500)];
+  type(FIRST);
+  await save();
+  await saveAnd(() => type(SECOND));
+  expect(sent).toHaveLength(2);
+  expect(get(editorBaseRev)).toBe('r1');
+  await save();
+  expect(head().text).toBe(SECOND);
+});
+
+it.each([{ author_name: 'Bob' }, { author_name: 'Ann', message: 'other' }])('does not take another save of the same text for its own (%o)', async other => {
+  network = ['not received', reply({ error: 'timed out' }, 500)];
+  type(FIRST);
+  await save();
+  commit(other, ['r0'], FIRST);
+  type(SECOND);
+  await save();
+  expect(sent.at(-1)).toMatchObject({ content: SECOND, base_rev: 'r0' });
+  expect(paragraphs(head().text)).toContain('We ship today.');
+});
+
+it('keeps the save if the server may have stored it as other text', async () => {
+  await unmount(apps.pop()!);
+  doc.set({ content: 'Plan.\n\nOn disk.\n', head: 'r0', filename: 'a.md', title: 'a' } as Doc);
+  open(SourceEditor);
+  network = ['not received', reply({ error: 'timed out' }, 500), reply({ rev_id: 'r1', content: 'x', merge: null, client_rev: 'r1' })];
+  type('Plan.\n\nOn disk.\n\nWe ship today.\n');
+  await save();
+  commit({ author_name: 'Ann' }, ['r0'], FIRST);
+  type('Plan.\n\nOn disk.\n\nWe ship on Friday.\n');
+  await save();
+  expect(sent).toHaveLength(2);
+  await save();
+  expect(sent.at(-1)).toMatchObject({ base_rev: 'r1', base_content: 'Plan.\n\nOn disk.\n\nWe ship today.\n' });
 });

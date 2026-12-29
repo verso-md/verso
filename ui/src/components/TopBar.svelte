@@ -8,7 +8,7 @@
   import { clearRevisionSelection, liveDocument } from '../lib/revisionView';
   import { postPush, getDoc, AuthorChangedError, HttpError, NoRemoteError, DiskConflictError } from '../lib/api';
   import type { SaveMerge, CommitDocResponse, DiskConflictReason } from '../lib/api';
-  import { mayHaveSaved, savedRevision, sendAgain, sendSave, type UnconfirmedSave } from '../lib/unconfirmedSave';
+  import { isSameSave, mayHaveSaved, savedRevision, sendAgain, sendSave, type UnconfirmedSave } from '../lib/unconfirmedSave';
   import { loadCommittedHead } from '../lib/committedHead';
   import { taskSaved, taskToggles } from '../lib/taskSaving';
   import { chronologicalOrder } from '../lib/diffOrder';
@@ -662,24 +662,35 @@
     // An Overwrite keeps the refused save's draft slot and editor: if that
     // editor closed meanwhile, the draft it left still gets its base moved on.
     const key = overwrite ? overwrite.key : openDocDraftKey();
-    const origin = overwrite ? overwrite.origin : get(editorDraftOrigin);
+    let origin = overwrite ? overwrite.origin : get(editorDraftOrigin);
+    // The unanswered save the editor or its draft has now.
+    let unconfirmed = overwrite ? null : get(editorUnconfirmedSave);
     // Whether the editor that started this save is still the one mounted.
     // If it closed, another (with a restored draft of its own) may be open
-    // now: this save's baseline and base revision aren't that one's.
-    const sameEditor = () => origin !== null && get(editorDraftOrigin) === origin;
+    // now: this save's baseline and base revision aren't that one's. Unless it
+    // restored this one's draft, with its unanswered save: then it goes on for it.
+    const sameEditor = () => {
+      const open = get(editorDraftOrigin);
+      if (open === null) return false;
+      if (open !== origin && get(editorDraftKey) === key && isSameSave(get(editorUnconfirmedSave), unconfirmed)) origin = open;
+      return open === origin;
+    };
     // Change the draft this save's editor left when it closed. False if it is still
     // open (it writes its own draft) or left none.
     const updateLeftDraft = (change: Partial<EditDraft>): boolean => {
       const left = loadDraft(key);
-      if (sameEditor() || !left || origin === null || left.origin !== origin) return false;
+      if (sameEditor() || !left) return false;
+      // An editor that restored the draft can have closed too, leaving its own.
+      if ((origin === null || left.origin !== origin) && !isSameSave(left.unconfirmedSave, unconfirmed)) return false;
       const d = { ...left, ...change };
-      saveDraft(key, d.content, d.baseRev, d.savedAt, origin, d.adoptedFrom, d.baseContent, d.unconfirmedSave);
+      saveDraft(key, d.content, d.baseRev, d.savedAt, d.origin, d.adoptedFrom, d.baseContent, d.unconfirmedSave);
       return true;
     };
     // Keep `save` until it is answered (null: it was), with the text it came from.
     const setUnconfirmed = (save: UnconfirmedSave | null) => {
       if (sameEditor()) editorUnconfirmedSave.set(save);
       else updateLeftDraft({ unconfirmedSave: save ?? undefined });
+      unconfirmed = save;
     };
     saving = true;
     saveError = null;
@@ -694,12 +705,15 @@
     diskConflict = null;
     try {
       // First an earlier save whose answer was lost: if it was made, this text goes on top.
-      const earlier = overwrite ? null : get(editorUnconfirmedSave);
+      const earlier = unconfirmed;
+      // The revision that holds the text once it is saved, as far as known.
+      let savedAs: string | null = null;
       let result: CommitDocResponse | null | 'not saved' = 'not saved';
       if (earlier) {
         const again = await sendAgain(earlier, docId, setUnconfirmed);
         if (again !== 'not saved' && earlier.content === content) {
           result = again.result;
+          savedAs = again.rev;
         } else if (again !== 'not saved') {
           const earlierBase = baseRev;
           baseRev = again.rev ?? baseRev;
@@ -708,7 +722,7 @@
             window.dispatchEvent(new CustomEvent('verso:earlier-saved', { detail: earlier.content }));
             editorBaseRev.set(baseRev);
           } else {
-            updateLeftDraft({ baseRev, baseContent: earlier.content, unconfirmedSave: undefined });
+            updateLeftDraft({ baseRev, baseContent: earlier.content });
           }
           // Say so if it was merged only now and replaced someone's text.
           if (again.result?.merge && !stale()) void reconcileHead(again.result, earlierBase);
@@ -722,6 +736,7 @@
         setUnconfirmed(save);
         try {
           result = await sendSave(save, docId);
+          if (result) savedAs = savedRevision(result);
         } catch (err) {
           if (!mayHaveSaved(err)) setUnconfirmed(null);
           throw err;
@@ -735,8 +750,8 @@
       if (left?.content === content) {
         releaseAdopted(left.adoptedFrom);
         clearDraft(key);
-      } else if (result !== null && updateLeftDraft({
-        baseRev: savedRevision(result), baseContent: content, savedAt: Date.now(), adoptedFrom: undefined, unconfirmedSave: undefined,
+      } else if (savedAs !== null && updateLeftDraft({
+        baseRev: savedAs, baseContent: content, savedAt: Date.now(), adoptedFrom: undefined, unconfirmedSave: undefined,
       })) {
         // Text typed after this save started, left in the draft when its
         // editor closed (the editor would otherwise do this itself). It now
@@ -751,13 +766,15 @@
       if (message && commitMessage === message) commitMessage = '';
       // Always sync the dirty baseline, even when the server reports no changes
       // (e.g. after content canonicalization that makes client and server match).
-      if (sameEditor()) window.dispatchEvent(new CustomEvent('verso:saved', { detail: content }));
-      if (result !== null && sameEditor()) {
+      if (sameEditor()) {
+        editorUnconfirmedSave.set(null);
+        window.dispatchEvent(new CustomEvent('verso:saved', { detail: content }));
+      }
+      if (savedAs !== null && sameEditor()) {
         // The editor now holds the saved content (plus anything typed since),
         // which the client revision holds exactly.
-        editorBaseRev.set(savedRevision(result));
+        editorBaseRev.set(savedAs);
       }
-      if (sameEditor()) editorUnconfirmedSave.set(null);
       // Saving commits a revision but stays in edit mode on purpose: it's a
       // checkpoint (a blur autosave must not yank the editor away either).
       // "read" leaves. Say what was saved, quietly.

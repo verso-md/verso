@@ -2,7 +2,7 @@
 // as it was, the server recognizes it and names the revision that holds it. Other text
 // sent with the same base would be merged with it, as if someone else had written it.
 import { canonicalize } from './canon';
-import { DiskConflictError, DocumentFullError, HttpError, getDoc, getRevision, getRevisions, postDoc } from './api';
+import { DiskConflictError, DocumentFullError, HttpError, getContributors, getDoc, getRevision, getRevisions, postDoc } from './api';
 import type { CommitDocResponse, WriteIdentity } from './api';
 
 /** Everything a save sends. */
@@ -13,7 +13,7 @@ export interface UnconfirmedSave {
   message: string;
   identity: WriteIdentity;
   overwriteDisk?: string;
-  /** Sent again without an answer, and then not found in the history. */
+  /** Sent again without a usable answer, and then not found in the history. */
   wentMissing?: boolean;
 }
 
@@ -44,14 +44,34 @@ export function mayHaveSaved(err: unknown): boolean {
   return err.status >= 500 && !(err instanceof DocumentFullError);
 }
 
-/** The revision in HEAD's history that `save` made, or null if there is none. */
-async function findSaved(save: UnconfirmedSave, docId: string | null): Promise<string | null> {
+/** Whether two saves are the same one, such as a save and its copy from a stored draft. */
+export function isSameSave(a: UnconfirmedSave | null | undefined, b: UnconfirmedSave | null | undefined): boolean {
+  return !!a && !!b && JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** What the server records for a save without a message. */
+const DEFAULT_MESSAGE = 'edit';
+
+/**
+ * The revision in HEAD's history that `save` made, or null if there is none. As the server
+ * looks for it: same parent, author, message and text. `'unclear'` if all but the text is
+ * the same, and the server may have changed the text: it does when the edit started from
+ * other text than the base revision's (uncommitted changes on disk, say).
+ */
+async function findSaved(save: UnconfirmedSave, docId: string | null): Promise<string | null | 'unclear'> {
+  const { identity, baseRev, baseContent } = save;
+  const [revisions, contributors] = await Promise.all([getRevisions(docId), getContributors(docId)]);
+  const isAuthor = (id: string) => id === identity.id || contributors.some(c =>
+    c.id === id && !c.agent && c.email.toLowerCase() === identity.email.toLowerCase());
+  const own = revisions.filter(r => r.parents.length === 1 && r.parents[0] === baseRev
+    && isAuthor(r.contributor) && r.message === (save.message.trim() || DEFAULT_MESSAGE));
+  if (own.length === 0) return null;
   const sent = canonicalize(save.content);
-  for (const { rev_id, parents } of await getRevisions(docId)) {
-    if (parents.length !== 1 || parents[0] !== save.baseRev) continue;
+  for (const { rev_id } of own) {
     if ((await getRevision(rev_id, docId)).content === sent) return rev_id;
   }
-  return null;
+  if (baseRev === null || baseContent === null) return null;
+  return (await getRevision(baseRev, docId)).content === canonicalize(baseContent) ? null : 'unclear';
 }
 
 /**
@@ -75,16 +95,17 @@ export async function sendAgain(
     // can come before the server looks for it (too large, say, or the author changed), and
     // sending it again could fail forever. So look for it here.
     if (err instanceof DiskConflictError) return 'not saved';
-    let rev: string | null;
+    let rev: string | null | 'unclear';
     try {
       rev = await findSaved(save, docId);
     } catch {
       throw err;
     }
-    if (rev !== null) return { rev, result: null };
+    if (rev !== null && rev !== 'unclear') return { rev, result: null };
     // Without an answer from the server itself, it may still be working on the save. Give
     // up on it only the second time, or a save that is always cut off would block all others.
-    const refused = err instanceof HttpError && ![502, 503, 504].includes(err.status);
+    // The same if it is unclear: sent again, the server can name the revision.
+    const refused = rev === null && err instanceof HttpError && ![502, 503, 504].includes(err.status);
     if (refused || save.wentMissing) return 'not saved';
     keep({ ...save, wentMissing: true });
     throw err;
@@ -92,7 +113,8 @@ export async function sendAgain(
   if (result) return { rev: savedRevision(result), result };
   // "No changes" doesn't say which revision has the text. If that can't be found out, fail:
   // newer text sent on the old base could be merged with this save.
-  return { rev: await findSaved(save, docId) ?? await headHolding(save.content, docId), result };
+  const found = await findSaved(save, docId);
+  return { rev: found !== null && found !== 'unclear' ? found : await headHolding(save.content, docId), result };
 }
 
 /** The revision holding exactly the text a save sent: what the next save is based on. */

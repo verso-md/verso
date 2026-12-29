@@ -114,10 +114,16 @@
       ? { key: pick.adoptFrom, content: draft.content }
       : draft?.adoptedFrom;
 
+    /** Also while a save is unanswered: it may have been made, so even the text from
+     *  before it can be a change to what the server has. */
+    function unsaved(current: string): boolean {
+      return current !== savedRef.content || get(editorUnconfirmedSave) !== null;
+    }
+
     /** Keep the draft in step with the buffer: written while dirty, gone once clean. */
     function syncDraft(current: string) {
       if (draftTimer !== null) { clearTimeout(draftTimer); draftTimer = null; }
-      if (current === savedRef.content) {
+      if (!unsaved(current)) {
         clearDraft(key);
         draftStored = true;
       } else {
@@ -172,7 +178,7 @@
           if (update.docChanged) {
             const current = update.state.doc.toString();
             editorContent.set(current);
-            isDirty.set(current !== savedRef.content);
+            isDirty.set(unsaved(current));
             scheduleDraft();
           }
         }),
@@ -207,7 +213,7 @@
       savedRef.content = savedContent;
       editorBaseContent.set(savedContent);
       const current = view.state.doc.toString();
-      isDirty.set(current !== savedContent);
+      isDirty.set(unsaved(current));
       releaseAdopted(adoptedFrom);
       adoptedFrom = undefined;
       syncDraft(current);
@@ -221,7 +227,7 @@
       savedRef.content = savedContent;
       editorBaseContent.set(savedContent);
       const current = view.state.doc.toString();
-      isDirty.set(current !== savedContent);
+      isDirty.set(unsaved(current));
       syncDraft(current);
     }
     window.addEventListener('verso:earlier-saved', onEarlierSaved);
@@ -233,7 +239,10 @@
     });
     // In the draft from before a save is sent, in case the page closes before the answer.
     const unsubscribeUnconfirmed = editorUnconfirmedSave.subscribe(() => {
-      if (get(isDirty)) syncDraft(view.state.doc.toString());
+      const current = view.state.doc.toString();
+      const was = get(isDirty);
+      isDirty.set(unsaved(current));
+      if (was || get(isDirty)) syncDraft(current);
     });
 
     // The draft normally survives a reload. If it couldn't be stored, ask
@@ -267,9 +276,7 @@
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: newContent },
       });
-      // isDirty is already false: the updateListener (which fires synchronously
-      // inside dispatch above) computes current !== savedRef.content and they match.
-      // What is typed from here on starts from this text, not from an earlier save's.
+      // This also makes isDirty false: the text matches savedRef.content. What is typed from here on starts from this text, not from an earlier save's.
       editorUnconfirmedSave.set(null);
     }
     window.addEventListener('verso:remote-content', onRemoteContent);

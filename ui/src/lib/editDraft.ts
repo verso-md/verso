@@ -194,7 +194,7 @@ export function pickDraft(
   head: string | null,
   headContent: string,
 ): DraftPick {
-  const stale = drafts.filter(d => d.draft.content === headContent).map(d => d.key);
+  const stale = drafts.filter(d => d.draft.content === headContent && !d.draft.unconfirmedSave).map(d => d.key);
   const usable = drafts.filter(d => restorableDraft(d.draft, head, headContent) !== null);
   const chosen = usable.find(d => d.key === ownKey) ?? usable[0] ?? null;
   // The slot the chosen draft was copied from isn't another draft waiting:
@@ -286,8 +286,10 @@ export function saveDraft(
       return false;
     }
   };
-  // The save holds the document up to twice more. If that doesn't fit, the text matters most.
-  const stored = store(draft) || (!!unconfirmedSave && store({ ...draft, unconfirmedSave: undefined }));
+  const stored = store(draft);
+  // The save holds the document up to twice more. If that doesn't fit, a reload gets at
+  // least the text. The whole draft is still held in memory, and a reload warns.
+  if (!stored && unconfirmedSave) store({ ...draft, unconfirmedSave: undefined });
   if (stored) unpersisted.delete(key);
   else unpersisted.set(key, draft);
   draftVersion.update(n => n + 1);
@@ -346,7 +348,8 @@ export function restorableDraft(
   headContent: string,
 ): EditDraft | null {
   if (!draft) return null;
-  if (draft.content === headContent) return null;
+  // With an unanswered save, HEAD may be about to turn out to be that one's text.
+  if (draft.content === headContent && !draft.unconfirmedSave) return null;
   if (draft.baseRev === null && head !== null) return null;
   return draft;
 }
