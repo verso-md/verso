@@ -331,11 +331,12 @@ sync.auto_push   true                     default
 - `author.name` and `author.email` always have the same source, as Section 8 resolves them together. A source that lacks one of them isn't listed. If there is no author, a note on stderr says so.
 - `remotes.<name>.auto_push` is what applies to that remote. If that is the value of `[sync]`, its source is `sync.auto_push in <path>`.
 - `sync.excluded` comes from the document index if only that has it (see "Background sync" under `verso daemon`).
+- Values are listed as they are written, also ones that are ignored where they are used, such as a relative path in `[daemon] pinned`.
 - Not listed: `spec_version`, `[defaults] message_required`, keys that verso doesn't know, and the agent name. A user name and password in a server's URL are left out.
 
-With `--json`, the output is an object with `document` (the path of the `.md` file, or `null`) and `settings`, a list of objects with `key`, `value`, `source` (`document`, `environment`, `user_config`, `git`, `index` or `default`), `source_name` (the same for people to read) and `overrides`, a list of objects with `value`, `source` and `source_name`.
+With `--json`, the output is an object with `document` (the absolute path of the `.md` file, or `null`) and `settings`, a list of objects with `key`, `value`, `source` (`document`, `environment`, `user_config`, `git`, `index` or `default`), `source_name` (the same for people to read) and `overrides`, a list of objects with `value`, `source` and `source_name`.
 
-It MUST NOT change anything, such as save an author in the document.
+It MUST NOT change any setting or anything in the document's store, such as save an author there.
 
 **Errors:** The document's config or the global config is invalid → exit 1. If that is because `[author]` lacks a name or an email, the error has the command that sets both.
 

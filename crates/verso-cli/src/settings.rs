@@ -318,6 +318,7 @@ pub(crate) fn list(file: Option<&Path>, json: bool) -> Result<()> {
         path: crate::home::state_display("config.toml"),
     };
     let mut settings = Settings::default();
+    let mut document = None;
     if let Some(file) = file {
         let store = Store::open_for_file(file)?;
         let config = read_config(&store, file)?;
@@ -326,6 +327,7 @@ pub(crate) fn list(file: Option<&Path>, json: bool) -> Result<()> {
         let saved = saved.map(|a| (a.name, a.email, AuthorSource::Config));
         settings.add_author(&store.root, saved, &path, &user);
         settings.add_document(&store, &config, &path)?;
+        document = Some(store.working_copy_path());
     } else {
         let cwd = std::env::current_dir().context("failed to get current directory")?;
         settings.add_author(&cwd, None, "", &user);
@@ -336,7 +338,7 @@ pub(crate) fn list(file: Option<&Path>, json: bool) -> Result<()> {
         return cli::write_stdout(&settings.to_text());
     }
     let output = json!({
-        "document": file.map(|file| file.to_string_lossy()),
+        "document": document.map(|path| path.to_string_lossy().into_owned()),
         "settings": settings.0,
     });
     let output = serde_json::to_string_pretty(&output)?;

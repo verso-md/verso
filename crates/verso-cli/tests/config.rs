@@ -234,12 +234,10 @@ fn settings_that_arent_set_have_their_defaults() {
     let env = Env::new();
     let home = env.path("home/verso");
     let listed = env.list("docs");
-    assert_eq!(
-        listed.0["document"]
-            .as_str()
-            .map(|d| d.ends_with("plan.md")),
-        Some(true)
-    );
+    let document = std::path::Path::new(listed.0["document"].as_str().unwrap());
+    assert!(document.is_absolute() && document.ends_with("docs/plan.md"));
+    let mut with_file = env.verso("docs", &["config", "plan.md", "list", "--json"]);
+    assert_eq!(self::listed(&mut with_file).0, listed.0);
     let expected = [
         ("document.assets_dirs", json!(["assets"])),
         ("merge.auto_resolve", json!(true)),

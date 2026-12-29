@@ -3310,7 +3310,8 @@ fn git_identity_notice(store: &Store, name: &str, email: &str) -> String {
 /// Parse an author string in "Name <email>" format into (name, email).
 pub(crate) fn parse_author_string(author: &str) -> Result<(String, String)> {
     let author = author.trim();
-    if let Some(lt) = author.find('<') {
+    // The last one, as a name can have a `<`, but an email can't.
+    if let Some(lt) = author.rfind('<') {
         let rest = &author[lt + 1..];
         let gt_rel = rest.find('>').ok_or_else(|| {
             Failure::new(
@@ -4643,6 +4644,14 @@ pub(crate) mod tests {
 
     fn comment(store: &Store, new: NewComment) -> OpResult<CommentInfo> {
         add_comment(store, new, AGENT)
+    }
+
+    #[test]
+    fn the_set_author_command_allows_leading_dashes() {
+        assert_eq!(
+            set_author_command(Path::new("-a.md"), "-x", "x@example.com"),
+            "verso config ./-a.md set author -- '-x <x@example.com>'"
+        );
     }
 
     #[test]
