@@ -3,7 +3,7 @@
   import { EditorView, minimalSetup } from 'codemirror';
   import { markdown } from '@codemirror/lang-markdown';
   import { syntaxHighlighting } from '@codemirror/language';
-  import { doc, isDirty, editorContent, editorBaseRev, editorBaseContent, markDiskChanged, currentDocId, workspaceDocs, pushToast, savingContent, editorDraftOrigin, editorDraftKey, takeModeSwitchAnchor } from '../lib/stores';
+  import { doc, isDirty, editorContent, editorBaseRev, editorBaseContent, editorUnconfirmedSave, markDiskChanged, currentDocId, workspaceDocs, pushToast, savingContent, editorDraftOrigin, editorDraftKey, takeModeSwitchAnchor } from '../lib/stores';
   import { restoreEditAnchor } from '../lib/modeSwitchAnchor';
   import { hangingIndent } from '../lib/hangingIndent';
   import { editorHighlightStyle } from '../lib/editorHighlight';
@@ -93,6 +93,7 @@
     editorBaseContent.set(
       draft ? (draft.baseContent ?? (draft.baseRev !== head ? null : headText)) : headText,
     );
+    editorUnconfirmedSave.set(draft?.unconfirmedSave ?? null);
     // Tags this editor's drafts, so a save finishing after it closes can
     // tell its draft from one written since (see TopBar's doSave).
     // Not crypto.randomUUID: it is missing outside secure contexts (http on a LAN address).
@@ -113,14 +114,20 @@
       ? { key: pick.adoptFrom, content: draft.content }
       : draft?.adoptedFrom;
 
+    /** Also while a save is unanswered: it may have been made, so even the text from
+     *  before it can be a change to what the server has. */
+    function unsaved(current: string): boolean {
+      return current !== savedRef.content || get(editorUnconfirmedSave) !== null;
+    }
+
     /** Keep the draft in step with the buffer: written while dirty, gone once clean. */
     function syncDraft(current: string) {
       if (draftTimer !== null) { clearTimeout(draftTimer); draftTimer = null; }
-      if (current === savedRef.content) {
+      if (!unsaved(current)) {
         clearDraft(key);
         draftStored = true;
       } else {
-        draftStored = saveDraft(key, current, get(editorBaseRev), Date.now(), origin, adoptedFrom, get(editorBaseContent));
+        draftStored = saveDraft(key, current, get(editorBaseRev), Date.now(), origin, adoptedFrom, get(editorBaseContent), get(editorUnconfirmedSave));
       }
     }
 
@@ -143,7 +150,7 @@
       // and deleting its only stored copy would leave a reload there with
       // nothing to restore. It goes once a save commits the copy.
       if (pick.adoptFrom !== null) {
-        draftStored = saveDraft(key, draft.content, draft.baseRev, Date.now(), origin, adoptedFrom, draft.baseContent);
+        draftStored = saveDraft(key, draft.content, draft.baseRev, Date.now(), origin, adoptedFrom, draft.baseContent, draft.unconfirmedSave);
       }
       isDirty.set(true);
       pushToast(restoredNotice(draft, head, pick.waiting), pick.waiting > 0 || draft.baseRev !== head ? 10000 : 4000);
@@ -171,7 +178,7 @@
           if (update.docChanged) {
             const current = update.state.doc.toString();
             editorContent.set(current);
-            isDirty.set(current !== savedRef.content);
+            isDirty.set(unsaved(current));
             scheduleDraft();
           }
         }),
@@ -206,17 +213,36 @@
       savedRef.content = savedContent;
       editorBaseContent.set(savedContent);
       const current = view.state.doc.toString();
-      isDirty.set(current !== savedContent);
+      isDirty.set(unsaved(current));
       releaseAdopted(adoptedFrom);
       adoptedFrom = undefined;
       syncDraft(current);
     }
     window.addEventListener('verso:saved', onSaved);
 
+    // An earlier save turned out to be made (see TopBar's doSave), and newer text is
+    // about to be sent. That text is still unsaved, and so is a draft it was copied from.
+    function onEarlierSaved(e: Event) {
+      const savedContent = (e as CustomEvent<string>).detail;
+      savedRef.content = savedContent;
+      editorBaseContent.set(savedContent);
+      const current = view.state.doc.toString();
+      isDirty.set(unsaved(current));
+      syncDraft(current);
+    }
+    window.addEventListener('verso:earlier-saved', onEarlierSaved);
+
     // A save moves the base revision on; a draft of text typed since must
     // record the new one, or saving it later would merge from too far back.
     const unsubscribeBaseRev = editorBaseRev.subscribe(() => {
       if (get(isDirty)) syncDraft(view.state.doc.toString());
+    });
+    // In the draft from before a save is sent, in case the page closes before the answer.
+    const unsubscribeUnconfirmed = editorUnconfirmedSave.subscribe(() => {
+      const current = view.state.doc.toString();
+      const was = get(isDirty);
+      isDirty.set(unsaved(current));
+      if (was || get(isDirty)) syncDraft(current);
     });
 
     // The draft normally survives a reload. If it couldn't be stored, ask
@@ -243,14 +269,15 @@
       // whole buffer would only move the cursor.
       if (view.state.doc.toString() === newContent) {
         isDirty.set(false);
+        editorUnconfirmedSave.set(null);
         clearDraft(key);
         return;
       }
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: newContent },
       });
-      // isDirty is already false: the updateListener (which fires synchronously
-      // inside dispatch above) computes current !== savedRef.content and they match.
+      // This also makes isDirty false: the text matches savedRef.content. What is typed from here on starts from this text, not from an earlier save's.
+      editorUnconfirmedSave.set(null);
     }
     window.addEventListener('verso:remote-content', onRemoteContent);
 
@@ -264,7 +291,7 @@
       if (draftTimer !== null) { clearTimeout(draftTimer); draftTimer = null; }
       if (get(isDirty)) {
         const current = view.state.doc.toString();
-        draftStored = saveDraft(key, current, get(editorBaseRev), Date.now(), origin, adoptedFrom, get(editorBaseContent));
+        draftStored = saveDraft(key, current, get(editorBaseRev), Date.now(), origin, adoptedFrom, get(editorBaseContent), get(editorUnconfirmedSave));
         const notice = leaveEditNotice({ stored: draftStored, current, savingContent: get(savingContent) });
         if (notice) pushToast(notice, 8000);
       } else {
@@ -276,6 +303,7 @@
       editorDraftOrigin.set(null);
       editorDraftKey.set(null);
       unsubscribeBaseRev();
+      unsubscribeUnconfirmed();
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', flushDraft);
       document.removeEventListener('pointerdown', onPointerDown, true);
@@ -284,8 +312,10 @@
       editorContent.set(null);
       editorBaseRev.set(null);
       editorBaseContent.set(null);
+      editorUnconfirmedSave.set(null);
       markDiskChanged(false);
       window.removeEventListener('verso:saved', onSaved);
+      window.removeEventListener('verso:earlier-saved', onEarlierSaved);
       window.removeEventListener('verso:remote-content', onRemoteContent);
     };
   });

@@ -62,6 +62,9 @@ pub(crate) enum NoticeKind {
     /// An identity from git config was saved to the document. This is given
     /// once per document, so always show it.
     Identity,
+    /// The document's saved author isn't the one the user would otherwise be.
+    /// Goes to [`AUTHOR_WARNING_SINK`] too.
+    Author,
     /// The global document index could not be updated, or its database can't
     /// work as it should here.
     Index,
@@ -76,6 +79,12 @@ pub(crate) enum NoticeKind {
     /// The text read has uncommitted changes.
     Uncommitted,
 }
+
+/// Shows a [`NoticeKind::Author`] at once, before the write it is about: what
+/// is recorded can't be given another author later. Set by the CLI, which then
+/// leaves these out when it shows the notices of the operation.
+pub(crate) static AUTHOR_WARNING_SINK: std::sync::OnceLock<fn(&Notice)> =
+    std::sync::OnceLock::new();
 
 impl Notice {
     pub(crate) fn new(kind: NoticeKind, message: impl Into<String>) -> Self {
@@ -351,12 +360,19 @@ impl By<'_> {
         }
     }
 
-    /// Fail if [`By::register`] would for lack of a valid author or agent.
-    fn check(self, store: &Store) -> Result<()> {
+    /// Fail if [`By::register`] would for lack of a valid author or agent, and
+    /// give the same warning about the author.
+    fn check(self, store: &Store, notices: &mut Vec<Notice>) -> Result<()> {
         self.agent.name()?;
         match self.author {
             Some(author) => parse_author_string(author).map(drop),
-            None => resolve_author_identity(store).map(drop),
+            None => {
+                let (name, email, source) = resolve_author_identity(store)?;
+                if source == AuthorSource::Config {
+                    warn_if_unusual_author(store, &name, &email, notices);
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2442,6 +2458,9 @@ pub(crate) struct AppliedEdits {
     pub(crate) committed: bool,
     /// `HEAD` afterwards: the new revision, if `committed`.
     pub(crate) rev_id: String,
+    /// As in [`Commit`]. Only for the CLI's text output.
+    #[serde(skip)]
+    pub(crate) author: Option<String>,
     /// Where each edit is in the new text, in the order they were given.
     pub(crate) edits: Vec<EditedLines>,
     /// The changes to the text, in a dry run only.
@@ -2506,7 +2525,7 @@ pub(crate) fn apply_edits<'a>(
         if options.dry_run {
             if text != content {
                 // What the commit would fail on or warn about.
-                by.check(store)?;
+                by.check(store, notices)?;
                 let (_, warnings) = collect_commit_assets(store, &text, &head_assets)?;
                 let warnings = warnings.into_iter();
                 notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
@@ -2516,6 +2535,7 @@ pub(crate) fn apply_edits<'a>(
                 committed: false,
                 diff: Some(unified_diff(&content, &text, &label, "edited")),
                 rev_id: head,
+                author: None,
                 edits: lines,
             });
         }
@@ -2532,6 +2552,7 @@ pub(crate) fn apply_edits<'a>(
         Ok(AppliedEdits {
             committed: commit.committed,
             rev_id: commit.rev_id,
+            author: commit.author,
             edits: lines,
             diff: None,
         })
@@ -2839,6 +2860,8 @@ pub(crate) struct Commit {
     /// `HEAD` afterwards: the new revision, if `committed`.
     pub(crate) rev_id: String,
     pub(crate) message: Option<String>,
+    /// Who the new revision is by, as shown to people. `None` if there is none.
+    pub(crate) author: Option<String>,
     /// Another program changed or deleted the file during the commit. That
     /// change was kept, uncommitted; the revision holds the text from before it.
     pub(crate) changed_meanwhile: bool,
@@ -2908,11 +2931,15 @@ fn commit_text(
             committed: false,
             rev_id: head,
             message: head_rev.message,
+            author: None,
             changed_meanwhile: false,
         });
     }
 
-    let (contributor_id, _, _) = by.register(store, notices)?;
+    let (contributor_id, _, email) = by.register(store, notices)?;
+    let contributors = store.read_contributors()?;
+    let contributor = contributors.iter().find(|c| c.id == contributor_id);
+    let author = contributor.and_then(format_contributor_record);
 
     // Before anything is stored, so that if this fails no revision is left behind.
     let undisturbed = write()?;
@@ -2951,6 +2978,7 @@ fn commit_text(
         committed: true,
         rev_id,
         message: rev.message,
+        author: Some(author.unwrap_or(email)),
         changed_meanwhile: !undisturbed,
     })
 }
@@ -3073,7 +3101,15 @@ pub(crate) fn find_author_identity(
     if let Some(a) = config_author {
         return Ok(Some((a.name, a.email, AuthorSource::Config)));
     }
+    if let Some(found) = find_verso_identity()? {
+        return Ok(Some(found));
+    }
+    // If git can't read its config, that is the same as having no author there.
+    Ok(git_identity(store).unwrap_or_default())
+}
 
+/// The author that the environment or the user config gives.
+fn find_verso_identity() -> Result<Option<(String, String, AuthorSource)>> {
     // Check env vars
     let env_name = std::env::var("VERSO_AUTHOR_NAME").ok();
     let env_email = std::env::var("VERSO_AUTHOR_EMAIL").ok();
@@ -3096,13 +3132,23 @@ pub(crate) fn find_author_identity(
         }
     }
 
-    // Try git config fallback. In the document's directory, as its repository
-    // may have an identity of its own: an MCP server is started anywhere.
+    Ok(None)
+}
+
+/// The author in git config, in the document's directory, as its repository may
+/// have an identity of its own: an MCP server is started anywhere. `None` also if
+/// git can't be run. An error if git fails, such as for an invalid config.
+fn git_identity(store: &Store) -> Result<Option<(String, String, AuthorSource)>> {
     let git = std::process::Command::new("git")
         .args(["config", "-z", "--get-regexp", r"^user\.(name|email)$"])
         .current_dir(&store.root)
         .output();
     if let Ok(out) = git {
+        // 1 is for no such setting.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            let problem = String::from_utf8_lossy(&out.stderr);
+            bail!("git config failed: {}", printable(problem.trim()));
+        }
         let settings = String::from_utf8_lossy(&out.stdout);
         // `<key>\n<value>\0` for each file that has the key, in the order git
         // reads them: the last one applies.
@@ -3139,15 +3185,79 @@ pub(crate) struct NextAuthor {
     /// As in `verso log`, such as "Name <email>".
     pub(crate) display: String,
     pub(crate) source: AuthorSource,
+    /// The warning that a write would give about this author, if any.
+    pub(crate) warning: Option<Notice>,
 }
 
 /// What [`ensure_contributor`] would use, without writing anything.
 pub(crate) fn next_author(store: &Store, agent: Agent) -> Result<NextAuthor> {
     let agent = agent.name()?;
     let (name, email, source) = resolve_author_identity(store)?;
+    let warning = match source {
+        AuthorSource::Config => unusual_author(store, &name, &email),
+        _ => None,
+    };
     let author = contributor_for(name, email, agent);
     let display = format_contributor_record(&author).unwrap_or(author.email);
-    Ok(NextAuthor { display, source })
+    Ok(NextAuthor {
+        display,
+        source,
+        warning,
+    })
+}
+
+/// Give the warning of [`unusual_author`], once per operation.
+fn warn_if_unusual_author(store: &Store, name: &str, email: &str, notices: &mut Vec<Notice>) {
+    // Accepting a suggestion registers its author twice.
+    if notices.iter().any(|n| n.kind == NoticeKind::Author) {
+        return;
+    }
+    if let Some(notice) = unusual_author(store, name, email) {
+        if let Some(show) = AUTHOR_WARNING_SINK.get() {
+            show(&notice);
+        }
+        notices.push(notice);
+    }
+}
+
+/// A warning if the author saved in the document's config has another email than
+/// the one that would be used without it. The store can be a copy of someone
+/// else's, from git for example. Never fails: the saved author is valid whatever
+/// the other sources have.
+fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
+    // The full path, as MCP clients don't show the server's directory.
+    let config = store.verso_dir().join("config.toml");
+    let config = crate::terminal::printable_path(&config);
+    let saved = printable(&format!("{name} <{email}>"));
+    let usual = find_verso_identity().and_then(|found| match found {
+        Some(found) => Ok(Some(found)),
+        None => git_identity(store),
+    });
+    let message = match usual {
+        Ok(None) => return None,
+        // IDs ignore case.
+        Ok(Some((_, usual, _)))
+            if objects::compute_contributor_id(&usual)
+                == objects::compute_contributor_id(email) =>
+        {
+            return None
+        }
+        Ok(Some((usual_name, usual_email, source))) => {
+            let user_config = crate::cli::user_config_path().unwrap_or_default();
+            let source = source.display("", &crate::terminal::printable_path(&user_config));
+            let usual = printable(&format!("{usual_name} <{usual_email}>"));
+            format!(
+                "the author saved in {config} is \"{saved}\", but would otherwise be \"{usual}\" \
+                 (from {source}); to change it for this document, edit name and email under \
+                 [author] in that file"
+            )
+        }
+        Err(e) => format!(
+            "the author saved in {config} is \"{saved}\"; could not check whether you \
+             normally use another: {e:#}"
+        ),
+    };
+    Some(Notice::new(NoticeKind::Author, message))
 }
 
 /// The notice given when a git-config identity is first saved to a
@@ -3237,6 +3347,8 @@ pub(crate) fn ensure_contributor(
             let message = git_identity_notice(store, &name, &email);
             notices.push(Notice::new(NoticeKind::Identity, message));
         }
+    } else {
+        warn_if_unusual_author(store, &name, &email, notices);
     }
     register_contributor(store, contributor_for(name, email, agent))
 }

@@ -1,0 +1,414 @@
+{
+  "specVersion": "1.0",
+  "fixtureSetVersion": 1,
+  "commentCases": [
+    {
+      "id": "appendix-a5/1",
+      "section": "4.4",
+      "description": "a comment on the whole document",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "General feedback",
+      "parentCommentId": null,
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\nGeneral feedback\nnull\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a47656e6572616c20666565646261636b0a6e756c6c0a6e756c6c0a300a300a",
+        "id": "7ce69488f5974d51"
+      }
+    },
+    {
+      "id": "appendix-a5/2",
+      "section": "4.4",
+      "description": "a reply",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "General feedback",
+      "parentCommentId": "c7a3f9b2e1d04f6a",
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\nGeneral feedback\nc7a3f9b2e1d04f6a\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a47656e6572616c20666565646261636b0a633761336639623265316430346636610a6e756c6c0a300a300a",
+        "id": "223c7685c4a30242"
+      }
+    },
+    {
+      "id": "comment/anchor",
+      "section": "4.4",
+      "description": "a comment on a range of text",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "Unclear",
+      "parentCommentId": null,
+      "anchor": {
+        "rev": "b1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b",
+        "start": 7,
+        "end": 12
+      },
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\nUnclear\nnull\nb1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b\n7\n12\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a556e636c6561720a6e756c6c0a623166316339346534616339326432633065656631623532356433303266653439383331373063343633623732623266616239353736616337336234343834620a370a31320a",
+        "id": "c88e6141156d4969"
+      }
+    },
+    {
+      "id": "comment/anchor-at-start",
+      "section": "4.4",
+      "description": "an anchor at offset 0 is not the null anchor",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "General feedback",
+      "parentCommentId": null,
+      "anchor": {
+        "rev": "b1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b",
+        "start": 0,
+        "end": 5
+      },
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\nGeneral feedback\nnull\nb1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b\n0\n5\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a47656e6572616c20666565646261636b0a6e756c6c0a623166316339346534616339326432633065656631623532356433303266653439383331373063343633623732623266616239353736616337336234343834620a300a350a",
+        "id": "1048e0608f3ba373"
+      }
+    },
+    {
+      "id": "comment/newlines",
+      "section": "4.4",
+      "description": "newlines and backslashes in the body are not escaped, unlike in a commit message",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "One\n\n- a\\b\n",
+      "parentCommentId": null,
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\nOne\n\n- a\\b\n\nnull\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a4f6e650a0a2d20615c620a0a6e756c6c0a6e756c6c0a300a300a",
+        "id": "f991a47ca110587e"
+      }
+    },
+    {
+      "id": "comment/unicode",
+      "section": "4.4",
+      "description": "a body with characters outside ASCII",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "Tr\u00e8s bien \ud83d\ude00",
+      "parentCommentId": null,
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\nTr\u00e8s bien \ud83d\ude00\nnull\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a5472c3a873206269656e20f09f98800a6e756c6c0a6e756c6c0a300a300a",
+        "id": "c42f7a5f53955b78"
+      }
+    },
+    {
+      "id": "comment/empty-body",
+      "section": "4.4",
+      "description": "an empty body is an empty line",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "",
+      "parentCommentId": null,
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\n\nnull\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a0a6e756c6c0a6e756c6c0a300a300a",
+        "id": "f3561814ff8b2ddb"
+      }
+    },
+    {
+      "id": "comment/spaces",
+      "section": "4.4",
+      "description": "spaces at the ends of the body are part of it",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "  x ",
+      "parentCommentId": null,
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\n  x \nnull\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a202078200a6e756c6c0a6e756c6c0a300a300a",
+        "id": "f64461d2cf6f5254"
+      }
+    },
+    {
+      "id": "comment/milliseconds",
+      "section": "4.4",
+      "description": "the time is used as written",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00.000Z",
+      "body": "General feedback",
+      "parentCommentId": null,
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00.000Z\nGeneral feedback\nnull\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30302e3030305a0a47656e6572616c20666565646261636b0a6e756c6c0a6e756c6c0a300a300a",
+        "id": "187f7ba077aaf3fa"
+      }
+    },
+    {
+      "id": "comment/anonymous",
+      "section": "4.4",
+      "description": "a reserved contributor",
+      "contributor": "anonymous",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "body": "General feedback",
+      "parentCommentId": null,
+      "anchor": null,
+      "expected": {
+        "preimage": "verso-comment-v1\nanonymous\n2026-03-06T14:30:00Z\nGeneral feedback\nnull\nnull\n0\n0\n",
+        "preimageHexUtf8": "766572736f2d636f6d6d656e742d76310a616e6f6e796d6f75730a323032362d30332d30365431343a33303a30305a0a47656e6572616c20666565646261636b0a6e756c6c0a6e756c6c0a300a300a",
+        "id": "291200b088cf3863"
+      }
+    }
+  ],
+  "suggestionCases": [
+    {
+      "id": "suggestion/replace",
+      "section": "4.4",
+      "description": "a suggestion to replace text",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "replacement": "there",
+      "anchor": {
+        "rev": "b1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b",
+        "start": 7,
+        "end": 12
+      },
+      "expected": {
+        "preimage": "verso-suggestion-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\nthere\nb1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b\n7\n12\n",
+        "preimageHexUtf8": "766572736f2d73756767657374696f6e2d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a74686572650a623166316339346534616339326432633065656631623532356433303266653439383331373063343633623732623266616239353736616337336234343834620a370a31320a",
+        "id": "3bb4b71550b142e4"
+      }
+    },
+    {
+      "id": "suggestion/delete",
+      "section": "4.4",
+      "description": "a suggestion to delete text has an empty replacement",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "replacement": "",
+      "anchor": {
+        "rev": "b1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b",
+        "start": 5,
+        "end": 12
+      },
+      "expected": {
+        "preimage": "verso-suggestion-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\n\nb1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b\n5\n12\n",
+        "preimageHexUtf8": "766572736f2d73756767657374696f6e2d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a0a623166316339346534616339326432633065656631623532356433303266653439383331373063343633623732623266616239353736616337336234343834620a350a31320a",
+        "id": "9edbb814b567d501"
+      }
+    },
+    {
+      "id": "suggestion/newlines",
+      "section": "4.4",
+      "description": "newlines and backslashes in the replacement are not escaped",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "replacement": "a\\b\n\nc\n",
+      "anchor": {
+        "rev": "b1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b",
+        "start": 0,
+        "end": 14
+      },
+      "expected": {
+        "preimage": "verso-suggestion-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\na\\b\n\nc\n\nb1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b\n0\n14\n",
+        "preimageHexUtf8": "766572736f2d73756767657374696f6e2d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0a615c620a0a630a0a623166316339346534616339326432633065656631623532356433303266653439383331373063343633623732623266616239353736616337336234343834620a300a31340a",
+        "id": "6c5f16f9a2e8f43c"
+      }
+    },
+    {
+      "id": "suggestion/unicode",
+      "section": "4.4",
+      "description": "a replacement with characters outside ASCII",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00Z",
+      "replacement": "\u4e16\u754c \ud83c\udf0d",
+      "anchor": {
+        "rev": "b1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b",
+        "start": 7,
+        "end": 12
+      },
+      "expected": {
+        "preimage": "verso-suggestion-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00Z\n\u4e16\u754c \ud83c\udf0d\nb1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b\n7\n12\n",
+        "preimageHexUtf8": "766572736f2d73756767657374696f6e2d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30305a0ae4b896e7958c20f09f8c8d0a623166316339346534616339326432633065656631623532356433303266653439383331373063343633623732623266616239353736616337336234343834620a370a31320a",
+        "id": "cf4354168c8b03f5"
+      }
+    },
+    {
+      "id": "suggestion/milliseconds",
+      "section": "4.4",
+      "description": "the time is used as written",
+      "contributor": "ff8d9819fc0e12bf",
+      "createdAt": "2026-03-06T14:30:00.123Z",
+      "replacement": "there",
+      "anchor": {
+        "rev": "b1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b",
+        "start": 7,
+        "end": 12
+      },
+      "expected": {
+        "preimage": "verso-suggestion-v1\nff8d9819fc0e12bf\n2026-03-06T14:30:00.123Z\nthere\nb1f1c94e4ac92d2c0eef1b525d302fe4983170c463b72b2fab9576ac73b4484b\n7\n12\n",
+        "preimageHexUtf8": "766572736f2d73756767657374696f6e2d76310a666638643938313966633065313262660a323032362d30332d30365431343a33303a30302e3132335a0a74686572650a623166316339346534616339326432633065656631623532356433303266653439383331373063343633623732623266616239353736616337336234343834620a370a31320a",
+        "id": "8a8e5a1b2a95463d"
+      }
+    }
+  ],
+  "contributorCases": [
+    {
+      "id": "spec-5.1.1/person",
+      "section": "5.1.1",
+      "description": "the example for a person",
+      "email": "alice@example.com",
+      "agent": null,
+      "expected": {
+        "preimage": "alice@example.com",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d",
+        "id": "ff8d9819fc0e12bf"
+      }
+    },
+    {
+      "id": "spec-5.1.1/agent",
+      "section": "5.1.1",
+      "description": "the example for an agent: one LF between email and agent, and none at the end",
+      "email": "alice@example.com",
+      "agent": "claude",
+      "expected": {
+        "preimage": "alice@example.com\nclaude",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0a636c61756465",
+        "id": "fa72eac7a672613c"
+      }
+    },
+    {
+      "id": "spec-5.1.1/agent-case",
+      "section": "5.1.1",
+      "description": "an agent name in upper case gives the same ID",
+      "email": "alice@example.com",
+      "agent": "Claude",
+      "expected": {
+        "preimage": "alice@example.com\nclaude",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0a636c61756465",
+        "id": "fa72eac7a672613c"
+      }
+    },
+    {
+      "id": "spec-5.1.1/agent-unicode",
+      "section": "5.1.1",
+      "description": "not only ASCII letters are lowercased",
+      "email": "alice@example.com",
+      "agent": "\u00c9lan",
+      "expected": {
+        "preimage": "alice@example.com\n\u00e9lan",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0ac3a96c616e",
+        "id": "7d1c064458712e34"
+      }
+    },
+    {
+      "id": "appendix-a2/contributor",
+      "section": "5.1.1",
+      "description": "the contributor of the examples in Appendix A.2",
+      "email": "test@example.com",
+      "agent": null,
+      "expected": {
+        "preimage": "test@example.com",
+        "preimageHexUtf8": "74657374406578616d706c652e636f6d",
+        "id": "973dfe463ec85785"
+      }
+    },
+    {
+      "id": "contributor/email-case",
+      "section": "5.1.1",
+      "description": "the email address is lowercased",
+      "email": "Alice@Example.COM",
+      "agent": null,
+      "expected": {
+        "preimage": "alice@example.com",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d",
+        "id": "ff8d9819fc0e12bf"
+      }
+    },
+    {
+      "id": "contributor/email-plus",
+      "section": "5.1.1",
+      "description": "nothing but the case of an email address is changed",
+      "email": "Alice.B+docs@Example.com",
+      "agent": null,
+      "expected": {
+        "preimage": "alice.b+docs@example.com",
+        "preimageHexUtf8": "616c6963652e622b646f6373406578616d706c652e636f6d",
+        "id": "21652ec60124a22c"
+      }
+    },
+    {
+      "id": "contributor/agent-email-case",
+      "section": "5.1.1",
+      "description": "the email address is also lowercased for an agent",
+      "email": "ALICE@example.com",
+      "agent": "claude",
+      "expected": {
+        "preimage": "alice@example.com\nclaude",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0a636c61756465",
+        "id": "fa72eac7a672613c"
+      }
+    },
+    {
+      "id": "contributor/agent-space",
+      "section": "5.1.1",
+      "description": "spaces inside an agent name are kept",
+      "email": "alice@example.com",
+      "agent": "Review Bot",
+      "expected": {
+        "preimage": "alice@example.com\nreview bot",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0a72657669657720626f74",
+        "id": "302a2c43026d5d4c"
+      }
+    },
+    {
+      "id": "contributor/agent-dotted-i",
+      "section": "5.1.1",
+      "description": "U+0130 becomes two characters in every locale, and I becomes i",
+      "email": "alice@example.com",
+      "agent": "\u0130I",
+      "expected": {
+        "preimage": "alice@example.com\ni\u0307i",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0a69cc8769",
+        "id": "112187d7ff8ff7b4"
+      }
+    },
+    {
+      "id": "contributor/agent-final-sigma",
+      "section": "5.1.1",
+      "description": "a sigma at the end of a word becomes U+03C2",
+      "email": "alice@example.com",
+      "agent": "\u03a3\u0391\u03a3",
+      "expected": {
+        "preimage": "alice@example.com\n\u03c3\u03b1\u03c2",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0acf83ceb1cf82",
+        "id": "d31fae936457449b"
+      }
+    },
+    {
+      "id": "contributor/agent-astral",
+      "section": "5.1.1",
+      "description": "a letter above U+FFFF is lowercased",
+      "email": "alice@example.com",
+      "agent": "\ud801\udc00",
+      "expected": {
+        "preimage": "alice@example.com\n\ud801\udc28",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0af09090a8",
+        "id": "23a99913b260f024"
+      }
+    },
+    {
+      "id": "contributor/agent-sharp-s",
+      "section": "5.1.1",
+      "description": "lowercase is not case folding: U+00DF is kept",
+      "email": "alice@example.com",
+      "agent": "Stra\u00dfe",
+      "expected": {
+        "preimage": "alice@example.com\nstra\u00dfe",
+        "preimageHexUtf8": "616c696365406578616d706c652e636f6d0a73747261c39f65",
+        "id": "044570a1dc1280b8"
+      }
+    }
+  ]
+}

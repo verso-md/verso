@@ -2171,24 +2171,25 @@ async fn post_doc(
         // A retry whose first attempt was applied (its response was lost)
         // must not be merged again: with auto-resolve, keep-both would add
         // the same insertion twice. Report the revision that holds it.
-        if let Some(base_rev) = req.base_rev.as_deref().filter(|b| *b != head) {
-            if let Some(saved) = find_saved_revision(
-                store,
-                &head,
-                base_rev,
-                &sent_hash,
-                &author.contributor.id,
-                message,
-            ) {
-                return Ok(PostDocOutcome::AlreadySaved(CommitDocResponse {
-                    rev_id: head.clone(),
-                    content_hash: head_rev.content_hash.clone(),
-                    content: head_content(store, &head_rev)?,
-                    merge: None,
-                    disk_merged: false,
-                    client_rev: Some(saved),
-                }));
-            }
+        let already_saved = |hash: &str| -> Result<Option<PostDocOutcome>> {
+            let Some(base_rev) = req.base_rev.as_deref().filter(|b| *b != head) else {
+                return Ok(None);
+            };
+            let id = &author.contributor.id;
+            let Some(saved) = find_saved_revision(store, &head, base_rev, hash, id, message) else {
+                return Ok(None);
+            };
+            Ok(Some(PostDocOutcome::AlreadySaved(CommitDocResponse {
+                rev_id: head.clone(),
+                content_hash: head_rev.content_hash.clone(),
+                content: head_content(store, &head_rev)?,
+                merge: None,
+                disk_merged: false,
+                client_rev: Some(saved),
+            })))
+        };
+        if let Some(outcome) = already_saved(&sent_hash)? {
+            return Ok(outcome);
         }
 
         // The file may have been edited outside the editor since the client
@@ -2256,6 +2257,11 @@ async fn post_doc(
                         DiskChanges::Merged(merged) => {
                             content_hash = canon::content_hash(&merged);
                             canonical = merged;
+                            // A retry of a save that was rebased like this:
+                            // its revision holds the rebased text.
+                            if let Some(outcome) = already_saved(&content_hash)? {
+                                return Ok(outcome);
+                            }
                         }
                     }
                 }
@@ -14492,6 +14498,106 @@ mod tests {
         assert_eq!(store.read_working_copy().unwrap(), merged);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The editor opened on uncommitted text, and HEAD has moved since, so the
+    /// save is rebased onto its base revision and stored as other text than was
+    /// sent. Sent again, it is still recognized, and the revision is named.
+    #[tokio::test]
+    async fn test_post_doc_retry_of_rebased_save_names_its_revision() {
+        let root = tmp_dir();
+        let base = init_doc_with_revision(&root, "A\n\nB\n", "testuser");
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let state = edits_state(store.clone());
+        // Bob's save replaces the uncommitted "Disk" that Alice's editor has.
+        let bob = serde_json::json!({"content": "A\n\nB2\n", "base_rev": base});
+        let (status, bob) = post_doc_as(&state, "Bob", bob).await;
+        assert_eq!(status, StatusCode::OK, "{bob}");
+
+        let body = serde_json::json!({
+            "content": "A2\n\nB\n\nDisk\n",
+            "base_rev": base,
+            "base_content": "A\n\nB\n\nDisk\n",
+        });
+        let (status, first) = post_doc_as(&state, "Alice", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let client = first["client_rev"].as_str().unwrap();
+        let hash = store.read_revision(client).unwrap().content_hash;
+        assert_eq!(store.read_object(&hash).unwrap(), b"A2\n\nB\n");
+        // Another commit, so the text isn't HEAD's either.
+        let carol = serde_json::json!({"content": "A2\n\nB2\n\nC\n", "base_rev": first["rev_id"]});
+        let (status, carol) = post_doc_as(&state, "Carol", carol).await;
+        assert_eq!(status, StatusCode::OK, "{carol}");
+
+        let (status, again) = post_doc_as(&state, "Alice", body).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["client_rev"], first["client_rev"]);
+        assert_eq!(again["rev_id"], carol["rev_id"]);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The reply to a save that added a paragraph is lost, and the paragraph is
+    /// changed since. The page sends the first save again, then the new text on
+    /// the revision named in the answer: only the new paragraph is left, with
+    /// what others committed meanwhile. The same if the first never arrived.
+    #[tokio::test]
+    async fn test_post_doc_changed_text_after_lost_reply() {
+        for arrived in [true, false] {
+            let root = tmp_dir();
+            let loaded = "Intro.\n\nPlan.\n";
+            let base = init_doc_with_revision(&root, loaded, "testuser");
+            let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+            let mut config = store.read_config().unwrap();
+            config.merge.auto_resolve = true;
+            store.write_config(&config).unwrap();
+            let state = edits_state(store.clone());
+
+            let first = serde_json::json!({
+                "content": "Intro.\n\nPlan.\n\nWe ship today.\n",
+                "base_rev": base,
+                "base_content": loaded,
+            });
+            let mut saved = None;
+            if arrived {
+                let (status, lost) = post_doc_as(&state, "Alice", first.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{lost}");
+                saved = Some(lost["rev_id"].clone());
+            }
+            let head = store.read_head().unwrap().unwrap();
+            let now = store.read_working_copy().unwrap();
+            let theirs = serde_json::json!({
+                "content": now.replace("Intro.", "Introduction."),
+                "base_rev": head,
+                "base_content": now,
+            });
+            let (status, other) = post_doc_as(&state, "Bob", theirs).await;
+            assert_eq!(status, StatusCode::OK, "{other}");
+
+            let (status, again) = post_doc_as(&state, "Alice", first.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{again}");
+            if let Some(saved) = saved {
+                assert_eq!(again["client_rev"], saved);
+            }
+            let (status, next) = post_doc_as(
+                &state,
+                "Alice",
+                serde_json::json!({
+                    "content": "Intro.\n\nPlan.\n\nWe ship on Friday.\n",
+                    "base_rev": again["client_rev"],
+                    "base_content": first["content"],
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{next}");
+            assert_eq!(
+                store.read_working_copy().unwrap(),
+                "Introduction.\n\nPlan.\n\nWe ship on Friday.\n",
+                "arrived: {arrived}"
+            );
+
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// Save alpha -> beta from r0, lose the response, retry. The retry names

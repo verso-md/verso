@@ -36,7 +36,7 @@ verso commit --agent claude -m "Fix typos"   # or per command, if exports don't 
 |---------|-------------|
 | `verso new <file>` | Create a new versioned document, or start tracking an existing Markdown file, keeping its text (`file` is required; accepts a bare stem or a `.md` path) |
 | `verso commit -m "message"` | Save a new revision of the document |
-| `verso status` | Show current revision, author, and whether the working copy is modified |
+| `verso status` | Show current revision, its author, who the next commit will be by, and whether the working copy is modified |
 | `verso log` | Show revision history (add `--oneline` for compact view, `--limit N` to cap) |
 | `verso diff [file] [rev_a] [rev_b]` | Show differences (default: HEAD vs working copy) |
 | `verso read [file]` | Print the current document (the working copy). `--grep TEXT`, `--offset N`, `--limit N` and `--max-block-chars N` print part of it; `--anchors` puts a token before each block; `--json` adds line numbers and block counts |
@@ -183,6 +183,8 @@ Author identity is resolved in this order:
 2. Environment variables `VERSO_AUTHOR_NAME` and `VERSO_AUTHOR_EMAIL`
 3. `[author]` in the user config `~/.verso/config.toml`
 4. `git config user.name` / `git config user.email`
+
+If the saved `[author]` has another email than sources 2–4 give, writes warn on stderr but still go through. The document may be a copy of someone else's: tell the user, and let them decide whether to change its `[author]`.
 
 An agent name from `--agent` or `VERSO_AGENT` is added to whichever identity that gives. It is never saved to a config file.
 

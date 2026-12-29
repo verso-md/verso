@@ -17,6 +17,7 @@
 
 import { writable } from 'svelte/store';
 import type { WorkspaceDoc } from './types';
+import { parseUnconfirmedSave, type UnconfirmedSave } from './unconfirmedSave';
 
 /**
  * Bumped on every draft write or clear. localStorage isn't reactive; read
@@ -45,6 +46,8 @@ export interface EditDraft {
    * the text copied from it, released once a save commits the copy.
    */
   adoptedFrom?: AdoptedFrom;
+  /** A save made from `baseRev` that the server hasn't answered. */
+  unconfirmedSave?: UnconfirmedSave;
 }
 
 export interface AdoptedFrom {
@@ -191,7 +194,7 @@ export function pickDraft(
   head: string | null,
   headContent: string,
 ): DraftPick {
-  const stale = drafts.filter(d => d.draft.content === headContent).map(d => d.key);
+  const stale = drafts.filter(d => d.draft.content === headContent && !d.draft.unconfirmedSave).map(d => d.key);
   const usable = drafts.filter(d => restorableDraft(d.draft, head, headContent) !== null);
   const chosen = usable.find(d => d.key === ownKey) ?? usable[0] ?? null;
   // The slot the chosen draft was copied from isn't another draft waiting:
@@ -236,6 +239,7 @@ export function loadDraft(key: string): EditDraft | null {
     const raw = storage()?.getItem(key);
     if (!raw) return null;
     const d = JSON.parse(raw) as Partial<EditDraft>;
+    const unconfirmedSave = parseUnconfirmedSave(d.unconfirmedSave);
     if (typeof d.content !== 'string') return null;
     if (d.baseRev !== null && typeof d.baseRev !== 'string') return null;
     return {
@@ -245,6 +249,7 @@ export function loadDraft(key: string): EditDraft | null {
       ...(typeof d.baseContent === 'string' ? { baseContent: d.baseContent } : {}),
       ...(typeof d.origin === 'string' ? { origin: d.origin } : {}),
       ...(parseAdoptedFrom(d.adoptedFrom) ? { adoptedFrom: parseAdoptedFrom(d.adoptedFrom) } : {}),
+      ...(unconfirmedSave ? { unconfirmedSave } : {}),
     };
   } catch {
     return null;
@@ -263,23 +268,28 @@ export function saveDraft(
   origin?: string,
   adoptedFrom?: AdoptedFrom,
   baseContent?: string | null,
+  unconfirmedSave?: UnconfirmedSave | null,
 ): boolean {
   const draft: EditDraft = {
     content, baseRev, savedAt: now,
     ...(typeof baseContent === 'string' ? { baseContent } : {}),
     ...(origin !== undefined ? { origin } : {}),
     ...(adoptedFrom !== undefined ? { adoptedFrom } : {}),
+    ...(unconfirmedSave ? { unconfirmedSave } : {}),
   };
-  let stored = false;
-  try {
-    const s = storage();
-    if (s) {
-      s.setItem(key, JSON.stringify(draft));
-      stored = true;
+  const store = (d: EditDraft) => {
+    try {
+      const s = storage();
+      s?.setItem(key, JSON.stringify(d));
+      return !!s;
+    } catch {
+      return false;
     }
-  } catch {
-    stored = false;
-  }
+  };
+  const stored = store(draft);
+  // The save holds the document up to twice more. If that doesn't fit, a reload gets at
+  // least the text. The whole draft is still held in memory, and a reload warns.
+  if (!stored && unconfirmedSave) store({ ...draft, unconfirmedSave: undefined });
   if (stored) unpersisted.delete(key);
   else unpersisted.set(key, draft);
   draftVersion.update(n => n + 1);
@@ -338,7 +348,8 @@ export function restorableDraft(
   headContent: string,
 ): EditDraft | null {
   if (!draft) return null;
-  if (draft.content === headContent) return null;
+  // With an unanswered save, HEAD may be about to turn out to be that one's text.
+  if (draft.content === headContent && !draft.unconfirmedSave) return null;
   if (draft.baseRev === null && head !== null) return null;
   return draft;
 }

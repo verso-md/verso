@@ -8,6 +8,7 @@ Cargo workspace with three crates + a Svelte SPA. The hosted server (`vso.pub`) 
 
 - `spec/verso-spec.md` — document format specification
 - `spec/CHANGES.md` — change history of the format specification
+- `spec/fixtures/` — conformance cases as JSON, for any language; its README describes them
 - `spec/verso-protocol.md` — sync protocol (GraphQL wire protocol, authorization, live sessions)
 - `spec/sync.graphql` — the sync schema, identical to the block in protocol §3.2 (tests check both, and the CLI's requests against it)
 - `spec/api/` — draft of the document API as a GraphQL schema that extends `sync.graphql`, and its rules (tests check that it is valid, that what `verso serve` and the daemon serve is the same, and that it covers the routes of `verso serve`)
