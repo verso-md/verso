@@ -1032,6 +1032,26 @@ fn documents_or_inferred(
     Ok(vec![resolve_document(None, DocUsage::new(command))?])
 }
 
+/// The path of a document's config, for messages: relative if the document is
+/// in the current directory.
+fn config_display(file: &Path) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let config = file
+        .with_file_name(format!(".verso.{stem}"))
+        .join("config.toml");
+    let cwd = std::env::current_dir().unwrap_or_default();
+    // An empty prefix changes nothing.
+    crate::terminal::printable_path(config.strip_prefix(cwd).unwrap_or(&config))
+}
+
+/// Where the author of `file` comes from, for messages.
+fn author_source(file: &Path, source: ops::AuthorSource) -> String {
+    // Not `USER_CONFIG_DISPLAY`: with VERSO_HOME, it is somewhere else.
+    let user_config = user_config_path().unwrap_or_default();
+    let user_config = crate::terminal::printable_path(&user_config);
+    source.display(&config_display(file), &user_config)
+}
+
 /// Say who the next commit to `file` will be by. A bundle has no author, so on
 /// the user's other computer it can be another one than before.
 fn note_next_author(file: &Path) {
@@ -1049,15 +1069,8 @@ fn note_next_author(file: &Path) {
             return;
         }
     };
-    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-    let config = file
-        .with_file_name(format!(".verso.{stem}"))
-        .join("config.toml");
-    let config = crate::terminal::printable_path(&config);
-    // Not `USER_CONFIG_DISPLAY`: with VERSO_HOME, it is somewhere else.
-    let user_config = user_config_path().unwrap_or_default();
-    let user_config = crate::terminal::printable_path(&user_config);
-    let source = next.source.display(&config, &user_config);
+    let config = config_display(file);
+    let source = author_source(file, next.source);
     let hint = match next.source {
         ops::AuthorSource::Config => "edit name and email in its [author]".to_string(),
         // Not "add an [author]": there can be one with a blank email.
@@ -1119,6 +1132,11 @@ pub async fn run(cli: Cli) -> Result<()> {
     let agent = cli.agent.map(std::ffi::OsString::from);
     if let Some(agent) = agent.or_else(|| std::env::var_os("VERSO_AGENT")) {
         let _ = AGENT.set(agent);
+    }
+    // The MCP server must not wait for its client to read stderr.
+    if !matches!(cli.command, Command::Mcp { .. }) {
+        let show = |warning: &Notice| show_notices(std::slice::from_ref(warning), false);
+        let _ = ops::AUTHOR_WARNING_SINK.set(show);
     }
 
     match cli.command {
@@ -1784,10 +1802,13 @@ pub(crate) fn show_notices(notices: &[Notice], quiet: bool) {
 
 /// Show an operation's notices, and unwrap its result.
 fn finish<T>(result: ops::OpResult<T>, quiet: bool) -> Result<T> {
-    let (notices, result) = match result {
+    let (mut notices, result) = match result {
         Ok(outcome) => (outcome.notices, Ok(outcome.value)),
         Err(e) => (e.notices, Err(e.cause)),
     };
+    if ops::AUTHOR_WARNING_SINK.get().is_some() {
+        notices.retain(|notice| notice.kind != NoticeKind::Author);
+    }
     show_notices(&notices, quiet);
     result
 }
@@ -2035,7 +2056,7 @@ fn cmd_apply(
     } else if let Some(diff) = &applied.diff {
         write_stdout(diff)?;
     } else if !quiet {
-        print_new_revision(applied.committed, &applied.rev_id, options.message);
+        print_new_revision(&applied.rev_id, options.message, applied.author.as_deref());
     }
     if applied.committed && !quiet {
         if let Some(notice) = daemon::commit_notice(&store) {
@@ -2045,16 +2066,27 @@ fn cmd_apply(
     Ok(())
 }
 
-fn print_new_revision(committed: bool, rev_id: &str, message: Option<&str>) {
-    match message {
-        _ if !committed => println!("no changes"),
-        Some(msg) => println!("[{}] {}", abbreviate(rev_id), msg),
-        None => println!("[{}]", abbreviate(rev_id)),
+/// `author` is `None` if there is no new revision. It goes after the first line
+/// of the message, so that it doesn't look like part of the rest.
+fn print_new_revision(rev_id: &str, message: Option<&str>, author: Option<&str>) {
+    let Some(author) = author.map(printable) else {
+        println!("no changes");
+        return;
+    };
+    let rev_id = abbreviate(rev_id);
+    match message.map(|msg| msg.split_once('\n').unwrap_or((msg, ""))) {
+        Some((subject, "")) => println!("[{rev_id}] {subject} (as {author})"),
+        Some((subject, body)) => println!("[{rev_id}] {subject} (as {author})\n{body}"),
+        None => println!("[{rev_id}] (as {author})"),
     }
 }
 
 fn print_commit(file: &Path, commit: &ops::Commit) {
-    print_new_revision(commit.committed, &commit.rev_id, commit.message.as_deref());
+    print_new_revision(
+        &commit.rev_id,
+        commit.message.as_deref(),
+        commit.author.as_deref(),
+    );
     if commit.changed_meanwhile {
         eprintln!("{}", changed_meanwhile_note(file, "the commit"));
     }
@@ -2071,6 +2103,22 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         status.message.as_deref().unwrap_or("(no message)")
     );
     println!();
+    match ops::next_author(&store, current_agent()) {
+        Ok(next) => {
+            show_notices(next.warning.as_slice(), false);
+            println!(
+                "Next commit as: {} (from {})",
+                printable(&next.display),
+                author_source(&file, next.source)
+            );
+        }
+        // Not a failure: the rest is still true.
+        Err(e) => {
+            let problem = format!("{e:#}");
+            let lines: Vec<_> = problem.lines().map(printable).collect();
+            println!("Next commit as: (none: {})", lines.join("\n"));
+        }
+    }
     let working_copy = match &status.assets_error {
         _ if status.modified => "modified",
         Some(_) => "unknown",
@@ -6026,6 +6074,9 @@ async fn cmd_share_inner(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| format!("{}.md", store.stem));
+    if !quiet {
+        show_author_before_share(&store, &file);
+    }
     confirm_default_publish(&resolved, &file_name, yes, is_tty, input)?;
     if !quiet {
         eprintln!("Server: {}", resolved);
@@ -6135,6 +6186,22 @@ fn check_returned_head(
          run `{push}`",
         pull_hint(file, remote_name, cfg!(windows))
     )
+}
+
+/// Say who the user is in this document, before it is first uploaded.
+fn show_author_before_share(store: &Store, file: &Path) {
+    // Without an author, sharing works all the same.
+    if let Ok(next) = ops::next_author(store, current_agent()) {
+        show_notices(next.warning.as_slice(), false);
+        eprintln!(
+            "Next commit as: {} (from {})",
+            printable(&next.display),
+            author_source(file, next.source)
+        );
+    }
+    eprintln!(
+        "note: anyone with the link can see the names and emails of the document's contributors"
+    );
 }
 
 /// Whoever shares a document wants it kept up to date there.

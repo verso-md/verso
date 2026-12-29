@@ -1,0 +1,1074 @@
+{
+  "specVersion": "1.0",
+  "fixtureSetVersion": 1,
+  "cases": [
+    {
+      "id": "appendix-a1/1",
+      "section": "3.2",
+      "description": "CRLF becomes LF",
+      "input": "Hello\r\nWorld\r\n",
+      "inputHex": "48656c6c6f0d0a576f726c640d0a",
+      "expected": {
+        "content": "Hello\nWorld\n",
+        "contentHexUtf8": "48656c6c6f0a576f726c640a",
+        "contentHash": "cc37937f1366919e300be784838d0f648684e2934fde66cd97e333ae51239761"
+      }
+    },
+    {
+      "id": "appendix-a1/2",
+      "section": "3.3",
+      "description": "a trailing tab is removed",
+      "input": "Hello\t\nWorld\n",
+      "inputHex": "48656c6c6f090a576f726c640a",
+      "expected": {
+        "content": "Hello\nWorld\n",
+        "contentHexUtf8": "48656c6c6f0a576f726c640a",
+        "contentHash": "cc37937f1366919e300be784838d0f648684e2934fde66cd97e333ae51239761"
+      }
+    },
+    {
+      "id": "appendix-a1/2b",
+      "section": "3.3",
+      "description": "one trailing space is removed",
+      "input": "Hello \nWorld\n",
+      "inputHex": "48656c6c6f200a576f726c640a",
+      "expected": {
+        "content": "Hello\nWorld\n",
+        "contentHexUtf8": "48656c6c6f0a576f726c640a",
+        "contentHash": "cc37937f1366919e300be784838d0f648684e2934fde66cd97e333ae51239761"
+      }
+    },
+    {
+      "id": "appendix-a1/3",
+      "section": "3.3",
+      "description": "two trailing spaces are kept",
+      "input": "Hello  \nWorld\n",
+      "inputHex": "48656c6c6f20200a576f726c640a",
+      "expected": {
+        "content": "Hello  \nWorld\n",
+        "contentHexUtf8": "48656c6c6f20200a576f726c640a",
+        "contentHash": "f5755ff05efa18e544073833aa1963073a8eb5f80a817564228b5b44a27bd96a"
+      }
+    },
+    {
+      "id": "appendix-a1/3b",
+      "section": "3.3",
+      "description": "three trailing spaces become two",
+      "input": "Hello   \nWorld\n",
+      "inputHex": "48656c6c6f2020200a576f726c640a",
+      "expected": {
+        "content": "Hello  \nWorld\n",
+        "contentHexUtf8": "48656c6c6f20200a576f726c640a",
+        "contentHash": "f5755ff05efa18e544073833aa1963073a8eb5f80a817564228b5b44a27bd96a"
+      }
+    },
+    {
+      "id": "appendix-a1/3c",
+      "section": "3.3",
+      "description": "a line of spaces is kept as two spaces",
+      "input": "a\n   \nb\n",
+      "inputHex": "610a2020200a620a",
+      "expected": {
+        "content": "a\n  \nb\n",
+        "contentHexUtf8": "610a20200a620a",
+        "contentHash": "9221d5ee8e00249f835efb2afd2c2902f6a816cd9a4fad42e0ea055481b4c080"
+      }
+    },
+    {
+      "id": "appendix-a1/3d",
+      "section": "3.6",
+      "description": "a line of spaces is not a blank line, so it separates two runs",
+      "input": "a\n\n\n   \n\n\nb\n",
+      "inputHex": "610a0a0a2020200a0a0a620a",
+      "expected": {
+        "content": "a\n\n\n  \n\n\nb\n",
+        "contentHexUtf8": "610a0a0a20200a0a0a620a",
+        "contentHash": "d75f19f0e7a5721363406ae59c9235db9cd2cf81e46f9eb56848c7dd292e80f2"
+      }
+    },
+    {
+      "id": "appendix-a1/4",
+      "section": "3.6",
+      "description": "four blank lines become two",
+      "input": "A\n\n\n\n\nB\n",
+      "inputHex": "410a0a0a0a0a420a",
+      "expected": {
+        "content": "A\n\n\nB\n",
+        "contentHexUtf8": "410a0a0a420a",
+        "contentHash": "0bab4f3ce82f994d1a7728edc0a5651564a3f779b88e8e21a86dd969f7788189"
+      }
+    },
+    {
+      "id": "appendix-a1/4a",
+      "section": "3.6",
+      "description": "blank lines at the start of the document",
+      "input": "\n\n\n\n\nabc\n",
+      "inputHex": "0a0a0a0a0a6162630a",
+      "expected": {
+        "content": "\n\n\nabc\n",
+        "contentHexUtf8": "0a0a0a6162630a",
+        "contentHash": "e920efa5a7bb7f74b765ecbcb607c8d300eebf1b01d505d4429231638dc2f4d6"
+      }
+    },
+    {
+      "id": "appendix-a1/4b",
+      "section": "3.6",
+      "description": "a document of blank lines only becomes one LF",
+      "input": "\n\n\n\n\n",
+      "inputHex": "0a0a0a0a0a",
+      "expected": {
+        "content": "\n",
+        "contentHexUtf8": "0a",
+        "contentHash": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+      }
+    },
+    {
+      "id": "appendix-a1/5a",
+      "section": "3.4",
+      "description": "a missing final newline is added",
+      "input": "Hello",
+      "inputHex": "48656c6c6f",
+      "expected": {
+        "content": "Hello\n",
+        "contentHexUtf8": "48656c6c6f0a",
+        "contentHash": "66a045b452102c59d840ec097d59d9467e13a3f34f6494e539ffd32c1bb35f18"
+      }
+    },
+    {
+      "id": "appendix-a1/5b",
+      "section": "3.4",
+      "description": "extra final newlines are removed",
+      "input": "Hello\n\n\n",
+      "inputHex": "48656c6c6f0a0a0a",
+      "expected": {
+        "content": "Hello\n",
+        "contentHexUtf8": "48656c6c6f0a",
+        "contentHash": "66a045b452102c59d840ec097d59d9467e13a3f34f6494e539ffd32c1bb35f18"
+      }
+    },
+    {
+      "id": "appendix-a1/6",
+      "section": "3.1",
+      "description": "a BOM is removed",
+      "input": "\ufeffHello\n",
+      "inputHex": "efbbbf48656c6c6f0a",
+      "expected": {
+        "content": "Hello\n",
+        "contentHexUtf8": "48656c6c6f0a",
+        "contentHash": "66a045b452102c59d840ec097d59d9467e13a3f34f6494e539ffd32c1bb35f18"
+      }
+    },
+    {
+      "id": "appendix-a1/7",
+      "section": "3.7",
+      "description": "a decomposed character is composed",
+      "input": "cafe\u0301\n",
+      "inputHex": "63616665cc810a",
+      "expected": {
+        "content": "caf\u00e9\n",
+        "contentHexUtf8": "636166c3a90a",
+        "contentHash": "7b49b9e063bd91a4f9252b413261f5557b9c570aa61516989499f64a62dbcdd6"
+      }
+    },
+    {
+      "id": "bom/repeated",
+      "section": "3.1",
+      "description": "every leading BOM is removed",
+      "input": "\ufeff\ufeffa\n",
+      "inputHex": "efbbbfefbbbf610a",
+      "expected": {
+        "content": "a\n",
+        "contentHexUtf8": "610a",
+        "contentHash": "87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7"
+      }
+    },
+    {
+      "id": "bom/only",
+      "section": "3.1",
+      "description": "nothing is left after the BOMs",
+      "input": "\ufeff\ufeff",
+      "inputHex": "efbbbfefbbbf",
+      "expected": {
+        "content": "\n",
+        "contentHexUtf8": "0a",
+        "contentHash": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+      }
+    },
+    {
+      "id": "bom/inside",
+      "section": "3.1",
+      "description": "a U+FEFF that is not at the start is content",
+      "input": "a\ufeffb\n\ufeffc\n",
+      "inputHex": "61efbbbf620aefbbbf630a",
+      "expected": {
+        "content": "a\ufeffb\n\ufeffc\n",
+        "contentHexUtf8": "61efbbbf620aefbbbf630a",
+        "contentHash": "c3a6aa61d4eda6e7c5c01abe2d931533ebec812693cc2b3f03be5722df6956b0"
+      }
+    },
+    {
+      "id": "bom/before-blank-lines",
+      "section": "3.6",
+      "description": "the blank lines after a BOM are at the start of the document",
+      "input": "\ufeff\n\n\n\nabc\n",
+      "inputHex": "efbbbf0a0a0a0a6162630a",
+      "expected": {
+        "content": "\n\n\nabc\n",
+        "contentHexUtf8": "0a0a0a6162630a",
+        "contentHash": "e920efa5a7bb7f74b765ecbcb607c8d300eebf1b01d505d4429231638dc2f4d6"
+      }
+    },
+    {
+      "id": "line-endings/bare-cr",
+      "section": "3.2",
+      "description": "a CR without LF is a line ending",
+      "input": "a\rb\r",
+      "inputHex": "610d620d",
+      "expected": {
+        "content": "a\nb\n",
+        "contentHexUtf8": "610a620a",
+        "contentHash": "911169ddaaf146aff539f58c26c489af3b892dff0fe283c1c264c65ae5aa59a2"
+      }
+    },
+    {
+      "id": "line-endings/mixed",
+      "section": "3.2",
+      "description": "CRLF, CR and LF in one document",
+      "input": "a\r\nb\rc\nd",
+      "inputHex": "610d0a620d630a64",
+      "expected": {
+        "content": "a\nb\nc\nd\n",
+        "contentHexUtf8": "610a620a630a640a",
+        "contentHash": "cf2c7f63055d2e84af6e3f01ac1bb7fce598d20cf213fab2b56b8e8047b46ced"
+      }
+    },
+    {
+      "id": "line-endings/cr-cr-lf",
+      "section": "3.2",
+      "description": "CR CR LF is two line endings",
+      "input": "a\r\r\nb\n",
+      "inputHex": "610d0d0a620a",
+      "expected": {
+        "content": "a\n\nb\n",
+        "contentHexUtf8": "610a0a620a",
+        "contentHash": "770423513bd0765c18e500000baec91976bcd8267a245437b32572665c6ac370"
+      }
+    },
+    {
+      "id": "line-endings/lf-cr",
+      "section": "3.2",
+      "description": "LF CR is two line endings",
+      "input": "a\n\rb\n",
+      "inputHex": "610a0d620a",
+      "expected": {
+        "content": "a\n\nb\n",
+        "contentHexUtf8": "610a0a620a",
+        "contentHash": "770423513bd0765c18e500000baec91976bcd8267a245437b32572665c6ac370"
+      }
+    },
+    {
+      "id": "line-endings/crlf-blank-lines",
+      "section": "3.6",
+      "description": "line endings are converted before blank lines are counted",
+      "input": "a\r\n\r\n\r\n\r\nb\r\n",
+      "inputHex": "610d0a0d0a0d0a0d0a620d0a",
+      "expected": {
+        "content": "a\n\n\nb\n",
+        "contentHexUtf8": "610a0a0a620a",
+        "contentHash": "ebbfa3d605b9dd23739e36d89f299a2906608cde597a866dc890dd6816af3d7a"
+      }
+    },
+    {
+      "id": "line-endings/crlf-hard-break",
+      "section": "3.3",
+      "description": "the two spaces before a CRLF are a hard break",
+      "input": "a  \r\nb\r\n",
+      "inputHex": "6120200d0a620d0a",
+      "expected": {
+        "content": "a  \nb\n",
+        "contentHexUtf8": "6120200a620a",
+        "contentHash": "9f2e813b5986f8c130d12544d87c621a1d0c12ecb5ab0120c88f448e4e36ab2d"
+      }
+    },
+    {
+      "id": "line-endings/not-separators",
+      "section": "3.2",
+      "description": "VT, FF, NEL, LS and PS don't end a line",
+      "input": "a\u000bb\fc\u0085d\u2028e\u2029f  \n",
+      "inputHex": "610b620c63c28564e280a865e280a96620200a",
+      "expected": {
+        "content": "a\u000bb\fc\u0085d\u2028e\u2029f  \n",
+        "contentHexUtf8": "610b620c63c28564e280a865e280a96620200a",
+        "contentHash": "6315ab0e281522ac3531978f32a3aafa7e332975b087c5603a779080dfe06ccc"
+      }
+    },
+    {
+      "id": "trailing-whitespace/spaces-then-tab",
+      "section": "3.3",
+      "description": "the line ends in a tab, so nothing is kept",
+      "input": "x  \t\n",
+      "inputHex": "782020090a",
+      "expected": {
+        "content": "x\n",
+        "contentHexUtf8": "780a",
+        "contentHash": "73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac"
+      }
+    },
+    {
+      "id": "trailing-whitespace/tab-then-spaces",
+      "section": "3.3",
+      "description": "the line ends in two spaces, which are kept without the tab",
+      "input": "x\t  \n",
+      "inputHex": "780920200a",
+      "expected": {
+        "content": "x  \n",
+        "contentHexUtf8": "7820200a",
+        "contentHash": "b7e543279d7b91a312593608dd3c057f9c418379cb92d0bdcc383b452b9ef5f3"
+      }
+    },
+    {
+      "id": "trailing-whitespace/tab-then-space",
+      "section": "3.3",
+      "description": "a tab and one space are removed",
+      "input": "x\t \n",
+      "inputHex": "7809200a",
+      "expected": {
+        "content": "x\n",
+        "contentHexUtf8": "780a",
+        "contentHash": "73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac"
+      }
+    },
+    {
+      "id": "trailing-whitespace/last-line",
+      "section": "3.3",
+      "description": "a hard break on a last line without a newline",
+      "input": "a   ",
+      "inputHex": "61202020",
+      "expected": {
+        "content": "a  \n",
+        "contentHexUtf8": "6120200a",
+        "contentHash": "18ff741cc2779a320d7520277d194c1ad8a842a67b4b0911d9cc5bd7e2eef9b8"
+      }
+    },
+    {
+      "id": "trailing-whitespace/before-final-newlines",
+      "section": "3.4",
+      "description": "a last line of two spaces is not an extra newline",
+      "input": "a\n  \n\n",
+      "inputHex": "610a20200a0a",
+      "expected": {
+        "content": "a\n  \n",
+        "contentHexUtf8": "610a20200a",
+        "contentHash": "ca648b07b96ab0f6f7fad542eed1743799ffdced7586dd86cc1406770f20f5d0"
+      }
+    },
+    {
+      "id": "trailing-whitespace/only-one-space",
+      "section": "3.4",
+      "description": "a document of one space is empty",
+      "input": " ",
+      "inputHex": "20",
+      "expected": {
+        "content": "\n",
+        "contentHexUtf8": "0a",
+        "contentHash": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/only-spaces",
+      "section": "3.3",
+      "description": "a document of spaces keeps two of them",
+      "input": "     ",
+      "inputHex": "2020202020",
+      "expected": {
+        "content": "  \n",
+        "contentHexUtf8": "20200a",
+        "contentHash": "8855c6119660c614d285554e51769066e94fcb75ff215ccc2fa6b4838b18756b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/makes-blank-lines",
+      "section": "3.6",
+      "description": "lines of a tab or one space are blank lines, and count in a run",
+      "input": "a\n\t\n \n\t \n\nb\n",
+      "inputHex": "610a090a200a09200a0a620a",
+      "expected": {
+        "content": "a\n\n\nb\n",
+        "contentHexUtf8": "610a0a0a620a",
+        "contentHash": "ebbfa3d605b9dd23739e36d89f299a2906608cde597a866dc890dd6816af3d7a"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+0009",
+      "section": "3.3",
+      "description": "U+0009 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\t\ny\t  \n",
+      "inputHex": "78090a790920200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+000b",
+      "section": "3.3",
+      "description": "U+000B is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u000b\ny\u000b  \n",
+      "inputHex": "780b0a790b20200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+000c",
+      "section": "3.3",
+      "description": "U+000C is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\f\ny\f  \n",
+      "inputHex": "780c0a790c20200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+0085",
+      "section": "3.3",
+      "description": "U+0085 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u0085\ny\u0085  \n",
+      "inputHex": "78c2850a79c28520200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+00a0",
+      "section": "3.3",
+      "description": "U+00A0 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u00a0\ny\u00a0  \n",
+      "inputHex": "78c2a00a79c2a020200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+1680",
+      "section": "3.3",
+      "description": "U+1680 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u1680\ny\u1680  \n",
+      "inputHex": "78e19a800a79e19a8020200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2000",
+      "section": "3.3",
+      "description": "U+2000 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2000\ny\u2000  \n",
+      "inputHex": "78e280800a79e2808020200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2001",
+      "section": "3.3",
+      "description": "U+2001 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2001\ny\u2001  \n",
+      "inputHex": "78e280810a79e2808120200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2002",
+      "section": "3.3",
+      "description": "U+2002 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2002\ny\u2002  \n",
+      "inputHex": "78e280820a79e2808220200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2003",
+      "section": "3.3",
+      "description": "U+2003 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2003\ny\u2003  \n",
+      "inputHex": "78e280830a79e2808320200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2004",
+      "section": "3.3",
+      "description": "U+2004 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2004\ny\u2004  \n",
+      "inputHex": "78e280840a79e2808420200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2005",
+      "section": "3.3",
+      "description": "U+2005 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2005\ny\u2005  \n",
+      "inputHex": "78e280850a79e2808520200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2006",
+      "section": "3.3",
+      "description": "U+2006 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2006\ny\u2006  \n",
+      "inputHex": "78e280860a79e2808620200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2007",
+      "section": "3.3",
+      "description": "U+2007 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2007\ny\u2007  \n",
+      "inputHex": "78e280870a79e2808720200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2008",
+      "section": "3.3",
+      "description": "U+2008 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2008\ny\u2008  \n",
+      "inputHex": "78e280880a79e2808820200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2009",
+      "section": "3.3",
+      "description": "U+2009 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2009\ny\u2009  \n",
+      "inputHex": "78e280890a79e2808920200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+200a",
+      "section": "3.3",
+      "description": "U+200A is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u200a\ny\u200a  \n",
+      "inputHex": "78e2808a0a79e2808a20200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2028",
+      "section": "3.3",
+      "description": "U+2028 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2028\ny\u2028  \n",
+      "inputHex": "78e280a80a79e280a820200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+2029",
+      "section": "3.3",
+      "description": "U+2029 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u2029\ny\u2029  \n",
+      "inputHex": "78e280a90a79e280a920200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+202f",
+      "section": "3.3",
+      "description": "U+202F is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u202f\ny\u202f  \n",
+      "inputHex": "78e280af0a79e280af20200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+205f",
+      "section": "3.3",
+      "description": "U+205F is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u205f\ny\u205f  \n",
+      "inputHex": "78e2819f0a79e2819f20200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/u+3000",
+      "section": "3.3",
+      "description": "U+3000 is whitespace: removed at the end of a line, also before two spaces",
+      "input": "x\u3000\ny\u3000  \n",
+      "inputHex": "78e380800a79e3808020200a",
+      "expected": {
+        "content": "x\ny  \n",
+        "contentHexUtf8": "780a7920200a",
+        "contentHash": "827f3f9cb3fe53d54019b705a581e261deaed00f8ed9058e7b45420b42c5081b"
+      }
+    },
+    {
+      "id": "trailing-whitespace/not-u+001c",
+      "section": "3.3",
+      "description": "U+001C is kept at the end of a line: a control character that some languages count as whitespace",
+      "input": "x\u001c\n",
+      "inputHex": "781c0a",
+      "expected": {
+        "content": "x\u001c\n",
+        "contentHexUtf8": "781c0a",
+        "contentHash": "c597ee9f60406c1d44f5c423afbe4925886ba300c0b469d457eb513c1bb5bbe7"
+      }
+    },
+    {
+      "id": "trailing-whitespace/not-u+001f",
+      "section": "3.3",
+      "description": "U+001F is kept at the end of a line: as U+001C",
+      "input": "x\u001f\n",
+      "inputHex": "781f0a",
+      "expected": {
+        "content": "x\u001f\n",
+        "contentHexUtf8": "781f0a",
+        "contentHash": "abe324681c46e204d6b9a7f36248bef5f8977dad2505905c8ca03a088154fb5a"
+      }
+    },
+    {
+      "id": "trailing-whitespace/not-u+180e",
+      "section": "3.3",
+      "description": "U+180E is kept at the end of a line: not whitespace since Unicode 6.3",
+      "input": "x\u180e\n",
+      "inputHex": "78e1a08e0a",
+      "expected": {
+        "content": "x\u180e\n",
+        "contentHexUtf8": "78e1a08e0a",
+        "contentHash": "58517e3443989f695ba0477e9e69e377328837c67f15693d0ac646830a499f73"
+      }
+    },
+    {
+      "id": "trailing-whitespace/not-u+200b",
+      "section": "3.3",
+      "description": "U+200B is kept at the end of a line: a zero width space",
+      "input": "x\u200b\n",
+      "inputHex": "78e2808b0a",
+      "expected": {
+        "content": "x\u200b\n",
+        "contentHexUtf8": "78e2808b0a",
+        "contentHash": "d1dcee8c7daf063588bdb03814915baa0d6477c15abc555e5e927adce396f9b4"
+      }
+    },
+    {
+      "id": "trailing-whitespace/not-u+2060",
+      "section": "3.3",
+      "description": "U+2060 is kept at the end of a line: a word joiner",
+      "input": "x\u2060\n",
+      "inputHex": "78e281a00a",
+      "expected": {
+        "content": "x\u2060\n",
+        "contentHexUtf8": "78e281a00a",
+        "contentHash": "fb621225fbd59bcb08ebc44713876fcce1afd1a5346c0702c8d8baf5ad843098"
+      }
+    },
+    {
+      "id": "trailing-whitespace/not-u+feff",
+      "section": "3.3",
+      "description": "U+FEFF is kept at the end of a line: a BOM that is not at the start",
+      "input": "x\ufeff\n",
+      "inputHex": "78efbbbf0a",
+      "expected": {
+        "content": "x\ufeff\n",
+        "contentHexUtf8": "78efbbbf0a",
+        "contentHash": "35f7af9fcc1c05acc9f8201985b789029e8cae95d62819505c2476df5695ad78"
+      }
+    },
+    {
+      "id": "final-newline/empty",
+      "section": "3.4",
+      "description": "the empty document",
+      "input": "",
+      "inputHex": "",
+      "expected": {
+        "content": "\n",
+        "contentHexUtf8": "0a",
+        "contentHash": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+      }
+    },
+    {
+      "id": "final-newline/one",
+      "section": "3.4",
+      "description": "one final newline is kept",
+      "input": "a\n",
+      "inputHex": "610a",
+      "expected": {
+        "content": "a\n",
+        "contentHexUtf8": "610a",
+        "contentHash": "87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7"
+      }
+    },
+    {
+      "id": "blank-lines/one",
+      "section": "3.6",
+      "description": "one blank line is kept",
+      "input": "a\n\nb\n",
+      "inputHex": "610a0a620a",
+      "expected": {
+        "content": "a\n\nb\n",
+        "contentHexUtf8": "610a0a620a",
+        "contentHash": "770423513bd0765c18e500000baec91976bcd8267a245437b32572665c6ac370"
+      }
+    },
+    {
+      "id": "blank-lines/two",
+      "section": "3.6",
+      "description": "two blank lines are kept",
+      "input": "a\n\n\nb\n",
+      "inputHex": "610a0a0a620a",
+      "expected": {
+        "content": "a\n\n\nb\n",
+        "contentHexUtf8": "610a0a0a620a",
+        "contentHash": "ebbfa3d605b9dd23739e36d89f299a2906608cde597a866dc890dd6816af3d7a"
+      }
+    },
+    {
+      "id": "blank-lines/three",
+      "section": "3.6",
+      "description": "three blank lines become two",
+      "input": "a\n\n\n\nb\n",
+      "inputHex": "610a0a0a0a620a",
+      "expected": {
+        "content": "a\n\n\nb\n",
+        "contentHexUtf8": "610a0a0a620a",
+        "contentHash": "ebbfa3d605b9dd23739e36d89f299a2906608cde597a866dc890dd6816af3d7a"
+      }
+    },
+    {
+      "id": "blank-lines/start-three-lf",
+      "section": "3.6",
+      "description": "three LFs at the start are two blank lines, and kept",
+      "input": "\n\n\na\n",
+      "inputHex": "0a0a0a610a",
+      "expected": {
+        "content": "\n\n\na\n",
+        "contentHexUtf8": "0a0a0a610a",
+        "contentHash": "8e685df368edd08260b1dfc5d823e4a3448c60999d72586eed6d62b7ade59935"
+      }
+    },
+    {
+      "id": "blank-lines/several-runs",
+      "section": "3.6",
+      "description": "each run is collapsed on its own",
+      "input": "a\n\n\n\nb\n\n\n\n\n\nc\n\nd\n",
+      "inputHex": "610a0a0a0a620a0a0a0a0a0a630a0a640a",
+      "expected": {
+        "content": "a\n\n\nb\n\n\nc\n\nd\n",
+        "contentHexUtf8": "610a0a0a620a0a0a630a0a640a",
+        "contentHash": "ae198c03da63d3f6c1e4c90c2a1ab5ebd0d8b6ae2876c3892a67e363c6db10ec"
+      }
+    },
+    {
+      "id": "blank-lines/code-block",
+      "section": "3.6",
+      "description": "blank lines and trailing spaces in a code block get no exception",
+      "input": "```\na \n\n\n\n\nb\n```\n",
+      "inputHex": "6060600a61200a0a0a0a0a620a6060600a",
+      "expected": {
+        "content": "```\na\n\n\nb\n```\n",
+        "contentHexUtf8": "6060600a610a0a0a620a6060600a",
+        "contentHash": "1d2c9ec06776e22ffdbdc601d19b416580037fcbab6704982c860a40eb27e63c"
+      }
+    },
+    {
+      "id": "tabs/inside",
+      "section": "3.5",
+      "description": "tabs that are not at the end of a line are kept",
+      "input": "\ta\tb\n- c\n\t- d\n",
+      "inputHex": "096109620a2d20630a092d20640a",
+      "expected": {
+        "content": "\ta\tb\n- c\n\t- d\n",
+        "contentHexUtf8": "096109620a2d20630a092d20640a",
+        "contentHash": "a72d60b2fac909804bb83b7c738308a2fb3ccc400d94a00d7b1b521787cefcce"
+      }
+    },
+    {
+      "id": "unicode/singleton",
+      "section": "3.7",
+      "description": "the ohm, kelvin and angstrom signs become letters",
+      "input": "\u2126 \u212a \u212b\n",
+      "inputHex": "e284a620e284aa20e284ab0a",
+      "expected": {
+        "content": "\u03a9 K \u00c5\n",
+        "contentHexUtf8": "cea9204b20c3850a",
+        "contentHash": "490458735f4759883d4a8f79633ca84c3d6534de072063d6f0fd56a9fc01864e"
+      }
+    },
+    {
+      "id": "unicode/mark-order",
+      "section": "3.7",
+      "description": "two marks in the wrong order are reordered and composed",
+      "input": "q\u0307\u0323 s\u0307\u0323\n",
+      "inputHex": "71cc87cca32073cc87cca30a",
+      "expected": {
+        "content": "q\u0323\u0307 \u1e69\n",
+        "contentHexUtf8": "71cca3cc8720e1b9a90a",
+        "contentHash": "428a6de0f557664793eef108744be4952128f901e9857642bc5abfd3dfabc670"
+      }
+    },
+    {
+      "id": "unicode/hangul",
+      "section": "3.7",
+      "description": "jamo are composed to a syllable",
+      "input": "\u1112\u1161\u11ab\n",
+      "inputHex": "e18492e185a1e186ab0a",
+      "expected": {
+        "content": "\ud55c\n",
+        "contentHexUtf8": "ed959c0a",
+        "contentHash": "6a04d769d8c594c48269ec30d7b2cfb194f8600baf37a122df9d063e2170aad7"
+      }
+    },
+    {
+      "id": "unicode/composition-exclusion",
+      "section": "3.7",
+      "description": "U+0958 becomes two characters, which are not composed again",
+      "input": "\u0958\n",
+      "inputHex": "e0a5980a",
+      "expected": {
+        "content": "\u0915\u093c\n",
+        "contentHexUtf8": "e0a495e0a4bc0a",
+        "contentHash": "a308eaeb95983bae2b17d78e0c926e00f96bf26d02e37879e3e9b4ddb85372b7"
+      }
+    },
+    {
+      "id": "unicode/compatibility",
+      "section": "3.7",
+      "description": "NFC is not NFKC: ligatures, circled and full-width characters are kept",
+      "input": "\ufb01 \u2460 \uff21 \u00b2\n",
+      "inputHex": "efac8120e291a020efbca120c2b20a",
+      "expected": {
+        "content": "\ufb01 \u2460 \uff21 \u00b2\n",
+        "contentHexUtf8": "efac8120e291a020efbca120c2b20a",
+        "contentHash": "c6cb3b2894295c6580c76004b6f0c23aae9cbf0c69cb6408c03a2f4018dbb1c4"
+      }
+    },
+    {
+      "id": "unicode/ascii-base",
+      "section": "3.7",
+      "description": "a mark also composes with ASCII punctuation",
+      "input": "a >\u0338 b =\u0338 c\n",
+      "inputHex": "61203eccb82062203dccb820630a",
+      "expected": {
+        "content": "a \u226f b \u2260 c\n",
+        "contentHexUtf8": "6120e289af206220e289a020630a",
+        "contentHash": "7509127b6d8fd2cfc32c3bf9f103312749e3b43d4df0df7aa3102a5bcd541bce"
+      }
+    },
+    {
+      "id": "unicode/mark-at-line-start",
+      "section": "3.7",
+      "description": "a mark at the start of a line has nothing to compose with",
+      "input": "e\n\u0301\n",
+      "inputHex": "650acc810a",
+      "expected": {
+        "content": "e\n\u0301\n",
+        "contentHexUtf8": "650acc810a",
+        "contentHash": "086d8854ae91d6603dcc1628815b512a994b74bf6712ae7a85e97d95c43ad164"
+      }
+    },
+    {
+      "id": "unicode/spaces-inside",
+      "section": "3.7",
+      "description": "inside a line, U+2000 and U+2001 become U+2002 and U+2003, and other spaces are kept",
+      "input": "a\u2000b\u2001c\u00a0d\u3000e\n",
+      "inputHex": "61e2808062e2808163c2a064e38080650a",
+      "expected": {
+        "content": "a\u2002b\u2003c\u00a0d\u3000e\n",
+        "contentHexUtf8": "61e2808262e2808363c2a064e38080650a",
+        "contentHash": "204096ed3928fa1b7f9a0043fdb18aab438573d3650ce9e1fd887f201a7b8121"
+      }
+    },
+    {
+      "id": "unicode/astral",
+      "section": "3.7",
+      "description": "characters above U+FFFF are kept",
+      "input": "\ud83d\ude00 \ud840\udc00 \ud834\udd1e\n",
+      "inputHex": "f09f988020f0a0808020f09d849e0a",
+      "expected": {
+        "content": "\ud83d\ude00 \ud840\udc00 \ud834\udd1e\n",
+        "contentHexUtf8": "f09f988020f0a0808020f09d849e0a",
+        "contentHash": "48d3bcf20256d4e55c675ec6f8e9e2a8a1e723a785f628f33ce22fabb1e01c83"
+      }
+    },
+    {
+      "id": "unicode/astral-decomposed",
+      "section": "3.7",
+      "description": "a character above U+FFFF that NFC decomposes",
+      "input": "\ud834\udd5e\n",
+      "inputHex": "f09d859e0a",
+      "expected": {
+        "content": "\ud834\udd57\ud834\udd65\n",
+        "contentHexUtf8": "f09d8597f09d85a50a",
+        "contentHash": "d01ebd02d69ee6c1d686f9ad4552493e1121ec91ba8c79df1ef3b9f31299dcc4"
+      }
+    },
+    {
+      "id": "unicode/noncharacters",
+      "section": "3.1",
+      "description": "U+0000, U+FFFD, U+FFFF and U+10FFFF are valid content",
+      "input": "a\u0000b \ufffd \uffff \udbff\udfff\n",
+      "inputHex": "61006220efbfbd20efbfbf20f48fbfbf0a",
+      "expected": {
+        "content": "a\u0000b \ufffd \uffff \udbff\udfff\n",
+        "contentHexUtf8": "61006220efbfbd20efbfbf20f48fbfbf0a",
+        "contentHash": "e922a5b9ae29deb392fbe9ae4cf8de09ca3e4ecbd29f612baa3de3ffb293b5e8"
+      }
+    },
+    {
+      "id": "entities/kept",
+      "section": "3.8",
+      "description": "HTML entities are not decoded",
+      "input": "&amp; &#x1F600; &#65; &nbsp;\ne&#x301; &#32;&#32;\n",
+      "inputHex": "26616d703b2026237831463630303b20262336353b20266e6273703b0a652623783330313b20262333323b262333323b0a",
+      "expected": {
+        "content": "&amp; &#x1F600; &#65; &nbsp;\ne&#x301; &#32;&#32;\n",
+        "contentHexUtf8": "26616d703b2026237831463630303b20262336353b20266e6273703b0a652623783330313b20262333323b262333323b0a",
+        "contentHash": "385be8ec18b3b87e6e949859fe16ca85f8efafc460304f922cf309caa1a926cf"
+      }
+    },
+    {
+      "id": "all-rules/1",
+      "section": "3.9",
+      "description": "all rules in one document",
+      "input": "\ufeff# Cafe\u0301\t\r\n\r\n\r\n \r\n\r\nLine   \r\n\tCode\u00a0\r\r\n\r\n",
+      "inputHex": "efbbbf232043616665cc81090d0a0d0a0d0a200d0a0d0a4c696e652020200d0a09436f6465c2a00d0d0a0d0a",
+      "expected": {
+        "content": "# Caf\u00e9\n\n\nLine  \n\tCode\n",
+        "contentHexUtf8": "2320436166c3a90a0a0a4c696e6520200a09436f64650a",
+        "contentHash": "c933685c2c72a7c4d82f2d60ad08ecf139707098a695cff639b0b4c9e6ffcfb7"
+      }
+    },
+    {
+      "id": "refused/invalid-byte",
+      "section": "3.1",
+      "description": "0xFF is never part of UTF-8",
+      "inputHex": "23205469746c650aff0a",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    },
+    {
+      "id": "refused/latin-1",
+      "section": "3.1",
+      "description": "text in Latin-1",
+      "inputHex": "636166e90a",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    },
+    {
+      "id": "refused/truncated",
+      "section": "3.1",
+      "description": "the last character is cut off",
+      "inputHex": "48656c6c6f20e282",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    },
+    {
+      "id": "refused/lone-continuation",
+      "section": "3.1",
+      "description": "a continuation byte without a first byte",
+      "inputHex": "6180620a",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    },
+    {
+      "id": "refused/overlong",
+      "section": "3.1",
+      "description": "LF in two bytes",
+      "inputHex": "61c08a620a",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    },
+    {
+      "id": "refused/surrogate",
+      "section": "3.1",
+      "description": "a surrogate, as in CESU-8",
+      "inputHex": "eda0bdedb8800a",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    },
+    {
+      "id": "refused/above-10ffff",
+      "section": "3.1",
+      "description": "a code point above U+10FFFF",
+      "inputHex": "f49080800a",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    },
+    {
+      "id": "refused/utf-16",
+      "section": "3.1",
+      "description": "UTF-16 with a BOM",
+      "inputHex": "fffe480069000a00",
+      "expected": {
+        "error": "invalid-utf8"
+      }
+    }
+  ]
+}
