@@ -1,0 +1,2678 @@
+{
+  "specVersion": "1.0",
+  "fixtureSetVersion": 1,
+  "cases": [
+    {
+      "id": "appendix-a3/1",
+      "section": "8.2",
+      "description": "edits of different lines",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nLeft change\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c656674206368616e67650a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nLine 2\nRight addition\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a5269676874206164646974696f6e0a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nLeft change\nRight addition\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c656674206368616e67650a5269676874206164646974696f6e0a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/2",
+      "section": "8.3.5",
+      "description": "the same line: the later revision wins",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nLeft version\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c6566742076657273696f6e0a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nRight version\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a52696768742076657273696f6e0a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nRight version\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a52696768742076657273696f6e0a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/3",
+      "section": "8.4",
+      "description": "one side is unchanged",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nModified line\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4d6f646966696564206c696e650a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nModified line\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4d6f646966696564206c696e650a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4",
+      "section": "8.3.1",
+      "description": "two insertions at the same place: both are kept, that of the smaller revision ID first",
+      "base": {
+        "content": "Line 1\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nalpha\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a616c7068610a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nbeta\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a626574610a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nalpha\nbeta\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a616c7068610a626574610a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4-off",
+      "section": "8.3.6",
+      "description": "without auto-resolution, at the same time: the smaller revision ID wins",
+      "base": {
+        "content": "Line 1\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nalpha\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a616c7068610a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nbeta\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a626574610a4c696e6520330a"
+      },
+      "autoResolve": false,
+      "expected": {
+        "content": "Line 1\nalpha\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a616c7068610a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4a",
+      "section": "8.3.1",
+      "description": "two texts for an empty document",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Alpha line\n",
+        "contentHexUtf8": "416c706861206c696e650a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Bravo line\n",
+        "contentHexUtf8": "427261766f206c696e650a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Alpha line\nBravo line\n",
+        "contentHexUtf8": "416c706861206c696e650a427261766f206c696e650a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4a-off",
+      "section": "8.3.6",
+      "description": "the same without auto-resolution",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Alpha line\n",
+        "contentHexUtf8": "416c706861206c696e650a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Bravo line\n",
+        "contentHexUtf8": "427261766f206c696e650a"
+      },
+      "autoResolve": false,
+      "expected": {
+        "content": "Bravo line\n",
+        "contentHexUtf8": "427261766f206c696e650a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4b",
+      "section": "8.3.1",
+      "description": "two texts for a run of blank lines",
+      "base": {
+        "content": "# A\n\n\n# B\n",
+        "contentHexUtf8": "2320410a0a0a2320420a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "# A\nleft text\n# B\n",
+        "contentHexUtf8": "2320410a6c65667420746578740a2320420a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "# A\nright text\n# B\n",
+        "contentHexUtf8": "2320410a726967687420746578740a2320420a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "# A\nleft text\nright text\n# B\n",
+        "contentHexUtf8": "2320410a6c65667420746578740a726967687420746578740a2320420a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4c",
+      "section": "8.3.2",
+      "description": "a blank line, and one side is only whitespace",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "  \n",
+        "contentHexUtf8": "20200a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Bravo\n",
+        "contentHexUtf8": "427261766f0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Bravo\n",
+        "contentHexUtf8": "427261766f0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 1,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4d",
+      "section": "8.3.1",
+      "description": "one side replaces the first of three blank lines, the other all three",
+      "base": {
+        "content": "# A\n\n\n\n# B\n",
+        "contentHexUtf8": "2320410a0a0a0a2320420a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "# A\nL\n\n\n# B\n",
+        "contentHexUtf8": "2320410a4c0a0a0a2320420a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "# A\nR\n# B\n",
+        "contentHexUtf8": "2320410a520a2320420a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "# A\nL\n\n\nR\n# B\n",
+        "contentHexUtf8": "2320410a4c0a0a0a520a2320420a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4e",
+      "section": "8.3.4",
+      "description": "a blank line, and one text contains the other",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "# Title\n",
+        "contentHexUtf8": "23205469746c650a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "# Title\n\nBody\n",
+        "contentHexUtf8": "23205469746c650a0a426f64790a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "# Title\n\nBody\n",
+        "contentHexUtf8": "23205469746c650a0a426f64790a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 1,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4f",
+      "section": "8.3.1",
+      "description": "edits that only touch are both applied",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "\nAlpha\n",
+        "contentHexUtf8": "0a416c7068610a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Bravo\n",
+        "contentHexUtf8": "427261766f0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Bravo\nAlpha\n",
+        "contentHexUtf8": "427261766f0a416c7068610a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/4f-off",
+      "section": "8.3.1",
+      "description": "edits that only touch are both applied, also without auto-resolution",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "\nAlpha\n",
+        "contentHexUtf8": "0a416c7068610a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Bravo\n",
+        "contentHexUtf8": "427261766f0a"
+      },
+      "autoResolve": false,
+      "expected": {
+        "content": "Bravo\nAlpha\n",
+        "contentHexUtf8": "427261766f0a416c7068610a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/5",
+      "section": "8.3.2",
+      "description": "a change of indentation gives way to a change of content, also if it is later",
+      "base": {
+        "content": "  hello world\n",
+        "contentHexUtf8": "202068656c6c6f20776f726c640a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "    hello world\n",
+        "contentHexUtf8": "2020202068656c6c6f20776f726c640a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "  hello universe\n",
+        "contentHexUtf8": "202068656c6c6f20756e6976657273650a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "  hello universe\n",
+        "contentHexUtf8": "202068656c6c6f20756e6976657273650a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 1,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/5-off",
+      "section": "8.3.6",
+      "description": "the same without auto-resolution",
+      "base": {
+        "content": "  hello world\n",
+        "contentHexUtf8": "202068656c6c6f20776f726c640a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "    hello world\n",
+        "contentHexUtf8": "2020202068656c6c6f20776f726c640a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "  hello universe\n",
+        "contentHexUtf8": "202068656c6c6f20756e6976657273650a"
+      },
+      "autoResolve": false,
+      "expected": {
+        "content": "    hello world\n",
+        "contentHexUtf8": "2020202068656c6c6f20776f726c640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6",
+      "section": "8.3.3",
+      "description": "different words of one line",
+      "base": {
+        "content": "the quick brown fox\n",
+        "contentHexUtf8": "74686520717569636b2062726f776e20666f780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the slow brown fox\n",
+        "contentHexUtf8": "74686520736c6f772062726f776e20666f780a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "the quick brown cat\n",
+        "contentHexUtf8": "74686520717569636b2062726f776e206361740a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "the slow brown cat\n",
+        "contentHexUtf8": "74686520736c6f772062726f776e206361740a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6-off",
+      "section": "8.3.6",
+      "description": "the same without auto-resolution",
+      "base": {
+        "content": "the quick brown fox\n",
+        "contentHexUtf8": "74686520717569636b2062726f776e20666f780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the slow brown fox\n",
+        "contentHexUtf8": "74686520736c6f772062726f776e20666f780a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "the quick brown cat\n",
+        "contentHexUtf8": "74686520717569636b2062726f776e206361740a"
+      },
+      "autoResolve": false,
+      "expected": {
+        "content": "the quick brown cat\n",
+        "contentHexUtf8": "74686520717569636b2062726f776e206361740a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/7",
+      "section": "8.3.3",
+      "description": "the same word of one line",
+      "base": {
+        "content": "the quick brown fox\n",
+        "contentHexUtf8": "74686520717569636b2062726f776e20666f780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the slow brown fox\n",
+        "contentHexUtf8": "74686520736c6f772062726f776e20666f780a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "the fast brown fox\n",
+        "contentHexUtf8": "74686520666173742062726f776e20666f780a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "the fast brown fox\n",
+        "contentHexUtf8": "74686520666173742062726f776e20666f780a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/8",
+      "section": "8.3.4",
+      "description": "one text contains the other: the longer one is taken, also if it is older",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nchanged\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nchanged\nextra\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a65787472610a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nchanged\nextra\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a65787472610a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 1,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/8-off",
+      "section": "8.3.6",
+      "description": "the same without auto-resolution",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nchanged\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nchanged\nextra\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a65787472610a4c696e6520330a"
+      },
+      "autoResolve": false,
+      "expected": {
+        "content": "Line 1\nchanged\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "clean/nothing-changed",
+      "section": "8.4",
+      "description": "both sides equal the base",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "clean/same-edit",
+      "section": "8.4",
+      "description": "both sides made the same edit, which is no conflict",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nNew\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4e65770a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nNew\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4e65770a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nNew\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4e65770a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "clean/right-unchanged",
+      "section": "8.4",
+      "description": "the right side is unchanged, and later",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "clean/delete-and-edit",
+      "section": "8.2",
+      "description": "one side deletes a line, the other edits another",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520320a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nLine 2\nLast\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c6173740a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 2\nLast\n",
+        "contentHexUtf8": "4c696e6520320a4c6173740a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "clean/adjacent-lines",
+      "section": "8.3.1",
+      "description": "edits of adjacent lines touch but do not overlap",
+      "base": {
+        "content": "1\n2\n3\n4\n",
+        "contentHexUtf8": "310a320a330a340a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "1\nL\n3\n4\n",
+        "contentHexUtf8": "310a4c0a330a340a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "1\n2\nR\n4\n",
+        "contentHexUtf8": "310a320a520a340a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "1\nL\nR\n4\n",
+        "contentHexUtf8": "310a4c0a520a340a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "clean/adjacent-deletions",
+      "section": "8.2",
+      "description": "the result has four blank lines: it is not canonical, and has to be canonicalized before it is hashed",
+      "base": {
+        "content": "a\n\n\nb\nc\n\n\nd\n",
+        "contentHexUtf8": "610a0a0a620a630a0a0a640a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\n\n\nc\n\n\nd\n",
+        "contentHexUtf8": "610a0a0a630a0a0a640a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\n\n\nb\n\n\nd\n",
+        "contentHexUtf8": "610a0a0a620a0a0a640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\n\n\n\n\nd\n",
+        "contentHexUtf8": "610a0a0a0a0a640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "clean/start-and-end",
+      "section": "8.2",
+      "description": "insertions at the start and at the end",
+      "base": {
+        "content": "a\nb\n",
+        "contentHexUtf8": "610a620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "new\na\nb\n",
+        "contentHexUtf8": "6e65770a610a620a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nb\nnew\n",
+        "contentHexUtf8": "610a620a6e65770a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "new\na\nb\nnew\n",
+        "contentHexUtf8": "6e65770a610a620a6e65770a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/larger-id-on-the-left",
+      "section": "8.3.1",
+      "description": "the order is that of the revision IDs, not of the sides or the times",
+      "base": {
+        "content": "a\nz\n",
+        "contentHexUtf8": "610a7a0a"
+      },
+      "left": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\nl1\nl2\nz\n",
+        "contentHexUtf8": "610a6c310a6c320a7a0a"
+      },
+      "right": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nr1\nz\n",
+        "contentHexUtf8": "610a72310a7a0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\nr1\nl1\nl2\nz\n",
+        "contentHexUtf8": "610a72310a6c310a6c320a7a0a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/end",
+      "section": "8.3.1",
+      "description": "two insertions at the end",
+      "base": {
+        "content": "a\n",
+        "contentHexUtf8": "610a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\nl\n",
+        "contentHexUtf8": "610a6c0a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nr\n",
+        "contentHexUtf8": "610a720a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\nl\nr\n",
+        "contentHexUtf8": "610a6c0a720a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/start",
+      "section": "8.3.1",
+      "description": "two insertions at the start",
+      "base": {
+        "content": "a\n",
+        "contentHexUtf8": "610a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "l\na\n",
+        "contentHexUtf8": "6c0a610a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "r\na\n",
+        "contentHexUtf8": "720a610a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "l\nr\na\n",
+        "contentHexUtf8": "6c0a720a610a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/insertions-that-contain-each-other",
+      "section": "8.3.1",
+      "description": "into nothing, both are kept even if one contains the other: only blank lines have that exception",
+      "base": {
+        "content": "a\nz\n",
+        "contentHexUtf8": "610a7a0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\nx\nz\n",
+        "contentHexUtf8": "610a780a7a0a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nx\ny\nz\n",
+        "contentHexUtf8": "610a780a790a7a0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\nx\nx\ny\nz\n",
+        "contentHexUtf8": "610a780a780a790a7a0a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/shared-line",
+      "section": "8.3.1",
+      "description": "a line that both texts have is not removed",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "X\nY\n",
+        "contentHexUtf8": "580a590a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Y\nZ\n",
+        "contentHexUtf8": "590a5a0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "X\nY\nY\nZ\n",
+        "contentHexUtf8": "580a590a590a5a0a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/empty-base",
+      "section": "9.3.1",
+      "description": "the empty document without any line, as for disjoint histories",
+      "base": {
+        "content": "",
+        "contentHexUtf8": ""
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Alpha\n",
+        "contentHexUtf8": "416c7068610a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Bravo\n",
+        "contentHexUtf8": "427261766f0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Alpha\nBravo\n",
+        "contentHexUtf8": "416c7068610a427261766f0a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "keep-both/no-break-space",
+      "section": "8.3.1",
+      "description": "a no-break space is whitespace, so that side has no content",
+      "base": {
+        "content": "\n",
+        "contentHexUtf8": "0a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "\u00a0x\n",
+        "contentHexUtf8": "c2a0780a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\u00a0\n",
+        "contentHexUtf8": "61c2a00a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "\u00a0x\na\u00a0\n",
+        "contentHexUtf8": "c2a0780a61c2a00a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "whitespace/no-break-space",
+      "section": "8.3.2",
+      "description": "a no-break space instead of a space is a change of whitespace",
+      "base": {
+        "content": "a b\n",
+        "contentHexUtf8": "6120620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\u00a0b\n",
+        "contentHexUtf8": "61c2a0620a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a c\n",
+        "contentHexUtf8": "6120630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a c\n",
+        "contentHexUtf8": "6120630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 1,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "whitespace/more-lines",
+      "section": "8.3.2",
+      "description": "only one side has as many lines as the base",
+      "base": {
+        "content": "a b\n",
+        "contentHexUtf8": "6120620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a  b\n",
+        "contentHexUtf8": "612020620a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "c\nd\n",
+        "contentHexUtf8": "630a640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "c\nd\n",
+        "contentHexUtf8": "630a640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 1,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "whitespace/deletion",
+      "section": "8.3.2",
+      "description": "the other side deletes the line",
+      "base": {
+        "content": "x\na b\ny\n",
+        "contentHexUtf8": "780a6120620a790a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "x\na  b\ny\n",
+        "contentHexUtf8": "780a612020620a790a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "x\ny\n",
+        "contentHexUtf8": "780a790a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "x\ny\n",
+        "contentHexUtf8": "780a790a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 1,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "whitespace/both",
+      "section": "8.3.3",
+      "description": "both sides change only whitespace, so the rule does not apply and the words are merged",
+      "base": {
+        "content": "a b\n",
+        "contentHexUtf8": "6120620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a  b\n",
+        "contentHexUtf8": "612020620a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "  a b\n",
+        "contentHexUtf8": "20206120620a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "  a  b\n",
+        "contentHexUtf8": "2020612020620a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "whitespace/word-split",
+      "section": "8.3.2",
+      "description": "a space inside a word is a change of content, not of whitespace",
+      "base": {
+        "content": "ab c\n",
+        "contentHexUtf8": "616220630a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "ab  c\n",
+        "contentHexUtf8": "61622020630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 1,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/several-lines",
+      "section": "8.3.3",
+      "description": "each line of a region is merged on its own",
+      "base": {
+        "content": "a b c\nd e f\n",
+        "contentHexUtf8": "61206220630a64206520660a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A b c\nd e F\n",
+        "contentHexUtf8": "41206220630a64206520460a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b C\nD e f\n",
+        "contentHexUtf8": "61206220430a44206520660a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "A b C\nD e F\n",
+        "contentHexUtf8": "41206220430a44206520460a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/one-line-overlaps",
+      "section": "8.3.3",
+      "description": "if one line of a region can not be merged, no line of it is",
+      "base": {
+        "content": "a b c\nd e f\n",
+        "contentHexUtf8": "61206220630a64206520660a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A b c\nd X f\n",
+        "contentHexUtf8": "41206220630a64205820660a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b C\nd Y f\n",
+        "contentHexUtf8": "61206220430a64205920660a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a b C\nd Y f\n",
+        "contentHexUtf8": "61206220430a64205920660a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "sub-line/punctuation",
+      "section": "8.3.3",
+      "description": "punctuation does not separate words",
+      "base": {
+        "content": "I don't know\n",
+        "contentHexUtf8": "4920646f6e2774206b6e6f770a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "I won't know\n",
+        "contentHexUtf8": "4920776f6e2774206b6e6f770a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "I don't! know\n",
+        "contentHexUtf8": "4920646f6e277421206b6e6f770a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "I don't! know\n",
+        "contentHexUtf8": "4920646f6e277421206b6e6f770a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "sub-line/no-break-space",
+      "section": "8.3.3",
+      "description": "a no-break space separates words",
+      "base": {
+        "content": "a\u00a0b\u00a0c\n",
+        "contentHexUtf8": "61c2a062c2a0630a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A\u00a0b\u00a0c\n",
+        "contentHexUtf8": "41c2a062c2a0630a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\u00a0b\u00a0C\n",
+        "contentHexUtf8": "61c2a062c2a0430a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "A\u00a0b\u00a0C\n",
+        "contentHexUtf8": "41c2a062c2a0430a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/zero-width-space",
+      "section": "8.3.3",
+      "description": "a zero width space does not separate words",
+      "base": {
+        "content": "a\u200bb\n",
+        "contentHexUtf8": "61e2808b620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A\u200bb\n",
+        "contentHexUtf8": "41e2808b620a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\u200bB\n",
+        "contentHexUtf8": "61e2808b420a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\u200bB\n",
+        "contentHexUtf8": "61e2808b420a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "sub-line/deleted-word",
+      "section": "8.3.3",
+      "description": "one side deletes a word, the other changes another",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a c d\n",
+        "contentHexUtf8": "61206320640a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b c D\n",
+        "contentHexUtf8": "612062206320440a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a c D\n",
+        "contentHexUtf8": "61206320440a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/word-at-the-end",
+      "section": "8.3.3",
+      "description": "the newline belongs to the last word, so adding a word changes the last word",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A b c\n",
+        "contentHexUtf8": "41206220630a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "A b c d\n",
+        "contentHexUtf8": "412062206320640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/last-word-twice",
+      "section": "8.3.3",
+      "description": "for the same reason, a new word at the end overlaps with a change of the last word",
+      "base": {
+        "content": "a b\n",
+        "contentHexUtf8": "6120620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a B\n",
+        "contentHexUtf8": "6120420a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "sub-line/adjacent-words",
+      "section": "8.3.3",
+      "description": "edits of adjacent words do not overlap",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A b c\n",
+        "contentHexUtf8": "41206220630a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a B c\n",
+        "contentHexUtf8": "61204220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "A B c\n",
+        "contentHexUtf8": "41204220630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "superset/not-contiguous",
+      "section": "8.3.4",
+      "description": "the lines of the shorter text are in the longer one, but not next to each other",
+      "base": {
+        "content": "x\n",
+        "contentHexUtf8": "780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nc\n",
+        "contentHexUtf8": "610a630a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\nb\nc\n",
+        "contentHexUtf8": "610a620a630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\nc\n",
+        "contentHexUtf8": "610a630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "superset/inside",
+      "section": "8.3.4",
+      "description": "the shorter text is in the middle of the longer one",
+      "base": {
+        "content": "x\n",
+        "contentHexUtf8": "780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "b\n",
+        "contentHexUtf8": "620a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\nb\nc\n",
+        "contentHexUtf8": "610a620a630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\nb\nc\n",
+        "contentHexUtf8": "610a620a630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 1,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "superset/deletion",
+      "section": "8.3.4",
+      "description": "a deletion is not part of the other text",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nchanged\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "lww/edit-after-deletion",
+      "section": "8.3.5",
+      "description": "the later edit wins over a deletion",
+      "base": {
+        "content": "Line 1\nLine 2\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Line 1\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a4c696e6520330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Line 1\nchanged\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Line 1\nchanged\nLine 3\n",
+        "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "lww/tie",
+      "section": "8.3.5",
+      "description": "at the same time, the smaller revision ID wins, also if it is on the right",
+      "base": {
+        "content": "a\n",
+        "contentHexUtf8": "610a"
+      },
+      "left": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "l\n",
+        "contentHexUtf8": "6c0a"
+      },
+      "right": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "r\n",
+        "contentHexUtf8": "720a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "r\n",
+        "contentHexUtf8": "720a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "lww/milliseconds",
+      "section": "8.3.5",
+      "description": "times are compared as times: half a second later is later, though \".\" sorts before \"Z\"",
+      "base": {
+        "content": "a\n",
+        "contentHexUtf8": "610a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "l\n",
+        "contentHexUtf8": "6c0a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00.500Z",
+        "content": "r\n",
+        "contentHexUtf8": "720a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "r\n",
+        "contentHexUtf8": "720a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "lww/zero-milliseconds",
+      "section": "8.3.5",
+      "description": "the same time written in two ways is a tie",
+      "base": {
+        "content": "a\n",
+        "contentHexUtf8": "610a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "content": "l\n",
+        "contentHexUtf8": "6c0a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "r\n",
+        "contentHexUtf8": "720a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "l\n",
+        "contentHexUtf8": "6c0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "lww/two-regions",
+      "section": "8.3.5",
+      "description": "two conflicts, and an edit between them that is kept",
+      "base": {
+        "content": "1\n2\n3\n4\n5\n",
+        "contentHexUtf8": "310a320a330a340a350a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "L1\n2\nL3\n4\nL5\n",
+        "contentHexUtf8": "4c310a320a4c330a340a4c350a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "R1\n2\n3\n4\nR5\n",
+        "contentHexUtf8": "52310a320a330a340a52350a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "R1\n2\nL3\n4\nR5\n",
+        "contentHexUtf8": "52310a320a4c330a340a52350a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 2
+        }
+      }
+    },
+    {
+      "id": "region/overlap",
+      "section": "8.3.1",
+      "description": "edits of lines 2 to 3 and 3 to 4 make one region, and the winner supplies all of it",
+      "base": {
+        "content": "1\n2\n3\n4\n5\n",
+        "contentHexUtf8": "310a320a330a340a350a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "1\nL2\nL3\n4\n5\n",
+        "contentHexUtf8": "310a4c320a4c330a340a350a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "1\n2\nR3\nR4\n5\n",
+        "contentHexUtf8": "310a320a52330a52340a350a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "1\n2\nR3\nR4\n5\n",
+        "contentHexUtf8": "310a320a52330a52340a350a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "region/grows-by-touching",
+      "section": "8.3.1",
+      "description": "the edit of line 3 begins where the region ends, so it belongs to it",
+      "base": {
+        "content": "1\n2\n3\n",
+        "contentHexUtf8": "310a320a330a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "1\nL2\n3\n",
+        "contentHexUtf8": "310a4c320a330a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "1\nnew\n2\nR3\n",
+        "contentHexUtf8": "310a6e65770a320a52330a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "1\nL2\n3\n",
+        "contentHexUtf8": "310a4c320a330a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "all-rules/1",
+      "section": "8.3",
+      "description": "a clean edit and each kind of resolution in one document",
+      "base": {
+        "content": "intro\n\nk\n\nsome words\n\nthe quick fox\n\nold\n\nx\n",
+        "contentHexUtf8": "696e74726f0a0a6b0a0a736f6d6520776f7264730a0a74686520717569636b20666f780a0a6f6c640a0a780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "INTRO\n\nk\nL\n\nsome  words\n\nthe slow fox\n\nn1\n\nxl\n",
+        "contentHexUtf8": "494e54524f0a0a6b0a4c0a0a736f6d652020776f7264730a0a74686520736c6f7720666f780a0a6e310a0a786c0a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "intro\n\nk\nR\n\nmore words\n\nthe quick cat\n\nn1\nn2\n\nxr\n",
+        "contentHexUtf8": "696e74726f0a0a6b0a520a0a6d6f726520776f7264730a0a74686520717569636b206361740a0a6e310a6e320a0a78720a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "INTRO\n\nk\nL\nR\n\nmore words\n\nthe slow cat\n\nn1\nn2\n\nxr\n",
+        "contentHexUtf8": "494e54524f0a0a6b0a4c0a520a0a6d6f726520776f7264730a0a74686520736c6f77206361740a0a6e310a6e320a0a78720a",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 1,
+          "subLine": 1,
+          "superset": 1,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/different-lines",
+      "section": "8.1",
+      "description": "the last line has no newline, and the result has none either",
+      "base": {
+        "content": "a\nb\nc",
+        "contentHexUtf8": "610a620a63"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A\nb\nc",
+        "contentHexUtf8": "410a620a63"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nb\nC",
+        "contentHexUtf8": "610a620a43"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "A\nb\nC",
+        "contentHexUtf8": "410a620a43",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/added",
+      "section": "8.1",
+      "description": "adding the final newline is an edit of the last line",
+      "base": {
+        "content": "a\nb\nc",
+        "contentHexUtf8": "610a620a63"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "A\nb\nc",
+        "contentHexUtf8": "410a620a63"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nb\nc\n",
+        "contentHexUtf8": "610a620a630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "A\nb\nc\n",
+        "contentHexUtf8": "410a620a630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/removed",
+      "section": "8.1",
+      "description": "so is removing it",
+      "base": {
+        "content": "a\nb\nc\n",
+        "contentHexUtf8": "610a620a630a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\nb\nc",
+        "contentHexUtf8": "610a620a63"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "A\nb\nc\n",
+        "contentHexUtf8": "410a620a630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "A\nb\nc",
+        "contentHexUtf8": "410a620a63",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/removed-and-edited",
+      "section": "8.3.2",
+      "description": "the newline is whitespace, so removing it gives way to a change of content",
+      "base": {
+        "content": "a b\n",
+        "contentHexUtf8": "6120620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b",
+        "contentHexUtf8": "612062"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a c\n",
+        "contentHexUtf8": "6120630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a c\n",
+        "contentHexUtf8": "6120630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 1,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/words",
+      "section": "8.3.3",
+      "description": "different words of a line without a newline",
+      "base": {
+        "content": "one two",
+        "contentHexUtf8": "6f6e652074776f"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "1 two",
+        "contentHexUtf8": "312074776f"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "one 2",
+        "contentHexUtf8": "6f6e652032"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "1 2",
+        "contentHexUtf8": "312032",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/words-lose-the-newline",
+      "section": "8.3.3",
+      "description": "the merged words would have no newline though the base has one, so the rule does not apply",
+      "base": {
+        "content": "a k b\n",
+        "contentHexUtf8": "61206b20620a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "x k b",
+        "contentHexUtf8": "78206b2062"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a r b\n",
+        "contentHexUtf8": "61207220620a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a r b\n",
+        "contentHexUtf8": "61207220620a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/append-to-both",
+      "section": "8.3.5",
+      "description": "adding a line after a last line without a newline changes that line too, so both sides edit it",
+      "base": {
+        "content": "a",
+        "contentHexUtf8": "61"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a\nb",
+        "contentHexUtf8": "610a62"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a\nc",
+        "contentHexUtf8": "610a63"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a\nc",
+        "contentHexUtf8": "610a63",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/keep-both",
+      "section": "8.3.1",
+      "description": "both texts are kept as they are, so the second one continues the last line of the first",
+      "base": {
+        "content": "x\n",
+        "contentHexUtf8": "780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "x\nL",
+        "contentHexUtf8": "780a4c"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "x\nR",
+        "contentHexUtf8": "780a52"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "x\nLR",
+        "contentHexUtf8": "780a4c52",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/keep-both-second",
+      "section": "8.3.1",
+      "description": "only the second text has no newline",
+      "base": {
+        "content": "x\n",
+        "contentHexUtf8": "780a"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "x\nL\n",
+        "contentHexUtf8": "780a4c0a"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "x\nR",
+        "contentHexUtf8": "780a52"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "x\nL\nR",
+        "contentHexUtf8": "780a4c0a52",
+        "resolutions": {
+          "keepBoth": 1,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "no-final-newline/empty-base",
+      "section": "8.1",
+      "description": "the empty document has no lines",
+      "base": {
+        "content": "",
+        "contentHexUtf8": ""
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a",
+        "contentHexUtf8": "61"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "",
+        "contentHexUtf8": ""
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a",
+        "contentHexUtf8": "61",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    }
+  ],
+  "generatedCases": [
+    {
+      "id": "appendix-a3/9-at-the-cap",
+      "section": "8.2.1",
+      "description": "an edit distance of 2,000 is not over the cap: both edits are applied",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1000
+          },
+          {
+            "prefix": "line ",
+            "from": 1000,
+            "to": 3000
+          }
+        ],
+        "contentHash": "ad7ada678bc32616977e83d4dfa9d6136e411abdeb0497b0b1471014834f7c1f"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349"
+      },
+      "autoResolve": true,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1000
+          },
+          {
+            "prefix": "line ",
+            "from": 1000,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "2e21f31a7d59ffbc093a36a5b78959be8d63abdb3c30bbf95c135db82c41189d",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/9-over-the-cap",
+      "section": "8.2.1",
+      "description": "an edit distance of 2,002 is over the cap: the later revision supplies the whole text",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1001
+          },
+          {
+            "prefix": "line ",
+            "from": 1001,
+            "to": 3000
+          }
+        ],
+        "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349"
+      },
+      "autoResolve": true,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/9-right-unchanged",
+      "section": "8.2.1",
+      "description": "the cap does not apply if one side is unchanged",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "2fa0040592984b6a735ce12bae897b890e711cb6744f228a171e12f0141a3b21"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "autoResolve": true,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "2fa0040592984b6a735ce12bae897b890e711cb6744f228a171e12f0141a3b21",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "cap/auto-resolve-off",
+      "section": "8.2.1",
+      "description": "over the cap, auto-resolution makes no difference",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1001
+          },
+          {
+            "prefix": "line ",
+            "from": 1001,
+            "to": 3000
+          }
+        ],
+        "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349"
+      },
+      "autoResolve": false,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "cap/large-edit-is-later",
+      "section": "8.2.1",
+      "description": "over the cap, the large edit is later and wins, and the small one is lost",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1001
+          },
+          {
+            "prefix": "line ",
+            "from": 1001,
+            "to": 3000
+          }
+        ],
+        "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 2999
+          },
+          {
+            "text": "last\n"
+          }
+        ],
+        "contentHash": "19995de01739f8a152f1392360787c5b6ddf30b65683cb71c6613e57ff404349"
+      },
+      "autoResolve": true,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 1001
+          },
+          {
+            "prefix": "line ",
+            "from": 1001,
+            "to": 3000
+          }
+        ],
+        "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
+        }
+      }
+    },
+    {
+      "id": "cap/same-edit",
+      "section": "8.2.1",
+      "description": "the cap does not apply if both sides are the same",
+      "base": {
+        "runs": [
+          {
+            "prefix": "line ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
+      },
+      "left": {
+        "rev": "aaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "2fa0040592984b6a735ce12bae897b890e711cb6744f228a171e12f0141a3b21"
+      },
+      "right": {
+        "rev": "bbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "2fa0040592984b6a735ce12bae897b890e711cb6744f228a171e12f0141a3b21"
+      },
+      "autoResolve": true,
+      "expected": {
+        "runs": [
+          {
+            "prefix": "new ",
+            "from": 0,
+            "to": 3000
+          }
+        ],
+        "contentHash": "2fa0040592984b6a735ce12bae897b890e711cb6744f228a171e12f0141a3b21",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    }
+  ]
+}
