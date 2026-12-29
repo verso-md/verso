@@ -328,10 +328,45 @@ async fn a_damaged_revision_is_not_missing() {
     }
     std::fs::remove_dir_all(&objects).unwrap();
     let found = find(head[..8].to_string()).await;
+    let expected = json!({ "defaultDocument": { "revision": null } });
+    assert_eq!(found, json!({ "data": expected }));
+    std::fs::write(&objects, "").unwrap();
+    let found = find(head[..8].to_string()).await;
     assert_eq!(
         found["errors"][0]["message"],
         "failed to list the revisions"
     );
+}
+
+/// They are read several at a time, but listed in the order of their paths.
+#[tokio::test]
+async fn a_long_list_keeps_its_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..READS_AT_ONCE * 2 + 1)
+        .map(|i| format!("d{i:02}"))
+        .collect();
+    for path in &paths {
+        write(dir.path(), path, &TestDocument::new("text\n"));
+    }
+    let registry = DocRegistry::workspace(discover_workspace(dir.path()).unwrap(), dir.path());
+    let found = send(&registry, "{ workspaceDocuments { path } }").await;
+    let expected: Vec<_> = paths.iter().map(|path| json!({ "path": path })).collect();
+    assert_eq!(found["data"]["workspaceDocuments"], json!(expected));
+}
+
+#[test]
+fn only_so_many_messages_are_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = write(dir.path(), "notes", &TestDocument::default());
+    let backend = WorkingCopies {
+        registry: DocRegistry::single(store),
+        logged: Mutex::default(),
+    };
+    for i in 0..MAX_LOGGED + 5 {
+        backend.log(&format!("message {i}"));
+        backend.log(&format!("message {i}"));
+    }
+    assert_eq!(backend.logged.lock().unwrap().len(), 5);
 }
 
 #[test]

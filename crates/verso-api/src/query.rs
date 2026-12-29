@@ -11,7 +11,7 @@ use async_graphql::{Context, MergedObject, Object, SimpleObject, ID};
 use verso_core::objects;
 
 use crate::records;
-use crate::request::{read_once, selected};
+use crate::request::{read_once, selects};
 use crate::types::{Comment, Contributor, Suggestion};
 use crate::{
     ApiError, Backend, Capabilities, DocumentBackend, DocumentState, ErrorCode, Loaded, Selection,
@@ -153,8 +153,7 @@ impl DocumentQuery {
 
 /// What the current field, a document or a list of them, needs of each document.
 fn selection(ctx: &Context<'_>) -> Selection {
-    let fields = selected(ctx);
-    let selected = |name: &str| fields.contains(name);
+    let selected = |name: &str| selects(ctx, name);
     let has_remotes = backend(ctx).capabilities().remotes;
     Selection {
         content: selected("content"),
@@ -180,7 +179,7 @@ async fn load(
         return Err(not_loaded());
     }
     let revision_count = match &state.head {
-        _ if !selected(ctx).contains("revisionCount") => None,
+        _ if !selects(ctx, "revisionCount") => None,
         Some(head) => Some(state.revisions.count(head).await?),
         None => Some(0),
     };
@@ -378,7 +377,7 @@ impl Document {
         ctx: &Context<'_>,
         found: Vec<objects::Revision>,
     ) -> Result<Vec<Revision>, ApiError> {
-        if found.is_empty() || !selected(ctx).contains("content") {
+        if found.is_empty() || !selects(ctx, "content") {
             let without = |record| Revision {
                 record,
                 content: None,

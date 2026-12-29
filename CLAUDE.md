@@ -41,7 +41,7 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 - `src/query.rs` — The resolvers. Load everything that can't be null before returning its object (see the comment there)
 - `src/types.rs` — The types of the schema. Their doc comments are served, and must be the same as in `verso.graphqls`
 - `src/records.rs` — Comments, suggestions and contributors as stored, and what is filled in or left out
-- `src/request.rs` — `ReadOnce`, the extension that every schema needs, and what the whole query selects: a field that is selected twice is read once, so use `selected`, not `look_ahead`
+- `src/request.rs` — `ReadOnce`, the extension that every schema needs, and what the whole query selects: a field that is selected twice is read once, so use `selects`, not `look_ahead`
 - `src/history.rs` — `Walk`, which revisions to list and in which order; REST uses it too
 - `src/testing.rs` — Behavior tests for any server, at the level of GraphQL requests. Add a case here for each rule of the API, and to the list in `behavior_tests!`
 - `src/memory.rs` — A backend for the crate's own tests

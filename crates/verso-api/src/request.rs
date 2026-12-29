@@ -8,17 +8,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use async_graphql::context::QueryEnv;
 use async_graphql::extensions::NextPrepareRequest;
 use async_graphql::extensions::{Extension, ExtensionContext, ExtensionFactory};
 use async_graphql::futures_util::lock::Mutex as AsyncMutex;
 use async_graphql::parser::types::{Field, Selection, SelectionSet};
-use async_graphql::{Context, QueryPathSegment, Request, ServerResult};
+use async_graphql::{Context, Name, QueryPathSegment, Request, ServerResult};
 use async_trait::async_trait;
 
 use crate::query::Document;
-use crate::ApiError;
+use crate::{ApiError, ErrorCode};
 
 /// An extension that every schema with [`DocumentQuery`](crate::DocumentQuery) needs. It
 /// makes sure that a request doesn't mix several states of a document.
@@ -44,12 +45,14 @@ impl Extension for ReadOnce {
 
 type Documents = Result<Vec<Arc<Document>>, ApiError>;
 
-/// The documents that a request has read, by the response path of the field.
 #[derive(Default)]
-struct Reads(Mutex<HashMap<String, Arc<AsyncMutex<Option<Documents>>>>>);
+struct Reads {
+    /// The documents that the request has read, by the response path of the field.
+    documents: Mutex<HashMap<String, Arc<AsyncMutex<Option<Documents>>>>>,
+    selected: OnceLock<Selected>,
+}
 
-/// What `read` gives, or gave for the same field of the response. GraphQL refuses a query
-/// that selects one with different arguments.
+/// What `read` gives, or gave for the same field of the response.
 pub(crate) async fn read_once(
     ctx: &Context<'_>,
     read: impl Future<Output = Documents>,
@@ -59,8 +62,17 @@ pub(crate) async fn read_once(
             "the server's schema lacks the extension verso_api::ReadOnce",
         ));
     };
+    if let Some(key) = current(ctx).and_then(|field| field.conflict.as_ref()) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidInput,
+            format!("{key:?} is selected as different fields, or with different arguments"),
+        ));
+    }
     let path = response_path(ctx).join(".");
-    let result = reads.0.lock().unwrap().entry(path).or_default().clone();
+    let result = {
+        let mut documents = reads.documents.lock().unwrap();
+        documents.entry(path).or_default().clone()
+    };
     let mut result = result.lock().await;
     if result.is_none() {
         *result = Some(read.await);
@@ -68,23 +80,82 @@ pub(crate) async fn read_once(
     result.clone().expect("it was read")
 }
 
-/// The names of all fields that the query selects of what the current field returns, or of
-/// each item if that is a list. `Context::look_ahead` only knows one of the places
-/// where the field is selected.
-pub(crate) fn selected<'a>(ctx: &'a Context<'_>) -> HashSet<&'a str> {
-    let mut sets = vec![&ctx.query_env.operation.node.selection_set.node];
-    for key in response_path(ctx) {
-        let fields = fields(ctx, sets).into_iter();
-        let same = fields.filter(|field| field.response_key().node == key);
-        sets = same.map(|field| &field.selection_set.node).collect();
+/// Whether the query selects the field `name` of what the current field returns, or of each
+/// item if that is a list. `Context::look_ahead` only knows one of the places where the
+/// current field is selected.
+pub(crate) fn selects(ctx: &Context<'_>, name: &str) -> bool {
+    current(ctx).is_some_and(|field| field.names.contains(name))
+}
+
+/// All that the query selects of one field of the response.
+#[derive(Default)]
+struct Selected {
+    /// The names of the fields.
+    names: HashSet<String>,
+    /// The same by their names in the response.
+    fields: HashMap<String, Selected>,
+    /// A name in the response, of this field or one in it, that is used for different
+    /// fields or arguments. GraphQL doesn't allow that, but async-graphql misses it if one
+    /// of them is in a fragment.
+    conflict: Option<String>,
+}
+
+impl Selected {
+    fn new(env: &QueryEnv, sets: Vec<&SelectionSet>) -> Self {
+        let mut by_key: HashMap<&str, Vec<&Field>> = HashMap::new();
+        for field in fields(env, sets) {
+            let key = field.response_key().node.as_str();
+            by_key.entry(key).or_default().push(field);
+        }
+        let mut selected = Selected::default();
+        for (key, same) in by_key {
+            let name = same[0].name.node.as_str();
+            // Introspection, which can be nested without end.
+            if name.starts_with("__") {
+                continue;
+            }
+            let sets = same.iter().map(|field| &field.selection_set.node);
+            let mut field = Selected::new(env, sets.collect());
+            if same.iter().any(|other| !is_same(same[0], other)) {
+                field.conflict = Some(key.to_string());
+            }
+            selected
+                .names
+                .extend(same.iter().map(|f| f.name.node.to_string()));
+            selected.conflict = selected.conflict.or_else(|| field.conflict.clone());
+            selected.fields.insert(key.to_string(), field);
+        }
+        selected
     }
-    let fields = fields(ctx, sets).into_iter();
-    fields.map(|field| field.name.node.as_str()).collect()
+}
+
+/// Whether two fields have the same name and arguments, as they are written.
+fn is_same(a: &Field, b: &Field) -> bool {
+    let in_b = |name: &Name| b.arguments.iter().find(|(other, _)| other.node == *name);
+    a.name.node == b.name.node
+        && a.arguments.len() == b.arguments.len()
+        && a.arguments.iter().all(|(name, value)| {
+            in_b(&name.node).is_some_and(|(_, other)| other.node == value.node)
+        })
+}
+
+/// What the query selects of the current field. Found once for the whole request: a query
+/// can have very many fields.
+fn current<'a>(ctx: &'a Context<'_>) -> Option<&'a Selected> {
+    let reads = ctx.data_opt::<Reads>()?;
+    let mut selected = reads.selected.get_or_init(|| {
+        let set = &ctx.query_env.operation.node.selection_set.node;
+        Selected::new(ctx.query_env, vec![set])
+    });
+    for key in response_path(ctx) {
+        selected = selected.fields.get(key)?;
+    }
+    Some(selected)
 }
 
 /// The fields in `sets`, and in the fragments there. async-graphql has removed those that
 /// `@skip` and `@include` leave out.
-fn fields<'a>(ctx: &'a Context<'_>, mut sets: Vec<&'a SelectionSet>) -> Vec<&'a Field> {
+fn fields<'a>(env: &'a QueryEnv, mut sets: Vec<&'a SelectionSet>) -> Vec<&'a Field> {
     let mut fields = Vec::new();
     let mut seen = HashSet::new();
     while let Some(set) = sets.pop() {
@@ -95,7 +166,7 @@ fn fields<'a>(ctx: &'a Context<'_>, mut sets: Vec<&'a SelectionSet>) -> Vec<&'a 
                 Selection::FragmentSpread(spread) => {
                     let name = &spread.node.fragment_name.node;
                     if seen.insert(name) {
-                        let fragment = ctx.query_env.fragments.get(name);
+                        let fragment = env.fragments.get(name);
                         sets.extend(fragment.map(|f| &f.node.selection_set.node));
                     }
                 }

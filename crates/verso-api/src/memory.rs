@@ -392,3 +392,38 @@ async fn a_schema_without_the_extension_says_so() {
         assert!(response.errors[0].message.contains("ReadOnce"));
     }
 }
+
+/// async-graphql accepts these, but would mix the two in the response.
+#[tokio::test]
+async fn one_name_for_different_fields_is_an_error() {
+    let server = Server::new(Memory::broken(""));
+    for text in ["# One\n", "# Two\n"] {
+        server.add(TestDocument::new(text)).await;
+    }
+    for query in [
+        "{ x: document(id: \"doc-0\") { id } ... on Query { x: document(id: \"doc-1\") { title } } }",
+        "{ x: defaultDocument { id } ... on Query { x: workspaceDocuments { title } } }",
+        "{ x: document(id: \"doc-0\") { r: revision(rev: \"00000000\") { id } }
+           x: document(id: \"doc-0\") { r: revision(rev: \"11111111\") { content } } }",
+        "{ x: document(id: \"doc-0\") { t: title ... on Document { t: filename } } }",
+    ] {
+        let found = server.execute(query, json!({})).await;
+        assert_eq!(found["data"], json!({ "x": null }), "{query}");
+        let code = &found["errors"][0]["extensions"]["code"];
+        assert_eq!(code, "INVALID_INPUT", "{query}");
+    }
+}
+
+/// So a server that refuses many texts doesn't refuse a query that skips them.
+#[tokio::test]
+async fn what_is_skipped_is_not_read() {
+    let server = Server::new(Memory::broken("contents"));
+    server.add(TestDocument::new("# One\n")).await;
+    let query = "query($no: Boolean!) { document(id: \"doc-0\") {
+        revisions { message content @include(if: $no) ...Text @include(if: $no) }
+    } }
+    fragment Text on Revision { content }";
+    let found = server.execute(query, json!({ "no": false })).await;
+    let expected = json!({ "revisions": [{ "message": "first" }] });
+    assert_eq!(found, json!({ "data": { "document": expected } }));
+}

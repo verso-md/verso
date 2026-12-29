@@ -120,12 +120,14 @@ impl DocumentBackend for WorkingCopies {
 
     fn log(&self, message: &str) {
         let mut logged = self.logged.lock().unwrap();
+        if logged.contains(message) {
+            return;
+        }
         if logged.len() >= MAX_LOGGED {
             logged.clear();
         }
-        if logged.insert(message.to_string()) {
-            eprintln!("warning: {}", crate::terminal::printable(message));
-        }
+        logged.insert(message.to_string());
+        eprintln!("warning: {}", crate::terminal::printable(message));
     }
 }
 
@@ -308,8 +310,13 @@ pub(super) fn find_revisions(store: &Store, prefix: &str) -> Result<Vec<Result<R
             .collect());
     }
     let mut found = Vec::new();
-    let entries = std::fs::read_dir(store.verso_dir().join("objects"));
-    for entry in entries.context("failed to list the revisions")? {
+    let entries = match std::fs::read_dir(store.verso_dir().join("objects")) {
+        Ok(entries) => entries,
+        // Git doesn't keep an empty directory.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e).context("failed to list the revisions"),
+    };
+    for entry in entries {
         let name = entry.context("failed to list the revisions")?.file_name();
         // Others are temporary files.
         let name = name.to_str().filter(|name| is_valid_object_name(name));
