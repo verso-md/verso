@@ -1,0 +1,244 @@
+import { EditorView } from '@codemirror/view';
+import { flushSync, mount, unmount } from 'svelte';
+import { get } from 'svelte/store';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import SourceEditor from '../components/SourceEditor.svelte';
+import TopBar from '../components/TopBar.svelte';
+import { connectionStatus, contributorIdentity, doc, editMode, editorBaseRev, editorUnconfirmedSave } from './stores';
+import type { Doc } from './types';
+
+interface Save { content: string; base_rev: string; base_content: string; message?: string; author_name: string }
+interface Rev extends Save { id: string; parents: string[]; text: string }
+
+const BASE = 'Plan.\n';
+const FIRST = 'Plan.\n\nWe ship today.\n';
+const SECOND = 'Plan.\n\nWe ship on Friday, after the review.\n';
+
+// The server. A save on an older revision is merged by keeping the paragraphs both sides
+// added, unless the same save is already in the history.
+let revs: Rev[];
+let sent: Save[];
+/** What happens to each save in turn: answered (the default), its reply lost, or never received. */
+let network: ('reply lost' | 'not received' | Response)[];
+let apps: object[];
+
+const head = () => revs.at(-1)!;
+const paragraphs = (t: string) => t.trim().split('\n\n');
+const reply = (body: object, status = 200) => new Response(JSON.stringify(body), { status });
+
+function commit(save: Partial<Save>, parents: string[], text: string) {
+  const id = `r${revs.length}`;
+  revs.push({ content: text, base_rev: '', base_content: '', author_name: 'x', ...save, id, parents, text });
+  return id;
+}
+
+function answer(save: Save): Response {
+  const made = revs.find(r => r.parents.length === 1 && r.parents[0] === save.base_rev
+    && r.text === save.content && r.message === save.message && r.author_name === save.author_name);
+  if (made && save.base_rev !== head().id) return reply({ rev_id: head().id, content: head().text, merge: null, client_rev: made.id });
+  if (save.content === head().text) return reply({ error: 'no changes' }, 400);
+  if (save.base_rev === head().id) {
+    return reply({ rev_id: commit(save, [save.base_rev], save.content), content: save.content, merge: null, client_rev: null });
+  }
+  const base = paragraphs(revs.find(r => r.id === save.base_rev)!.text);
+  const [ours, theirs] = [paragraphs(save.content), paragraphs(head().text)];
+  const kept = theirs.filter(p => !base.includes(p) || ours.includes(p));
+  const text = `${[...kept, ...ours.filter(p => !base.includes(p) && !kept.includes(p))].join('\n\n')}\n`;
+  const other = head().id;
+  const client_rev = commit(save, [save.base_rev], save.content);
+  const rev_id = commit({}, [other, client_rev], text);
+  return reply({ rev_id, content: text, merge: { merged: true, client_rev, lww: 0, lww_loser: null }, client_rev });
+}
+
+function open(component: typeof TopBar | typeof SourceEditor) {
+  const app = mount(component, { target: document.body });
+  apps.push(app);
+  flushSync();
+  return app;
+}
+
+beforeEach(() => {
+  revs = [];
+  commit({}, [], BASE);
+  sent = [];
+  network = [];
+  apps = [];
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST') return reply(url.endsWith('/api/doc') ? { content: head().text, head: head().id } : []);
+    const save = JSON.parse(init.body as string) as Save;
+    sent.push(save);
+    const fate = network.shift();
+    if (fate instanceof Response) return fate;
+    if (fate === 'not received') throw new TypeError('Failed to fetch');
+    const res = answer(save);
+    if (fate === 'reply lost') throw new TypeError('Failed to fetch');
+    return res;
+  }));
+  localStorage.clear();
+  connectionStatus.set('connected');
+  contributorIdentity.set({ name: 'Ann', email: 'ann@example.com' });
+  doc.set({ content: BASE, head: 'r0', filename: 'a.md', title: 'a' } as Doc);
+  editMode.set(true);
+  open(TopBar);
+  open(SourceEditor);
+});
+afterEach(async () => {
+  for (const app of apps) await unmount(app);
+  document.body.innerHTML = '';
+  editMode.set(false);
+  doc.set(null);
+  contributorIdentity.set(null);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function type(text: string) {
+  const view = EditorView.findFromDOM(document.querySelector('.cm-editor')!)!;
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+  flushSync();
+}
+const settled = () => vi.waitFor(() => {
+  flushSync();
+  expect(document.querySelector('.save-wrapper .error-popover') !== null || get(editorUnconfirmedSave) === null).toBe(true);
+});
+/** Save without a message, as when the editor loses focus. */
+async function save() {
+  window.dispatchEvent(new CustomEvent('verso:save-request', { detail: { auto: true } }));
+  await settled();
+}
+async function retry() {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('.save-wrapper .error-popover button')].find(b => b.textContent!.trim() === 'Retry');
+  button!.click();
+  await settled();
+}
+
+it.each([['Save', save], ['Retry', retry]])('leaves only the changed text after a lost reply (%s)', async (_, again) => {
+  network = ['reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await again();
+  expect(head().text).toBe(SECOND);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(sent[2]).toMatchObject({ content: SECOND, base_rev: 'r1', base_content: FIRST });
+  expect(get(editorBaseRev)).toBe('r2');
+});
+
+it('leaves only the changed text when saving by itself after a reconnect', async () => {
+  network = ['reply lost'];
+  type(FIRST);
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+  await save();
+  type(SECOND);
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
+  window.dispatchEvent(new Event('online'));
+  await settled();
+  expect(sent).toHaveLength(3);
+  expect(head().text).toBe(SECOND);
+});
+
+it('has the same result if the first save was never received', async () => {
+  network = ['not received'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  expect(head().text).toBe(SECOND);
+});
+
+it.each(['reply lost', 'not received'] as const)('keeps what others added meanwhile (%s)', async fate => {
+  network = [fate];
+  type(FIRST);
+  await save();
+  commit({}, [head().id], `Preface.\n\n${head().text}`);
+  type(SECOND);
+  await save();
+  expect(paragraphs(head().text).sort()).toEqual(['Plan.', 'Preface.', 'We ship on Friday, after the review.']);
+});
+
+it('still knows of the save after its reply is lost twice', async () => {
+  network = ['reply lost', 'reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  expect(sent).toHaveLength(2);
+  await save();
+  expect(head().text).toBe(SECOND);
+});
+
+it('goes on from the first save if sending the newer text fails', async () => {
+  network = ['reply lost', reply({ rev_id: 'r1', content: FIRST, merge: null, client_rev: 'r1' }), 'reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  type('Plan.\n\nThird.\n');
+  await save();
+  expect(head().text).toBe('Plan.\n\nThird.\n');
+});
+
+it('sends unchanged text once', async () => {
+  network = ['reply lost'];
+  type(FIRST);
+  await save();
+  await save();
+  expect(sent).toHaveLength(2);
+  expect(revs).toHaveLength(2);
+});
+
+it('still knows of the save after the editor is closed and opened', async () => {
+  network = ['reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await unmount(apps.pop()!);
+  open(SourceEditor);
+  await save();
+  expect(head().text).toBe(SECOND);
+});
+
+it('sends a save the server refused only once', async () => {
+  network = [reply({ error: 'bad' }, 400)];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  expect(sent.map(s => s.content)).toEqual([FIRST, SECOND]);
+});
+
+it('saves the newer text if the server refuses the first one when it is sent again', async () => {
+  network = ['not received', reply({ error: 'failed to read asset: a.png' }, 500)];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  expect(sent.map(s => s.content)).toEqual([FIRST, FIRST, SECOND]);
+  expect(head().text).toBe(SECOND);
+});
+
+it('keeps the save when the server refuses it without looking for it', async () => {
+  network = ['reply lost', reply({ error: 'Slow down.', code: 'RATE_LIMITED' }, 429)];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  expect(sent).toHaveLength(2);
+  await save();
+  expect(head().text).toBe(SECOND);
+});
+
+it('sends the save as the new author if the configured one changed', async () => {
+  const author = { id: 'bo', name: 'Bo', email: 'bo@example.com', source: 'git', source_name: 'git config', document_config: 'c' };
+  network = ['reply lost', reply({ error: 'x', code: 'AUTHOR_CHANGED', author }, 409)];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  await save();
+  expect(sent.map(s => s.author_name)).toEqual(['Ann', 'Ann', 'Bo', 'Bo']);
+  expect(head().text).toBe(SECOND);
+});

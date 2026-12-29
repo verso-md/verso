@@ -17,6 +17,7 @@
 
 import { writable } from 'svelte/store';
 import type { WorkspaceDoc } from './types';
+import { parseUnconfirmedSave, type UnconfirmedSave } from './unconfirmedSave';
 
 /**
  * Bumped on every draft write or clear. localStorage isn't reactive; read
@@ -45,6 +46,8 @@ export interface EditDraft {
    * the text copied from it, released once a save commits the copy.
    */
   adoptedFrom?: AdoptedFrom;
+  /** A save made from `baseRev` that the server hasn't answered. */
+  unconfirmedSave?: UnconfirmedSave;
 }
 
 export interface AdoptedFrom {
@@ -236,6 +239,7 @@ export function loadDraft(key: string): EditDraft | null {
     const raw = storage()?.getItem(key);
     if (!raw) return null;
     const d = JSON.parse(raw) as Partial<EditDraft>;
+    const unconfirmedSave = parseUnconfirmedSave(d.unconfirmedSave);
     if (typeof d.content !== 'string') return null;
     if (d.baseRev !== null && typeof d.baseRev !== 'string') return null;
     return {
@@ -245,6 +249,7 @@ export function loadDraft(key: string): EditDraft | null {
       ...(typeof d.baseContent === 'string' ? { baseContent: d.baseContent } : {}),
       ...(typeof d.origin === 'string' ? { origin: d.origin } : {}),
       ...(parseAdoptedFrom(d.adoptedFrom) ? { adoptedFrom: parseAdoptedFrom(d.adoptedFrom) } : {}),
+      ...(unconfirmedSave ? { unconfirmedSave } : {}),
     };
   } catch {
     return null;
@@ -263,12 +268,14 @@ export function saveDraft(
   origin?: string,
   adoptedFrom?: AdoptedFrom,
   baseContent?: string | null,
+  unconfirmedSave?: UnconfirmedSave | null,
 ): boolean {
   const draft: EditDraft = {
     content, baseRev, savedAt: now,
     ...(typeof baseContent === 'string' ? { baseContent } : {}),
     ...(origin !== undefined ? { origin } : {}),
     ...(adoptedFrom !== undefined ? { adoptedFrom } : {}),
+    ...(unconfirmedSave ? { unconfirmedSave } : {}),
   };
   let stored = false;
   try {

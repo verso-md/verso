@@ -14615,6 +14615,64 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The reply to a save that added a paragraph is lost, and the paragraph is
+    /// changed since. The page sends the first save again, then the new text on
+    /// the revision named in the answer: only the new paragraph is left, with
+    /// what others committed meanwhile. The same if the first never arrived.
+    #[tokio::test]
+    async fn test_post_doc_changed_text_after_lost_reply() {
+        for arrived in [true, false] {
+            let root = tmp_dir();
+            let loaded = "Intro.\n\nPlan.\n";
+            let base = init_doc_with_revision(&root, loaded, "testuser");
+            let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+            let mut config = store.read_config().unwrap();
+            config.merge.auto_resolve = true;
+            store.write_config(&config).unwrap();
+            let state = edits_state(store.clone());
+
+            let first = serde_json::json!({
+                "content": "Intro.\n\nPlan.\n\nWe ship today.\n",
+                "base_rev": base,
+                "base_content": loaded,
+            });
+            if arrived {
+                let (status, lost) = post_doc_as(&state, "Alice", first.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{lost}");
+            }
+            let head = store.read_head().unwrap().unwrap();
+            let now = store.read_working_copy().unwrap();
+            let theirs = serde_json::json!({
+                "content": now.replace("Intro.", "Introduction."),
+                "base_rev": head,
+                "base_content": now,
+            });
+            let (status, other) = post_doc_as(&state, "Bob", theirs).await;
+            assert_eq!(status, StatusCode::OK, "{other}");
+
+            let (status, again) = post_doc_as(&state, "Alice", first.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{again}");
+            let (status, next) = post_doc_as(
+                &state,
+                "Alice",
+                serde_json::json!({
+                    "content": "Intro.\n\nPlan.\n\nWe ship on Friday.\n",
+                    "base_rev": again["client_rev"],
+                    "base_content": first["content"],
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{next}");
+            assert_eq!(
+                store.read_working_copy().unwrap(),
+                "Introduction.\n\nPlan.\n\nWe ship on Friday.\n",
+                "arrived: {arrived}"
+            );
+
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// Save alpha -> beta from r0, lose the response, retry. The retry names
     /// the revision holding beta, so the client's base revision and base text
     /// agree, and its next save (beta -> gamma) commits without a conflict.

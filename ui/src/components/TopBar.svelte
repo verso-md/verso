@@ -3,11 +3,12 @@
   import { get, type Writable } from 'svelte/store';
   import { generate } from 'lean-qr';
   import { toSvg } from 'lean-qr/extras/svg';
-  import { doc, workspaceDocs, sidebarOpen, connectionStatus, outlinePaneOpen, viewMode, reviewPanelOpen, syncStatus, editMode, isDirty, effectiveIdentity, editorContent, savingContent, editorDraftOrigin, editorDraftKey, revisions, contributors, pushToast, diffRevisions, editorBaseRev, editorBaseContent, diskChanged, markDiskChanged, docEventGeneration, currentDocId, selectedRevision, titleHeadingInView, modeSwitchAnchor, savesSettling } from '../lib/stores';
+  import { doc, workspaceDocs, sidebarOpen, connectionStatus, outlinePaneOpen, viewMode, reviewPanelOpen, syncStatus, editMode, isDirty, effectiveIdentity, editorContent, savingContent, editorDraftOrigin, editorDraftKey, revisions, contributors, pushToast, diffRevisions, editorBaseRev, editorBaseContent, editorUnconfirmedSave, diskChanged, markDiskChanged, docEventGeneration, currentDocId, selectedRevision, titleHeadingInView, modeSwitchAnchor, savesSettling } from '../lib/stores';
   import { captureModeSwitchAnchor } from '../lib/modeSwitchAnchor';
   import { clearRevisionSelection, liveDocument } from '../lib/revisionView';
-  import { postPush, postDoc, getDoc, AuthorChangedError, HttpError, NoRemoteError, DiskConflictError } from '../lib/api';
+  import { postPush, getDoc, AuthorChangedError, HttpError, NoRemoteError, DiskConflictError } from '../lib/api';
   import type { SaveMerge, CommitDocResponse, DiskConflictReason } from '../lib/api';
+  import { headHolding, mayHaveSaved, savedRevision, sendAgain, sendSave, type UnconfirmedSave } from '../lib/unconfirmedSave';
   import { loadCommittedHead } from '../lib/committedHead';
   import { taskSaved, taskToggles } from '../lib/taskSaving';
   import { chronologicalOrder } from '../lib/diffOrder';
@@ -649,9 +650,9 @@
     if (!identity) { pendingAutoSave = false; savePrompt = 'identity'; return; }
     const content = overwrite?.text ?? get(editorContent);
     if (content === null) return;
-    const baseRev = overwrite ? overwrite.baseRev : get(editorBaseRev) ?? get(doc)?.head ?? null;
+    let baseRev = overwrite ? overwrite.baseRev : get(editorBaseRev) ?? get(doc)?.head ?? null;
     // Only the local server has a file on disk to check against.
-    const baseContent = isHosted ? null : overwrite ? overwrite.baseContent : get(editorBaseContent);
+    let baseContent = isHosted ? null : overwrite ? overwrite.baseContent : get(editorBaseContent);
     // A disk change reported while this save runs isn't covered by it.
     const diskChangeAtStart = get(diskChanged);
     // A completion that lands after navigating to another document belongs
@@ -666,6 +667,14 @@
     // If it closed, another (with a restored draft of its own) may be open
     // now: this save's baseline and base revision aren't that one's.
     const sameEditor = () => origin !== null && get(editorDraftOrigin) === origin;
+    // Keep `save` until it is answered (null: it was), with the text it came from.
+    const setUnconfirmed = (save: UnconfirmedSave | null) => {
+      if (sameEditor()) { editorUnconfirmedSave.set(save); return; }
+      const left = loadDraft(key);
+      if (left && origin !== null && left.origin === origin) {
+        saveDraft(key, left.content, left.baseRev, left.savedAt, origin, left.adoptedFrom, left.baseContent, save);
+      }
+    };
     saving = true;
     saveError = null;
     retryWhenBack = null;
@@ -678,7 +687,52 @@
     savePrompt = null;
     diskConflict = null;
     try {
-      const result = await postDoc(content, baseRev, identity, message, docId, { baseContent, overwriteDisk: overwrite?.disk });
+      // First an earlier save whose answer was lost: if it was made, this text goes on top.
+      const earlier = overwrite ? null : get(editorUnconfirmedSave);
+      let result: CommitDocResponse | null | 'not saved' = 'not saved';
+      if (earlier) {
+        try {
+          result = await sendAgain(earlier, docId);
+        } catch (err) {
+          // The server takes no more saves from the author it was sent as.
+          if (err instanceof AuthorChangedError) {
+            const { id, name, email } = err.author;
+            setUnconfirmed({ ...earlier, identity: { id, name, email, configured: true } });
+          }
+          throw err;
+        }
+        if (result !== 'not saved' && earlier.content !== content) {
+          const earlierBase = baseRev;
+          // "No changes" doesn't say which revision has the text; it is probably HEAD.
+          baseRev = result ? savedRevision(result) : await headHolding(earlier.content, docId) ?? baseRev;
+          baseContent = isHosted ? null : earlier.content;
+          if (sameEditor()) {
+            window.dispatchEvent(new CustomEvent('verso:earlier-saved', { detail: earlier.content }));
+            editorBaseRev.set(baseRev);
+          } else {
+            const left = loadDraft(key);
+            if (left && origin !== null && left.origin === origin) {
+              saveDraft(key, left.content, baseRev, left.savedAt, origin, left.adoptedFrom, earlier.content);
+            }
+          }
+          // Say so if it was merged only now and replaced someone's text.
+          if (result?.merge && !stale()) void reconcileHead(result, earlierBase);
+          result = 'not saved';
+        }
+      }
+      if (result === 'not saved') {
+        const save = {
+          content, baseRev, baseContent, message, overwriteDisk: overwrite?.disk,
+          identity: { id: identity.id, name: identity.name, email: identity.email, configured: identity.configured },
+        };
+        setUnconfirmed(save);
+        try {
+          result = await sendSave(save, docId);
+        } catch (err) {
+          if (!mayHaveSaved(err)) setUnconfirmed(null);
+          throw err;
+        }
+      }
       posted = true;
       // The editor may be gone by now (a blur save as "read" is clicked), and
       // with it the listener that clears the draft. A draft of exactly this
@@ -696,7 +750,7 @@
         releaseAdopted(left.adoptedFrom);
         // It descends from the text this save sent, which after a disk
         // merge is less than the new revision holds.
-        saveDraft(key, left.content, result.client_rev ?? result.merge?.client_rev ?? result.rev_id, Date.now(), origin, undefined, content);
+        saveDraft(key, left.content, savedRevision(result), Date.now(), origin, undefined, content);
       }
       if (stale()) return;
       if (message && commitMessage === message) commitMessage = '';
@@ -706,8 +760,9 @@
       if (result !== null && sameEditor()) {
         // The editor now holds the saved content (plus anything typed since),
         // which the client revision holds exactly.
-        editorBaseRev.set(result.client_rev ?? result.merge?.client_rev ?? result.rev_id);
+        editorBaseRev.set(savedRevision(result));
       }
+      if (sameEditor()) editorUnconfirmedSave.set(null);
       // Saving commits a revision but stays in edit mode on purpose: it's a
       // checkpoint (a blur autosave must not yank the editor away either).
       // "read" leaves. Say what was saved, quietly.

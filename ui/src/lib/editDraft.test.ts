@@ -86,6 +86,14 @@ describe('saveDraft / loadDraft / clearDraft', () => {
     expect(loadDraft(key)?.origin).toBe('editor-a');
   });
 
+  it('keeps a save the server has not answered, unless what is stored is broken', () => {
+    const save = { content: 'sent', baseRev: 'rev1', baseContent: 'old', message: '', identity: { name: 'Ann', email: 'ann@example.com' } };
+    saveDraft(key, 'sent + typed', 'rev1', 42, undefined, undefined, 'old', save);
+    expect(loadDraft(key)?.unconfirmedSave).toEqual(save);
+    localStorage.setItem(key, JSON.stringify({ content: 'x', baseRev: 'rev1', savedAt: 1, unconfirmedSave: { content: 'sent' } }));
+    expect(loadDraft(key)).toEqual({ content: 'x', baseRev: 'rev1', savedAt: 1 });
+  });
+
   describe('when storage refuses the write (e.g. full)', () => {
     beforeEach(() => {
       vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
