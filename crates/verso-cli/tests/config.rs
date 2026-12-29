@@ -374,6 +374,51 @@ fn text_output_is_in_columns() {
 }
 
 #[test]
+fn urls_are_listed_without_secrets() {
+    let env = Env::new();
+    env.set_config(
+        "spec_version = \"1.0\"\n[remotes]\n\
+         origin = { url = \"https://me:pw@h.example/x?token=s#t\" }\n",
+    );
+    env.set_user_config("[servers]\na = \"https://h.example#t\"\n");
+    let mut cmd = env.verso("docs", &["config", "list", "--json"]);
+    let listed = listed(cmd.env("VERSO_SERVER", "https://h.example/?token=s"));
+    let value = |key: &str| listed.find(key)["value"].clone();
+    assert_eq!(value("remotes.origin.url"), "https://h.example/x?…");
+    assert_eq!(value("servers.a"), "https://h.example#…");
+    assert_eq!(value("default_server"), "https://h.example/?…");
+}
+
+#[test]
+fn names_in_keys_are_quoted_as_in_toml() {
+    let env = Env::new();
+    env.set_config(
+        "spec_version = \"1.0\"\n[remotes.\"a.b\"]\nurl = \"https://ab.example\"\n\
+         [remotes.c-d]\nurl = \"https://cd.example\"\n",
+    );
+    env.set_user_config("[servers]\n\"x y\" = \"https://xy.example\"\n");
+    let listed = env.list("docs");
+    for (key, url) in [
+        ("remotes.\"a.b\".url", "https://ab.example"),
+        ("remotes.c-d.url", "https://cd.example"),
+        ("servers.\"x y\"", "https://xy.example"),
+    ] {
+        assert_eq!(listed.find(key)["value"], url);
+    }
+}
+
+#[test]
+fn if_nothing_can_be_listed_only_the_reason_is_shown() {
+    let env = Env::new();
+    env.set_config(
+        "spec_version = \"1.0\"\n[document]\nassets_dir = \"a\"\nassets_dirs = [\"b\"]\n",
+    );
+    let err = fails(&mut env.verso("docs", &["config", "list"]));
+    assert!(err.contains("both assets_dir and assets_dirs"), "{err}");
+    assert!(!err.contains("no author"), "{err}");
+}
+
+#[test]
 fn list_writes_nothing() {
     let env = Env::new();
     env.set_git_author();
@@ -435,9 +480,18 @@ fn set_author_needs_a_name_and_an_email() {
         "Alice <>",
         "Alice < >",
         "",
+        // What hints have in place of a name and an email.
+        "Name <email>",
+        "Alice <alice>",
+        "Alice <@example.com>",
+        "Alice <alice@>",
+        "Alice <a b@example.com>",
+        "A\nB <alice@example.com>",
+        "Alice <alice@exam\u{7}ple.com>",
+        "Alice\u{202e} <alice@example.com>",
     ] {
         let err = fails(&mut env.verso("docs", &["config", "set", "author", author]));
-        assert!(err.contains("invalid author format"), "{author}: {err}");
+        assert!(err.contains("invalid author"), "{author}: {err}");
         assert_eq!(env.config(), before);
     }
 }
@@ -450,7 +504,7 @@ fn set_author_repairs_half_an_author() {
     let err = fails(&mut env.verso("docs", &["config", "list"]));
     assert!(err.contains("needs a name and an email"), "{err}");
     assert!(
-        err.contains("run `verso config plan.md set author 'Name <email>'`"),
+        err.contains("use `verso config plan.md set author 'Name <email>'`"),
         "{err}"
     );
     let author = "Alice <alice@example.com>";

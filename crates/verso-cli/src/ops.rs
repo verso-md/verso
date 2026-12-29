@@ -3259,14 +3259,19 @@ fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
             let user_config = crate::cli::user_config_path().unwrap_or_default();
             let source = source.display("", &crate::terminal::printable_path(&user_config));
             let usual = printable(&format!("{usual_name} <{usual_email}>"));
-            // `VERSO_AUTHOR_NAME` can be blank, but `set author` needs a name.
-            let command = match usual_name.trim() {
-                "" => set_author_command(&store.working_copy_path(), "Name", &usual_email),
-                name => set_author_command(&store.working_copy_path(), name, &usual_email),
+            let file = store.working_copy_path();
+            // The other sources take an author that `set author` doesn't, such
+            // as one with a blank name.
+            let how = match check_author_to_save(usual_name.trim(), &usual_email) {
+                Ok(()) => {
+                    let command = set_author_command(&file, usual_name.trim(), &usual_email);
+                    format!("run `{command}`")
+                }
+                Err(_) => set_author_template(&file),
             };
             format!(
                 "the author saved in {config} is \"{saved}\", but would otherwise be \"{usual}\" \
-                 (from {source}); to change it for this document, run `{command}`"
+                 (from {source}); to change it for this document, {how}"
             )
         }
         Err(e) => format!(
@@ -3275,6 +3280,39 @@ fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
         ),
     };
     Some(Notice::new(NoticeKind::Author, message))
+}
+
+/// Fail if `name` and `email` shouldn't be saved as an author: the contributor ID
+/// in a revision can't be corrected later. This also refuses the placeholders of
+/// [`set_author_template`].
+pub(crate) fn check_author_to_save(name: &str, email: &str) -> Result<()> {
+    if name.is_empty() {
+        fail!(InvalidInput, "invalid author: the name is empty");
+    }
+    if [name, email].iter().any(|text| printable(text) != **text) {
+        fail!(
+            InvalidInput,
+            "invalid author: the name or email has a line break or another control character"
+        );
+    }
+    let is_email = match email.rsplit_once('@') {
+        Some((user, host)) => !user.is_empty() && !host.is_empty(),
+        None => false,
+    };
+    if !is_email || email.contains(char::is_whitespace) {
+        fail!(
+            InvalidInput,
+            "invalid author: {email:?} is not an email address"
+        );
+    }
+    Ok(())
+}
+
+/// How to set the author of the document at `file`, for the user to fill in. The
+/// command fails as it is.
+pub(crate) fn set_author_template(file: &Path) -> String {
+    let command = set_author_command(file, "Name", "email");
+    format!("use `{command}` with the name and email you want")
 }
 
 /// The command that makes `name` and `email` the author of the document at
@@ -4644,6 +4682,12 @@ pub(crate) mod tests {
 
     fn comment(store: &Store, new: NewComment) -> OpResult<CommentInfo> {
         add_comment(store, new, AGENT)
+    }
+
+    #[test]
+    fn placeholders_cant_be_saved_as_an_author() {
+        assert!(check_author_to_save("Name", "email").is_err());
+        assert!(check_author_to_save("Name", "a@localhost").is_ok());
     }
 
     #[test]

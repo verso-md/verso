@@ -313,7 +313,7 @@ fn unpack_says_who_commits_and_how_to_change_it() {
     let text = stdout(&succeed(&mut env.verso(&unpack)));
     let by = "by Git Bob <git@example.com> (from git config)";
     assert!(text.contains(by), "{text}");
-    let hint = "set author 'Name <email>'`\n";
+    let hint = "set author 'Name <email>'` with the name and email you want\n";
     assert!(text.contains(hint), "{text}");
 
     let user = "[author]\nname = \"User Bob\"\nemail = \"user@example.com\"\n";
@@ -348,7 +348,10 @@ fn unpack_says_who_commits_and_how_to_change_it() {
         text.contains(&format!("by {BOB} (from {config})")),
         "{text}"
     );
-    assert!(text.contains("set author 'Name <email>'`\n"), "{text}");
+    assert!(
+        text.contains("set author 'Name <email>'` with the name and email you want\n"),
+        "{text}"
+    );
 
     let quiet = env.ok("Bob", &["unpack", "--force", "--quiet", "bob/doc.verso"]);
     assert_eq!(stdout(&quiet) + &stderr(&quiet), "");

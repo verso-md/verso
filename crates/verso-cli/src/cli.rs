@@ -1110,10 +1110,10 @@ fn note_next_author(file: &Path) {
         }
     };
     let source = author_source(file, next.source);
-    let command = ops::set_author_command(file, "Name", "email");
+    let how = ops::set_author_template(file);
     println!(
         "The next commit will be by {} (from {source})\n  \
-         hint: to use another author for this document, run `{command}`",
+         hint: to use another author for this document, {how}",
         crate::terminal::printable(&next.display)
     );
 }

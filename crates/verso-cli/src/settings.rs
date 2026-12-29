@@ -78,7 +78,11 @@ struct User {
 }
 
 #[derive(Default)]
-struct Settings(Vec<Setting>);
+struct Settings {
+    list: Vec<Setting>,
+    /// For stderr, once there is a list: if there isn't, only the error matters.
+    notes: Vec<String>,
+}
 
 impl Settings {
     /// Add the setting `key`, given its values from the one that wins to the one
@@ -86,7 +90,7 @@ impl Settings {
     fn add(&mut self, key: impl Into<String>, given: impl IntoIterator<Item = Given>) {
         let mut given = given.into_iter();
         if let Some(in_effect) = given.next() {
-            self.0.push(Setting {
+            self.list.push(Setting {
                 key: key.into(),
                 in_effect,
                 overrides: given.collect(),
@@ -113,7 +117,8 @@ impl Settings {
     fn add_author(&mut self, dir: &Path, saved: Option<ops::Identity>, path: &str, user: &User) {
         let git = ops::git_identity(dir).unwrap_or_else(|e| {
             // A write without a saved author ignores git's then, too.
-            eprintln!("warning: git's author isn't listed: {e:#}");
+            let note = format!("warning: git's author isn't listed: {e:#}");
+            self.notes.push(note);
             None
         });
         let found = [
@@ -135,11 +140,11 @@ impl Settings {
             emails.push(Given::new(email, source.into(), email_from));
         }
         if names.is_empty() {
-            eprintln!(
+            self.notes.push(format!(
                 "note: no author is configured, so you can't commit yet (set VERSO_AUTHOR_NAME \
                  and VERSO_AUTHOR_EMAIL, [author] in {}, or git's user.name and user.email)",
                 printable(&user.path)
-            );
+            ));
         }
         self.add("author.name", names);
         self.add("author.email", emails);
@@ -179,7 +184,8 @@ impl Settings {
             None => {
                 let excluded = crate::index::is_excluded(store, Some(config));
                 let excluded = excluded.unwrap_or_else(|e| {
-                    eprintln!("warning: sync.excluded can be wrong: {e:#}");
+                    let note = format!("warning: sync.excluded can be wrong: {e:#}");
+                    self.notes.push(note);
                     false
                 });
                 let index = crate::home::state_display("state.db");
@@ -191,6 +197,7 @@ impl Settings {
         let mut remotes: Vec<_> = config.remotes.iter().collect();
         remotes.sort_by_key(|(name, _)| *name);
         for (name, remote) in remotes {
+            let name = key_part(name);
             let key = |key: &str| format!("remotes.{name}.{key}");
             self.add(key("url"), [here(json!(redacted(&remote.url)))]);
             if !remote.doc_id.is_empty() {
@@ -217,7 +224,10 @@ impl Settings {
         let servers = env.into_iter().chain(own);
         self.add_or("default_server", servers, cli::DEFAULT_SERVER_URL);
         for (name, url) in &config.servers {
-            self.add(format!("servers.{name}"), [here(json!(redacted(url)))]);
+            self.add(
+                format!("servers.{}", key_part(name)),
+                [here(json!(redacted(url)))],
+            );
         }
 
         // Without a home directory there is no default.
@@ -239,7 +249,7 @@ impl Settings {
     /// A line per value, in columns: the key, the value and the source.
     fn to_text(&self) -> String {
         let mut rows = Vec::new();
-        for setting in &self.0 {
+        for setting in &self.list {
             let given = &setting.in_effect;
             let source = printable(&given.source_name);
             rows.push([printable(&setting.key), shown(&given.value), source]);
@@ -268,9 +278,24 @@ fn relative(file: &Path) -> PathBuf {
     file.strip_prefix(cwd).unwrap_or(file).to_path_buf()
 }
 
-/// A server as shown: a URL can have a password.
+/// A name in a key, quoted as in TOML if it has to be, such as one with a dot.
+fn key_part(name: &str) -> String {
+    let is_bare = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    match !name.is_empty() && name.chars().all(is_bare) {
+        true => name.to_string(),
+        // Written the same in JSON.
+        false => json!(name).to_string(),
+    }
+}
+
+/// A server as shown. A URL can have a password, or a token in its query or
+/// fragment. Those aren't allowed there, so `…` shows that there is one.
 fn redacted(server: &str) -> String {
-    crate::serve::redact_url_userinfo(server.trim())
+    let server = crate::serve::redact_url_userinfo(server.trim());
+    match server.find(['?', '#']) {
+        Some(at) if server.contains("://") => format!("{}…", &server[..=at]),
+        _ => server,
+    }
 }
 
 /// A value as shown to people: a string is without quotes, unless it is blank.
@@ -303,9 +328,9 @@ fn read_config(store: &Store, file: &Path) -> Result<Config> {
             return e;
         }
         e.context(format!(
-            "[author] in {} needs a name and an email; to set both, run `{}`",
+            "[author] in {} needs a name and an email; to set both, {}",
             cli::config_display(file),
-            ops::set_author_command(&relative(file), "Name", "email")
+            ops::set_author_template(&relative(file))
         ))
     })
 }
@@ -333,13 +358,16 @@ pub(crate) fn list(file: Option<&Path>, json: bool) -> Result<()> {
         settings.add_author(&cwd, None, "", &user);
     }
     settings.add_user(&user);
+    for note in &settings.notes {
+        eprintln!("{note}");
+    }
 
     if !json {
         return cli::write_stdout(&settings.to_text());
     }
     let output = json!({
         "document": document.map(|path| path.to_string_lossy().into_owned()),
-        "settings": settings.0,
+        "settings": settings.list,
     });
     let output = serde_json::to_string_pretty(&output)?;
     cli::write_stdout(&(crate::search::command::escape_controls(&output) + "\n"))
@@ -348,6 +376,7 @@ pub(crate) fn list(file: Option<&Path>, json: bool) -> Result<()> {
 /// `verso config set author`: `author` is `Name <email>`.
 pub(crate) fn set_author(file: &Path, author: &str, quiet: bool) -> Result<()> {
     let (name, email) = ops::parse_author_string(author)?;
+    ops::check_author_to_save(&name, &email)?;
     let store = Store::open_for_file(file)?;
     store.set_author(&verso_core::store::AuthorConfig {
         name: name.clone(),

@@ -324,7 +324,6 @@ fn the_command_in_the_warning_sets_the_usual_author() {
         ("Al <Ops>", "Al <Ops>"),
         ("A <b", "A <b"),
         ("-x", "-x"),
-        (" ", "Name"),
     ] {
         let as_usual = |cmd: &mut Command| {
             cmd.env("VERSO_AUTHOR_NAME", name);
@@ -353,6 +352,23 @@ fn the_command_in_the_warning_sets_the_usual_author() {
             config["author"]["email"].as_str(),
             Some("usual@example.com")
         );
+    }
+}
+
+/// The command is then one to fill in, which is refused as it is.
+#[test]
+fn a_usual_author_that_cant_be_saved_isnt_in_the_command() {
+    let env = Env::new();
+    for (name, email) in [
+        (" ", "bob@example.com"),
+        ("Bob", "bob"),
+        ("B\nob", "bob@x.org"),
+    ] {
+        let mut cmd = env.verso_as_nobody("bob", &["status"]);
+        cmd.env("VERSO_AUTHOR_NAME", name);
+        let (_, stderr) = env.ok(cmd.env("VERSO_AUTHOR_EMAIL", email));
+        let hint = "set author 'Name <email>'` with the name and email you want\n";
+        assert!(stderr.ends_with(hint), "{stderr}");
     }
 }
 
