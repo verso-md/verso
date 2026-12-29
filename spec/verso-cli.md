@@ -82,7 +82,7 @@ The working copy is `modified` if its canonicalized text differs from HEAD's, or
 
 `Comments` counts threads, not replies. A thread is active or resolved as its first comment is, whatever the status of its replies; if that comment is deleted, the thread is neither. A reply whose thread is missing counts as a thread of its own. The active ones are the `open_comments` of `verso mcp`.
 
-`Next commit as` is the author that Section 8 resolves, unlike `Contributor`, which is that of HEAD. The source is the path of the document's or the global `config.toml`, `VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL`, or `git config`. If no author can be resolved, the line is `Next commit as: (none: <reason>)`, and that is not an error. If a write would warn about the saved author (Section 8), so does `verso status`, on stderr.
+`Next commit as` is the author that Section 8 resolves, unlike `Contributor`, which is that of HEAD. The source is the path of the document's or the global `config.toml`, `author_rules "<path>" in <global config.toml>`, `VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL`, or `git config`. If no author can be resolved, the line is `Next commit as: (none: <reason>)`, and that is not an error. If a write would warn about the saved author (Section 8), so does `verso status`, on stderr.
 
 `Sync` says whether the daemon's background sync (see `verso daemon`) is held back for the document, and why, with the command that changes it:
 
@@ -349,13 +349,13 @@ sync.auto_push   true                     default
 ```
 
 - The keys are those in the two `config.toml` files, such as `merge.auto_resolve` or `servers.<name>`. A `<name>` with other characters than ASCII letters, digits, `-` and `_` is in double quotes, as in TOML: `remotes."a.b".url`. `default_server` can also come from `VERSO_SERVER`. A default is only listed if it is in effect. A setting without a value or a default is left out.
-- `author.name` and `author.email` always have the same source, as Section 8 resolves them together. A source that lacks one of them isn't listed. If there is no author, a note on stderr says so.
+- `author.name` and `author.email` always have the same source, as Section 8 resolves them together. A source that lacks one of them isn't listed. For a rule of `[[author_rules]]` (Section 9), the source is `author_rules "<path>" in <global config.toml>`. The rule that applies to the document is listed also if another source overrides it, such as the saved author; without a document, it is the one for the current directory. A rule that can't be used gives a warning on stderr. If there is no author, a note on stderr says so.
 - `remotes.<name>.auto_push` is what applies to that remote. If that is the value of `[sync]`, its source is `sync.auto_push in <path>`.
 - `sync.excluded` comes from the document index if only that has it (see "Background sync" under `verso daemon`).
 - Values are listed as they are written, also ones that are ignored where they are used, such as a relative path in `[daemon] pinned`.
-- Not listed: `spec_version`, `[defaults] message_required`, keys that verso doesn't know, and the agent name. A user name and password in a server's URL are left out, and what follows a `?` or `#` is shown as `…`.
+- Not listed: rules of `[[author_rules]]` that don't apply, `spec_version`, `[defaults] message_required`, keys that verso doesn't know, and the agent name. A user name and password in a server's URL are left out, and what follows a `?` or `#` is shown as `…`.
 
-With `--json`, the output is an object with `document` (the absolute path of the `.md` file, or `null`) and `settings`, a list of objects with `key`, `value`, `source` (`document`, `environment`, `user_config`, `git`, `index` or `default`), `source_name` (the same for people to read) and `overrides`, a list of objects with `value`, `source` and `source_name`.
+With `--json`, the output is an object with `document` (the absolute path of the `.md` file, or `null`) and `settings`, a list of objects with `key`, `value`, `source` (`document`, `environment`, `author_rule`, `user_config`, `git`, `index` or `default`), `source_name` (the same for people to read) and `overrides`, a list of objects with `value`, `source` and `source_name`.
 
 It MUST NOT change any setting or anything in the document's store, such as save an author there.
 
@@ -654,10 +654,11 @@ A contributor's name and email are resolved from the following sources, in prece
 
 1. Command-line options (if applicable)
 2. Environment variables (`VERSO_AUTHOR_NAME`, `VERSO_AUTHOR_EMAIL`)
-3. Global config (`~/.verso/config.toml`, see Section 9)
-4. Git config fallback (`user.name`, `user.email`), as it applies in the document's directory, whatever the working directory
+3. The rule of `[[author_rules]]` in the global config that applies to the document (`~/.verso/config.toml`, see Section 9)
+4. `[author]` in the global config
+5. Git config fallback (`user.name`, `user.email`), as it applies in the document's directory, whatever the working directory
 
-Implementations MAY cache the resolved identity in an `[author]` section of the document's `.verso.<stem>/config.toml`. A cached identity takes precedence over sources 2–4, so later changes to the environment or global config do not affect a document that already has one. The cache is local CLI state, not part of the document format (spec Appendix E).
+Implementations MAY cache the resolved identity in an `[author]` section of the document's `.verso.<stem>/config.toml`. A cached identity takes precedence over sources 2–5, so later changes to the environment or global config do not affect a document that already has one. The cache is local CLI state, not part of the document format (spec Appendix E).
 
 If a name and email cannot be resolved when a command requires a contributor identity (e.g., `verso commit`), the implementation MUST fail with an error instructing the user to configure their identity.
 
@@ -665,11 +666,11 @@ In each source, whitespace around the email is ignored. If nothing is left, that
 
 The resolved name and email populate the contributor record in `contributors.jsonl`. The contributor ID MUST be computed from the resolved email (spec §5.1.1). A `contributor_id` in `[author]`, which older versions saved, MUST be ignored, and is removed when `[author]` is next written. After the email in `[author]` is edited, new revisions, comments and suggestions therefore have another contributor ID. Earlier ones keep theirs, and the old email's record stays as it is.
 
-**Warning about a cached identity.** A store can be a copy of someone else's, with their `[author]`. When a command or a tool of `verso mcp` records something as the cached identity, and sources 2–4 would give another email, ignoring case, it MUST warn, with both names and emails, the source of the other one, the full path of the document's `config.toml`, and the `verso config` command that changes the cached one, with the name and email to be filled in if `verso config set author` wouldn't take the other ones. The warning goes to stderr, also with `--quiet`, and is given once per command or call. A command MUST give it before it records anything. The write still succeeds. There is no warning if sources 2–4 give no author, if the emails are the same, or if a command-line option names the author. If sources 2–4 can't be read, for example because the global config or git's is invalid, the warning says that instead. `verso apply --dry-run` warns too.
+**Warning about a cached identity.** A store can be a copy of someone else's, with their `[author]`. When a command or a tool of `verso mcp` records something as the cached identity, and sources 2–5 would give another email, ignoring case, it MUST warn, with both names and emails, the source of the other one, the full path of the document's `config.toml`, and the `verso config` command that changes the cached one, with the name and email to be filled in if `verso config set author` wouldn't take the other ones. The warning goes to stderr, also with `--quiet`, and is given once per command or call. A command MUST give it before it records anything. The write still succeeds. There is no warning if sources 2–5 give no author, if the emails are the same, or if a command-line option names the author. There is also none if the rule of `[[author_rules]]` for the document gives the email of the cached identity, even if the environment gives another: that is how a user confirms a deliberate difference. If sources 2–5 can't be read, for example because the global config or git's is invalid, the warning says that instead. `verso apply --dry-run` warns too.
 
-`verso serve` and the daemon MUST attribute writes made over HTTP to the author that sources 2–4, or a cached identity, give for the document, whatever name and email the request has. They use those of the request, which the browser asks the user for, only if there is no such author. If the document's config or the global config that has to be read is invalid, the write fails. The environment is that of the server: for the daemon, of the command that started it. Neither serving a page nor a write over HTTP changes the document's `config.toml`.
+`verso serve` and the daemon MUST attribute writes made over HTTP to the author that sources 2–5, or a cached identity, give for the document, whatever name and email the request has. They use those of the request, which the browser asks the user for, only if there is no such author. If the document's config or the global config that has to be read is invalid, the write fails. The environment is that of the server: for the daemon, of the command that started it. Neither serving a page nor a write over HTTP changes the document's `config.toml`.
 
-The JSON of a document has the author as `author`, or `null` if none is configured or the config is invalid: `id` (the contributor ID), `name`, `email`, `source` (`document`, `environment`, `user_config` or `git`), `source_name` (the same for people to read, such as the path of the file) and `document_config` (the path of the document's `config.toml`, relative to the document's directory). The web page shows the name, the email and where they come from, and says how to change them. If they are from git config, it also says once, before anything is written, that they will be used.
+The JSON of a document has the author as `author`, or `null` if none is configured or the config is invalid: `id` (the contributor ID), `name`, `email`, `source` (`document`, `environment`, `author_rule`, `user_config` or `git`), `source_name` (the same for people to read, such as the path of the file) and `document_config` (the path of the document's `config.toml`, relative to the document's directory). The web page shows the name, the email and where they come from, and says how to change them. If they are from git config, it also says once, before anything is written, that they will be used.
 
 A write can say which configured author the page shows, in the header `X-Verso-Shown-Author`: its contributor ID, or `none`. If the document has a configured author by then with another ID, the server MUST record nothing and answer `409` with the `code` `AUTHOR_CHANGED` and that author as `author`. The page then shows that author, and the user can try again. Without the header, there is no such check.
 
@@ -715,6 +716,11 @@ staging = "https://staging.example"
 name = "Alice Author"
 email = "alice@example.com"
 
+# Another identity for the documents in a folder (Section 8).
+[[author_rules]]
+path = "~/work/"
+email = "alice@work.example"
+
 # What the local daemon keeps in sync (`verso daemon`).
 [daemon]
 max_active_sync = 50
@@ -726,9 +732,16 @@ pinned = ["~/notes/plan.md"]
 | `default_server` | string | Server for `verso share` when no flag, document remote, or `VERSO_SERVER` gives one. A URL or a `[servers]` name. Replaces the built-in default. |
 | `[servers]` `<name>` | string | A server base URL (`https://`, or `http://` for a server such as a local development one; see below). |
 | `[author]` `name`, `email` | string | Contributor identity, used when both are non-empty. |
+| `[[author_rules]]` `path`, `email`, `name` | strings | Contributor identity for the documents that `path` is for (see below). `name` defaults to that of `[author]`. |
 | `[defaults]` `home` | string | Directory where documents fetched by URL are stored (default `~/verso`). |
 | `[daemon]` `max_active_sync` | integer | How many of the most recently used documents with a remote are Active (default 50). |
 | `[daemon]` `pinned` | list of strings | Documents that are always Active if they have a remote. Each is the path of an `.md` file, absolute or starting with `~/`; others are ignored with a warning. A running daemon follows changes to the file; if it is a symlink, a change to its target can take longer to be noticed. |
+
+**Author rules.** The `path` of a rule in `[[author_rules]]` is a folder, for all documents in it at any depth, or the `.md` file of a single document. It is absolute or starts with `~/`.
+
+- Paths are compared by whole components, so `~/work` isn't for `~/workshop`. Symlinks in the path of a folder, and in that of the folder of a document, are resolved first. The document's file name is not, as in the document index, so a symlinked `.md` file belongs to the folder that the link is in.
+- If several rules are for a document, the longest path wins, whatever their order. Of rules for the same path, the last one wins.
+- A rule without a usable `path`, without an `email`, or without a `name` if `[author]` has none either, MUST be skipped with a warning when the rules are consulted. Blank values count as missing. Such a rule MUST NOT make the rest of the file invalid, whatever the types of its values. A server MAY give each warning only once.
 
 Server values (`--server`, the positional server argument of `verso share`, `VERSO_SERVER`, `default_server`) are resolved the same way:
 
@@ -742,7 +755,7 @@ A missing file is equivalent to an empty one. A file that exists but cannot be r
 
 Document remotes (`[remotes]` in `.verso.<stem>/config.toml`) stay per-document, because each one carries the `doc_id` for that document. A user config server is only an address; it has no `doc_id`.
 
-The file itself is outside the document format: it is never stored in `.verso.<stem>/`, and no part of the format (revision hashing, merge, bundles) reads it. Values resolved from it still reach a document the same way as values from any other source. An identity from `[author]` becomes the contributor of the revisions, comments and suggestions it creates, so its contributor ID is part of their ID preimages (spec §4.1.1 and §4.4), and it is registered in `contributors.jsonl` and may be cached in the document config (Section 8). A server resolved from it is recorded in the document's remote after `verso share`. The rules above apply to CLI implementations that read the file.
+The file itself is outside the document format: it is never stored in `.verso.<stem>/`, and no part of the format (revision hashing, merge, bundles) reads it. Values resolved from it still reach a document the same way as values from any other source. An identity from `[author]` or `[[author_rules]]` becomes the contributor of the revisions, comments and suggestions it creates, so its contributor ID is part of their ID preimages (spec §4.1.1 and §4.4), and it is registered in `contributors.jsonl` and may be cached in the document config (Section 8). A server resolved from it is recorded in the document's remote after `verso share`. The rules above apply to CLI implementations that read the file.
 
 # 10. Configuration Precedence
 
@@ -750,10 +763,11 @@ For contributor identity (name and email):
 
 1. Command-line options (if applicable)
 2. Environment variables (`VERSO_AUTHOR_NAME`, `VERSO_AUTHOR_EMAIL`)
-3. Global config (`~/.verso/config.toml`)
-4. Git config fallback
+3. `[[author_rules]]` in the global config (`~/.verso/config.toml`)
+4. `[author]` in the global config
+5. Git config fallback
 
-An identity cached in the document config takes precedence over 2–4 (Section 8).
+An identity cached in the document config takes precedence over 2–5 (Section 8).
 
 For the agent name: `--agent`, then `VERSO_AGENT` (Section 8.1). No configuration file sets it.
 

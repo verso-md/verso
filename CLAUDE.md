@@ -49,6 +49,7 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 
 ### verso-cli
 - `src/cli.rs` — Clap CLI for every command (`verso --help` lists them)
+- `src/author_rules.rs` — `[[author_rules]]` in the user config: which author the documents in a folder get
 - `src/settings.rs` — `verso config`: lists the settings in effect with their sources, and sets a document's author
 - `src/serve.rs` — `verso serve`: the document HTTP and WebSocket API, and the embedded SPA
 - `src/serve/document_api.rs` — The working copy as a backend for `verso-api`, and `/graphql` of `verso serve`; the REST routes read documents through it too
@@ -77,7 +78,7 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 - Revision IDs: SHA256 of canonicalized content + sorted parents + metadata subset (`Revision::compute_id()`)
 - Merges: parents sorted lexicographically, auto-merge contributor `verso-merge` (reserved, and exactly that string: it is hashed into the ID), message `auto-merge`
 - Storage: `comments.jsonl` (comments and suggestions) and `contributors.jsonl` are append-only with last-record-wins per ID
-- Author resolution: `[author]` in the document's `config.toml` > `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL` > `[author]` in `~/.verso/config.toml` > git config
+- Author resolution: `[author]` in the document's `config.toml` > `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL` > `[[author_rules]]` in `~/.verso/config.toml` > `[author]` in `~/.verso/config.toml` > git config
 - Remote config: the `[remotes]` table in `.verso.<stem>/config.toml`, each entry with `url` and `doc_id`
 - Server protocol: GraphQL over HTTP, revisions sent as text storage format + base64 content blobs
 - Servers validate revision ID integrity on push and require fast-forward. In `ui/index.html`, ask a maintainer before changing a string marked as matched by the hosted server

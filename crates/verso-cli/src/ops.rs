@@ -3067,15 +3067,15 @@ fn contributor_display(
 }
 
 /// Where `resolve_author_identity` found the author identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthorSource {
     /// `[author]` in the document's `config.toml`.
-    #[serde(rename = "document")]
     Config,
     /// `VERSO_AUTHOR_NAME` / `VERSO_AUTHOR_EMAIL`.
-    #[serde(rename = "environment")]
     Env,
+    /// A rule of `[[author_rules]]` in the user config, with its `path` as
+    /// written there.
+    Rule { path: String },
     /// `[author]` in the user config (`~/.verso/config.toml`).
     UserConfig,
     /// `git config user.name` / `user.email`.
@@ -3104,7 +3104,7 @@ pub(crate) fn find_author_identity(
     if let Some(a) = config_author {
         return Ok(Some((a.name, a.email, AuthorSource::Config)));
     }
-    if let Some(found) = find_verso_identity()? {
+    if let Some(found) = find_verso_identity(store)? {
         return Ok(Some(found));
     }
     // If git can't read its config, that is the same as having no author there.
@@ -3112,11 +3112,21 @@ pub(crate) fn find_author_identity(
 }
 
 /// The author that the environment or the user config gives.
-fn find_verso_identity() -> Result<Option<Identity>> {
-    match env_identity() {
-        Some(found) => Ok(Some(found)),
-        None => Ok(user_identity(crate::cli::load_user_config()?.author)),
+fn find_verso_identity(store: &Store) -> Result<Option<Identity>> {
+    if let Some(found) = env_identity() {
+        return Ok(Some(found));
     }
+    let config = crate::cli::load_user_config()?;
+    Ok(rule_identity(&config, store).or_else(|| user_identity(config.author)))
+}
+
+/// The author that `[[author_rules]]` in the user config gives the document.
+/// Warns about rules that can't be used: once, as a server does this for every
+/// request.
+fn rule_identity(config: &crate::cli::UserConfig, store: &Store) -> Option<Identity> {
+    let (found, warnings) = crate::author_rules::find(config, &store.working_copy_path());
+    warnings.into_iter().for_each(crate::cli::warn_once);
+    found
 }
 
 /// The author that the environment gives.
@@ -3182,14 +3192,31 @@ pub(crate) fn git_identity(dir: &Path) -> Result<Option<Identity>> {
 impl AuthorSource {
     /// The source's name for people, given how to write the paths of the
     /// document's config and the user's.
-    pub(crate) fn display(self, config: &str, user_config: &str) -> String {
+    pub(crate) fn display(&self, config: &str, user_config: &str) -> String {
         match self {
             AuthorSource::Config => config,
             AuthorSource::Env => "VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL",
+            AuthorSource::Rule { path } => {
+                let path = printable(path);
+                return format!("author_rules \"{path}\" in {user_config}");
+            }
             AuthorSource::UserConfig => user_config,
             AuthorSource::Git => "git config",
         }
         .to_string()
+    }
+}
+
+/// As in the JSON of a document.
+impl serde::Serialize for AuthorSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            AuthorSource::Config => "document",
+            AuthorSource::Env => "environment",
+            AuthorSource::Rule { .. } => "author_rule",
+            AuthorSource::UserConfig => "user_config",
+            AuthorSource::Git => "git",
+        })
     }
 }
 
@@ -3235,27 +3262,34 @@ fn warn_if_unusual_author(store: &Store, name: &str, email: &str, notices: &mut 
 
 /// A warning if the author saved in the document's config has another email than
 /// the one that would be used without it. The store can be a copy of someone
-/// else's, from git for example. Never fails: the saved author is valid whatever
-/// the other sources have.
+/// else's, from git for example. A rule for the document that gives the saved
+/// author confirms it, whatever the environment has. Never fails: the saved
+/// author is valid whatever the other sources have.
 fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
     // The full path, as MCP clients don't show the server's directory.
     let config = store.verso_dir().join("config.toml");
     let config = crate::terminal::printable_path(&config);
     let saved = printable(&format!("{name} <{email}>"));
-    let usual = find_verso_identity().and_then(|found| match found {
+    // IDs ignore case.
+    let is_saved = |other: &str| {
+        objects::compute_contributor_id(other) == objects::compute_contributor_id(email)
+    };
+    let usual = find_verso_identity(store).and_then(|found| match found {
         Some(found) => Ok(Some(found)),
         None => git_identity(&store.root),
     });
     let message = match usual {
         Ok(None) => return None,
-        // IDs ignore case.
-        Ok(Some((_, usual, _)))
-            if objects::compute_contributor_id(&usual)
-                == objects::compute_contributor_id(email) =>
-        {
-            return None
-        }
+        Ok(Some((_, usual, _))) if is_saved(&usual) => return None,
         Ok(Some((usual_name, usual_email, source))) => {
+            // Any other source comes after the rules.
+            if source == AuthorSource::Env {
+                let rule = crate::cli::load_user_config().ok();
+                let rule = rule.and_then(|config| rule_identity(&config, store));
+                if rule.is_some_and(|(_, email, _)| is_saved(&email)) {
+                    return None;
+                }
+            }
             let user_config = crate::cli::user_config_path().unwrap_or_default();
             let source = source.display("", &crate::terminal::printable_path(&user_config));
             let usual = printable(&format!("{usual_name} <{usual_email}>"));

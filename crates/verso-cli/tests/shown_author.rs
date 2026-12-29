@@ -486,3 +486,45 @@ fn mcp_writes_warn_in_the_result_and_on_stderr() {
         assert_eq!(stderr, "");
     }
 }
+
+/// That is how to confirm a deliberate difference.
+#[test]
+fn a_rule_that_gives_the_saved_author_silences_the_warning() {
+    let env = Env::new();
+    let set_rule = |email: &str| {
+        let path = env.path("bob");
+        let rule = format!(
+            "[[author_rules]]\npath = '{}'\nname = \"Rule\"\nemail = \"{email}\"\n\
+             [author]\nname = \"Bob\"\nemail = \"bob@example.com\"\n",
+            path.display()
+        );
+        std::fs::write(env.path("home/config.toml"), rule).unwrap();
+    };
+    let status = |cmd: &mut Command| env.ok(cmd.args(["status"])).1;
+
+    set_rule("ALICE@example.com");
+    // Also if the environment has another author, which comes before the rule.
+    assert_eq!(status(&mut env.verso("Bob", "bob", &[])), "");
+    assert_eq!(status(&mut env.verso_as_nobody("bob", &[])), "");
+    let comment = [("comment", json!({ "path": "plan.md", "text": "Hi" }))];
+    let (results, stderr) = mcp(env.verso("Bob", "bob", &["mcp"]), &comment);
+    assert!(results[0]["id"].is_string(), "{results:?}");
+    assert!(results[0].get("author_warning").is_none());
+    assert_eq!(stderr, "");
+    // The rule isn't for this document.
+    assert_warned_from(&status(&mut env.verso("Bob", "alice", &[])), "VERSO_AUTHOR");
+
+    // A rule for someone else doesn't confirm the saved author.
+    set_rule("carol@example.com");
+    assert_warned_from(
+        &status(&mut env.verso("Bob", "bob", &[])),
+        "bob@example.com>\" (from VERSO_AUTHOR",
+    );
+    let from_rule = "\"Rule <carol@example.com>\" (from author_rules \"";
+    assert_warned_from(&status(&mut env.verso_as_nobody("bob", &[])), from_rule);
+}
+
+fn assert_warned_from(stderr: &str, other: &str) {
+    let warnings = stderr.matches("warning: the author saved").count();
+    assert!(warnings == 1 && stderr.contains(other), "{stderr}");
+}

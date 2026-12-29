@@ -52,7 +52,10 @@ fn expand_home(path: &str, home: Option<PathBuf>, windows: bool) -> PathBuf {
             .or_else(|| rest.strip_prefix('\\').filter(|_| windows))
     });
     match (rest, home) {
-        (Some(rest), Some(home)) => home.join(rest),
+        // Joining what starts with a separator would replace the home directory.
+        (Some(rest), Some(home)) => {
+            home.join(rest.trim_start_matches(|c| c == '/' || (windows && c == '\\')))
+        }
         _ => PathBuf::from(path),
     }
 }
@@ -215,6 +218,7 @@ mod tests {
         };
         for windows in [false, true] {
             assert_eq!(expand("~/a/b.md", windows), Path::new("/Users/ann/a/b.md"));
+            assert_eq!(expand("~//a.md", windows), Path::new("/Users/ann/a.md"));
             assert_eq!(expand("~bob/b.md", windows), Path::new("~bob/b.md"));
             assert_eq!(expand("/srv/~/b.md", windows), Path::new("/srv/~/b.md"));
         }

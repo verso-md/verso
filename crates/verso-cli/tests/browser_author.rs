@@ -10,7 +10,13 @@ use std::time::{Duration, Instant};
 use verso_core::objects::{compute_agent_contributor_id, compute_contributor_id};
 
 /// From the source that wins to the one used last.
-const SOURCES: [&str; 4] = ["document", "environment", "user_config", "git"];
+const SOURCES: [&str; 5] = [
+    "document",
+    "environment",
+    "author_rule",
+    "user_config",
+    "git",
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Server {
@@ -48,10 +54,15 @@ impl Env {
             config += &author("document");
         }
         std::fs::write(env.config_path(), config).unwrap();
+        let mut user_config = String::new();
         if sources.contains(&"user_config") {
-            let path = env.path("home/.verso/config.toml");
-            std::fs::write(path, author("user_config")).unwrap();
+            user_config += &author("user_config");
         }
+        if sources.contains(&"author_rule") {
+            let rule = author("author_rule").replace("[author]", "[[author_rules]]");
+            user_config += &format!("{rule}path = '{}'\n", env.path("docs").display());
+        }
+        std::fs::write(env.path("home/.verso/config.toml"), user_config).unwrap();
         if sources.contains(&"git") {
             // Only in the document's repository, where no server is started.
             for args in [
@@ -284,10 +295,14 @@ fn writes_are_by_the_configured_author(server: Server) {
         assert_eq!(author["source"], *source);
         assert_eq!(author["document_config"], ".verso.doc/config.toml");
         let user_config = Path::new("~").join(".verso").join("config.toml");
+        let user_config = user_config.to_str().unwrap();
+        let docs = env.path("docs");
+        let rule = format!("author_rules \"{}\" in {user_config}", docs.display());
         let name = match *source {
             "document" => ".verso.doc/config.toml",
             "environment" => "VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL",
-            "user_config" => user_config.to_str().unwrap(),
+            "author_rule" => &rule,
+            "user_config" => user_config,
             _ => "git config",
         };
         assert_eq!(author["source_name"], name);
