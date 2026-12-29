@@ -40,8 +40,15 @@ build-release:
 #
 # Must be `-p verso-core`, never `--workspace`: verso-cli pulls
 # tokio and reqwest, neither of which builds for wasm32.
+#
+# The second command is for WASM runtimes outside a browser: wasm-bindgen makes the
+# module import JavaScript functions, which those don't have.
 wasm-check:
     cargo check -p verso-core --target wasm32-unknown-unknown
+    @tree=$(cargo tree -p verso-core --target wasm32-unknown-unknown -e normal --prefix none) || exit 1; \
+    if echo "$tree" | grep -E '^(wasm-bindgen|js-sys|web-sys) '; then \
+        echo "error: verso-core must not need JavaScript (see 'cargo tree -p verso-core --target wasm32-unknown-unknown -i wasm-bindgen')"; exit 1; \
+    fi
 
 # Run all tests (requires cargo-nextest: cargo install cargo-nextest)
 test:

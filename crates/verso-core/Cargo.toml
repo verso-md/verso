@@ -26,7 +26,9 @@ unicode-normalization = "0.1"
 # Algorithm::RawMyers), which changes 3-way merge results (spec §8). See
 # tests/golden_determinism.rs before bumping.
 similar = "2"
-chrono = { version = "0.4", features = ["serde"] }
+# Without the default features: on wasm32, they need JavaScript functions, which a
+# WASM runtime outside a browser doesn't have. `just wasm-check` checks that.
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 anyhow = "1"
 thiserror = "2"
 strsim = "0.11"
