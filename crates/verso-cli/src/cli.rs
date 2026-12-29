@@ -99,8 +99,20 @@ pub(crate) fn load_user_config() -> Result<UserConfig> {
     load_user_config_from(&path)
 }
 
-pub(crate) fn load_daemon_config() -> Result<UserDaemonConfig> {
-    Ok(load_user_config()?.daemon)
+/// `[daemon]` in `content`, what reading the user config gave.
+pub(crate) fn parse_daemon_config(
+    content: &std::result::Result<Vec<u8>, std::io::ErrorKind>,
+) -> Result<UserDaemonConfig> {
+    let content = match content {
+        Ok(content) => content,
+        Err(std::io::ErrorKind::NotFound) => return Ok(UserDaemonConfig::default()),
+        Err(e) => return Err(std::io::Error::from(*e)).context("failed to read the user config"),
+    };
+    let config: UserConfig = toml::from_slice(content).with_context(|| {
+        let path = user_config_path().unwrap_or_default();
+        format!("invalid user config {}", path.display())
+    })?;
+    Ok(config.daemon)
 }
 
 fn load_user_config_from(path: &Path) -> Result<UserConfig> {
@@ -2192,6 +2204,7 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         "Suggestions: {} pending, {} applied",
         status.pending_suggestions, status.accepted_suggestions
     );
+    println!("{}", crate::sync_line::of(&store, &file));
 
     if let Some(e) = status.assets_error {
         return Err(e);
@@ -6309,7 +6322,7 @@ pub(crate) fn verso_command(subcommand: &[&str], args: &[&str], windows: bool) -
 
 /// The `<file> [<remote>]` arguments of a printed `pull`/`push`; the remote
 /// is left out when it is the default `origin`.
-fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str> {
+pub(crate) fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str> {
     if remote == "origin" {
         vec![file]
     } else {

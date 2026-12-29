@@ -7,7 +7,7 @@ const REMOTE = 'https://vso.example';
 function docOf(over: Partial<DaemonDocument> = {}): DaemonDocument {
   return {
     id: 'a', path: '/Users/ann/notes/plan.md', displayPath: '~/notes/plan.md', shellPath: '/Users/ann/notes/plan.md', title: 'Plan', state: 'ACTIVE',
-    excluded: false, pinned: false, archived: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
+    excluded: false, pinned: false, pinnedByConfig: false, archived: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
     unresolvedCommentCount: 0, pendingSuggestionCount: 0, lastActivityAt: null,
     syncState: null, syncMessage: null, matchesRemote: false, syncing: false, syncError: null, ...over,
   };
@@ -47,10 +47,27 @@ describe('syncStatusOf', () => {
     [{ excluded: true }, 'verso daemon include'],
     [{ upload: 'UNKNOWN_REMOTE' }, 'verso daemon allow'],
     [{ syncState: 'SYNCED', upload: 'HELD' }, 'verso daemon allow'],
+    [{ syncState: 'SYNCED', upload: 'KEPT_LOCAL' }, 'verso daemon allow'],
+    [{ upload: 'KEPT_LOCAL' }, 'verso daemon allow'],
     [{ syncState: 'SYNCED', upload: 'OFF' }, 'verso push'],
   ])('names the document in the command to run: %o', (over, command) => {
     const shellPath = "'/Users/ann/my notes/plan.md'";
     expect(syncStatusOf(docOf({ ...over, shellPath }))?.detail).toMatch(new RegExp(`${command} ${shellPath}$`));
+  });
+
+  it.each<[string, Partial<DaemonDocument>, string]>([
+    ['synced', { matchesRemote: true }, 'is the same as on'],
+    ['offline', { syncError: 'connection refused' }, 'connection refused'],
+    ['conflict', { syncState: 'CONFLICT', syncMessage: 'run `verso merge plan.md 0123456789ab`' }, 'run `verso merge plan.md 0123456789ab`'],
+    ['remote-ahead', { syncState: 'REMOTE_AHEAD', syncMessage: 'uncommitted edits' }, 'uncommitted edits'],
+  ])('also says that uploads are not allowed when %s', (kind, over, known) => {
+    for (const upload of ['KEPT_LOCAL', 'HELD'] as const) {
+      const status = syncStatusOf(docOf({ ...over, upload }))!;
+      expect(status.kind).toBe(kind);
+      expect(status.detail).toContain(known);
+      expect(status.detail).toMatch(/verso daemon allow \S+$/);
+    }
+    expect(syncStatusOf(docOf(over))!.detail).not.toContain('daemon allow');
   });
 
   it('says why a document is offline', () => {

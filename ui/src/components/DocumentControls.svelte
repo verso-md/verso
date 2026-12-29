@@ -85,7 +85,7 @@
     {#if isGone}
       <button type="button" class="ask-relocate" onclick={() => ask('relocate')}>Relocate…</button>
     {/if}
-    {#if isSynced && (d.remoteUrl || d.pinned)}
+    {#if isSynced && !d.pinnedByConfig && (d.remoteUrl || d.pinned)}
       <button type="button" aria-disabled={busy} title="Keep it synced as soon as either side changes, however long ago you used it"
         onclick={() => run(() => setDocumentPinned(d.id, !d.pinned))}>{d.pinned ? 'Unpin' : 'Pin'}</button>
     {/if}
@@ -95,6 +95,9 @@
     <button type="button" aria-disabled={busy} title={d.archived ? undefined : 'Hide it from this list and from search, and stop syncing it'}
       onclick={() => run(() => setDocumentArchived(d.id, !d.archived), true)}>{d.archived ? 'Unarchive' : 'Archive'}</button>
     <button type="button" class="ask-forget" onclick={() => ask('forget')}>Forget…</button>
+    {#if isSynced && d.pinnedByConfig}
+      <span class="note">To unpin it, take it out of [daemon] pinned in verso's config.toml.{d.pinned ? ' It is pinned here too, so then click Unpin here.' : ''}</span>
+    {/if}
   {/if}
   {#if error}
     <p class="error" role="alert">{error}</p>
@@ -123,6 +126,7 @@
 
   label,
   .question,
+  .note,
   .error {
     flex-basis: 100%;
   }

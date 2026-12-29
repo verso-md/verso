@@ -8,8 +8,8 @@
 //!
 //! Changes are noticed without watching each document's files:
 //!
-//! - CLI commands that write a document record it in `state.db`, the one
-//!   thing watched for as long as the daemon runs.
+//! - CLI commands that write a document record it in `state.db`. That and the
+//!   user config are watched for as long as the daemon runs.
 //! - The daemon's own routes, and the watches on documents that are open or
 //!   Active, report theirs through [`crate::serve::Changes`].
 //! - Anything else (`verso serve`, `git checkout`, edits to a `.md`) is found
@@ -34,7 +34,7 @@ use verso_core::store::{Config, FileLockGuard, Store};
 
 use crate::consent::{Consent, Consents};
 use crate::index::IndexEntry;
-use crate::serve::{self, DocRegistry};
+use crate::serve::DocRegistry;
 use crate::state;
 use crate::sync::{LocalState, SyncState, SyncTarget};
 
@@ -100,6 +100,20 @@ pub(crate) enum UploadState {
     Off,
 }
 
+impl UploadState {
+    /// For a document that syncs with `target`, given what the user decided
+    /// about that.
+    pub(crate) fn of(target: &SyncTarget, consent: Consent) -> Self {
+        match consent.upload {
+            Some(false) => UploadState::KeptLocal,
+            None if !consent.is_set_up => UploadState::UnknownRemote,
+            _ if !target.auto_push => UploadState::Off,
+            None => UploadState::Held,
+            Some(true) => UploadState::Allowed,
+        }
+    }
+}
+
 /// A document that waits for the user to allow uploads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HeldDocument {
@@ -132,6 +146,9 @@ pub(crate) struct DocumentSummary {
     /// Whether it was pinned with `setDocumentPinned`. Doesn't tell about
     /// `[daemon] pinned` in the user's config, which has the same effect.
     pinned: bool,
+    /// Whether `[daemon] pinned` in the user's config has it. It then stays
+    /// pinned whatever `setDocumentPinned` says.
+    pinned_by_config: bool,
     /// Whether the user archived it. `state` says so too, unless the document
     /// is Missing.
     archived: bool,
@@ -717,6 +734,8 @@ struct Record {
     last_seen: Option<DateTime<Utc>>,
     excluded: bool,
     pinned: bool,
+    /// Whether [`Limits::pinned`] has it, as of the last [`update_states`].
+    pinned_by_config: bool,
     archived: bool,
     remote: Remote,
     /// What the daemon may do with the remote in the document's config.
@@ -755,14 +774,7 @@ impl Record {
     }
 
     fn upload(&self) -> Option<UploadState> {
-        let target = self.remote.target()?;
-        Some(match self.consent.upload {
-            Some(false) => UploadState::KeptLocal,
-            None if !self.consent.is_set_up => UploadState::UnknownRemote,
-            _ if !target.auto_push => UploadState::Off,
-            None => UploadState::Held,
-            Some(true) => UploadState::Allowed,
-        })
+        Some(UploadState::of(self.remote.target()?, self.consent))
     }
 
     fn syncable(&self, id: &str) -> Syncable {
@@ -817,12 +829,13 @@ impl Record {
             state: self.state,
             excluded: self.excluded,
             pinned: self.pinned,
+            pinned_by_config: self.pinned_by_config,
             archived: self.archived,
             upload: self.upload(),
             head: details.and_then(|d| d.head.clone()),
             dirty: details.and_then(|d| d.dirty),
             last_used_at: self.last_used(Utc::now()).map(format_time),
-            remote_url: self.remote.url().map(serve::redact_url_userinfo),
+            remote_url: self.remote.url().map(crate::settings::redacted),
             unresolved_comment_count: details.and_then(|d| d.unresolved_comments),
             pending_suggestion_count: details.and_then(|d| d.pending_suggestions),
             last_activity_at: details.and_then(|d| d.last_activity).map(format_time),
@@ -875,11 +888,21 @@ impl Limits {
     }
 }
 
-/// The user config's state when [`Limits`] were read from it.
-type ConfigStamp = Option<(SystemTime, u64)>;
+/// The user config's content when [`Limits`] were read from it, or why there
+/// was none. Not its time and size: an edit can keep both.
+type ConfigContent = std::result::Result<Vec<u8>, std::io::ErrorKind>;
 
-/// Work out which documents are Active. Returns those whose state changed.
+/// Work out which documents the config pins, and which are Active. Returns
+/// those for which either changed.
 fn update_states(records: &mut Records, limits: &Limits) -> Vec<String> {
+    let mut changed = HashSet::new();
+    for (id, record) in records.iter_mut() {
+        let is_pinned = limits.pinned.contains(&record.path);
+        if record.pinned_by_config != is_pinned {
+            record.pinned_by_config = is_pinned;
+            changed.insert(id.clone());
+        }
+    }
     let now = Utc::now();
     let mut shared: Vec<(Option<DateTime<Utc>>, &String)> = records
         .iter()
@@ -890,14 +913,13 @@ fn update_states(records: &mut Records, limits: &Limits) -> Vec<String> {
     // Pinned ones come on top of the limit.
     let (pinned, others): (Vec<_>, Vec<_>) = shared
         .into_iter()
-        .partition(|(_, id)| records[*id].pinned || limits.pinned.contains(&records[*id].path));
+        .partition(|(_, id)| records[*id].pinned || records[*id].pinned_by_config);
     let active: HashSet<String> = pinned
         .into_iter()
         .chain(others.into_iter().take(limits.max_active))
         .map(|(_, id)| id.clone())
         .collect();
 
-    let mut changed = Vec::new();
     for (id, record) in records.iter_mut().filter(|(_, r)| !r.is_missing()) {
         let state = match active.contains(id) {
             _ if record.archived => DocumentLifecycleState::Archived,
@@ -907,10 +929,10 @@ fn update_states(records: &mut Records, limits: &Limits) -> Vec<String> {
         };
         if record.state != state {
             record.state = state;
-            changed.push(id.clone());
+            changed.insert(id.clone());
         }
     }
-    changed
+    changed.into_iter().collect()
 }
 
 /// How many documents there are, for `daemonStatus`.
@@ -936,7 +958,7 @@ pub(crate) struct Syncable {
 
 pub(crate) struct Catalog {
     registry: Arc<DocRegistry>,
-    limits: Mutex<(ConfigStamp, Limits)>,
+    limits: Mutex<(ConfigContent, Limits)>,
     /// Signalled when [`Self::syncable`] may have changed.
     changed: tokio::sync::Notify,
     /// Never held while reading files.
@@ -958,7 +980,8 @@ impl Catalog {
     pub(crate) fn new(registry: Arc<DocRegistry>) -> Arc<Self> {
         Arc::new(Catalog {
             registry,
-            limits: Mutex::default(),
+            // What there is without a config.
+            limits: Mutex::new((Err(std::io::ErrorKind::NotFound), Limits::default())),
             changed: tokio::sync::Notify::new(),
             records: Mutex::default(),
             refreshing: Mutex::default(),
@@ -1213,15 +1236,16 @@ impl Catalog {
 
     /// Read `[daemon]` in the user config again if the file changed.
     fn read_limits(&self) {
-        let stamp = crate::home::config_path()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let content = crate::home::config_path()
+            .ok_or(std::io::ErrorKind::NotFound)
+            .and_then(|path| std::fs::read(path).map_err(|e| e.kind()));
         let mut limits = self.limits.lock().unwrap();
-        if limits.0 == stamp {
+        if limits.0 == content {
             return;
         }
-        limits.0 = stamp;
-        match crate::cli::load_daemon_config() {
+        limits.0 = content;
+        // Not read again: it could be another content by now, or none.
+        match crate::cli::parse_daemon_config(&limits.0) {
             Ok(config) => limits.1 = Limits::new(&config),
             Err(e) => eprintln!("warning: {e:#}; keeping the [daemon] settings from before"),
         }
@@ -1303,6 +1327,8 @@ impl Catalog {
                         last_seen: doc.last_seen,
                         excluded: doc.excluded,
                         pinned: doc.pinned,
+                        // `update_states` finds out.
+                        pinned_by_config: false,
                         archived: doc.archived,
                         remote: doc.remote,
                         consent: doc.consent,
@@ -1636,7 +1662,8 @@ fn list(entries: &[IndexEntry]) -> Vec<Listed> {
         .collect()
 }
 
-/// Watch `state.db` in `dir`, and its write-ahead log, where most commits go.
+/// Watch `state.db` in `dir`, its write-ahead log, where most commits go, and
+/// the user config, which can pin documents.
 /// The channel holds one signal, which stands for any number of changes.
 /// Dropping the watcher stops it.
 fn watch_index(
@@ -1652,8 +1679,9 @@ fn watch_index(
             // inotify also reports reads, such as our own.
             let is_read = matches!(event.kind, EventKind::Access(k) if k != AccessKind::Close(AccessMode::Write));
             // By name: the directory may be reported by another path.
-            let is_index = |p: &PathBuf| p.file_name().is_some_and(|n| n == state::DB_FILE || n == state::WAL_FILE);
-            !is_read && (event.need_rescan() || event.paths.iter().any(is_index))
+            let names = [state::DB_FILE, state::WAL_FILE, crate::home::CONFIG_FILE];
+            let is_ours = |p: &PathBuf| p.file_name().is_some_and(|n| names.iter().any(|&name| n == name));
+            !is_read && (event.need_rescan() || event.paths.iter().any(is_ours))
         });
         if changed {
             let _ = tx.try_send(());
@@ -1870,6 +1898,9 @@ mod tests {
         docs.catalog.limits.lock().unwrap().1 = Limits::new(&config);
         docs.load(&entries);
         let state = |id: &str| docs.get(id).state;
+        let older = docs.get("older");
+        assert!(older.pinned_by_config && !older.pinned);
+        assert!(!docs.get("old").pinned_by_config);
         assert_eq!(state("newest"), DocumentLifecycleState::Excluded);
         assert_eq!(state("new"), DocumentLifecycleState::Active);
         assert_eq!(state("older"), DocumentLifecycleState::Active);
@@ -1886,6 +1917,35 @@ mod tests {
         entries[3].last_seen = at_day(6);
         docs.load(&entries);
         assert_eq!(docs.get("newest").state, DocumentLifecycleState::Active);
+
+        // A change of the config is announced, also where the state stays.
+        let mut events = docs.catalog.subscribe();
+        entries[1].pinned = true;
+        docs.load(&entries);
+        docs.catalog.limits.lock().unwrap().1.pinned.clear();
+        docs.load(&entries);
+        let changes: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(changes
+            .iter()
+            .all(|e| e.document_id == Some("older".into())));
+        let changes = changes.into_iter().map(|e| e.document.unwrap());
+        let pins: Vec<_> = changes.map(|d| (d.pinned, d.pinned_by_config)).collect();
+        assert_eq!(pins, [(true, true), (true, false)]);
+        assert_eq!(state("older"), DocumentLifecycleState::Active);
+    }
+
+    #[test]
+    fn test_a_token_in_the_url_of_a_remote_is_not_shown() {
+        let docs = Docs::new();
+        let entry = docs.entry("doc", 1, true);
+        let store = docs.store("doc");
+        let mut config = store.read_config().unwrap();
+        let origin = config.remotes.get_mut("origin").unwrap();
+        origin.url = "https://me:secret@vso.example/?token=secret#secret".into();
+        store.write_config(&config).unwrap();
+        docs.load(&[entry]);
+        let shown = docs.get("doc").remote_url.unwrap();
+        assert_eq!(shown, "https://vso.example/?…");
     }
 
     #[test]
@@ -2332,7 +2392,7 @@ mod tests {
         conn.execute(write, []).unwrap();
         // As when the process that wrote it exits.
         drop(conn);
-        assert!(signalled(&mut changed, serve::ARRIVES).await);
+        assert!(signalled(&mut changed, crate::serve::ARRIVES).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2350,7 +2410,7 @@ mod tests {
         let mut events = docs.catalog.subscribe();
         let reading = tokio::spawn(docs.catalog.clone().read_in_background());
         for _ in 0..5 {
-            let event = tokio::time::timeout(serve::ARRIVES, events.recv());
+            let event = tokio::time::timeout(crate::serve::ARRIVES, events.recv());
             let event = event.await.unwrap().unwrap();
             let doc = event.document.unwrap();
             assert_eq!(doc.unresolved_comment_count, Some(1));

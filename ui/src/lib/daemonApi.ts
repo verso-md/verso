@@ -24,7 +24,10 @@ export interface DaemonDocument {
   title: string;
   state: 'ACTIVE' | 'COLD' | 'EXCLUDED' | 'ARCHIVED' | 'MISSING';
   excluded: boolean;
+  /** With the button here. */
   pinned: boolean;
+  /** In `[daemon] pinned` of the user's config, which only an edit there changes. */
+  pinnedByConfig: boolean;
   archived: boolean;
   /** Null without a remote. */
   upload: 'ALLOWED' | 'HELD' | 'UNKNOWN_REMOTE' | 'KEPT_LOCAL' | 'OFF' | null;
@@ -66,7 +69,7 @@ export interface DaemonEvent {
   document: DaemonDocument | null;
 }
 
-const DOCUMENT_FIELDS = `id path displayPath shellPath title state excluded pinned archived upload lastUsedAt remoteUrl
+const DOCUMENT_FIELDS = `id path displayPath shellPath title state excluded pinned pinnedByConfig archived upload lastUsedAt remoteUrl
   unresolvedCommentCount pendingSuggestionCount lastActivityAt
   syncState syncMessage matchesRemote syncing syncError`;
 

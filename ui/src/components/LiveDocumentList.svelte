@@ -18,6 +18,9 @@
   /** Whether to say in full what the reader has to do. */
   const needsAction = (sync: DocSyncStatus) => sync.kind === 'conflict' || sync.kind === 'remote-ahead';
 
+  // Also true without a remote, and while syncing is paused.
+  const PINNED = 'Whenever it can sync, it does so as soon as either side changes, however long ago you used it';
+
   // The document whose controls are open. They always are where a document
   // can't be opened: there is nothing else to do with it.
   let openId = $state<string | null>(null);
@@ -51,8 +54,10 @@
   <span class="line below">
     <span class="meta path" title={d.path}>{d.displayPath}</span>
     <span class="facts">
-      {#if d.pinned && showSync}
-        <span class="meta" title="Always synced as soon as either side changes">pinned</span>
+      {#if d.pinnedByConfig && showSync}
+        <span class="meta" title="{PINNED}. Set by [daemon] pinned in verso's config.toml">pinned by config</span>
+      {:else if d.pinned && showSync}
+        <span class="meta" title={PINNED}>pinned</span>
       {/if}
       {#if isGone(d) && list !== 'missing'}
         <span class="meta">not found</span>

@@ -188,6 +188,13 @@ export function syncStatusOf(d: DaemonDocument): DocSyncStatus | null {
   if (d.upload === 'UNKNOWN_REMOTE') {
     return { kind: 'unknown-remote', label: 'not syncing', detail: `This machine hasn't used ${d.remoteUrl} for this document before. To sync with it, run: ${command('daemon allow')}` };
   }
+  // Whatever the last sync or check found, for whoever wonders about uploads.
+  const consent = d.upload === 'KEPT_LOCAL'
+    ? `Changes made here stay on this machine, as you chose. To allow uploads, run: ${command('daemon allow')}`
+    : d.upload === 'HELD'
+      ? `Uploads not allowed yet. Changes made here stay on this machine until you run: ${command('daemon allow')}`
+      : null;
+  const withConsent = (detail: string) => (consent ? `${detail}. ${consent}` : detail);
   const error = d.syncError ? `Can't sync with ${d.remoteUrl}: ${d.syncError}` : null;
   // `syncState` is from the last sync. A later check may have found that the
   // two sides are the same now.
@@ -195,24 +202,20 @@ export function syncStatusOf(d: DaemonDocument): DocSyncStatus | null {
     // The message names the command that merges, with the file and revision.
     const because = (summary: string) => (d.syncMessage ? `${summary}: ${d.syncMessage}` : summary) + (error ? `. ${error}` : '');
     if (d.syncState === 'CONFLICT') {
-      return { kind: 'conflict', label: 'conflict', detail: because("The remote's changes can't be merged automatically") };
+      return { kind: 'conflict', label: 'conflict', detail: withConsent(because("The remote's changes can't be merged automatically")) };
     }
     if (d.syncState === 'REMOTE_AHEAD') {
-      return { kind: 'remote-ahead', label: 'remote updates waiting', detail: because("The remote's changes aren't brought in yet") };
+      return { kind: 'remote-ahead', label: 'remote updates waiting', detail: withConsent(because("The remote's changes aren't brought in yet")) };
     }
   }
-  if (error) return { kind: 'offline', label: 'offline', detail: error };
-  if (d.matchesRemote) return { kind: 'synced', label: 'synced', detail: `What is committed here is the same as on ${d.remoteUrl}` };
+  if (error) return { kind: 'offline', label: 'offline', detail: withConsent(error) };
+  if (d.matchesRemote) return { kind: 'synced', label: 'synced', detail: withConsent(`What is committed here is the same as on ${d.remoteUrl}`) };
+  // Also without a sync: the remote may never be contacted.
+  if (d.upload === 'KEPT_LOCAL' && consent) return { kind: 'not-uploaded', label: 'not uploading', detail: consent };
   // Where uploads are allowed, a sync or a check is still to come.
   if (d.syncState === 'SYNCED' && d.upload !== 'ALLOWED') {
-    const detail = d.upload === 'HELD'
-      ? `Changes made here stay on this machine until you run: ${command('daemon allow')}`
-      : `Changes made here stay on this machine. To send them, run: ${command('push')}`;
-    return { kind: 'not-uploaded', label: 'not uploaded', detail };
-  }
-  // The remote may never be contacted.
-  if (d.upload === 'KEPT_LOCAL') {
-    return { kind: 'not-uploaded', label: 'not uploaded', detail: 'Changes made here stay on this machine, as you chose' };
+    const detail = consent ?? `Changes made here stay on this machine. To send them, run: ${command('push')}`;
+    return { kind: 'not-uploaded', label: 'not uploading', detail };
   }
   return { kind: 'unchecked', label: 'not checked yet', detail: `The document as it is now hasn't been compared with ${d.remoteUrl} yet` };
 }

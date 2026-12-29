@@ -289,7 +289,7 @@ fn key_part(name: &str) -> String {
 
 /// A server as shown. A URL can have a password, or a token in its query or
 /// fragment. Those aren't allowed there, so `…` shows that there is one.
-fn redacted(server: &str) -> String {
+pub(crate) fn redacted(server: &str) -> String {
     let server = crate::serve::redact_url_userinfo(server.trim());
     match server.find(['?', '#']) {
         Some(at) if server.contains("://") => format!("{}…", &server[..=at]),

@@ -57,6 +57,7 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 - `src/consent.rs` — Which remotes the daemon may contact and upload to, as the user decided
 - `src/coordinator.rs` — The daemon's background sync: which documents to sync and when (Active sockets, Cold sweeps, retries)
 - `src/sync.rs` — Syncs one document with its remote, safely enough to run unattended
+- `src/sync_line.rs` — The `Sync:` line of `verso status`: why background sync is held back, in the words of the home page
 - `src/watch.rs` — One file watcher shared by all documents and browser tabs
 - `src/ops.rs` — What the read, comment, suggest, apply, commit, status and log commands do, as functions that return data and typed errors; `cli.rs` prints the result
 - `src/mcp.rs` — `verso mcp`: the MCP server on stdin and stdout, with tools that call `ops.rs`

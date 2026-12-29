@@ -19,6 +19,7 @@ mod serve;
 mod settings;
 mod state;
 mod sync;
+mod sync_line;
 mod terminal;
 mod time;
 mod watch;
