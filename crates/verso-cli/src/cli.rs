@@ -49,6 +49,9 @@ pub(crate) struct UserConfig {
     #[serde(default)]
     pub(crate) servers: BTreeMap<String, String>,
     pub(crate) author: Option<UserAuthor>,
+    /// `[[author_rules]]`, read by [`crate::author_rules`]. Any value, so that a
+    /// bad rule doesn't make the whole file unparseable.
+    pub(crate) author_rules: Option<toml::Value>,
     #[serde(default)]
     pub(crate) defaults: UserDefaults,
     #[serde(default)]
@@ -1096,7 +1099,7 @@ pub(crate) fn config_display(file: &Path) -> String {
 }
 
 /// Where the author of `file` comes from, for messages.
-fn author_source(file: &Path, source: ops::AuthorSource) -> String {
+fn author_source(file: &Path, source: &ops::AuthorSource) -> String {
     // Not `USER_CONFIG_DISPLAY`: with VERSO_HOME, it is somewhere else.
     let user_config = user_config_path().unwrap_or_default();
     let user_config = crate::terminal::printable_path(&user_config);
@@ -1120,7 +1123,7 @@ fn note_next_author(file: &Path) {
             return;
         }
     };
-    let source = author_source(file, next.source);
+    let source = author_source(file, &next.source);
     let how = ops::set_author_template(file);
     println!(
         "The next commit will be by {} (from {source})\n  \
@@ -2180,7 +2183,7 @@ fn cmd_status(file: PathBuf) -> Result<()> {
             println!(
                 "Next commit as: {} (from {})",
                 printable(&next.display),
-                author_source(&file, next.source)
+                author_source(&file, &next.source)
             );
         }
         // Not a failure: the rest is still true.
@@ -6268,7 +6271,7 @@ fn show_author_before_share(store: &Store, file: &Path) {
         eprintln!(
             "Next commit as: {} (from {})",
             printable(&next.display),
-            author_source(file, next.source)
+            author_source(file, &next.source)
         );
     }
     eprintln!(

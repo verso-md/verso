@@ -17,7 +17,7 @@ export interface DocAuthor {
   name: string;
   email: string;
   /** Where the name and email are configured. */
-  source: 'document' | 'environment' | 'user_config' | 'git';
+  source: 'document' | 'environment' | 'author_rule' | 'user_config' | 'git';
   /** `source` for people, such as `git config` or the path of a file. */
   source_name: string;
   /** Path of the document's config, where an `[author]` overrides the other sources. */

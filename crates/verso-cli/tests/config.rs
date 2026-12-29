@@ -167,8 +167,12 @@ fn an_author_is_listed_with_its_source_and_what_it_overrides() {
     env.set_config(
         "spec_version = \"1.0\"\n[author]\nname = \"Doc\"\nemail = \"doc@example.com\"\n",
     );
-    env.set_user_config("[author]\nname = \"User\"\nemail = \"user@example.com\"\n");
+    let rule =
+        "[[author_rules]]\npath = \"~/../docs/\"\nname = \"Rule\"\nemail = \"rule@example.com\"\n";
+    let user = "[author]\nname = \"User\"\nemail = \"user@example.com\"\n";
+    env.set_user_config(&format!("{user}{rule}"));
     env.set_git_author();
+    let from_rule = format!("author_rules \"~/../docs/\" in {USER_CONFIG}");
     let sources = [
         ("Doc", "document", CONFIG, CONFIG),
         (
@@ -177,6 +181,7 @@ fn an_author_is_listed_with_its_source_and_what_it_overrides() {
             "VERSO_AUTHOR_NAME",
             "VERSO_AUTHOR_EMAIL",
         ),
+        ("Rule", "author_rule", &from_rule, &from_rule),
         ("User", "user_config", USER_CONFIG, USER_CONFIG),
         ("Git", "git", "git config", "git config"),
     ];
@@ -184,8 +189,9 @@ fn an_author_is_listed_with_its_source_and_what_it_overrides() {
     for skipped in 0..=sources.len() {
         match skipped {
             1 => env.set_config("spec_version = \"1.0\"\n"),
-            3 => env.set_user_config(""),
-            4 => std::fs::remove_file(env.path("home/.gitconfig")).unwrap(),
+            3 => env.set_user_config(user),
+            4 => env.set_user_config(""),
+            5 => std::fs::remove_file(env.path("home/.gitconfig")).unwrap(),
             _ => {}
         }
         let mut cmd = env.verso("docs", &["config", "list", "--json"]);
@@ -567,5 +573,60 @@ fn past_revisions_keep_their_author() {
         log.matches("Alice Author <alice@example.com>").count(),
         2,
         "{log}"
+    );
+}
+
+const WORK_RULE: &str = "[author]\nname = \"Alice\"\nemail = \"alice@personal.example\"\n\
+     [[author_rules]]\npath = \"~/work/\"\nemail = \"alice@work.example\"\n";
+
+#[test]
+fn new_documents_in_a_folder_with_a_rule_get_its_author() {
+    let env = Env::new();
+    env.set_user_config(WORK_RULE);
+    for (dir, email) in [
+        ("home/work", "alice@work.example"),
+        ("home/work/client", "alice@work.example"),
+        ("home/workshop", "alice@personal.example"),
+    ] {
+        std::fs::create_dir_all(env.path(dir)).unwrap();
+        // What `list` says without a document is what a new one gets.
+        assert_eq!(env.list(dir).find("author.email")["value"], email, "{dir}");
+        std::fs::write(env.path(dir).join("a.md"), "one\n").unwrap();
+        // The document's folder counts, not the current one.
+        let file = format!("../{dir}/a.md");
+        assert_eq!(ok(&mut env.verso("docs", &["new", &file])).1, "");
+        let config = env.path(dir).join(".verso.a/config.toml");
+        let config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+        assert_eq!(config["author"]["name"].as_str(), Some("Alice"));
+        assert_eq!(config["author"]["email"].as_str(), Some(email), "{dir}");
+    }
+}
+
+#[test]
+fn a_bad_rule_gives_a_warning_and_other_settings_still_work() {
+    let env = Env::new();
+    let bad = "[[author_rules]]\npath = \"work\"\nemail = 5\n";
+    env.set_user_config(&format!(
+        "default_server = \"https://a.example\"\n{WORK_RULE}{bad}"
+    ));
+    let warning = format!(
+        "warning: ignoring rule 2 (\"work\") of author_rules in {USER_CONFIG}: \
+         its path is not absolute and doesn't start with ~/\n"
+    );
+    let (stdout, stderr) = ok(&mut env.verso("docs", &["config", "list", "--json"]));
+    assert_eq!(stderr, warning);
+    let listed = Listed(serde_json::from_str(&stdout).unwrap());
+    assert_eq!(listed.find("default_server")["value"], "https://a.example");
+    let email = &listed.find("author.email")["value"];
+    assert_eq!(email, "alice@personal.example");
+
+    // Once, though a commit looks for the author several times.
+    std::fs::write(env.path("docs/plan.md"), "two\n").unwrap();
+    let (stdout, stderr) = ok(&mut env.verso("docs", &["commit", "-m", "edit"]));
+    assert_eq!(stderr, warning);
+    assert!(
+        stdout.contains("(as Alice <alice@personal.example>)"),
+        "{stdout}"
     );
 }

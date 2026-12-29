@@ -20,6 +20,8 @@ enum Source {
     /// The document's `config.toml`.
     Document,
     Environment,
+    /// A rule of `[[author_rules]]` in `~/.verso/config.toml`.
+    AuthorRule,
     /// `~/.verso/config.toml`.
     UserConfig,
     /// git's config.
@@ -29,11 +31,12 @@ enum Source {
     Default,
 }
 
-impl From<AuthorSource> for Source {
-    fn from(source: AuthorSource) -> Self {
+impl From<&AuthorSource> for Source {
+    fn from(source: &AuthorSource) -> Self {
         match source {
             AuthorSource::Config => Source::Document,
             AuthorSource::Env => Source::Environment,
+            AuthorSource::Rule { .. } => Source::AuthorRule,
             AuthorSource::UserConfig => Source::UserConfig,
             AuthorSource::Git => Source::Git,
         }
@@ -112,18 +115,30 @@ impl Settings {
         }
     }
 
-    /// `author.name` and `author.email`, for a document in `dir` with the author
-    /// `saved`. A source counts only if it has both, so both have the same one.
-    fn add_author(&mut self, dir: &Path, saved: Option<ops::Identity>, path: &str, user: &User) {
+    /// `author.name` and `author.email`, for the document at `file` in `dir` with
+    /// the author `saved`, or without `file` for any there. A source counts only
+    /// if it has both, so both have the same one.
+    fn add_author(
+        &mut self,
+        dir: &Path,
+        file: Option<&Path>,
+        saved: Option<ops::Identity>,
+        path: &str,
+        user: &User,
+    ) {
         let git = ops::git_identity(dir).unwrap_or_else(|e| {
             // A write without a saved author ignores git's then, too.
             let note = format!("warning: git's author isn't listed: {e:#}");
             self.notes.push(note);
             None
         });
+        let (rule, problems) = crate::author_rules::find(&user.config, file.unwrap_or(dir));
+        let problems = problems.into_iter().map(|p| format!("warning: {p}"));
+        self.notes.extend(problems);
         let found = [
             saved,
             ops::env_identity(),
+            rule,
             ops::user_identity(user.config.author.clone()),
             git,
         ];
@@ -131,13 +146,14 @@ impl Settings {
         let mut emails = Vec::new();
         for (name, email, source) in found.into_iter().flatten() {
             let (name_from, email_from) = match source {
-                AuthorSource::Env => ("VERSO_AUTHOR_NAME", "VERSO_AUTHOR_EMAIL"),
-                AuthorSource::Config => (path, path),
-                AuthorSource::UserConfig => (user.path.as_str(), user.path.as_str()),
-                AuthorSource::Git => ("git config", "git config"),
+                AuthorSource::Env => ("VERSO_AUTHOR_NAME".into(), "VERSO_AUTHOR_EMAIL".into()),
+                _ => {
+                    let from = source.display(path, &user.path);
+                    (from.clone(), from)
+                }
             };
-            names.push(Given::new(name, source.into(), name_from));
-            emails.push(Given::new(email, source.into(), email_from));
+            names.push(Given::new(name, (&source).into(), name_from));
+            emails.push(Given::new(email, (&source).into(), email_from));
         }
         if names.is_empty() {
             self.notes.push(format!(
@@ -349,12 +365,13 @@ pub(crate) fn list(file: Option<&Path>, json: bool) -> Result<()> {
         let path = cli::config_display(file);
         let saved = config.author.clone();
         let saved = saved.map(|a| (a.name, a.email, AuthorSource::Config));
-        settings.add_author(&store.root, saved, &path, &user);
+        let working_copy = store.working_copy_path();
+        settings.add_author(&store.root, Some(&working_copy), saved, &path, &user);
         settings.add_document(&store, &config, &path)?;
-        document = Some(store.working_copy_path());
+        document = Some(working_copy);
     } else {
         let cwd = std::env::current_dir().context("failed to get current directory")?;
-        settings.add_author(&cwd, None, "", &user);
+        settings.add_author(&cwd, None, None, "", &user);
     }
     settings.add_user(&user);
     for note in &settings.notes {

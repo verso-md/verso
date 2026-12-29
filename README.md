@@ -95,7 +95,7 @@ verso new draft.md
 
 This creates a `.verso.draft/` directory alongside your file (the suffix matches the document's filename stem), stores the initial revision, and sets `draft.md` as your working copy.
 
-> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, run `verso config draft.md set author "Alice <alice@work.example>"`. `verso status` shows who the next commit will be by, and commands warn if the saved email isn't the one you would otherwise use, as in a copy of someone else's document. With another email you count as another contributor, and earlier revisions keep the old one. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves. Edits made in the browser are by the same author, and the page asks who you are only if none is configured.
+> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml` (which can have [another author for a folder](#another-author-for-some-folders)), then `git config`. To change them for that document later, run `verso config draft.md set author "Alice <alice@work.example>"`. `verso status` shows who the next commit will be by, and commands warn if the saved email isn't the one you would otherwise use, as in a copy of someone else's document. With another email you count as another contributor, and earlier revisions keep the old one. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves. Edits made in the browser are by the same author, and the page asks who you are only if none is configured.
 
 ### Edit and commit
 
@@ -192,6 +192,24 @@ verso remote add origin https://my-server.example --doc-id <id>
 verso remote list
 verso remote remove origin
 ```
+
+### Another author for some folders
+
+To use a work email for some documents and a personal one for the others, add rules to `~/.verso/config.toml`:
+
+```toml
+[author]
+name = "Alice Author"
+email = "alice@personal.example"
+
+[[author_rules]]
+path = "~/work/"           # a folder, or a single .md file
+email = "alice@work.example"
+```
+
+New documents anywhere under `~/work/` then get the work email. The name is that of `[author]` unless the rule has a `name`. If several rules match, the one with the longest path wins. `VERSO_AUTHOR_*` comes before the rules, and so does the author that a document already has saved. `verso config draft.md list` shows which one applies.
+
+If a document's saved author is deliberately not your usual one, a rule for that document with the same email stops the warning about it.
 
 ### Servers
 

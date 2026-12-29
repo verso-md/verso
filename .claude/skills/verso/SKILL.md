@@ -181,22 +181,27 @@ All merges produce clean output. Most overlapping edits are auto-resolved (keep-
 Author identity is resolved in this order:
 1. `.verso.<stem>/config.toml` `[author]` section
 2. Environment variables `VERSO_AUTHOR_NAME` and `VERSO_AUTHOR_EMAIL`
-3. `[author]` in the user config `~/.verso/config.toml`
-4. `git config user.name` / `git config user.email`
+3. The `[[author_rules]]` entry in the user config `~/.verso/config.toml` with the longest `path` that the document is in
+4. `[author]` in the user config
+5. `git config user.name` / `git config user.email`
 
-If the saved `[author]` has another email than sources 2–4 give, writes warn on stderr but still go through. The document may be a copy of someone else's: tell the user, and let them decide whether to change it, with `verso config <file> set author "Name <email>"`. Past revisions keep their author.
+If the saved `[author]` has another email than sources 2–5 give, writes warn on stderr but still go through. The document may be a copy of someone else's: tell the user, and let them decide whether to change it, with `verso config <file> set author "Name <email>"`. Past revisions keep their author. If the difference is deliberate, a rule in `[[author_rules]]` for the document with the saved email stops the warning.
 
 `verso config [file] list` shows every setting in effect, its source and what it overrides (`--json` for scripts). Outside a document it shows the user's settings.
 
 An agent name from `--agent` or `VERSO_AGENT` is added to whichever identity that gives. It is never saved to a config file.
 
-The user config `~/.verso/config.toml` is shared by every document. Besides `[author]` it can name servers and set the default for `verso share`:
+The user config `~/.verso/config.toml` is shared by every document. Besides `[author]` it can name servers, set the default for `verso share`, and give the documents in a folder another author:
 
 ```toml
 default_server = "https://vso.pub"   # URL or a [servers] name
 
 [servers]
 local = "http://localhost:3894"
+
+[[author_rules]]
+path = "~/work/"               # or a single .md file
+email = "alice@work.example"   # name defaults to the one in [author]
 ```
 
 The per-document `.verso.<stem>/config.toml` sets asset directories and merge behavior:

@@ -1,3 +1,4 @@
+mod author_rules;
 mod catalog;
 mod cli;
 mod consent;

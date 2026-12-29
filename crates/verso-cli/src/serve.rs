@@ -1642,8 +1642,8 @@ fn doc_author(
         id: person.id,
         name: person.name,
         email: person.email,
-        source,
         source_name: source.display(&document_config, &user_config),
+        source,
         document_config,
     }
 }
