@@ -5596,6 +5596,9 @@ pub(crate) struct ServerError {
     /// The messages of the GraphQL errors, except those with a code of ours. Only
     /// from an answer with status 200 or 400, as anything can write the others.
     pub(crate) messages: Vec<String>,
+    /// Whether an error names a place in the answer, so that the server had
+    /// accepted the request and began to run it.
+    pub(crate) is_at_a_path: bool,
 }
 
 impl ServerError {
@@ -5605,6 +5608,9 @@ impl ServerError {
         ServerError {
             text,
             messages: messages.collect(),
+            is_at_a_path: errors
+                .iter()
+                .any(|e| e.get("path").is_some_and(|p| !p.is_null())),
         }
     }
 }
@@ -5689,7 +5695,7 @@ pub(crate) async fn graphql_post(
         .context("failed to reach server")?;
 
     let status = resp.status();
-    let mut text = resp.text().await.context("failed to read response")?;
+    let text = resp.text().await.context("failed to read response")?;
     if is_for_keys && status.is_redirection() {
         bail!(
             "the server redirects to another address ({status}), but a document's owner key is \
@@ -5698,16 +5704,22 @@ pub(crate) async fn graphql_post(
     }
     let mut json = serde_json::from_str::<serde_json::Value>(&text);
     if let Some(key) = secret {
-        text = owner_keys::redact(&text, key);
         if let Ok(json) = &mut json {
-            owner_keys::redact_json(json, key);
+            owner_keys::redact_answer(json, key);
         }
     }
 
     if !status.is_success() {
         let errors = json.ok().filter(|_| status.as_u16() == 400);
         let errors = errors.as_ref().and_then(|j| j["errors"].as_array());
-        let text = format!("server returned {status}: {text}");
+        // The text could have the key in some other encoding.
+        let text = match secret {
+            Some(_) => format!(
+                "server returned {status} (its answer isn't shown, as it can repeat the \
+                 document's owner key)"
+            ),
+            None => format!("server returned {status}: {text}"),
+        };
         return Err(ServerError::new(text, errors.map_or(&[], Vec::as_slice)).into());
     }
 
@@ -6525,7 +6537,11 @@ async fn prepare_owner_key(
     name: &str,
     is_wanted: bool,
 ) -> Result<ShareKey> {
-    let earlier = find_earlier_share(store, url, head, is_wanted).await;
+    // Also adds a document that isn't in the index yet.
+    let copy = index::register(&[(store.working_copy_path(), store.stem.clone())]);
+    let local_id = copy.ok().and_then(|mut e| e.pop()).map(|e| e.local_id);
+    let local_id = local_id.as_deref();
+    let earlier = find_earlier_share(store, url, head, local_id, is_wanted).await;
     if !is_wanted {
         return Ok(match earlier {
             Ok(Some(ShareKey::Used(key, doc_id))) => ShareKey::Used(key, doc_id),
@@ -6544,7 +6560,7 @@ async fn prepare_owner_key(
     match earlier.map_err(|e| anyhow::anyhow!("{e:#}; {hint}"))? {
         None => Ok(ShareKey::None),
         Some(ShareKey::None) => {
-            let key = owner_keys::create(url, head, name).map_err(|e| {
+            let key = owner_keys::create(url, head, name, local_id).map_err(|e| {
                 anyhow::anyhow!("could not save the document's owner key: {e:#}; {hint}")
             })?;
             Ok(ShareKey::New(key))
@@ -6554,20 +6570,30 @@ async fn prepare_owner_key(
 }
 
 /// Look for a key that was sent before without an answer, so that the document
-/// isn't created twice (protocol §3.6). `ShareKey::New` is one that no document
+/// isn't created twice (protocol §3.6). Only one for the same local copy,
+/// `local_id`: another with the same history must not be linked to its document,
+/// and pushed there. `ShareKey::New` is one that no document
 /// has. `None` if the server doesn't have owner keys, which it is asked if there
 /// is a key to send, or if `is_wanted` says that there will be.
 async fn find_earlier_share(
     store: &Store,
     url: &str,
     head: &str,
+    local_id: Option<&str>,
     is_wanted: bool,
 ) -> Result<Option<ShareKey>> {
     let mut earlier = Vec::new();
     for sent in owner_keys::unmatched(url)? {
         let initial_head = sent.initial_head.as_deref();
         if initial_head.map_or(Ok(false), |initial| is_ancestor(store, initial, head))? {
-            earlier.push(sent.key);
+            if local_id.is_some() && sent.local_id.as_deref() == local_id {
+                earlier.push(sent.key);
+            } else {
+                eprintln!(
+                    "note: another copy of this document, or this one before it was moved, was \
+                     shared without an answer from the server. This makes a new document there"
+                );
+            }
         }
     }
     if earlier.is_empty() && !is_wanted {

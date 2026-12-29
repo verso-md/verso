@@ -132,7 +132,12 @@ impl Shared {
         if let Some((store, _)) = &self.copy {
             self.remove_remotes(store)
                 .context("the document was deleted, but its remote is still in the config")?;
-            index::upsert(&store.working_copy_path(), &store.stem, None, None);
+            let path = store.working_copy_path();
+            // Or a pull from the old link would add the remote again.
+            if let Err(e) = index::forget_remote(&path, &self.url, &self.doc_id) {
+                eprintln!("warning: could not update the document index: {e:#}");
+            }
+            index::upsert(&path, &store.stem, None, None);
         }
         if let Err(e) = owner_keys::note_deleted(key) {
             // Harmless: only this document has the key.
@@ -188,10 +193,15 @@ pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bo
         }
         println!("{COPIES_REMAIN}.");
         if let Some((_, file)) = &shared.copy {
-            println!("{} and its history are still here.", file.display());
+            println!("{} and its history are still here.", shown_path(file));
         }
     }
     Ok(())
+}
+
+/// Without what a terminal acts on, which could hide what is being deleted.
+fn shown_path(file: &Path) -> String {
+    printable(&file.to_string_lossy()).to_string()
 }
 
 /// What was shared, from the key's entry. The file at hand can't be trusted for
@@ -219,7 +229,7 @@ fn confirm(
     eprintln!("{shared_as}");
     eprintln!("{COPIES_REMAIN}.");
     if let Some(file) = file {
-        eprintln!("{} and its history stay here.", file.display());
+        eprintln!("{} and its history stay here.", shown_path(file));
     }
     eprint!("Delete it from the server? [y/N] ");
     std::io::stderr().flush().ok();
@@ -237,17 +247,28 @@ mod tests {
 
     #[test]
     fn test_the_question_says_what_was_shared() {
-        let key = owner_keys::create("https://x", "head", "plan.md").unwrap();
+        let key = owner_keys::create("https://x", "head", "plan.md", None).unwrap();
         let saved = |name: Option<&str>, at: Option<&str>| Saved {
             key: key.clone(),
             initial_head: None,
             name: name.map(String::from),
             created_at: at.map(String::from),
+            local_id: None,
         };
         let text = shared_as(&saved(Some("plan.md"), Some("2026-12-29T10:00:00Z")));
         assert_eq!(text, "You shared it as plan.md on 2026-12-29.");
         assert!(!shared_as(&saved(Some("a\x1b[2J.md"), None)).contains('\x1b'));
         assert_eq!(shared_as(&saved(None, Some("é"))), "You shared it.");
+    }
+
+    #[test]
+    fn test_a_file_name_cannot_hide_what_is_deleted() {
+        let shown = shown_path(Path::new("a\x1b[2J\r\nb.md"));
+        assert!(!shown.contains(char::is_control), "{shown:?}");
+        assert!(
+            shown.starts_with('a') && shown.ends_with("b.md"),
+            "{shown:?}"
+        );
     }
 
     #[test]

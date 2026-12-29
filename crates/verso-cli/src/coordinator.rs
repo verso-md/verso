@@ -50,7 +50,7 @@ use crate::watch::{is_store_noise, DirWatch};
 const MAX_BATCH: usize = 100;
 /// How many documents sync at once, not counting ones the user asked for.
 const MAX_SYNCS: usize = 4;
-/// How many documents to ask one server about at once.
+/// How many documents to ask servers about at once, one by one.
 const MAX_QUERIES: usize = 8;
 /// How long a remote may take to answer a query or a handshake.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -148,6 +148,8 @@ pub(crate) struct Coordinator {
     /// When a server that left a document out of its answer was asked whether it
     /// was deleted, by server and document ID. Not again until the next sweep.
     asked_if_deleted: Mutex<HashMap<(String, String), Instant>>,
+    /// For those questions.
+    queries: Semaphore,
     /// Problems already logged, by what they are about.
     logged: Mutex<HashMap<String, String>>,
 }
@@ -168,6 +170,7 @@ impl Coordinator {
             woke: Notify::new(),
             permits: Semaphore::new(MAX_SYNCS),
             asked_if_deleted: Mutex::default(),
+            queries: Semaphore::new(MAX_QUERIES),
             logged: Mutex::default(),
         }
     }
@@ -608,13 +611,16 @@ impl Coordinator {
         found
     }
 
+    /// Ask `server` about `docs`, and act on what it says. Returns a task that goes
+    /// on with those it left out: they are asked about one by one, which can take
+    /// long and must not hold up the others.
     async fn check_batch(
         self: &Arc<Self>,
         server: &str,
         docs: &[(String, LocalState)],
         since: Instant,
         is_sweep: bool,
-    ) {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let doc_ids: HashSet<&str> = docs.iter().map(|(_, l)| l.target.doc_id.as_str()).collect();
         let states = match fetch_states(server, &doc_ids).await {
             Ok(states) => {
@@ -649,19 +655,13 @@ impl Coordinator {
                         self.note_failure(id, None, None);
                     }
                 }
-                return;
+                return None;
             }
         };
-        let missing = doc_ids.into_iter().filter(|id| !states.contains_key(*id));
-        let deleted = self.ask_if_deleted(server, missing).await;
+        let mut missing = Vec::new();
         for (id, local) in docs {
             let Some(remote) = states.get(&local.target.doc_id) else {
-                let error = match deleted.contains(&local.target.doc_id) {
-                    true => cli::DocumentDeleted.to_string(),
-                    false => "the server doesn't have this document".to_string(),
-                };
-                self.log_once(id, &format!("{}: {error}", self.name(id)));
-                self.note_checked(id, local, since, Err(error));
+                missing.push((id.clone(), local.clone()));
                 continue;
             };
             let last = self.syncer.last(id);
@@ -690,6 +690,26 @@ impl Coordinator {
                 }
             }
         }
+        if missing.is_empty() {
+            return None;
+        }
+        let (this, server) = (self.clone(), server.to_string());
+        let settled = async move { this.settle_missing(&server, &missing, since).await };
+        Some(tokio::spawn(settled))
+    }
+
+    /// Note why `server` left the documents `docs` out of its answer.
+    async fn settle_missing(&self, server: &str, docs: &[(String, LocalState)], since: Instant) {
+        let ids: HashSet<&str> = docs.iter().map(|(_, l)| l.target.doc_id.as_str()).collect();
+        let deleted = self.ask_if_deleted(server, ids.into_iter()).await;
+        for (id, local) in docs {
+            let error = match deleted.contains(&local.target.doc_id) {
+                true => cli::DocumentDeleted.to_string(),
+                false => "the server doesn't have this document".to_string(),
+            };
+            self.log_once(id, &format!("{}: {error}", self.name(id)));
+            self.note_checked(id, local, since, Err(error));
+        }
     }
 
     /// Which of the documents `ids` were deleted, going by what `server` says.
@@ -711,6 +731,7 @@ impl Coordinator {
                 asked.insert(key.clone(), Instant::now());
                 queries.push(async move {
                     let (server, id) = key;
+                    let _permit = self.queries.acquire().await;
                     let head = in_time(cli::query_server_head(&server, &id)).await;
                     let is_deleted = head.is_err_and(|e| e.is::<cli::DocumentDeleted>());
                     is_deleted.then_some(id)

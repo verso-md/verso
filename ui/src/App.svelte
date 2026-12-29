@@ -686,11 +686,12 @@
       const s = await getSyncStatus(docId);
       if (get(currentDocId) !== docId) return;
       syncStatus.set(s);
-      // `enabled: false` is a stable property of a served document — once we
-      // observe it we don't need to keep polling for conflict/error states
-      // that can't occur. Stop the interval but leave the `enabled: false`
-      // snapshot in place so the TopBar indicator stays hidden correctly.
-      if (!s.enabled && syncPollTimer !== null) {
+      // A hosted server never syncs a document, so there is nothing more to
+      // learn. Locally, that can change at any time: the daemon starts and
+      // stops syncing a document, for example when it is shared or deleted.
+      // Leave the `enabled: false` snapshot in place so the TopBar indicator
+      // stays hidden correctly.
+      if (!s.enabled && window.__VERSO_API__ && syncPollTimer !== null) {
         clearInterval(syncPollTimer);
         syncPollTimer = null;
       }
@@ -707,7 +708,7 @@
   function startSyncPolling() {
     if (syncPollTimer !== null) return;
     syncPollTimer = setInterval(pollSyncStatus, 10000);
-    // Kick off the initial poll *after* assigning the timer so that if the
+    // Kick off the initial poll *after* assigning the timer so that if a hosted
     // server reports `enabled: false`, pollSyncStatus() can clear the
     // interval it just saw rather than racing against a null timer.
     pollSyncStatus();

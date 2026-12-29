@@ -108,10 +108,10 @@ pub(crate) fn of(url: &str, doc_id: &str) -> Result<Consent> {
     Ok(consent.optional()?.unwrap_or_default())
 }
 
-/// Record that a command on this machine set up or used this remote. That
-/// decides nothing about uploading. A deleted document that is there after all
-/// is synced again.
-pub(crate) fn note_set_up(tx: &Transaction, url: &str, doc_id: &str) -> rusqlite::Result<()> {
+/// Record that a command on this machine used this remote, and that it worked.
+/// That decides nothing about uploading. A document that was said to be deleted
+/// is there after all, so it is synced again.
+pub(crate) fn note_used(tx: &Transaction, url: &str, doc_id: &str) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO remotes (url, doc_id, is_set_up) VALUES (?1, ?2, 1)
          ON CONFLICT (url, doc_id) DO UPDATE SET is_set_up = 1, is_deleted = 0",
@@ -120,9 +120,17 @@ pub(crate) fn note_set_up(tx: &Transaction, url: &str, doc_id: &str) -> rusqlite
     Ok(())
 }
 
-/// [`note_set_up`], for a command that doesn't record the remote in the index.
+/// Record that a command on this machine set up this remote, without contacting
+/// it. So a deleted document stays that.
 pub(crate) fn set_up(url: &str, doc_id: &str) -> Result<()> {
-    index::write_home(|tx| Ok(note_set_up(tx, url, doc_id)?))
+    index::write_home(|tx| {
+        tx.execute(
+            "INSERT INTO remotes (url, doc_id, is_set_up) VALUES (?1, ?2, 1)
+             ON CONFLICT (url, doc_id) DO UPDATE SET is_set_up = 1",
+            (key_url(url), doc_id),
+        )?;
+        Ok(())
+    })
 }
 
 /// Record that the server says the document was deleted from it.
@@ -156,7 +164,7 @@ pub(crate) fn decide(remotes: &[(&str, &str)], may_upload: bool) -> Result<()> {
 /// decided against ones by the daemon.
 pub(crate) fn note_shared(url: &str, doc_id: &str) -> Result<()> {
     index::write_home(|tx| {
-        note_set_up(tx, url, doc_id)?;
+        note_used(tx, url, doc_id)?;
         tx.execute(
             "UPDATE remotes SET may_upload = 1
              WHERE url = ?1 AND doc_id = ?2 AND may_upload IS NULL",
@@ -242,7 +250,10 @@ mod tests {
         decide(&[(URL, "d")], true).unwrap();
         assert!(at("d").may_upload());
         note_deleted(URL, "d").unwrap();
+        // `verso remote add` doesn't ask the server.
         set_up(URL, "d").unwrap();
+        assert!(at("d").is_deleted && !at("d").may_contact());
+        note_shared(URL, "d").unwrap();
         assert!(at("d").may_contact());
         note_deleted(URL, "d").unwrap();
 

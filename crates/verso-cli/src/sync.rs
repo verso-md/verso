@@ -300,11 +300,14 @@ pub(crate) async fn sync_document_with(
 ) -> Result<SyncReport> {
     let (remote, auto_push) = cli::run_blocking_sync(|| -> Result<_> {
         let remote = cli::read_remote(store, remote_name)?;
+        let consent = consent::of(&remote.url, &remote.doc_id);
+        // Any copy on this machine may have found out.
+        if consent.as_ref().is_ok_and(|consent| consent.is_deleted) {
+            return Err(cli::DocumentDeleted.into());
+        }
+        // The rest is only for the daemon.
         if options.local_id.is_some() {
-            let consent = consent::of(&remote.url, &remote.doc_id)?;
-            if consent.is_deleted {
-                return Err(cli::DocumentDeleted.into());
-            }
+            let consent = consent?;
             // Without a `doc_id` there is no document to sync with, which the
             // fetch reports.
             anyhow::ensure!(

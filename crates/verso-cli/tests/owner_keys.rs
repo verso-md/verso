@@ -33,6 +33,8 @@ enum Trouble {
     LostRequest,
     /// It is refused, with an error that repeats the whole request.
     Echo,
+    /// The same with status 500, and each character of the key as a JSON escape.
+    EscapedEcho,
     /// It is redirected to this address.
     Redirect(String),
 }
@@ -179,6 +181,12 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
         let trouble = std::mem::take(&mut state.trouble);
         match trouble {
             Trouble::Echo => return refuse("no".into()),
+            Trouble::EscapedEcho => {
+                let key = vars["input"]["ownerKey"].as_str().unwrap();
+                let escaped: String = key.bytes().map(|b| format!("\\u{b:04x}")).collect();
+                let body = format!(r#"{{"errors":[{{"message":"{escaped}"}}]}}"#);
+                return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
+            }
             Trouble::Redirect(to) => {
                 return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response();
             }
@@ -435,6 +443,11 @@ fn whoever_shared_a_document_can_delete_it() {
     assert_eq!(user.keys()[0]["key"], keys[0]["key"]);
     assert!(user.keys()[0]["deleted_at"].is_string());
 
+    // The old link doesn't bring the remote back.
+    let out = user.fails(&["pull", &format!("{}/d/{id}/doc", server.url)]);
+    assert!(out.contains("was deleted from its server"), "{out}");
+    assert!(!user.config().contains(&id), "{}", user.config());
+
     // Sharing again makes another document, with another key.
     user.share(&server);
     assert_ne!(server.only_doc(), id);
@@ -682,6 +695,44 @@ fn a_lost_reply_is_matched_to_its_own_document() {
     assert_eq!(user.keys().len(), 2);
 }
 
+/// Not even one with the same history, which would then be published under the
+/// link of the other.
+#[test]
+fn a_lost_reply_is_not_used_for_another_copy() {
+    let (server, user) = (Server::new(), User::with_doc());
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&["share", "doc.md", "--server", &server.url]);
+    let first = server.only_doc();
+    let head = server.state().docs[&first].head.clone();
+    std::fs::create_dir(user.path("work/fork")).unwrap();
+    std::fs::copy(user.path("work/doc.md"), user.path("work/fork/doc.md")).unwrap();
+    let store = "work/.verso.doc";
+    copy_dir(&user.path(store), &user.path("work/fork/.verso.doc"));
+    std::fs::write(user.path("work/fork/doc.md"), "# Doc\n\nPrivate.\n").unwrap();
+    user.ok(&["commit", "fork/doc.md", "-m", "fork"]);
+
+    let out = user.ok(&["share", "fork/doc.md", "--server", &server.url]);
+    assert!(out.contains("another copy of this document"), "{out}");
+    assert_eq!(server.state().docs.len(), 2);
+    assert_eq!(server.state().docs[&first].head, head);
+    // The first copy still finds its own.
+    let out = user.share(&server);
+    assert!(out.contains(&first), "{out}");
+    assert_eq!(server.state().created, 2);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let to = to.join(path.file_name().unwrap());
+        match path.is_dir() {
+            true => copy_dir(&path, &to),
+            false => drop(std::fs::copy(&path, &to).unwrap()),
+        }
+    }
+}
+
 #[test]
 fn nothing_is_shared_if_the_key_cannot_be_saved() {
     let (server, user) = (Server::new(), User::with_doc());
@@ -724,6 +775,13 @@ fn a_deleted_document_stays_deleted() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Doc\n\nMine.\n");
     let status = reader.ok(&["status", &file]);
     let sync = "Sync: not syncing. The document was deleted from http://";
+    assert!(status.contains(sync), "{status}");
+
+    // Naming it in another copy doesn't ask the server, so it changes nothing.
+    reader.ok(&["new", "other.md"]);
+    let link = format!("{}/d/{id}", server.url);
+    reader.ok(&["remote", "other.md", "add", "origin", &link]);
+    let status = reader.ok(&["status", &file]);
     assert!(status.contains(sync), "{status}");
 
     // Only if the user wants that, as a new document of theirs.
@@ -787,27 +845,7 @@ fn serve_stops_syncing(is_deleted_here: bool) {
     user.share(&server);
     let id = server.only_doc();
     let log_path = user.path("serve.log");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_verso"));
-    let args = ["serve", "doc.md", "--no-open", "--port", "0", "--sync"];
-    let child = cmd
-        .args(args)
-        .args(["--sync-interval", "1s"])
-        .current_dir(user.path("work"))
-        .env("HOME", user.tmp.path())
-        .env("VERSO_HOME", user.path(".verso"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log_path).unwrap())
-        .spawn()
-        .unwrap();
-    struct Killed(std::process::Child);
-    impl Drop for Killed {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let mut child = Killed(child);
+    let mut child = serve(&user, &log_path);
     let log = || std::fs::read_to_string(&log_path).unwrap();
     wait_for("a sync", || {
         let requests = &server.state().requests;
@@ -832,6 +870,44 @@ fn serve_stops_syncing(is_deleted_here: bool) {
     let count = server.state().requests.len();
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(server.state().requests.len(), count, "{}", log());
+
+    // Not after a restart either, or for another copy: this machine knows.
+    if !is_deleted_here {
+        drop(child);
+        let mut child = serve(&user, &log_path);
+        wait_for("the log", || {
+            assert!(child.0.try_wait().unwrap().is_none(), "{}", log());
+            log().contains("sync: stopped: the document was deleted")
+        });
+        assert_eq!(server.state().requests.len(), count, "{}", log());
+    }
+}
+
+/// Killed when dropped.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn serve(user: &User, log_path: &Path) -> Killed {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_verso"));
+    let args = ["serve", "doc.md", "--no-open", "--port", "0", "--sync"];
+    let child = cmd
+        .args(args)
+        .args(["--sync-interval", "1s"])
+        .current_dir(user.path("work"))
+        .env("HOME", user.tmp.path())
+        .env("VERSO_HOME", user.path(".verso"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(log_path).unwrap())
+        .spawn()
+        .unwrap();
+    Killed(child)
 }
 
 // ---------------------------------------------------------------------------
@@ -902,6 +978,10 @@ fn the_key_is_only_in_its_file() {
     server.state().trouble = Trouble::Echo;
     let out = user.fails(&share);
     assert!(out.contains("<owner key>"), "{out}");
+    server.state().trouble = Trouble::EscapedEcho;
+    let out = user.fails(&share);
+    assert!(out.contains("isn't shown"), "{out}");
+    assert!(!out.contains("u0076"), "{out}");
     let elsewhere = Server::new();
     server.state().trouble = Trouble::Redirect(format!("{}/graphql", elsewhere.url));
     let out = user.fails(&share);

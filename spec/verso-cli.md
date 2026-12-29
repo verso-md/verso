@@ -191,7 +191,7 @@ After the document is created, implementations MUST record the server URL and re
 **Owner key.** If the server has owner keys (protocol §3.6), `verso share` makes one for each document it creates, so that the user can delete the document later with `verso unshare`. It asks the server first, saves the key, and only then creates the document. It then says on stderr where the key is, unless `--quiet` is given, or that the server doesn't have owner keys, also with `--quiet`.
 
 - If the key can't be saved, or the server can't say whether it has owner keys, implementations MUST fail without sharing anything, and the error MUST say so. With `--no-owner-key`, the document is shared without a key, and can't be deleted with `verso unshare`.
-- If the reply to an earlier `verso share` was lost, the next one to the same server finds the document by its key, and pushes to it instead of creating another (protocol §3.6). So does one with `--no-owner-key`, but if it can't find out, it warns and shares the document.
+- If the reply to an earlier `verso share` was lost, the next one for the same file to the same server finds the document by its key, and pushes to it instead of creating another (protocol §3.6). Another copy with the same history never does, as it would be published under the first one's link. Neither does a file that was moved since, unless `verso daemon relocate` recorded that. Both are shared as a new document, and `verso share` says so. So does one with `--no-owner-key`, but if it can't find out, it warns and shares the document.
 - A document that already has a `doc_id` never gets a key.
 
 ## `verso unshare <target> [--remote <name>] [--yes]`
@@ -205,15 +205,17 @@ This needs the document's owner key (protocol §3.6), which `verso share` saved.
 - **What goes:** the document on the server, for everyone. Its link stops working. On this computer, the remotes that name the document are removed from its `config.toml`, so `verso share` can share it again, as a new document with a new link. The key stays, marked as used up (`deleted_at`).
 - If the document had already been deleted, the command says so, and cleans up in the same way. So after a lost reply, run it again.
 
-**Where the keys are.** In `~/.verso/owner-keys.jsonl`, which only the user can read (`0600`). They are never in the `.verso.<stem>/` directory, a bundle, a log, an error message or a URL. Each line is a JSON object for one document, with its `key`, the server's `url`, the `doc_id`, the revision that was first shared (`initial_head`), the file name it had then (`name`) and `created_at`. Once the document is deleted, `deleted_at` is added. `doc_id` is `null` until the server's reply arrives. The name is only for people to recognize the document by: moving or renaming the file changes nothing. If other users can read the file, implementations MUST take that permission away, or warn if they can't.
+**Where the keys are.** In `~/.verso/owner-keys.jsonl`, which only the user can read (`0600`). They are never in the `.verso.<stem>/` directory, a bundle, a log, an error message or a URL. Each line is a JSON object for one document, with its `key`, the server's `url`, the `doc_id`, the revision that was first shared (`initial_head`), the file name it had then (`name`), the ID of the local copy in the document index (`local_id`) and `created_at`. Once the document is deleted, `deleted_at` is added. `doc_id` is `null` until the server's reply arrives. The name is only for people to recognize the document by: moving or renaming the file changes nothing once `doc_id` is known. If other users can read the file, implementations MUST take that permission away, or warn if they can't. The reference CLI does this on macOS and Linux. On Windows, it doesn't check: a file it writes gets the permissions of `~/.verso`, so keep that directory private.
 
 **Moving keys to another computer.** Copy the file, or add its lines to the file that is there:
 
 ```
-scp ~/.verso/owner-keys.jsonl other-computer:keys.tmp
-# then, on the other computer:
-(umask 077; mkdir -p ~/.verso; cat ~/keys.tmp >> ~/.verso/owner-keys.jsonl) && rm ~/keys.tmp
+ssh other-computer 'umask 077 && mkdir -p ~/.verso && cd ~/.verso &&
+  touch owner-keys.jsonl && chmod 600 owner-keys.jsonl &&
+  cat >> owner-keys.jsonl' < ~/.verso/owner-keys.jsonl
 ```
+
+This restricts the file before it writes to it, and leaves no other copy behind.
 
 Whoever has the file can delete these documents, so treat it like a password. Include it in your backups: **nobody can recover a lost key**, not even whoever runs the server, which has only a hash of it.
 
