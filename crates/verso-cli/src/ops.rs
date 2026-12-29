@@ -3082,9 +3082,12 @@ pub(crate) enum AuthorSource {
     Git,
 }
 
+/// A name and email, and where they were found.
+pub(crate) type Identity = (String, String, AuthorSource);
+
 /// Resolve author name and email from config, env vars, or git config.
 /// Returns (name, email, source).
-fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSource)> {
+fn resolve_author_identity(store: &Store) -> Result<Identity> {
     match find_author_identity(store, store.read_config()?.author)? {
         Some(found) => Ok(found),
         None => fail!(NoAuthor, "author identity not configured (set [author] in this document's Verso config, set VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL, set [author] in ~/.verso/config.toml, or configure git user.name and user.email)"),
@@ -3097,7 +3100,7 @@ fn resolve_author_identity(store: &Store) -> Result<(String, String, AuthorSourc
 pub(crate) fn find_author_identity(
     store: &Store,
     config_author: Option<verso_core::store::AuthorConfig>,
-) -> Result<Option<(String, String, AuthorSource)>> {
+) -> Result<Option<Identity>> {
     if let Some(a) = config_author {
         return Ok(Some((a.name, a.email, AuthorSource::Config)));
     }
@@ -3105,43 +3108,53 @@ pub(crate) fn find_author_identity(
         return Ok(Some(found));
     }
     // If git can't read its config, that is the same as having no author there.
-    Ok(git_identity(store).unwrap_or_default())
+    Ok(git_identity(&store.root).unwrap_or_default())
 }
 
 /// The author that the environment or the user config gives.
-fn find_verso_identity() -> Result<Option<(String, String, AuthorSource)>> {
-    // Check env vars
+fn find_verso_identity() -> Result<Option<Identity>> {
+    match env_identity() {
+        Some(found) => Ok(Some(found)),
+        None => Ok(user_identity(crate::cli::load_user_config()?.author)),
+    }
+}
+
+/// The author that the environment gives.
+pub(crate) fn env_identity() -> Option<Identity> {
     let env_name = std::env::var("VERSO_AUTHOR_NAME").ok();
     let env_email = std::env::var("VERSO_AUTHOR_EMAIL").ok();
     if let (Some(name), Some(email)) = (env_name, env_email) {
         let email = email.trim();
         if !email.is_empty() {
-            return Ok(Some((name, email.to_string(), AuthorSource::Env)));
+            return Some((name, email.to_string(), AuthorSource::Env));
         }
     }
+    None
+}
 
-    if let Some(a) = crate::cli::load_user_config()?.author {
+/// The author that `[author]` in the user config gives.
+pub(crate) fn user_identity(author: Option<crate::cli::UserAuthor>) -> Option<Identity> {
+    if let Some(a) = author {
         let name = a.name.as_deref().unwrap_or("").trim();
         let email = a.email.as_deref().unwrap_or("").trim();
         if !name.is_empty() && !email.is_empty() {
-            return Ok(Some((
+            return Some((
                 name.to_string(),
                 email.to_string(),
                 AuthorSource::UserConfig,
-            )));
+            ));
         }
     }
-
-    Ok(None)
+    None
 }
 
-/// The author in git config, in the document's directory, as its repository may
+/// The author in git config, in `dir`, the document's, as its repository may
 /// have an identity of its own: an MCP server is started anywhere. `None` also if
 /// git can't be run. An error if git fails, such as for an invalid config.
-fn git_identity(store: &Store) -> Result<Option<(String, String, AuthorSource)>> {
+pub(crate) fn git_identity(dir: &Path) -> Result<Option<Identity>> {
     let git = std::process::Command::new("git")
         .args(["config", "-z", "--get-regexp", r"^user\.(name|email)$"])
-        .current_dir(&store.root)
+        .current_dir(dir)
         .output();
     if let Ok(out) = git {
         // 1 is for no such setting.
@@ -3231,7 +3244,7 @@ fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
     let saved = printable(&format!("{name} <{email}>"));
     let usual = find_verso_identity().and_then(|found| match found {
         Some(found) => Ok(Some(found)),
-        None => git_identity(store),
+        None => git_identity(&store.root),
     });
     let message = match usual {
         Ok(None) => return None,
@@ -3246,10 +3259,19 @@ fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
             let user_config = crate::cli::user_config_path().unwrap_or_default();
             let source = source.display("", &crate::terminal::printable_path(&user_config));
             let usual = printable(&format!("{usual_name} <{usual_email}>"));
+            let file = store.working_copy_path();
+            // The other sources take an author that `set author` doesn't, such
+            // as one with a blank name.
+            let how = match check_author_to_save(usual_name.trim(), &usual_email) {
+                Ok(()) => {
+                    let command = set_author_command(&file, usual_name.trim(), &usual_email);
+                    format!("run `{command}`")
+                }
+                Err(_) => set_author_template(&file),
+            };
             format!(
                 "the author saved in {config} is \"{saved}\", but would otherwise be \"{usual}\" \
-                 (from {source}); to change it for this document, edit name and email under \
-                 [author] in that file"
+                 (from {source}); to change it for this document, {how}"
             )
         }
         Err(e) => format!(
@@ -3258,6 +3280,57 @@ fn unusual_author(store: &Store, name: &str, email: &str) -> Option<Notice> {
         ),
     };
     Some(Notice::new(NoticeKind::Author, message))
+}
+
+/// Fail if `name` and `email` shouldn't be saved as an author: the contributor ID
+/// in a revision can't be corrected later. This also refuses the placeholders of
+/// [`set_author_template`].
+pub(crate) fn check_author_to_save(name: &str, email: &str) -> Result<()> {
+    if name.is_empty() {
+        fail!(InvalidInput, "invalid author: the name is empty");
+    }
+    if [name, email].iter().any(|text| printable(text) != **text) {
+        fail!(
+            InvalidInput,
+            "invalid author: the name or email has a line break or another control character"
+        );
+    }
+    let is_email = match email.rsplit_once('@') {
+        Some((user, host)) => !user.is_empty() && !host.is_empty(),
+        None => false,
+    };
+    if !is_email || email.contains(char::is_whitespace) {
+        fail!(
+            InvalidInput,
+            "invalid author: {email:?} is not an email address"
+        );
+    }
+    Ok(())
+}
+
+/// How to set the author of the document at `file`, for the user to fill in. The
+/// command fails as it is.
+pub(crate) fn set_author_template(file: &Path) -> String {
+    let command = set_author_command(file, "Name", "email");
+    format!("use `{command}` with the name and email you want")
+}
+
+/// The command that makes `name` and `email` the author of the document at
+/// `file`, for the user to run.
+pub(crate) fn set_author_command(file: &Path, name: &str, email: &str) -> String {
+    let quote = |text: &str| crate::cli::quote_for_shell(&printable(text), cfg!(windows));
+    // Not `--`, as clap takes no subcommand after it.
+    let file = match file.to_string_lossy() {
+        path if path.starts_with('-') => format!("./{path}"),
+        path => path.into_owned(),
+    };
+    let author = format!("{name} <{email}>");
+    let dashes = if author.starts_with('-') { "-- " } else { "" };
+    format!(
+        "verso config {} set author {dashes}{}",
+        quote(&file),
+        quote(&author)
+    )
 }
 
 /// The notice given when a git-config identity is first saved to a
@@ -3275,7 +3348,8 @@ fn git_identity_notice(store: &Store, name: &str, email: &str) -> String {
 /// Parse an author string in "Name <email>" format into (name, email).
 pub(crate) fn parse_author_string(author: &str) -> Result<(String, String)> {
     let author = author.trim();
-    if let Some(lt) = author.find('<') {
+    // The last one, as a name can have a `<`, but an email can't.
+    if let Some(lt) = author.rfind('<') {
         let rest = &author[lt + 1..];
         let gt_rel = rest.find('>').ok_or_else(|| {
             Failure::new(
@@ -4608,6 +4682,20 @@ pub(crate) mod tests {
 
     fn comment(store: &Store, new: NewComment) -> OpResult<CommentInfo> {
         add_comment(store, new, AGENT)
+    }
+
+    #[test]
+    fn placeholders_cant_be_saved_as_an_author() {
+        assert!(check_author_to_save("Name", "email").is_err());
+        assert!(check_author_to_save("Name", "a@localhost").is_ok());
+    }
+
+    #[test]
+    fn the_set_author_command_allows_leading_dashes() {
+        assert_eq!(
+            set_author_command(Path::new("-a.md"), "-x", "x@example.com"),
+            "verso config ./-a.md set author -- '-x <x@example.com>'"
+        );
     }
 
     #[test]

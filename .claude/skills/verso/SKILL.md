@@ -184,7 +184,9 @@ Author identity is resolved in this order:
 3. `[author]` in the user config `~/.verso/config.toml`
 4. `git config user.name` / `git config user.email`
 
-If the saved `[author]` has another email than sources 2–4 give, writes warn on stderr but still go through. The document may be a copy of someone else's: tell the user, and let them decide whether to change its `[author]`.
+If the saved `[author]` has another email than sources 2–4 give, writes warn on stderr but still go through. The document may be a copy of someone else's: tell the user, and let them decide whether to change it, with `verso config <file> set author "Name <email>"`. Past revisions keep their author.
+
+`verso config [file] list` shows every setting in effect, its source and what it overrides (`--json` for scripts). Outside a document it shows the user's settings.
 
 An agent name from `--agent` or `VERSO_AGENT` is added to whichever identity that gives. It is never saved to a config file.
 
@@ -266,7 +268,7 @@ A legacy single `.verso/` store from older documents can be upgraded with `verso
 
 When the user asks about verso, guide them through the appropriate workflow. A few tips:
 
-- If they haven't set up author info yet, verso will try to pull from git config automatically and save it to `config.toml`. If that fails, suggest they add `[author]` to `.verso.<stem>/config.toml` or set `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL` env vars.
+- If they haven't set up author info yet, verso will try to pull from git config automatically and save it to `config.toml`. If that fails, suggest `verso config <file> set author "Name <email>"`, or setting `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL` env vars.
 - If they're confused about revision IDs, explain that they're SHA256 hashes and can be abbreviated to 8+ characters. `verso log --oneline` shows the abbreviated form.
 - For merges, explain that all merges produce clean output. Overlapping edits use last-writer-wins. The losing text can be recovered with `verso show` on the parent revision.
 - When the verso document isn't in the current directory, pass its `.md` path explicitly as the positional argument — there is no `--dir` flag.

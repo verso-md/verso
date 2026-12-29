@@ -32,7 +32,7 @@ use verso_core::objects::{self, is_reserved_contributor, Contributor, Revision};
 use verso_core::record_json::{check_record_json, json_has_reserved_key, RESERVED_KEY};
 use verso_core::store::Store;
 
-const DEFAULT_SERVER_URL: &str = "https://vso.pub";
+pub(crate) const DEFAULT_SERVER_URL: &str = "https://vso.pub";
 
 // ---------------------------------------------------------------------------
 // User config (~/.verso/config.toml)
@@ -45,14 +45,14 @@ const DEFAULT_SERVER_URL: &str = "https://vso.pub";
 pub(crate) struct UserConfig {
     /// Server `verso share` uses when nothing more specific is given. A URL
     /// or a name from `[servers]`.
-    default_server: Option<String>,
+    pub(crate) default_server: Option<String>,
     #[serde(default)]
-    servers: BTreeMap<String, String>,
+    pub(crate) servers: BTreeMap<String, String>,
     pub(crate) author: Option<UserAuthor>,
     #[serde(default)]
-    defaults: UserDefaults,
+    pub(crate) defaults: UserDefaults,
     #[serde(default)]
-    daemon: UserDaemonConfig,
+    pub(crate) daemon: UserDaemonConfig,
 }
 
 /// `[daemon]`: what the local daemon keeps in sync.
@@ -61,13 +61,12 @@ pub(crate) struct UserDaemonConfig {
     /// How many of the most recently used documents are Active.
     pub(crate) max_active_sync: Option<usize>,
     /// Absolute paths (or `~/...`) of documents that always are.
-    #[serde(default)]
-    pub(crate) pinned: Vec<String>,
+    pub(crate) pinned: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct UserDefaults {
-    home: Option<String>,
+    pub(crate) home: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -161,7 +160,11 @@ impl UserConfig {
 /// Configurable via `~/.verso/config.toml` under `[defaults] home`.
 fn verso_home() -> Result<PathBuf> {
     let cfg = load_user_config()?;
-    if let Some(home) = cfg.defaults.home {
+    verso_home_in(&cfg)
+}
+
+pub(crate) fn verso_home_in(cfg: &UserConfig) -> Result<PathBuf> {
+    if let Some(home) = &cfg.defaults.home {
         return Ok(PathBuf::from(home));
     }
     crate::home::user_home_dir()
@@ -662,6 +665,13 @@ enum Command {
         #[command(subcommand)]
         action: RemoteAction,
     },
+    /// Show the settings in effect and where they come from, or set a document's author
+    Config {
+        /// Path to the .md file (inferred when the current directory contains exactly one verso document)
+        file: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Migrate a legacy .verso/ store to the per-file format
     Migrate {
         /// Path to the .md file
@@ -1006,6 +1016,35 @@ enum RemoteAction {
     },
 }
 
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// List the settings in effect, where each comes from, and what it overrides
+    ///
+    /// Without a document, these are the user's own settings.
+    List {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a setting of the document
+    Set {
+        #[command(subcommand)]
+        setting: ConfigSetting,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigSetting {
+    /// Set who the document's next revisions, comments and suggestions are by
+    ///
+    /// Past revisions keep their author.
+    Author {
+        /// Name and email (format: "Name <email>")
+        #[arg(value_name = "NAME <EMAIL>")]
+        author: String,
+    },
+}
+
 pub fn parse() -> Cli {
     Cli::parse()
 }
@@ -1034,7 +1073,7 @@ fn documents_or_inferred(
 
 /// The path of a document's config, for messages: relative if the document is
 /// in the current directory.
-fn config_display(file: &Path) -> String {
+pub(crate) fn config_display(file: &Path) -> String {
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
     let config = file
         .with_file_name(format!(".verso.{stem}"))
@@ -1069,16 +1108,11 @@ fn note_next_author(file: &Path) {
             return;
         }
     };
-    let config = config_display(file);
     let source = author_source(file, next.source);
-    let hint = match next.source {
-        ops::AuthorSource::Config => "edit name and email in its [author]".to_string(),
-        // Not "add an [author]": there can be one with a blank email.
-        _ => format!("set name and email under [author] in {config}"),
-    };
+    let how = ops::set_author_template(file);
     println!(
         "The next commit will be by {} (from {source})\n  \
-         hint: to use another author for this document, {hint}",
+         hint: to use another author for this document, {how}",
         crate::terminal::printable(&next.display)
     );
 }
@@ -1350,6 +1384,25 @@ pub async fn run(cli: Cli) -> Result<()> {
             record_write(&file);
             Ok(())
         }
+        Command::Config { file, action } => match action {
+            ConfigAction::List { json } => {
+                let cwd = std::env::current_dir().context("failed to get current directory")?;
+                let file = match file {
+                    None if document_stems(&cwd)?.is_empty() => None,
+                    file => Some(resolve_document(
+                        file,
+                        DocUsage::with_suffix("config", " list"),
+                    )?),
+                };
+                crate::settings::list(file.as_deref(), json)
+            }
+            ConfigAction::Set {
+                setting: ConfigSetting::Author { author },
+            } => {
+                let usage = DocUsage::with_suffix("config", " set author \"<name> <<email>>\"");
+                crate::settings::set_author(&resolve_document(file, usage)?, &author, cli.quiet)
+            }
+        },
         Command::Migrate { file } => {
             cmd_migrate(file.clone(), cli.quiet)?;
             // Like `new`, it takes the name without `.md` too.
@@ -1696,10 +1749,9 @@ impl<'a> DocUsage<'a> {
     }
 }
 
-/// Scan `dir` for `.verso.<stem>/` stores with a sibling `<stem>.md` file.
-/// Returns `<stem>.md` if exactly one is found; errors otherwise. `usage` is
-/// used to render runnable command templates in the multi-doc error.
-fn resolve_document_in_dir(dir: &Path, usage: DocUsage<'_>) -> Result<PathBuf> {
+/// The stems of the `.verso.<stem>/` stores in `dir` with a sibling `<stem>.md`
+/// file, sorted.
+fn document_stems(dir: &Path) -> Result<Vec<String>> {
     let entries = fs::read_dir(dir)
         .with_context(|| format!("failed to read directory: {}", dir.display()))?;
 
@@ -1733,7 +1785,14 @@ fn resolve_document_in_dir(dir: &Path, usage: DocUsage<'_>) -> Result<PathBuf> {
     }
 
     stems.sort();
+    Ok(stems)
+}
 
+/// `<stem>.md` if `dir` has exactly one document ([`document_stems`]); errors
+/// otherwise. `usage` is used to render runnable command templates in the
+/// multi-doc error.
+fn resolve_document_in_dir(dir: &Path, usage: DocUsage<'_>) -> Result<PathBuf> {
+    let stems = document_stems(dir)?;
     match stems.len() {
         1 => Ok(dir.join(format!("{}.md", stems[0]))),
         0 => bail!("no verso document in this directory — run `verso new <name>` or cd to one"),

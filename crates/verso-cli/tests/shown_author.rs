@@ -122,7 +122,7 @@ fn assert_warned(stderr: &str) {
     for part in [
         ALICE,
         "\"Bob <bob@example.com>\" (from VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL)",
-        "edit name and email under [author] in that file",
+        "bob/plan.md set author 'Bob <bob@example.com>'`",
     ] {
         assert!(stderr.contains(part), "{part}: {stderr}");
     }
@@ -309,6 +309,67 @@ fn an_agent_is_shown_with_the_person() {
     let args = ["--agent", "claude", "commit", "-m", "edit"];
     let (stdout, _) = env.ok(&mut env.verso("Alice", "alice", &args));
     assert!(stdout.ends_with(&format!("] edit (as {by})\n")), "{stdout}");
+}
+
+/// Whatever is in the name and the path.
+#[cfg(unix)]
+#[test]
+fn the_command_in_the_warning_sets_the_usual_author() {
+    let env = Env::new();
+    std::fs::rename(env.path("bob"), env.path("bob's $(x)")).unwrap();
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_verso"));
+    let bin = bin.parent().unwrap().to_str().unwrap();
+    for (name, saved) in [
+        ("O'Neil $(id) `id`", "O'Neil $(id) `id`"),
+        ("Al <Ops>", "Al <Ops>"),
+        ("A <b", "A <b"),
+        ("-x", "-x"),
+    ] {
+        let as_usual = |cmd: &mut Command| {
+            cmd.env("VERSO_AUTHOR_NAME", name);
+            env.ok(cmd.env("VERSO_AUTHOR_EMAIL", "usual@example.com"))
+        };
+        let dir = "bob's $(x)";
+        let set = ["config", "set", "author", ALICE];
+        env.ok(&mut env.verso_as_nobody(dir, &set));
+        let (_, stderr) = as_usual(&mut env.verso_as_nobody(dir, &["status"]));
+        let (_, command) = stderr.split_once("run `").unwrap();
+        let command = command.trim_end().strip_suffix('`').unwrap();
+
+        // In another directory, as the user can be.
+        let mut sh = Command::new("sh");
+        let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
+        sh.args(["-c", command])
+            .current_dir(env.path("home"))
+            .env("PATH", path)
+            .env("HOME", env.path("home"))
+            .env("VERSO_HOME", env.path("home"));
+        env.ok(&mut sh);
+        let config = std::fs::read_to_string(env.path(dir).join(CONFIG)).unwrap();
+        let config: toml::Table = toml::from_str(&config).unwrap();
+        assert_eq!(config["author"]["name"].as_str(), Some(saved), "{command}");
+        assert_eq!(
+            config["author"]["email"].as_str(),
+            Some("usual@example.com")
+        );
+    }
+}
+
+/// The command is then one to fill in, which is refused as it is.
+#[test]
+fn a_usual_author_that_cant_be_saved_isnt_in_the_command() {
+    let env = Env::new();
+    for (name, email) in [
+        (" ", "bob@example.com"),
+        ("Bob", "bob"),
+        ("B\nob", "bob@x.org"),
+    ] {
+        let mut cmd = env.verso_as_nobody("bob", &["status"]);
+        cmd.env("VERSO_AUTHOR_NAME", name);
+        let (_, stderr) = env.ok(cmd.env("VERSO_AUTHOR_EMAIL", email));
+        let hint = "set author 'Name <email>'` with the name and email you want\n";
+        assert!(stderr.ends_with(hint), "{stderr}");
+    }
 }
 
 /// The saved author is valid, so an invalid user config doesn't stop a write.

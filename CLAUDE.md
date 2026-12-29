@@ -49,6 +49,7 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 
 ### verso-cli
 - `src/cli.rs` — Clap CLI for every command (`verso --help` lists them)
+- `src/settings.rs` — `verso config`: lists the settings in effect with their sources, and sets a document's author
 - `src/serve.rs` — `verso serve`: the document HTTP and WebSocket API, and the embedded SPA
 - `src/serve/document_api.rs` — The working copy as a backend for `verso-api`, and `/graphql` of `verso serve`; the REST routes read documents through it too
 - `src/daemon.rs` — The local daemon behind `verso open` and `verso daemon`

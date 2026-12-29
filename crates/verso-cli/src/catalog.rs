@@ -40,7 +40,7 @@ use crate::sync::{LocalState, SyncState, SyncTarget};
 
 /// How many documents can be Active, not counting pinned ones, unless
 /// `[daemon] max_active_sync` says otherwise.
-const MAX_ACTIVE: usize = 50;
+pub(crate) const MAX_ACTIVE: usize = 50;
 /// How many activity items are kept per document, which is also the most
 /// `recentActivity` returns.
 pub(crate) const MAX_ACTIVITY: usize = 50;
@@ -857,7 +857,7 @@ impl Default for Limits {
 impl Limits {
     fn new(config: &crate::cli::UserDaemonConfig) -> Self {
         let mut pinned = HashSet::new();
-        for path in &config.pinned {
+        for path in config.pinned.iter().flatten() {
             let path = crate::home::expand_tilde(path);
             if path.is_absolute() {
                 pinned.insert(crate::index::canonical_entry_path(&path.to_string_lossy()));
@@ -1865,7 +1865,7 @@ mod tests {
         entries[1].path = crate::index::canonical_entry_path(&entries[1].path);
         let config = crate::cli::UserDaemonConfig {
             max_active_sync: Some(1),
-            pinned: vec![entries[1].path.clone(), "relative.md".into()],
+            pinned: Some(vec![entries[1].path.clone(), "relative.md".into()]),
         };
         docs.catalog.limits.lock().unwrap().1 = Limits::new(&config);
         docs.load(&entries);

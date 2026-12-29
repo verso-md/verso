@@ -16,6 +16,7 @@ mod ops;
 mod remote_api;
 mod search;
 mod serve;
+mod settings;
 mod state;
 mod sync;
 mod terminal;
