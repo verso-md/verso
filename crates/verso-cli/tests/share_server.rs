@@ -793,7 +793,9 @@ fn share_and_push_fail_if_the_server_returns_another_head() {
             assert!(!out.status.success(), "{args:?}: {err}");
             assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
             assert!(err.contains(&returned), "{args:?}: {err}");
-            assert!(err.contains("run `verso pull doc.md`"), "{args:?}: {err}");
+            for command in ["run `verso pull doc.md`", "run `verso push doc.md`"] {
+                assert!(err.contains(command), "{args:?}: {err}");
+            }
             err
         };
 

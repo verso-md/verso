@@ -171,7 +171,7 @@ Push local revisions to remote (default: `origin`). `<remote>` is a remote name 
 
 In remote mode, a successful push likewise refreshes the index entry when the remote can be read. `--quiet` suppresses all of the output above.
 
-**Errors:** Behind or diverged → `push rejected: server error: <the server's message>`, followed by the commands to pull, merge if needed, and push again (Protocol Section 3.2). The server returns no `head`, or another one than was sent → an error that names both revisions and gives the `verso pull` command to see what the server has.
+**Errors:** Behind or diverged → `push rejected: server error: <the server's message>`, followed by the commands to pull, merge if needed, and push again (Protocol Section 3.2). The server returns no `head`, or another one than was sent → an error that names both revisions and gives the `verso pull` command to see what the server has, and the `verso push` command to send the revision again if the server lacks it.
 
 ## `verso pull <target> [<remote>] [--assets <all|recent:N|head>]`
 

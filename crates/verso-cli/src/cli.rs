@@ -6124,9 +6124,15 @@ fn check_returned_head(
     } else {
         format!("head {}", printable(head))
     };
+    let push = verso_command(
+        &["push"],
+        &file_and_remote(&file.display().to_string(), remote_name),
+        cfg!(windows),
+    );
     bail!(
         "the server returned {returned} instead of {sent}, the revision sent, so it may not have \
-         stored the changes\n  hint: to see what the server has, run `{}`",
+         stored the changes\n  hint: to see what the server has, run `{}`; if it lacks your revision, \
+         run `{push}`",
         pull_hint(file, remote_name, cfg!(windows))
     )
 }
@@ -6354,8 +6360,8 @@ pub(crate) async fn push_from_server_head(
 /// `see: verso guide remotes` on the missing-remote and missing-doc_id errors
 /// (`read_remote`, `push_to_remote`, `pull_from_remote_inner`) is the
 /// exception: it can reach the UI, but only for a misconfigured remote, and
-/// the line is harmless there. So is the `verso pull` command in the error for
-/// a faulty server (`check_returned_head`), which background sync logs too.
+/// the line is harmless there. So are the commands in the error for a faulty
+/// server (`check_returned_head`), which background sync logs too.
 fn push_rejection_hint(
     e: anyhow::Error,
     file: &Path,
