@@ -96,7 +96,7 @@
       onclick={() => run(() => setDocumentArchived(d.id, !d.archived), true)}>{d.archived ? 'Unarchive' : 'Archive'}</button>
     <button type="button" class="ask-forget" onclick={() => ask('forget')}>Forget…</button>
     {#if isSynced && d.pinnedByConfig}
-      <span class="note">To unpin it, take it out of [daemon] pinned in verso's config.toml.</span>
+      <span class="note">To unpin it, take it out of [daemon] pinned in verso's config.toml.{d.pinned ? ' It is pinned here too, so then click Unpin here.' : ''}</span>
     {/if}
   {/if}
   {#if error}

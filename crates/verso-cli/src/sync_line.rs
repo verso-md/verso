@@ -3,7 +3,9 @@
 //! without the daemon, and is what a running one goes by too.
 //!
 //! The words are those of the home page (`syncStatusOf` in
-//! `ui/src/lib/liveDocuments.ts`); keep the two alike.
+//! `ui/src/lib/liveDocuments.ts`); keep the two alike. One state differs: for
+//! a document kept local whose remote this machine never used, the home page
+//! says "not uploading", as [`UploadState::KeptLocal`] is all it knows.
 
 use anyhow::Result;
 use std::path::Path;

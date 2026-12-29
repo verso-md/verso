@@ -124,12 +124,24 @@ it('says that the config pins a document, and does not offer to unpin it', () =>
   for (const i of [0, 1]) {
     flushSync(() => more(i));
     expect(labels()).toEqual(['Pause sync', 'Archive', 'Forget…']);
-    expect(document.querySelector('.controls')!.textContent).toContain('[daemon] pinned');
+    const note = document.querySelector('.controls')!.textContent;
+    expect(note).toContain('[daemon] pinned');
+    // Taking it out of the config isn't enough then.
+    expect(note!.includes('pinned here too')).toBe(i === 1);
   }
   // As soon as the config doesn't any more.
   followed.onChange([docOf('a'), docOf('b', { pinned: true })]);
   expect(labels()).toEqual(['Unpin', 'Pause sync', 'Archive', 'Forget…']);
   expect(document.querySelector('.controls')!.textContent).not.toContain('[daemon] pinned');
+});
+
+it('does not say that a pinned document without a remote is synced', () => {
+  followed.onChange([docOf('a', { pinnedByConfig: true, remoteUrl: null }), docOf('b', { pinned: true, remoteUrl: null })]);
+  flushSync();
+  const tags = [...document.querySelectorAll('.facts [title]')].filter(t => t.textContent!.startsWith('pinned'));
+  expect(tags.map(t => t.textContent)).toEqual(['pinned by config', 'pinned']);
+  for (const tag of tags) expect(tag.getAttribute('title')).toMatch(/^Whenever it can sync/);
+  expect(tags[0].getAttribute('title')).toContain('[daemon] pinned');
 });
 
 it('forgets a document only once that is confirmed', async () => {
