@@ -1884,6 +1884,72 @@
       }
     },
     {
+      "id": "sub-line/inserted-word-equals-a-deleted-one",
+      "section": "8.3.3",
+      "description": "an inserted word stays, even if it is the same as one of the deleted words after it",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a d\n",
+        "contentHexUtf8": "6120640a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a c x b c d\n",
+        "contentHexUtf8": "61206320782062206320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a c x d\n",
+        "contentHexUtf8": "612063207820640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/inserted-word-equals-a-deleted-one-other-ids",
+      "section": "8.3.3",
+      "description": "an inserted word stays, even if it is the same as one of the deleted words after it",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a d\n",
+        "contentHexUtf8": "6120640a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a c x b c d\n",
+        "contentHexUtf8": "61206320782062206320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a c x d\n",
+        "contentHexUtf8": "612063207820640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
       "id": "sub-line/insertion-inside-a-replacement",
       "section": "8.3.3",
       "description": "words inserted between two words that the other side replaces overlap that edit",

@@ -813,7 +813,7 @@ Edits that only touch do not overlap. In particular, an insertion directly befor
 
 **Order.** The edits MUST be applied in ascending order of `start`. For edits of the two sides with the same `start`:
 
-- **An insertion and a replacement or deletion:** the inserted tokens come first, then the other edit, whichever side has the smaller revision ID. The replaced or deleted tokens MUST NOT appear in the output.
+- **An insertion and a replacement or deletion:** the inserted tokens MUST come first, then the other edit. This order does not depend on the revision IDs. The base tokens at the positions that the other edit covers MUST NOT be copied to the output as unchanged text. Inserted or replacement tokens can still have the same value as one of them: with base `a b c d`, one side `a d` and the other `a c x b c d`, the merged line is `a c x d`.
 - **Two different insertions:** both are kept. The tokens from the side with the **lexicographically smaller revision ID** MUST appear first.
 
 This section does not yet define the result when both sides insert the same tokens at the same position.
