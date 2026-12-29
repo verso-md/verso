@@ -23,6 +23,10 @@ use crate::{ApiError, ErrorCode};
 
 /// An extension that every schema with [`DocumentQuery`](crate::DocumentQuery) needs. It
 /// makes sure that a request doesn't mix several states of a document.
+///
+/// A subscription is one request for all of its events, so a document that is read through
+/// `read_once` would stay as it was at the first event. `documentEvents` will need
+/// something else, such as reads that are kept for each event.
 pub struct ReadOnce;
 
 impl ExtensionFactory for ReadOnce {

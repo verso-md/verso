@@ -139,6 +139,23 @@ async fn the_text_is_the_file_with_its_uncommitted_changes() {
     assert_eq!(rest["author"]["id"], expected["writesAs"]["contributorId"]);
 }
 
+/// The home page asks this, and takes an error without a path for a server that isn't the
+/// daemon (`getCapabilities` in `ui/src/lib/daemonApi.ts`).
+#[tokio::test]
+async fn the_daemons_capabilities_are_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = write(dir.path(), "notes", &TestDocument::new("text\n"));
+    let query = "{ capabilities { localDocuments backgroundSync documentControls } }";
+    let found = send(&DocRegistry::single(store), query).await;
+    let error = &found["errors"][0];
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("Unknown field \"localDocuments\""),
+        "{found}"
+    );
+    assert!(error.get("path").is_none(), "{found}");
+}
+
 #[tokio::test]
 async fn an_author_is_unknown_or_an_error() {
     let dir = tempfile::tempdir().unwrap();

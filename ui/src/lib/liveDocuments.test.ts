@@ -364,6 +364,12 @@ describe('getCapabilities', () => {
     expect(await answering(() => new Response('<!doctype html>'))).toBeNull();
   });
 
+  it('is null on `verso serve`, which has only the document API', async () => {
+    const message = 'Unknown field "localDocuments" on type "ServerCapabilities".';
+    const errors = [{ message, locations: [{ line: 1, column: 18 }] }];
+    expect(await answering(() => reply({ data: null, errors }))).toBeNull();
+  });
+
   it("fails when the server can't answer now", async () => {
     await expect(answering(() => reply({}, 401))).rejects.toThrow('401');
     await expect(answering(() => reply({}, 500))).rejects.toThrow('500');
