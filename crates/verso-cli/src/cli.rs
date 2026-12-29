@@ -2192,6 +2192,7 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         "Suggestions: {} pending, {} applied",
         status.pending_suggestions, status.accepted_suggestions
     );
+    println!("{}", crate::sync_line::of(&store, &file));
 
     if let Some(e) = status.assets_error {
         return Err(e);
@@ -6309,7 +6310,7 @@ pub(crate) fn verso_command(subcommand: &[&str], args: &[&str], windows: bool) -
 
 /// The `<file> [<remote>]` arguments of a printed `pull`/`push`; the remote
 /// is left out when it is the default `origin`.
-fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str> {
+pub(crate) fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str> {
     if remote == "origin" {
         vec![file]
     } else {

@@ -51,7 +51,9 @@
   <span class="line below">
     <span class="meta path" title={d.path}>{d.displayPath}</span>
     <span class="facts">
-      {#if d.pinned && showSync}
+      {#if d.pinnedByConfig && showSync}
+        <span class="meta" title="Always synced as soon as either side changes, as [daemon] pinned in verso's config.toml says">pinned by config</span>
+      {:else if d.pinned && showSync}
         <span class="meta" title="Always synced as soon as either side changes">pinned</span>
       {/if}
       {#if isGone(d) && list !== 'missing'}

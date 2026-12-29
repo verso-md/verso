@@ -22,7 +22,7 @@ vi.mock('./liveDocuments', async original => ({
 }));
 
 const docOf = (id: string, over: Partial<DaemonDocument> = {}) => ({
-  id, path: `/n/${id}.md`, displayPath: `~/${id}.md`, title: id, state: 'ACTIVE', excluded: false, pinned: false, archived: false, upload: 'ALLOWED',
+  id, path: `/n/${id}.md`, displayPath: `~/${id}.md`, title: id, state: 'ACTIVE', excluded: false, pinned: false, pinnedByConfig: false, archived: false, upload: 'ALLOWED',
   remoteUrl: 'https://vso.example', syncState: 'CONFLICT', syncMessage: `run \`verso merge ${id}.md 0123456789ab\``, shellPath: `/n/${id}.md`, matchesRemote: false, syncing: false, syncError: null,
   unresolvedCommentCount: 2, pendingSuggestionCount: null, lastUsedAt: null, lastActivityAt: null, ...over,
 }) as DaemonDocument;
@@ -114,6 +114,22 @@ it('offers what makes sense for a document', async () => {
   button('Resume sync').click();
   await settle();
   expect(daemon.setSyncPaused).toHaveBeenCalledWith('b', false);
+});
+
+it('says that the config pins a document, and does not offer to unpin it', () => {
+  followed.onChange([docOf('a', { pinnedByConfig: true }), docOf('b', { pinned: true, pinnedByConfig: true }), docOf('c', { pinned: true })]);
+  flushSync();
+  const facts = [...document.querySelectorAll('.facts')].map(f => f.textContent);
+  expect(facts.map(f => f!.match(/pinned( by config)?/)?.[0])).toEqual(['pinned by config', 'pinned by config', 'pinned']);
+  for (const i of [0, 1]) {
+    flushSync(() => more(i));
+    expect(labels()).toEqual(['Pause sync', 'Archive', 'Forget…']);
+    expect(document.querySelector('.controls')!.textContent).toContain('[daemon] pinned');
+  }
+  // As soon as the config doesn't any more.
+  followed.onChange([docOf('a'), docOf('b', { pinned: true })]);
+  expect(labels()).toEqual(['Unpin', 'Pause sync', 'Archive', 'Forget…']);
+  expect(document.querySelector('.controls')!.textContent).not.toContain('[daemon] pinned');
 });
 
 it('forgets a document only once that is confirmed', async () => {

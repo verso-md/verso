@@ -7,7 +7,7 @@ const REMOTE = 'https://vso.example';
 function docOf(over: Partial<DaemonDocument> = {}): DaemonDocument {
   return {
     id: 'a', path: '/Users/ann/notes/plan.md', displayPath: '~/notes/plan.md', shellPath: '/Users/ann/notes/plan.md', title: 'Plan', state: 'ACTIVE',
-    excluded: false, pinned: false, archived: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
+    excluded: false, pinned: false, pinnedByConfig: false, archived: false, upload: 'ALLOWED', lastUsedAt: '2026-01-02T00:00:00.000Z', remoteUrl: REMOTE,
     unresolvedCommentCount: 0, pendingSuggestionCount: 0, lastActivityAt: null,
     syncState: null, syncMessage: null, matchesRemote: false, syncing: false, syncError: null, ...over,
   };

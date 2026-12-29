@@ -78,9 +78,12 @@ fn resolve_user_home_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathB
         .map(PathBuf::from)
 }
 
+/// The name of the global user config in the state directory.
+pub const CONFIG_FILE: &str = "config.toml";
+
 /// Path to the global user config (`$VERSO_HOME/config.toml` or `~/.verso/config.toml`).
 pub fn config_path() -> Option<PathBuf> {
-    verso_home_dir().map(|d| d.join("config.toml"))
+    verso_home_dir().map(|d| d.join(CONFIG_FILE))
 }
 
 /// The path of `file` in the state directory for people to read, such as

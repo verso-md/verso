@@ -2711,6 +2711,34 @@ fn an_exclusion_set_by_hand_is_noticed_at_once() {
     assert!(edited.elapsed() < Duration::from_secs(10));
 }
 
+/// `[daemon] pinned` counts as soon as the file is saved, without a restart.
+#[test]
+fn a_change_of_the_pinned_documents_in_the_config_is_noticed_at_once() {
+    let env = Env::new();
+    let file = env.doc("a", "plan");
+    env.ok(&["daemon", "start"]);
+    // Only listens: a query would look at the config too.
+    let query = "subscription { daemonEvents { type document { pinned pinnedByConfig } } }";
+    let mut events = Events::subscribe(env.port(), &env.bearer(), "daemonEvents", query);
+    // What the start sets off has to be over.
+    std::thread::sleep(Duration::from_secs(2));
+    let config = env.home().join("config.toml");
+    for is_pinned in [true, false] {
+        let pinned = if is_pinned { vec![&file] } else { vec![] };
+        // As editors save: another file takes its place.
+        let new = env.home().join("config.toml.new");
+        std::fs::write(&new, format!("[daemon]\npinned = {pinned:?}\n")).unwrap();
+        std::fs::rename(&new, &config).unwrap();
+        let edited = Instant::now();
+        let event = events.wait_for("daemonEvents", |e| {
+            e["document"]["pinnedByConfig"] == is_pinned
+        });
+        assert_eq!(event["document"]["pinned"], false);
+        // Not by the regular check of all documents.
+        assert!(edited.elapsed() < Duration::from_secs(10));
+    }
+}
+
 /// Commands after which one may expect background sync say that an archived
 /// document isn't synced.
 #[test]
