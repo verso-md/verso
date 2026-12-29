@@ -241,9 +241,8 @@ impl Settings {
         let daemon = &config.daemon;
         let max = daemon.max_active_sync.map(|max| here(json!(max)));
         self.add_or("daemon.max_active_sync", max, crate::catalog::MAX_ACTIVE);
-        let pinned = json!(daemon.pinned);
-        let given = (!daemon.pinned.is_empty()).then(|| here(pinned.clone()));
-        self.add_or("daemon.pinned", given, pinned);
+        let pinned = daemon.pinned.as_ref().map(|pinned| here(json!(pinned)));
+        self.add_or("daemon.pinned", pinned, json!([]));
     }
 
     /// A line per value, in columns: the key, the value and the source.
@@ -390,10 +389,15 @@ pub(crate) fn set_author(file: &Path, author: &str, quiet: bool) -> Result<()> {
         crate::terminal::printable_path(&relative(file)),
         printable(&format!("{name} <{email}>"))
     );
-    // Names are looked up by the contributor's ID, which is from the email.
+    // The next change updates the name in the contributor's record, which past
+    // revisions are shown with. An agent has a record of its own, with the
+    // person's name and email, so compare the person's ID.
     let id = compute_contributor_id(&email);
     let known = store.read_contributors().unwrap_or_default();
-    if known.iter().any(|c| c.id == id && c.name != name) {
+    if known
+        .iter()
+        .any(|c| compute_contributor_id(&c.email) == id && c.name != name)
+    {
         println!(
             "Past revisions keep their author, but those by this email will show the new name"
         );

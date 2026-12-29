@@ -350,6 +350,35 @@ fn outside_a_document_the_users_settings_are_listed() {
     listed.check("default_server", &[in_file(json!("local"))]);
 }
 
+/// Although that is the default too.
+#[test]
+fn an_empty_list_of_pinned_documents_is_the_users() {
+    let env = Env::new();
+    env.set_user_config("[daemon]\npinned = []\n");
+    env.list("empty")
+        .check("daemon.pinned", &[(json!([]), "user_config", USER_CONFIG)]);
+}
+
+/// They are shown with the name of the person.
+#[test]
+fn past_revisions_by_an_agent_show_a_new_name_too() {
+    let env = Env::new();
+    let set = |author: &str| ok(&mut env.verso("docs", &["config", "set", "author", author])).0;
+    let commit = |text: &str| {
+        std::fs::write(env.path("docs/plan.md"), text).unwrap();
+        let args = ["--agent", "claude", "commit", "-m", "edit"];
+        ok(&mut env.verso("docs", &args));
+    };
+    set("Alice <alice@example.com>");
+    commit("two\n");
+    let stdout = set("Alice Author <Alice@example.com>");
+    assert!(stdout.contains("will show the new name"), "{stdout}");
+    commit("three\n");
+    let log = ok(&mut env.verso("docs", &["log"])).0;
+    let shown = "claude for Alice Author <Alice@example.com>";
+    assert_eq!(log.matches(shown).count(), 2, "{log}");
+}
+
 #[test]
 fn text_output_is_in_columns() {
     let env = Env::new();

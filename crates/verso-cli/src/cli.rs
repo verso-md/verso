@@ -61,8 +61,7 @@ pub(crate) struct UserDaemonConfig {
     /// How many of the most recently used documents are Active.
     pub(crate) max_active_sync: Option<usize>,
     /// Absolute paths (or `~/...`) of documents that always are.
-    #[serde(default)]
-    pub(crate) pinned: Vec<String>,
+    pub(crate) pinned: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
