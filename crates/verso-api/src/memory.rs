@@ -1,0 +1,315 @@
+//! A backend that keeps documents in memory: the behavior tests must pass with storage
+//! other than files. Also tests for what a backend can do wrong.
+
+use std::sync::{Arc, Mutex};
+
+use async_graphql::{EmptyMutation, EmptySubscription, Request, Schema, Variables};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use verso_core::objects::Revision;
+
+use crate::testing::{TestDocument, TestServer};
+use crate::*;
+
+#[derive(Default)]
+struct Memory {
+    capabilities: Capabilities,
+    documents: Mutex<Vec<TestDocument>>,
+    /// Fail to read this part.
+    broken: &'static str,
+    log: Mutex<Vec<String>>,
+}
+
+impl Memory {
+    fn broken(broken: &'static str) -> Self {
+        let capabilities = Capabilities {
+            workspace: true,
+            remotes: true,
+            ..Capabilities::default()
+        };
+        Memory {
+            capabilities,
+            broken,
+            ..Memory::default()
+        }
+    }
+
+    fn state(&self, index: usize, want: Selection) -> Option<DocumentState> {
+        let document = self.documents.lock().unwrap().get(index)?.clone();
+        let part = |name: &str| match self.broken == name {
+            true => Err(ApiError::internal(format!("no {name}"))),
+            false => Ok(()),
+        };
+        let head = document.revisions.last().map(|(r, _)| r.rev_id.clone());
+        let text = document.revisions.last().map(|(_, text)| text.clone());
+        let text = text.unwrap_or_default();
+        Some(DocumentState {
+            id: format!("doc-{index}"),
+            head,
+            filename: "document.md".into(),
+            path: None,
+            read_only: false,
+            title: want
+                .title
+                .then(|| title_of(&text).unwrap_or("document.md".into())),
+            content: (want.content && self.broken != "content").then_some(text),
+            writes_as: want.writes_as.then(|| part("writesAs").map(|()| None)),
+            contributors: want
+                .contributors
+                .then(|| part("contributors").map(|()| document.contributors.clone())),
+            annotations: want
+                .annotations
+                .then(|| part("annotations").map(|()| document.annotations.clone())),
+            share: want.share.then(|| {
+                part("share").map(|()| ShareInfo {
+                    shared: false,
+                    command: Some("share it".into()),
+                })
+            }),
+            sync_status: want.sync_status.then(|| {
+                part("syncStatus").map(|()| SyncStatus {
+                    enabled: false,
+                    state: SyncStatusState::Disabled,
+                    local_head: None,
+                    remote_head: None,
+                    last_synced_at: None,
+                    error: None,
+                })
+            }),
+            revisions: Arc::new(MemoryRevisions {
+                revisions: document.revisions,
+                broken: self.broken,
+            }),
+        })
+    }
+}
+
+struct MemoryRevisions {
+    revisions: Vec<(Revision, String)>,
+    broken: &'static str,
+}
+
+#[async_trait]
+impl Revisions for MemoryRevisions {
+    async fn walk(&self, walk: &Walk) -> Result<Vec<Revision>, ApiError> {
+        if self.broken == "revisions" {
+            return Err(ApiError::new(ErrorCode::QueryTooComplex, "too many"));
+        }
+        let mut read = Vec::new();
+        walk.run(|id| {
+            assert!(!read.contains(&id.to_string()), "{id} is read twice");
+            read.push(id.to_string());
+            let found = self.revisions.iter().find(|(r, _)| r.rev_id == id);
+            Ok(found.map(|(r, _)| r.clone()))
+        })
+    }
+
+    async fn find(&self, prefix: &str) -> Result<Vec<Revision>, ApiError> {
+        let all = self.revisions.iter().map(|(r, _)| r);
+        let found = all.filter(|r| r.rev_id.starts_with(prefix));
+        Ok(found.cloned().collect())
+    }
+
+    async fn contents(&self, revisions: &[Revision]) -> Result<Vec<String>, ApiError> {
+        if self.broken == "contents" {
+            return Err(ApiError::internal("no contents"));
+        }
+        let text = |revision: &Revision| {
+            let mut all = self.revisions.iter();
+            let (_, text) = all.find(|(r, _)| r.rev_id == revision.rev_id).unwrap();
+            text.clone()
+        };
+        Ok(revisions.iter().map(text).collect())
+    }
+}
+
+#[async_trait]
+impl DocumentBackend for Memory {
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    async fn document(&self, id: &str, want: Selection) -> Result<Option<DocumentState>, ApiError> {
+        if self.broken == "document" {
+            return Err(ApiError::new(ErrorCode::Forbidden, "not yours"));
+        }
+        let index = id.strip_prefix("doc-").and_then(|n| n.parse().ok());
+        Ok(index.and_then(|index| self.state(index, want)))
+    }
+
+    async fn default_document(&self, want: Selection) -> Result<Option<DocumentState>, ApiError> {
+        Ok(self.state(0, want))
+    }
+
+    async fn documents(&self, want: Selection) -> Result<Vec<DocumentState>, ApiError> {
+        assert!(self.capabilities.workspace);
+        let count = self.documents.lock().unwrap().len();
+        Ok((0..count).filter_map(|i| self.state(i, want)).collect())
+    }
+
+    fn log(&self, message: &str) {
+        self.log.lock().unwrap().push(message.to_string());
+    }
+}
+
+struct Server {
+    backend: Arc<Memory>,
+    schema: Schema<Query, EmptyMutation, EmptySubscription>,
+}
+
+impl Server {
+    fn new(backend: Memory) -> Self {
+        let backend = Arc::new(backend);
+        let schema = Schema::build(Query::default(), EmptyMutation, EmptySubscription)
+            .data::<Backend>(backend.clone())
+            .finish();
+        Server { backend, schema }
+    }
+
+    fn with(capabilities: Capabilities) -> Self {
+        Server::new(Memory {
+            capabilities,
+            ..Memory::default()
+        })
+    }
+}
+
+#[async_trait]
+impl TestServer for Server {
+    async fn add(&self, document: TestDocument) -> Option<String> {
+        let mut documents = self.backend.documents.lock().unwrap();
+        documents.push(document);
+        Some(format!("doc-{}", documents.len() - 1))
+    }
+
+    async fn execute(&self, query: &str, variables: Value) -> Value {
+        let request = Request::new(query).variables(Variables::from_json(variables));
+        serde_json::to_value(self.schema.execute(request).await).unwrap()
+    }
+}
+
+mod with_nothing_else {
+    crate::behavior_tests!(super::Server::with(super::Capabilities::default()));
+}
+
+mod with_everything {
+    use super::Capabilities;
+
+    crate::behavior_tests!(super::Server::with(Capabilities {
+        sync: true,
+        workspace: true,
+        remotes: true,
+        assets_by_revision: true,
+    }));
+}
+
+/// What `query` gives if the backend can't read `broken`: the data, and the messages of
+/// the errors.
+async fn with_broken(broken: &'static str, query: &str) -> (Value, Vec<String>) {
+    let server = Server::new(Memory::broken(broken));
+    let mut document = TestDocument::new("# One\n");
+    document.annotations = vec![json!({ "id": "c1", "type": "comment" })];
+    server.add(document).await;
+    let mut response = server.execute(query, json!({})).await;
+    let errors = response["errors"].as_array().cloned().unwrap_or_default();
+    let messages = errors
+        .iter()
+        .map(|e| e["message"].as_str().unwrap().to_string());
+    (response["data"].take(), messages.collect())
+}
+
+#[tokio::test]
+async fn a_part_that_cannot_be_read_is_null_and_keeps_the_rest() {
+    for (broken, field) in [
+        ("writesAs", "writesAs { name }"),
+        ("contributors", "contributors { id }"),
+        ("annotations", "comments { id }"),
+        ("annotations", "suggestions { id }"),
+        ("share", "share { shared }"),
+        ("syncStatus", "syncStatus { state }"),
+        ("revisions", "revisions { id }"),
+        ("contents", "revisions { id content }"),
+    ] {
+        let query = format!("{{ document(id: \"doc-0\") {{ head x: {field} title }} }}");
+        let (data, errors) = with_broken(broken, &query).await;
+        assert_eq!(errors.len(), 1, "{field}: {errors:?}");
+        let document = &data["document"];
+        assert_eq!(document["title"], "One", "{field}");
+        // Null, and not left out.
+        assert_eq!(document.get("x"), Some(&Value::Null), "{field}: {document}");
+    }
+}
+
+#[tokio::test]
+async fn a_document_that_cannot_be_read_is_null() {
+    for (broken, field, message) in [
+        ("document", "head", "not yours"),
+        (
+            "content",
+            "content",
+            "the server didn't load what the query asks for",
+        ),
+        ("revisions", "revisionCount", "too many"),
+    ] {
+        let query = format!("{{ document(id: \"doc-0\") {{ id {field} }} }}");
+        let (data, errors) = with_broken(broken, &query).await;
+        assert_eq!(data, json!({ "document": null }), "{field}");
+        assert_eq!(errors, [message]);
+    }
+    // The part isn't needed here.
+    let query = "{ defaultDocument { id } document(id: \"doc-0\") { id } }";
+    let (data, errors) = with_broken("content", query).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(data["defaultDocument"], json!({ "id": "doc-0" }));
+
+    // And a list goes on without it.
+    let query = "{ workspaceDocuments { revisionCount } }";
+    let (data, errors) = with_broken("revisions", query).await;
+    assert_eq!(data, json!({ "workspaceDocuments": [] }));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn what_is_left_out_is_logged() {
+    let server = Server::with(Capabilities::default());
+    let mut document = TestDocument::new("text\n");
+    document.annotations = vec![
+        json!({ "id": "c1", "type": "comment" }),
+        json!({ "id": "s1", "type": "suggestion" }),
+    ];
+    let id = server.add(document).await;
+    let query = "query($id: ID!) { document(id: $id) { comments { id } suggestions { id } } }";
+    server.execute(query, json!({ "id": id })).await;
+    let mut log = server.backend.log.lock().unwrap().clone();
+    log.sort();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(log[0].starts_with("document doc-0: left out comment \"c1\": missing field"));
+    assert!(log[1].starts_with("document doc-0: left out suggestion \"s1\": missing field"));
+}
+
+#[tokio::test]
+async fn a_history_with_a_gap_is_an_error() {
+    let server = Server::with(Capabilities::default());
+    let mut document = TestDocument::new("one\n");
+    let first = document.head().to_string();
+    let second = document.commit(&[&first], "second", "two\n");
+    document.revisions.remove(0);
+    let id = server.add(document).await;
+    let query = "query($id: ID!, $since: String) { document(id: $id) {
+        first: revisions(first: 1) { id }
+        all: revisions(since: $since) { id }
+    } }";
+    for since in [Value::Null, json!(second)] {
+        let variables = json!({ "id": id, "since": since });
+        let response = server.execute(query, variables).await;
+        let expected = json!({ "first": [{ "id": second }], "all": null });
+        assert_eq!(response["data"]["document"], expected);
+        let error = &response["errors"][0];
+        assert_eq!(
+            error["message"],
+            format!("revision {first} is missing from the document")
+        );
+        // Not the client's mistake.
+        assert!(error["extensions"].get("code").is_none(), "{error}");
+    }
+}

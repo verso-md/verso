@@ -31,9 +31,10 @@ If you add, update or remove a dependency in `Cargo.lock` or `ui/package-lock.js
 
 ## Workspace layout
 
-verso is a Cargo workspace with two Rust crates plus a Svelte SPA:
+verso is a Cargo workspace with three Rust crates plus a Svelte SPA:
 
 - `crates/verso-core/` — shared library: canonicalization, objects, on-disk store, 3-way merge, anchor re-anchoring
+- `crates/verso-api/` — the document API as GraphQL resolvers, for `verso serve`, the daemon and other servers
 - `crates/verso-cli/` — the `verso` CLI binary
 - `ui/` — Svelte 5 + Vite SPA (embedded into the CLI binary from `ui/dist` at compile time)
 - `spec/verso-spec.md` — document format specification

@@ -157,7 +157,7 @@ stage-cli-ui:
     test -f ui/dist/index.html || (echo "ui/dist is not built; run: just ui-build" >&2; exit 1)
     rsync -a --delete --exclude='*.map' --exclude=.inputs-hash ui/dist/ crates/verso-cli/ui-dist/
 
-# Dry-run the crates.io publish of verso-core and verso-cli (needs `just ui-build` first).
+# Dry-run the crates.io publish of verso-core, verso-api and verso-cli (needs `just ui-build` first).
 #
 # `--dry-run` doesn't apply crates.io's 10 MB upload limit, so this checks the
 # .crate sizes itself and fails above 8 MB, leaving headroom for the real publish.
@@ -165,8 +165,8 @@ publish-check: stage-cli-ui
     #!/usr/bin/env bash
     set -euo pipefail
     # Remove old .crate files so the size check below only sees this run's.
-    find target/package -name 'verso-c*-*.crate' -delete 2>/dev/null || true
-    cargo publish --dry-run --locked --allow-dirty -p verso-core -p verso-cli
+    find target/package -name 'verso-*.crate' -delete 2>/dev/null || true
+    cargo publish --dry-run --locked --allow-dirty -p verso-core -p verso-api -p verso-cli
     limit=$((8 * 1024 * 1024))
     found=0
     while IFS= read -r crate; do
@@ -177,7 +177,7 @@ publish-check: stage-cli-ui
             echo "error: $crate is over 8 MB; crates.io rejects uploads over 10 MB" >&2
             exit 1
         fi
-    done < <(find target/package -name 'verso-c*-*.crate')
+    done < <(find target/package -name 'verso-*.crate')
     if [ "$found" = 0 ]; then
         echo "error: no .crate files found under target/package after the dry run" >&2
         exit 1

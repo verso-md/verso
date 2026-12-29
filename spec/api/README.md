@@ -2,7 +2,7 @@
 
 [`verso.graphqls`](verso.graphqls) describes the API for reading, editing and reviewing documents: what the web page needs from a server, and what a client or server in another language can build against.
 
-**This is a draft.** No server has all of it yet. The web page still uses the REST routes listed below, and the local daemon has `capabilities` and `documentEvents` in a smaller form. The document format and the sync protocol don't depend on it.
+**This is a draft.** No server has all of it yet. `verso serve` and the local daemon have the queries, except those for syncing, and the daemon has `documentEvents` in a smaller form. They have no mutations of this API yet. The web page still uses the REST routes listed below. The document format and the sync protocol don't depend on it.
 
 ## One schema in two files
 
@@ -13,6 +13,12 @@
 - **Sync doesn't change.** Its operations keep their names and types, so clients that sync today keep working.
 - **It has an endpoint of its own.** Names such as `Document` and `Comment` would clash in a larger graph, so this schema isn't meant to be merged into one.
 - **The operations are at `{url}/graphql`,** as for sync: `POST` for queries and mutations, and a WebSocket with the `graphql-transport-ws` subprotocol for subscriptions.
+
+## In Rust
+
+The crate [`verso-api`](../../crates/verso-api) has resolvers for this schema. A server brings its storage, as a `DocumentBackend`. `verso serve` and the daemon use the crate, and tests check that what they serve is the same as in `verso.graphqls`. For now it can only read documents.
+
+With the feature `testing`, the crate has behavior tests that any server can run against itself, also one that doesn't use the crate otherwise.
 
 ## Rules for servers
 

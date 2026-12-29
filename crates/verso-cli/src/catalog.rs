@@ -519,7 +519,7 @@ impl Details {
         });
 
         Ok(Details {
-            title: content.as_deref().and_then(serve::title_of),
+            title: content.as_deref().and_then(verso_api::title_of),
             head,
             dirty,
             comments_digest: comments.as_deref().map(compute_comments_digest),

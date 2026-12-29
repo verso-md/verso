@@ -30,6 +30,8 @@ path = "src/main.rs"
 
 [dependencies]
 verso-core = { workspace = true }
+verso-api = { workspace = true }
+async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 serde = { version = "1", features = ["derive"] }
@@ -56,7 +58,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "fs", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7", features = ["cors", "set-header"] }
-# The daemon's /graphql. Defaults off: they add GraphiQL, dynamic schemas and
+# /graphql of `verso serve` and the daemon. Defaults off: they add GraphiQL, dynamic schemas and
 # an email validator. async-graphql-axum isn't needed: axum's `Json` takes the
 # requests, with its body limit, and `http::WebSocket` here does the protocol.
 async-graphql = { version = "7", default-features = false }
@@ -87,6 +89,7 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled"] 
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 
 [dev-dependencies]
+verso-api = { workspace = true, features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }
 # The version axum's `ws` uses, as a client for the daemon's WebSockets.
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

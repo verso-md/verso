@@ -12,7 +12,7 @@ use axum::{
 };
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,7 @@ use crate::catalog::Stamp;
 use crate::guard::{self, Guard, ServerKind, Sessions};
 use crate::index;
 use crate::watch::{is_store_noise, DirWatch, DirWatcher};
+use verso_api::{Selection, SyncStatusState, Walk};
 use verso_core::assets::{references, without_dot_segments};
 use verso_core::canon;
 use verso_core::http_neg::{
@@ -31,6 +32,8 @@ use verso_core::http_neg::{
 use verso_core::identity::{BodyIdentity, RejectBody, RequestIdentity};
 use verso_core::objects::{self, Anchor, Contributor, Revision};
 use verso_core::store::Store;
+
+pub(crate) mod document_api;
 
 // Set by build.rs: `ui/dist` in the repo, or `ui-dist/` in a packaged crate.
 static UI_DIST: Dir<'_> = include_dir!("$VERSO_UI_DIST");
@@ -714,6 +717,30 @@ impl DocRegistry {
         self.default.as_ref()
     }
 
+    /// Whether `/` is the document list. A `--workspace` tree has no one
+    /// document to stand for, unless it only has one, which leaves nothing to
+    /// list.
+    fn has_list_at_root(&self) -> bool {
+        self.scope == ServeScope::Workspace && self.docs.read().unwrap().len() > 1
+    }
+
+    /// The document whose page is at `/`, if there is always one.
+    fn doc_at_root(&self) -> Option<&Arc<DocRuntime>> {
+        self.default_doc().filter(|_| !self.has_list_at_root())
+    }
+
+    /// The documents of the document list, in the daemon after a
+    /// [`Self::refresh`]. None when serving a single document, which is how the
+    /// UI tells there is no list to show.
+    fn workspace_docs(&self) -> Result<Vec<Arc<DocRuntime>>> {
+        match self.scope {
+            ServeScope::Single => return Ok(Vec::new()),
+            ServeScope::Daemon => self.refresh()?,
+            ServeScope::Folder | ServeScope::Workspace => {}
+        }
+        Ok(self.listed())
+    }
+
     fn is_default(&self, doc: &DocRuntime) -> bool {
         self.default_doc()
             .is_some_and(|d| d.local_id == doc.local_id)
@@ -1044,7 +1071,7 @@ fn doc_routes() -> Router<Arc<DocRegistry>> {
         .route("/ws", get(ws_handler))
 }
 
-/// Every route but `/auth`, with no access checks: serve it through
+/// Every route but `/auth` and `/graphql`, with no access checks: serve it through
 /// [`guard::protect`].
 pub(crate) fn build_router(registry: Arc<DocRegistry>) -> Router {
     Router::new()
@@ -1062,6 +1089,12 @@ pub(crate) fn build_router(registry: Arc<DocRegistry>) -> Router {
         .route("/d/{local_id}/{*rest}", get(serve_doc_subpath))
         .fallback(get(serve_spa))
         .with_state(registry)
+}
+
+/// [`build_router`], with the document API at `/graphql`. The daemon has that along
+/// with its own (see [`crate::graphql`]).
+fn build_serve_router(registry: Arc<DocRegistry>) -> Router {
+    build_router(registry.clone()).merge(document_api::router(registry))
 }
 
 /// `GET /health`: which kind of verso server this is, so `verso open` can tell
@@ -1239,7 +1272,7 @@ pub async fn start(
         sessions = Some((token, Arc::new(auth)));
     }
     let app = guard::protect(
-        build_router(registry),
+        build_serve_router(registry),
         Guard {
             kind: ServerKind::Serve,
             port: bound_port,
@@ -1320,6 +1353,19 @@ struct RevisionResponse {
     message: Option<String>,
     created_at: String,
     content_hash: String,
+}
+
+impl From<Revision> for RevisionResponse {
+    fn from(rev: Revision) -> Self {
+        RevisionResponse {
+            rev_id: rev.rev_id,
+            parents: rev.parents,
+            contributor: rev.contributor,
+            message: rev.message,
+            created_at: rev.created_at,
+            content_hash: rev.content_hash,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -2637,37 +2683,35 @@ fn build_revision_detail_response(store: &Store, id: &str) -> Result<RevisionDet
     run_blocking_store(|| {
         let _guard = store.read_lock()?;
         let rev = resolve_revision(store, id)?;
-        let content_bytes = store.read_object(&rev.content_hash)?;
-        let content = String::from_utf8(content_bytes).context("content is not valid UTF-8")?;
-
+        let content = document_api::revision_content(store, &rev)?;
         Ok(RevisionDetailResponse {
-            revision: RevisionResponse {
-                rev_id: rev.rev_id,
-                parents: rev.parents,
-                contributor: rev.contributor,
-                message: rev.message,
-                created_at: rev.created_at,
-                content_hash: rev.content_hash,
-            },
+            revision: rev.into(),
             content,
         })
     })
 }
 
 async fn get_contributors(Doc(doc): Doc) -> Result<Json<Vec<Contributor>>, AppError> {
-    let contributors = run_blocking_store(|| doc.store.read_contributors())?;
-    Ok(Json(contributors))
+    let want = Selection {
+        contributors: true,
+        ..Selection::default()
+    };
+    let state = run_blocking_store(|| document_api::read_document(&doc, want))?;
+    Ok(Json(state.contributors.expect("asked for")?))
+}
+
+/// The comments and suggestions of `doc`, and its `HEAD`.
+fn read_annotations(doc: &DocRuntime) -> Result<(Vec<serde_json::Value>, Option<String>)> {
+    let want = Selection {
+        annotations: true,
+        ..Selection::default()
+    };
+    let state = run_blocking_store(|| document_api::read_document(doc, want))?;
+    Ok((state.annotations.expect("asked for")?, state.head))
 }
 
 async fn get_comments(Doc(doc): Doc) -> impl IntoResponse {
-    let store = &doc.store;
-    let res = run_blocking_store(|| -> Result<(Vec<serde_json::Value>, Option<String>)> {
-        let _guard = store.read_lock()?;
-        let comments = store.read_comments()?;
-        let head = store.read_head().ok().flatten();
-        Ok((comments, head))
-    });
-    match res {
+    match read_annotations(&doc) {
         Err(e) => AppError(e).into_response(),
         Ok((comments, head)) => {
             let mut resp = Json(comments).into_response();
@@ -2706,16 +2750,9 @@ fn has_remote(store: &Store) -> Result<bool> {
     run_blocking_store(|| Ok(!store.read_config()?.remotes.is_empty()))
 }
 
-fn share_info(store: &Store) -> Result<ShareInfo> {
-    let shared = has_remote(store)?;
-    Ok(ShareInfo {
-        shared,
-        command: (!shared).then(|| share_command(store)),
-    })
-}
-
 async fn get_share(Doc(doc): Doc) -> Result<Json<ShareInfo>, AppError> {
-    Ok(Json(share_info(&doc.store)?))
+    let verso_api::ShareInfo { shared, command } = document_api::share_info(&doc.store)?;
+    Ok(Json(ShareInfo { shared, command }))
 }
 
 /// Push `store` to its `origin` remote (the Share button).
@@ -2919,7 +2956,7 @@ async fn post_comment(
 // ---------------------------------------------------------------------------
 
 async fn get_suggestions(Doc(doc): Doc) -> Result<Json<Vec<serde_json::Value>>, AppError> {
-    let all = run_blocking_store(|| doc.store.read_comments())?;
+    let (all, _) = read_annotations(&doc)?;
     let suggestions: Vec<_> = all
         .into_iter()
         .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("suggestion"))
@@ -3854,30 +3891,21 @@ async fn resolve_comment(
 async fn get_workspace(
     State(registry): State<Arc<DocRegistry>>,
 ) -> Result<Json<Vec<WorkspaceDocEntry>>, AppError> {
-    if registry.scope == ServeScope::Single {
-        return Ok(Json(Vec::new()));
-    }
-    let is_daemon = registry.scope == ServeScope::Daemon;
     let entries = spawn_blocking(move || -> Result<Vec<WorkspaceDocEntry>> {
-        if is_daemon {
-            registry.refresh()?;
-        }
+        let is_daemon = registry.scope == ServeScope::Daemon;
         let mut entries: Vec<WorkspaceDocEntry> = Vec::new();
 
-        for doc in registry.listed() {
+        for doc in registry.workspace_docs()? {
             let content = match doc.store.read_working_copy() {
                 // One unreadable file must not hide the user's other documents.
                 Err(_) if is_daemon => String::new(),
                 content => content?,
             };
-            let filename = format!("{}.md", doc.store.stem);
-            let title = title_of(&content).unwrap_or_else(|| filename.clone());
-
             entries.push(WorkspaceDocEntry {
                 local_id: doc.local_id.clone(),
                 path: doc.path.clone(),
-                title,
-                filename,
+                title: document_api::title(&doc.store, &content),
+                filename: document_api::filename(&doc.store),
                 default: registry.is_default(&doc),
             });
         }
@@ -3892,35 +3920,27 @@ async fn get_workspace(
 // Shared response builders
 // ---------------------------------------------------------------------------
 
-/// A document's title: its first `# ` heading.
-pub(crate) fn title_of(content: &str) -> Option<String> {
-    let line = content.lines().find(|l| l.starts_with("# "))?;
-    Some(line.trim_start_matches("# ").to_string())
-}
-
 fn build_doc_response(doc: &DocRuntime) -> Result<DocResponse> {
-    let store = &doc.store;
+    let want = Selection {
+        content: true,
+        title: true,
+        ..Selection::default()
+    };
     run_blocking_store(|| {
         // An unreadable config means no configured author here, and the write
         // handlers fail. The page only says that they did, so say why on
-        // stderr. Before taking the lock, as this can run `git`.
-        let author = ok_or_warn(find_author(store))
+        // stderr.
+        let author = ok_or_warn(find_author(&doc.store))
             .flatten()
-            .map(|found| doc_author(store, found));
-        let _guard = store.read_lock()?;
-        let content = store.read_working_copy()?;
-        let head = store.read_head()?;
-        let filename = format!("{}.md", store.stem);
-
-        let title = title_of(&content).unwrap_or_else(|| filename.clone());
-
+            .map(|found| doc_author(&doc.store, found));
+        let state = document_api::read_document(doc, want)?;
         Ok(DocResponse {
-            local_id: doc.local_id.clone(),
+            local_id: state.id,
             path: doc.path.clone(),
-            content,
-            head,
-            filename,
-            title,
+            content: state.content.expect("asked for"),
+            head: state.head,
+            filename: state.filename,
+            title: state.title.expect("asked for"),
             author,
         })
     })
@@ -3929,34 +3949,9 @@ fn build_doc_response(doc: &DocRuntime) -> Result<DocResponse> {
 fn build_revisions_response(store: &Store) -> Result<Vec<RevisionResponse>> {
     run_blocking_store(|| {
         let _guard = store.read_lock()?;
-        let head = store.read_head()?;
-        let mut revisions = Vec::new();
-
-        if let Some(head_id) = head {
-            let mut visited = HashSet::new();
-            let mut queue = VecDeque::new();
-            queue.push_back(head_id);
-
-            while let Some(rev_id) = queue.pop_front() {
-                if !visited.insert(rev_id.clone()) {
-                    continue;
-                }
-                let rev = store.read_revision(&rev_id)?;
-                for parent in &rev.parents {
-                    queue.push_back(parent.clone());
-                }
-                revisions.push(RevisionResponse {
-                    rev_id: rev.rev_id,
-                    parents: rev.parents,
-                    contributor: rev.contributor,
-                    message: rev.message,
-                    created_at: rev.created_at,
-                    content_hash: rev.content_hash,
-                });
-            }
-        }
-
-        Ok(revisions)
+        let walk = Walk::from_head(store.read_head()?.as_deref());
+        let revisions = document_api::walk_revisions(store, &walk)?;
+        Ok(revisions.into_iter().map(Into::into).collect())
     })
 }
 
@@ -4034,108 +4029,22 @@ struct SyncStatusResponse {
 }
 
 async fn get_sync_status(Doc(doc): Doc) -> impl IntoResponse {
-    let mut snapshot = doc.sync.read().await.clone();
-    if doc.changes.is_some() {
-        // In the daemon, whether it syncs can change at any time.
-        let is_synced = doc.is_background_synced.load(Ordering::Relaxed);
-        if !is_synced {
-            snapshot = SyncStatus::Disabled { reason: None };
-        } else if matches!(snapshot, SyncStatus::Disabled { .. }) {
-            snapshot = SyncStatus::Idle {
-                interval_millis: 0,
-                last_sync_at: None,
-                last_event: None,
-            };
-        }
-    }
-    // Preserve read_head errors so the handler can surface them as state=error
-    // instead of silently reporting local_head=null with a misleading state.
-    let local_head_result = run_blocking_store(|| doc.store.read_head());
-    let local_head = local_head_result.as_ref().ok().and_then(|h| h.clone());
-    let remote_head = doc.remote_head.lock().await.clone();
-
-    let (enabled, base_state, last_synced_at, error): (
-        bool,
-        &'static str,
-        Option<String>,
-        Option<String>,
-    ) = match &snapshot {
-        SyncStatus::Disabled { .. } => (false, "disabled", None, None),
-        SyncStatus::Idle { last_sync_at, .. } => (true, "synced", last_sync_at.clone(), None),
-        SyncStatus::Synced { last_sync_at, .. } => (true, "synced", last_sync_at.clone(), None),
-        SyncStatus::Error {
-            last_sync_at,
-            message,
-            ..
-        } => (true, "error", last_sync_at.clone(), Some(message.clone())),
-        // "behind" even if there are local commits to push too: they wait
-        // for the remote's revisions. `error` says what to do about it.
-        SyncStatus::RemoteAhead {
-            last_sync_at,
-            message,
-            ..
-        } => (true, "behind", last_sync_at.clone(), Some(message.clone())),
-        SyncStatus::Conflict {
-            last_sync_at,
-            message,
-            ..
-        } => (
-            true,
-            "conflict",
-            last_sync_at.clone(),
-            Some(message.clone()),
-        ),
-    };
-
-    // When sync is healthy (no error/conflict/disabled), refine the state to
-    // "ahead"/"behind" based on head comparison so polling clients can detect
-    // unpushed local commits or unpulled remote updates between sync ticks.
-    let (state_str, error) = if base_state == "synced" {
-        // A corrupted or unreadable HEAD trumps any derived ahead/behind signal —
-        // surface it as an error so callers don't act on a stale-looking "synced".
-        if let Err(e) = &local_head_result {
-            ("error", Some(format!("failed to read local HEAD: {:#}", e)))
-        } else {
-            match (&local_head, &remote_head) {
-                // No remote head observed yet (sync just started / no pulls yet):
-                // fall back to the base state rather than inventing ahead/behind.
-                (_, None) => ("synced", error),
-                // Fresh local document (no commits) but remote has a head:
-                // local is strictly behind until a pull brings it up to date.
-                (None, Some(_)) => ("behind", error),
-                (Some(l), Some(r)) if l == r => ("synced", error),
-                (Some(l), Some(r)) => {
-                    // Sequential ancestor checks: only walk the second direction
-                    // if the first didn't already classify the relationship.
-                    // Distinguish "ancestor check failed" (report error) from
-                    // "genuinely diverged" (transient — pull will merge).
-                    match crate::cli::is_ancestor(&doc.store, r, l) {
-                        Ok(true) => ("ahead", error),
-                        Ok(false) => match crate::cli::is_ancestor(&doc.store, l, r) {
-                            Ok(true) => ("behind", error),
-                            Ok(false) => {
-                                // Divergent; the next pull tick will merge or conflict.
-                                // Report as ahead so clients know local has unpushed work.
-                                ("ahead", error)
-                            }
-                            Err(e) => ("error", Some(format!("ancestor check failed: {:#}", e))),
-                        },
-                        Err(e) => ("error", Some(format!("ancestor check failed: {:#}", e))),
-                    }
-                }
-            }
-        }
-    } else {
-        (base_state, error)
-    };
-
+    let local_head = run_blocking_store(|| doc.store.read_head());
+    let status = document_api::sync_status(&doc, local_head).await;
     Json(SyncStatusResponse {
-        enabled,
-        local_head,
-        remote_head,
-        state: state_str,
-        last_synced_at,
-        error,
+        enabled: status.enabled,
+        local_head: status.local_head,
+        remote_head: status.remote_head,
+        state: match status.state {
+            SyncStatusState::Disabled => "disabled",
+            SyncStatusState::Synced => "synced",
+            SyncStatusState::Ahead => "ahead",
+            SyncStatusState::Behind => "behind",
+            SyncStatusState::Conflict => "conflict",
+            SyncStatusState::Error => "error",
+        },
+        last_synced_at: status.last_synced_at,
+        error: status.error,
     })
 }
 
@@ -5524,13 +5433,7 @@ async fn serve_spa(
         };
     }
 
-    // A `--workspace` tree has no one document to stand for, so its root is
-    // the document list. (A lone document has nothing to list, so it stays
-    // at `/`.)
-    if registry.scope == ServeScope::Workspace
-        && uri.path() == "/"
-        && registry.docs.read().unwrap().len() > 1
-    {
+    if uri.path() == "/" && registry.has_list_at_root() {
         return Redirect::to("/home").into_response();
     }
 
@@ -5619,12 +5522,11 @@ fn json_response(doc: &DocRuntime, uri: &axum::http::Uri) -> Result<Response> {
     };
     let revision = build_revision_detail_response(&doc.store, &rev)?;
     let rev_id = revision.revision.rev_id.clone();
-    let filename = format!("{}.md", doc.store.stem);
     let response = NamedRevisionResponse {
         local_id: doc.local_id.clone(),
         path: doc.path.clone(),
-        title: title_of(&revision.content).unwrap_or_else(|| filename.clone()),
-        filename,
+        title: document_api::title(&doc.store, &revision.content),
+        filename: document_api::filename(&doc.store),
         revision,
     };
     Ok(([(REVISION_HEADER, rev_id)], Json(response)).into_response())
@@ -5721,27 +5623,7 @@ fn resolve_revision(store: &Store, prefix: &str) -> Result<Revision> {
         return Err(RevisionLookupError::Invalid(prefix.to_string()).into());
     }
 
-    // objects/ also holds content blobs, so a name only counts if it parses
-    // as a revision. Otherwise a content hash would 500 in read_revision, and
-    // a blob sharing a prefix with a revision would make the prefix ambiguous.
-    let read = |name: &str| store.read_revision(name).ok();
-
-    if prefix.len() == 64 {
-        return read(prefix)
-            .ok_or_else(|| RevisionLookupError::NotFound(prefix.to_string()).into());
-    }
-
-    let mut matches = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir(store.verso_dir().join("objects")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(prefix) {
-                matches.extend(read(&name));
-            }
-        }
-    }
-
+    let matches = document_api::find_revisions(store, prefix);
     match matches.len() {
         0 => Err(RevisionLookupError::NotFound(prefix.to_string()).into()),
         1 => Ok(matches.into_iter().next().unwrap()),

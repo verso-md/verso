@@ -4,15 +4,16 @@
 
 ## Repository Structure
 
-Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is a separate, closed-source project that implements `spec/verso-protocol.md`:
+Cargo workspace with three crates + a Svelte SPA. The hosted server (`vso.pub`) is a separate, closed-source project that implements `spec/verso-protocol.md`:
 
 - `spec/verso-spec.md` — document format specification
 - `spec/CHANGES.md` — change history of the format specification
 - `spec/verso-protocol.md` — sync protocol (GraphQL wire protocol, authorization, live sessions)
 - `spec/sync.graphql` — the sync schema, identical to the block in protocol §3.2 (tests check both, and the CLI's requests against it)
-- `spec/api/` — draft of the document API as a GraphQL schema that extends `sync.graphql`, and its rules (tests check that it is valid, fits the daemon's schema and covers the routes of `verso serve`)
+- `spec/api/` — draft of the document API as a GraphQL schema that extends `sync.graphql`, and its rules (tests check that it is valid, that what `verso serve` and the daemon serve is the same, and that it covers the routes of `verso serve`)
 - `spec/verso-cli.md` — CLI reference (commands, config, exit codes)
 - `crates/verso-core/` — shared library (canon, objects, store, merge, reanchor, blocks)
+- `crates/verso-api/` — the document API (`spec/api/`) as GraphQL resolvers over any storage
 - `crates/verso-cli/` — CLI binary (`verso` command)
 - `ui/` — Svelte 5 + Vite SPA (viewer/editor, embedded into CLI)
 
@@ -34,9 +35,20 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/save.rs`, `src/edit.rs` — Saving an edit made against an older revision, and targeted edits
 - `src/slug.rs` — Heading anchor IDs (GitHub-style slugs), shared by hosted servers and `verso validate`
 
+### verso-api
+Has only the queries so far. It must not depend on `verso-cli`: servers in other repos use it.
+- `src/backend.rs` — `DocumentBackend`, what a server implements, and `DocumentState`, one document at one moment
+- `src/query.rs` — The resolvers. Load everything that can't be null before returning its object (see the comment there)
+- `src/types.rs` — The types of the schema. Their doc comments are served, and must be the same as in `verso.graphqls`
+- `src/records.rs` — Comments and suggestions as stored, and what is filled in or left out
+- `src/history.rs` — `Walk`, which revisions to list and in which order; REST uses it too
+- `src/testing.rs` — Behavior tests for any server, at the level of GraphQL requests. Add a case here for each rule of the API, and to the list in `behavior_tests!`
+- `src/memory.rs` — A backend for the crate's own tests
+
 ### verso-cli
 - `src/cli.rs` — Clap CLI for every command (`verso --help` lists them)
 - `src/serve.rs` — `verso serve`: the document HTTP and WebSocket API, and the embedded SPA
+- `src/serve/document_api.rs` — The working copy as a backend for `verso-api`, and `/graphql` of `verso serve`; the REST routes read documents through it too
 - `src/daemon.rs` — The local daemon behind `verso open` and `verso daemon`
 - `src/guard.rs` — Host, origin, token and session checks for both local servers
 - `src/consent.rs` — Which remotes the daemon may contact and upload to, as the user decided
@@ -52,7 +64,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 - `src/error_code.rs` — The sync server error codes the CLI acts on; each must be listed in protocol §3.4
 - `src/remote_api.rs` — Every GraphQL operation the CLI sends to a sync server; tests check them, and the variables sent, against `spec/sync.graphql`
 - `src/terminal.rs` — `printable`, for printing text from documents without the characters a terminal acts on
-- `src/graphql.rs` — The daemon's `/graphql` schema and WebSocket transport
+- `src/graphql.rs` — The daemon's `/graphql`: its own schema merged with the document API's, and the WebSocket transport
 - `src/licenses.rs` — `verso licenses`: prints `THIRD-PARTY-NOTICES.txt`, which `just notices` generates (`scripts/notices/`)
 - `src/main.rs` — Entry point
 
@@ -129,7 +141,7 @@ Before opening a PR, verify — don't assume. If you can't do one of these, say 
 Open an issue before changing anything under `spec/`, or the canonicalization, object ID or merge
 logic (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-Changes under `crates/verso-core/`, `spec/`, or any dependency manifest (`Cargo.toml`,
+Changes under `crates/verso-core/`, `crates/verso-api/`, `spec/`, or any dependency manifest (`Cargo.toml`,
 `Cargo.lock`, `ui/package.json`, `ui/package-lock.json`) need an **independent** review before
 merge. For outside contributions that means a maintainer's; `.github/CODEOWNERS` requests it. A
 maintainer's own change needs a review by someone else, or by a separate review agent that didn't

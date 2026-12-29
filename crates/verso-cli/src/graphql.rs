@@ -1,10 +1,11 @@
 //! The daemon's GraphQL API: `/graphql`, over HTTP `POST` and, with the
 //! `graphql-transport-ws` subprotocol, WebSocket. Both go through
-//! [`crate::guard`] like every other route. What it reports is in
-//! [`crate::catalog`].
+//! [`crate::guard`] like every other route. It has the queries of the document
+//! API (`verso-api`), for the documents in the index, and the daemon's own, whose
+//! answers are in [`crate::catalog`].
 
 use async_graphql::http::{WebSocketProtocols, WsMessage};
-use async_graphql::{Context, Enum, Object, Schema, SimpleObject, Subscription, ID};
+use async_graphql::{Context, Enum, MergedObject, Object, Schema, SimpleObject, Subscription, ID};
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket},
@@ -27,8 +28,9 @@ use crate::catalog::{
 use crate::coordinator::Coordinator;
 use crate::guard::Sessions;
 use crate::index;
-use crate::serve::{spawn_blocking, DocMessage, DocMessages, DocRegistry};
+use crate::serve::{document_api, spawn_blocking, DocMessage, DocMessages, DocRegistry};
 use crate::sync::{DiscardedText, HeadChange, LastSync, SyncState};
+use verso_api::{Backend, CapabilityFields, DocumentQuery};
 
 const PROTOCOL: &str = "graphql-transport-ws";
 
@@ -46,12 +48,22 @@ pub(crate) struct Process {
 /// session or (with `--no-auth`) nothing.
 struct HasToken(bool);
 
-type DaemonSchema = Schema<Query, Mutation, Subscriptions>;
+pub(crate) type DaemonSchema = Schema<Query, Mutation, Subscriptions>;
 
 /// The schema as text, to compare it with the document API in `spec/api/`.
 #[cfg(test)]
 pub(crate) fn sdl() -> String {
-    Schema::build(Query, Mutation, Subscriptions).finish().sdl()
+    Schema::build(Query::default(), Mutation, Subscriptions)
+        .finish()
+        .sdl()
+}
+
+/// The daemon's schema with only the document API working, to test that.
+#[cfg(test)]
+pub(crate) fn with_backend(backend: Backend) -> DaemonSchema {
+    Schema::build(Query::default(), Mutation, Subscriptions)
+        .data(backend)
+        .finish()
 }
 
 /// `/graphql`, with no access checks: serve it through
@@ -63,8 +75,9 @@ pub(crate) fn router(
     catalog: Arc<Catalog>,
     coordinator: Arc<Coordinator>,
 ) -> Router {
-    let schema = Schema::build(Query, Mutation, Subscriptions)
+    let schema = Schema::build(Query::default(), Mutation, Subscriptions)
         .data(process)
+        .data(document_api::backend(registry.clone()))
         .data(registry)
         .data(catalog)
         .data(coordinator)
@@ -129,9 +142,13 @@ async fn serve_socket(socket: WebSocket, schema: DaemonSchema, has_token: HasTok
     }
 }
 
-/// What this server offers, for clients that also work with others.
+/// What a server supports. Clients hide what isn't there.
+#[derive(MergedObject)]
+struct ServerCapabilities(CapabilityFields, DaemonCapabilities);
+
+/// The capabilities that only the daemon has.
 #[derive(SimpleObject)]
-struct ServerCapabilities {
+struct DaemonCapabilities {
     /// Lists the documents on this machine: `documents`, `recentActivity`,
     /// `registerDocument` and `daemonEvents`.
     local_documents: bool,
@@ -223,16 +240,26 @@ struct DaemonStatus {
     unread_document_count: usize,
 }
 
-pub(crate) struct Query;
+#[derive(MergedObject, Default)]
+pub(crate) struct Query(DocumentQuery, DaemonQuery);
+
+#[derive(Default)]
+struct DaemonQuery;
 
 #[Object]
-impl Query {
-    async fn capabilities(&self) -> ServerCapabilities {
-        ServerCapabilities {
-            local_documents: true,
-            background_sync: true,
-            document_controls: true,
-        }
+impl DaemonQuery {
+    /// What this server supports.
+    async fn capabilities(&self, ctx: &Context<'_>) -> ServerCapabilities {
+        let shared = ctx.data_unchecked::<Backend>().capabilities();
+        let own = ["localDocuments", "backgroundSync", "documentControls"];
+        ServerCapabilities(
+            CapabilityFields::new(shared, &own),
+            DaemonCapabilities {
+                local_documents: true,
+                background_sync: true,
+                document_controls: true,
+            },
+        )
     }
 
     /// The documents in the index, most recently used first.
