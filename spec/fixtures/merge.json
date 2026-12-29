@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 1,
+  "fixtureSetVersion": 2,
   "cases": [
     {
       "id": "appendix-a3/1",
@@ -560,6 +560,204 @@
           "subLine": 0,
           "superset": 0,
           "lww": 1
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6a",
+      "section": "8.3.3",
+      "description": "words inserted before a replaced word, by the larger ID: the insertion comes first",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a X c\n",
+        "contentHexUtf8": "61205820630a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b c\n",
+        "contentHexUtf8": "61206e6577206220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new X c\n",
+        "contentHexUtf8": "61206e6577205820630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6a-other-ids",
+      "section": "8.3.3",
+      "description": "words inserted before a replaced word, by the smaller ID: the insertion comes first",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a X c\n",
+        "contentHexUtf8": "61205820630a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b c\n",
+        "contentHexUtf8": "61206e6577206220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new X c\n",
+        "contentHexUtf8": "61206e6577205820630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6b",
+      "section": "8.3.3",
+      "description": "words inserted before a deleted word, by the larger ID: the word stays deleted",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a c\n",
+        "contentHexUtf8": "6120630a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b c\n",
+        "contentHexUtf8": "61206e6577206220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new c\n",
+        "contentHexUtf8": "61206e657720630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6b-other-ids",
+      "section": "8.3.3",
+      "description": "words inserted before a deleted word, by the smaller ID: the word stays deleted",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a c\n",
+        "contentHexUtf8": "6120630a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b c\n",
+        "contentHexUtf8": "61206e6577206220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new c\n",
+        "contentHexUtf8": "61206e657720630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6c",
+      "section": "8.3.3",
+      "description": "different words inserted at the same place: the smaller ID comes first",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a one b c\n",
+        "contentHexUtf8": "61206f6e65206220630a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a two b c\n",
+        "contentHexUtf8": "612074776f206220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a one two b c\n",
+        "contentHexUtf8": "61206f6e652074776f206220630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6c-other-ids",
+      "section": "8.3.3",
+      "description": "different words inserted at the same place: the smaller ID comes first",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a one b c\n",
+        "contentHexUtf8": "61206f6e65206220630a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a two b c\n",
+        "contentHexUtf8": "612074776f206220630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a two one b c\n",
+        "contentHexUtf8": "612074776f206f6e65206220630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
         }
       }
     },
@@ -1550,6 +1748,171 @@
           "subLine": 1,
           "superset": 0,
           "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/insertion-after-replaced-word",
+      "section": "8.3.3",
+      "description": "words inserted after a replaced word come after the replacement",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a X c\n",
+        "contentHexUtf8": "61205820630a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b new c\n",
+        "contentHexUtf8": "612062206e657720630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a X new c\n",
+        "contentHexUtf8": "612058206e657720630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/insertion-after-replaced-word-other-ids",
+      "section": "8.3.3",
+      "description": "words inserted after a replaced word come after the replacement",
+      "base": {
+        "content": "a b c\n",
+        "contentHexUtf8": "61206220630a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a X c\n",
+        "contentHexUtf8": "61205820630a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b new c\n",
+        "contentHexUtf8": "612062206e657720630a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a X new c\n",
+        "contentHexUtf8": "612058206e657720630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/insertion-before-deleted-words",
+      "section": "8.3.3",
+      "description": "words inserted before several deleted words",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a d\n",
+        "contentHexUtf8": "6120640a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b c d\n",
+        "contentHexUtf8": "61206e65772062206320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new d\n",
+        "contentHexUtf8": "61206e657720640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/insertion-before-deleted-words-other-ids",
+      "section": "8.3.3",
+      "description": "words inserted before several deleted words",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a d\n",
+        "contentHexUtf8": "6120640a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b c d\n",
+        "contentHexUtf8": "61206e65772062206320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new d\n",
+        "contentHexUtf8": "61206e657720640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/insertion-inside-a-replacement",
+      "section": "8.3.3",
+      "description": "words inserted between two words that the other side replaces overlap that edit",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a X Y d\n",
+        "contentHexUtf8": "612058205920640a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a b new c d\n",
+        "contentHexUtf8": "612062206e6577206320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a b new c d\n",
+        "contentHexUtf8": "612062206e6577206320640a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 0,
+          "superset": 0,
+          "lww": 1
         }
       }
     },

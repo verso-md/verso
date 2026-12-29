@@ -5,6 +5,10 @@
 //! that changed either would silently fork every existing document's history,
 //! so this test pins concrete outputs captured before such bumps. If a value
 //! here changes, the bump that changed it must not ship.
+//!
+//! Only a change of the merge rules in the spec may change a value. The last one was the
+//! order of word edits at the same place (spec §8.3.3, #129), which changed one merge each
+//! in the first and the third corpus.
 
 use verso_core::canon::{canonicalize, content_hash};
 use verso_core::merge::three_way_merge_with_auto_resolve;
@@ -194,7 +198,7 @@ fn merge_output_is_stable() {
                 max_edits: 4,
                 odd_eols: false,
             },
-            "01196b268683f5661a66db4f3a33d06cb6254e2dfe954334067eed702fbabc30",
+            "c8e8fcc9d5cea7cd208629f16a26d3f42abc1836c085dd69723795ee28539b29",
         ),
         (
             Corpus {
@@ -214,7 +218,7 @@ fn merge_output_is_stable() {
                 max_edits: 4,
                 odd_eols: true,
             },
-            "71d6fd517ab3e157df0e6f3e15cf26eca243bb1f69724589d270c3f5e7fb0cdc",
+            "311d8b70ca67b60b5847a2a1b96e5bce641286ecb85ec2ce01744b4b5ffb7de5",
         ),
     ];
     let mismatches: Vec<String> = corpora

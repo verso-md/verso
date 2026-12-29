@@ -464,6 +464,9 @@ pub fn split_words(line: &str) -> Vec<&str> {
 }
 
 /// Attempt word-level three-way merge of a single line.
+///
+/// `left` must be the side with the lex-smaller revision ID (normalized in
+/// three_way_merge): its words go first if both sides insert at the same place.
 fn try_word_level_merge(base: &str, left: &str, right: &str) -> Option<String> {
     let base_words: Vec<&str> = split_words(base);
     let left_words: Vec<&str> = split_words(left);
@@ -488,7 +491,10 @@ fn try_word_level_merge(base: &str, left: &str, right: &str) -> Option<String> {
     // No overlap — apply both sets of changes.
     let mut all_edits = left_edits;
     all_edits.extend(right_edits);
-    all_edits.sort_by_key(|e| e.0);
+    // At the same place, an insertion goes before the edit that replaces or deletes the
+    // next word (spec §8.3.3). In the other order, `pos` would move back below, and the old
+    // word would be written again. The sort is stable, so of two insertions, left's is first.
+    all_edits.sort_by_key(|e| (e.0, e.1));
 
     let mut merged = String::new();
     let mut pos = 0;
@@ -1846,6 +1852,36 @@ mod tests {
         // Right has later timestamp → right wins
         assert!(result.contains("fast"));
         assert!(!result.contains("slow"));
+    }
+
+    #[test]
+    fn test_sub_line_insertion_before_a_changed_word() {
+        // (base, change, insertion, merged), the same for both orders of the revision IDs.
+        let cases = [
+            ("a b c\n", "a X c\n", "a new b c\n", "a new X c\n"),
+            ("a b c\n", "a c\n", "a new b c\n", "a new c\n"),
+            ("a b c d\n", "a d\n", "a new b c d\n", "a new d\n"),
+            ("a b\n", "X b\n", "new a b\n", "new X b\n"),
+            ("a b\n", "a X\n", "a new b\n", "a new X\n"),
+            // After the changed word, the insertion comes second.
+            ("a b c\n", "a X c\n", "a b new c\n", "a X new c\n"),
+        ];
+        for (base, change, insertion, merged) in cases {
+            for (change_rev, insertion_rev) in [("aaa", "bbb"), ("bbb", "aaa")] {
+                let (content, stats) = three_way_merge_with_auto_resolve(
+                    base,
+                    change,
+                    insertion,
+                    change_rev,
+                    insertion_rev,
+                    "",
+                    "",
+                    true,
+                );
+                assert_eq!(content, merged, "{change:?} is {change_rev}");
+                assert_eq!((stats.sub_line, stats.total()), (1, 1), "{change:?}");
+            }
+        }
     }
 
     #[test]

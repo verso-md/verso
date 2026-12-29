@@ -232,6 +232,54 @@ proptest! {
         prop_assert_eq!(merge(&base, &l, &r, false), merge(&base, &r, &l, false));
     }
 
+    /// §8.3.3: a word that either side replaced or deleted doesn't come back, the other
+    /// base words stay in order, and no inserted word is lost or doubled.
+    #[test]
+    fn sub_line_merge_keeps_every_word_edit(
+        // Per word and side: insert a word before it, and keep (0), delete (1) or replace (2) it.
+        edits_l in prop::collection::vec((prop::bool::weighted(0.3), 0u8..3), 1..7),
+        edits_r in prop::collection::vec((prop::bool::weighted(0.3), 0u8..3), 7),
+        swap_ids in any::<bool>(),
+    ) {
+        let n = edits_l.len();
+        let build = |edits: &[(bool, u8)], tag: &str| {
+            let mut line = String::new();
+            for (i, (insert, change)) in edits.iter().take(n).enumerate() {
+                if *insert { line.push_str(&format!("{tag}ins{i} ")); }
+                match change {
+                    0 => line.push_str(&format!("w{i} ")),
+                    1 => {}
+                    _ => line.push_str(&format!("{tag}new{i} ")),
+                }
+            }
+            line + "end\n"
+        };
+        let base = build(&vec![(false, 0); n], "");
+        let (left, right) = (build(&edits_l, "l"), build(&edits_r, "r"));
+        let (lr, rr) = if swap_ids { ("bbbb", "aaaa") } else { ("aaaa", "bbbb") };
+        let (out, stats) = three_way_merge_with_auto_resolve(
+            &base, &left, &right, lr, rr, TIMESTAMPS[0], TIMESTAMPS[0], true,
+        );
+        prop_assume!(stats.sub_line == 1);
+
+        let is_base_word = |w: &&str| w.starts_with('w');
+        let kept: Vec<&str> = base
+            .split_whitespace()
+            .filter(is_base_word)
+            .filter(|w| left.split_whitespace().any(|x| x == *w))
+            .filter(|w| right.split_whitespace().any(|x| x == *w))
+            .collect();
+        let out_base: Vec<&str> = out.split_whitespace().filter(is_base_word).collect();
+        prop_assert_eq!(out_base, kept, "{:?} + {:?} = {:?}", left, right, out);
+
+        for (side, tag) in [(&left, "l"), (&right, "r")] {
+            let added = |s: &str| -> Vec<String> {
+                s.split_whitespace().filter(|w| w.starts_with(tag)).map(str::to_string).collect()
+            };
+            prop_assert_eq!(added(&out), added(side), "{:?} + {:?} = {:?}", left, right, out);
+        }
+    }
+
     /// §10.1 n-way: heads are sorted by rev ID, then folded pairwise, so the
     /// result is independent of the order the heads were discovered. There is
     /// no production n-way function in verso-core, so this validates the §10.1
