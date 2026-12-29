@@ -11,13 +11,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nLeft change\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c656674206368616e67650a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nLine 2\nRight addition\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520320a5269676874206164646974696f6e0a4c696e6520330a"
@@ -44,13 +44,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nLeft version\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c6566742076657273696f6e0a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nRight version\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a52696768742076657273696f6e0a4c696e6520330a"
@@ -77,13 +77,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nLine 2\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nModified line\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4d6f646966696564206c696e650a4c696e6520330a"
@@ -110,13 +110,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nalpha\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a616c7068610a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nbeta\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a626574610a4c696e6520330a"
@@ -143,13 +143,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nalpha\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a616c7068610a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nbeta\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a626574610a4c696e6520330a"
@@ -176,13 +176,13 @@
         "contentHexUtf8": "0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Alpha line\n",
         "contentHexUtf8": "416c706861206c696e650a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Bravo line\n",
         "contentHexUtf8": "427261766f206c696e650a"
@@ -209,13 +209,13 @@
         "contentHexUtf8": "0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Alpha line\n",
         "contentHexUtf8": "416c706861206c696e650a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Bravo line\n",
         "contentHexUtf8": "427261766f206c696e650a"
@@ -242,13 +242,13 @@
         "contentHexUtf8": "2320410a0a0a2320420a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "# A\nleft text\n# B\n",
         "contentHexUtf8": "2320410a6c65667420746578740a2320420a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "# A\nright text\n# B\n",
         "contentHexUtf8": "2320410a726967687420746578740a2320420a"
@@ -275,13 +275,13 @@
         "contentHexUtf8": "0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "  \n",
         "contentHexUtf8": "20200a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Bravo\n",
         "contentHexUtf8": "427261766f0a"
@@ -308,13 +308,13 @@
         "contentHexUtf8": "2320410a0a0a0a2320420a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "# A\nL\n\n\n# B\n",
         "contentHexUtf8": "2320410a4c0a0a0a2320420a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "# A\nR\n# B\n",
         "contentHexUtf8": "2320410a520a2320420a"
@@ -341,13 +341,13 @@
         "contentHexUtf8": "0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "# Title\n",
         "contentHexUtf8": "23205469746c650a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "# Title\n\nBody\n",
         "contentHexUtf8": "23205469746c650a0a426f64790a"
@@ -374,13 +374,13 @@
         "contentHexUtf8": "0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "\nAlpha\n",
         "contentHexUtf8": "0a416c7068610a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Bravo\n",
         "contentHexUtf8": "427261766f0a"
@@ -407,13 +407,13 @@
         "contentHexUtf8": "0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "\nAlpha\n",
         "contentHexUtf8": "0a416c7068610a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Bravo\n",
         "contentHexUtf8": "427261766f0a"
@@ -440,13 +440,13 @@
         "contentHexUtf8": "202068656c6c6f20776f726c640a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "    hello world\n",
         "contentHexUtf8": "2020202068656c6c6f20776f726c640a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "  hello universe\n",
         "contentHexUtf8": "202068656c6c6f20756e6976657273650a"
@@ -473,13 +473,13 @@
         "contentHexUtf8": "202068656c6c6f20776f726c640a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "    hello world\n",
         "contentHexUtf8": "2020202068656c6c6f20776f726c640a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "  hello universe\n",
         "contentHexUtf8": "202068656c6c6f20756e6976657273650a"
@@ -506,13 +506,13 @@
         "contentHexUtf8": "74686520717569636b2062726f776e20666f780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "the slow brown fox\n",
         "contentHexUtf8": "74686520736c6f772062726f776e20666f780a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "the quick brown cat\n",
         "contentHexUtf8": "74686520717569636b2062726f776e206361740a"
@@ -539,13 +539,13 @@
         "contentHexUtf8": "74686520717569636b2062726f776e20666f780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "the slow brown fox\n",
         "contentHexUtf8": "74686520736c6f772062726f776e20666f780a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "the quick brown cat\n",
         "contentHexUtf8": "74686520717569636b2062726f776e206361740a"
@@ -572,13 +572,13 @@
         "contentHexUtf8": "74686520717569636b2062726f776e20666f780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "the slow brown fox\n",
         "contentHexUtf8": "74686520736c6f772062726f776e20666f780a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "the fast brown fox\n",
         "contentHexUtf8": "74686520666173742062726f776e20666f780a"
@@ -605,13 +605,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nchanged\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nchanged\nextra\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a6368616e6765640a65787472610a4c696e6520330a"
@@ -638,13 +638,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nchanged\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nchanged\nextra\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a6368616e6765640a65787472610a4c696e6520330a"
@@ -671,13 +671,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nLine 2\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nLine 2\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
@@ -704,13 +704,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nNew\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4e65770a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nNew\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4e65770a4c696e6520330a"
@@ -737,13 +737,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nLine 2\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
@@ -770,13 +770,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 2\nLine 3\n",
         "contentHexUtf8": "4c696e6520320a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nLine 2\nLast\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c6173740a"
@@ -803,13 +803,13 @@
         "contentHexUtf8": "310a320a330a340a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "1\nL\n3\n4\n",
         "contentHexUtf8": "310a4c0a330a340a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "1\n2\nR\n4\n",
         "contentHexUtf8": "310a320a520a340a"
@@ -836,13 +836,13 @@
         "contentHexUtf8": "610a0a0a620a630a0a0a640a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\n\n\nc\n\n\nd\n",
         "contentHexUtf8": "610a0a0a630a0a0a640a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\n\n\nb\n\n\nd\n",
         "contentHexUtf8": "610a0a0a620a0a0a640a"
@@ -869,13 +869,13 @@
         "contentHexUtf8": "610a620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "new\na\nb\n",
         "contentHexUtf8": "6e65770a610a620a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nb\nnew\n",
         "contentHexUtf8": "610a620a6e65770a"
@@ -902,13 +902,13 @@
         "contentHexUtf8": "610a7a0a"
       },
       "left": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\nl1\nl2\nz\n",
         "contentHexUtf8": "610a6c310a6c320a7a0a"
       },
       "right": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nr1\nz\n",
         "contentHexUtf8": "610a72310a7a0a"
@@ -935,13 +935,13 @@
         "contentHexUtf8": "610a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\nl\n",
         "contentHexUtf8": "610a6c0a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nr\n",
         "contentHexUtf8": "610a720a"
@@ -968,13 +968,13 @@
         "contentHexUtf8": "610a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "l\na\n",
         "contentHexUtf8": "6c0a610a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "r\na\n",
         "contentHexUtf8": "720a610a"
@@ -1001,13 +1001,13 @@
         "contentHexUtf8": "610a7a0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\nx\nz\n",
         "contentHexUtf8": "610a780a7a0a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nx\ny\nz\n",
         "contentHexUtf8": "610a780a790a7a0a"
@@ -1034,13 +1034,13 @@
         "contentHexUtf8": "0a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "X\nY\n",
         "contentHexUtf8": "580a590a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Y\nZ\n",
         "contentHexUtf8": "590a5a0a"
@@ -1067,13 +1067,13 @@
         "contentHexUtf8": ""
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Alpha\n",
         "contentHexUtf8": "416c7068610a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Bravo\n",
         "contentHexUtf8": "427261766f0a"
@@ -1100,13 +1100,13 @@
         "contentHexUtf8": "6120620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\u00a0b\n",
         "contentHexUtf8": "61c2a0620a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a c\n",
         "contentHexUtf8": "6120630a"
@@ -1133,13 +1133,13 @@
         "contentHexUtf8": "6120620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a  b\n",
         "contentHexUtf8": "612020620a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "c\nd\n",
         "contentHexUtf8": "630a640a"
@@ -1166,13 +1166,13 @@
         "contentHexUtf8": "780a6120620a790a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "x\na  b\ny\n",
         "contentHexUtf8": "780a612020620a790a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "x\ny\n",
         "contentHexUtf8": "780a790a"
@@ -1199,13 +1199,13 @@
         "contentHexUtf8": "6120620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a  b\n",
         "contentHexUtf8": "612020620a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "  a b\n",
         "contentHexUtf8": "20206120620a"
@@ -1232,13 +1232,13 @@
         "contentHexUtf8": "616220630a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a b c\n",
         "contentHexUtf8": "61206220630a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "ab  c\n",
         "contentHexUtf8": "61622020630a"
@@ -1265,13 +1265,13 @@
         "contentHexUtf8": "61206220630a64206520660a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A b c\nd e F\n",
         "contentHexUtf8": "41206220630a64206520460a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a b C\nD e f\n",
         "contentHexUtf8": "61206220430a44206520660a"
@@ -1298,13 +1298,13 @@
         "contentHexUtf8": "61206220630a64206520660a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A b c\nd X f\n",
         "contentHexUtf8": "41206220630a64205820660a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a b C\nd Y f\n",
         "contentHexUtf8": "61206220430a64205920660a"
@@ -1331,13 +1331,13 @@
         "contentHexUtf8": "4920646f6e2774206b6e6f770a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "I won't know\n",
         "contentHexUtf8": "4920776f6e2774206b6e6f770a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "I don't! know\n",
         "contentHexUtf8": "4920646f6e277421206b6e6f770a"
@@ -1364,13 +1364,13 @@
         "contentHexUtf8": "61c2a062c2a0630a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A\u00a0b\u00a0c\n",
         "contentHexUtf8": "41c2a062c2a0630a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\u00a0b\u00a0C\n",
         "contentHexUtf8": "61c2a062c2a0430a"
@@ -1397,13 +1397,13 @@
         "contentHexUtf8": "61e2808b620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A\u200bb\n",
         "contentHexUtf8": "41e2808b620a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\u200bB\n",
         "contentHexUtf8": "61e2808b420a"
@@ -1430,13 +1430,13 @@
         "contentHexUtf8": "612062206320640a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a c d\n",
         "contentHexUtf8": "61206320640a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a b c D\n",
         "contentHexUtf8": "612062206320440a"
@@ -1463,13 +1463,13 @@
         "contentHexUtf8": "61206220630a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A b c\n",
         "contentHexUtf8": "41206220630a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a b c d\n",
         "contentHexUtf8": "612062206320640a"
@@ -1496,13 +1496,13 @@
         "contentHexUtf8": "6120620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a B\n",
         "contentHexUtf8": "6120420a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a b c\n",
         "contentHexUtf8": "61206220630a"
@@ -1529,13 +1529,13 @@
         "contentHexUtf8": "61206220630a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A b c\n",
         "contentHexUtf8": "41206220630a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a B c\n",
         "contentHexUtf8": "61204220630a"
@@ -1562,13 +1562,13 @@
         "contentHexUtf8": "780a20200a790a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "x\nl\ny\n",
         "contentHexUtf8": "780a6c0a790a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "x\nr\ny\n",
         "contentHexUtf8": "780a720a790a"
@@ -1595,13 +1595,13 @@
         "contentHexUtf8": "310a320a330a340a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "1\n4\n",
         "contentHexUtf8": "310a340a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "1\n2\nnew\n3\n4\n",
         "contentHexUtf8": "310a320a6e65770a330a340a"
@@ -1628,13 +1628,13 @@
         "contentHexUtf8": "61206220630a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "X b c\n",
         "contentHexUtf8": "58206220630a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "X b C\n",
         "contentHexUtf8": "58206220430a"
@@ -1661,13 +1661,13 @@
         "contentHexUtf8": "780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nc\n",
         "contentHexUtf8": "610a630a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\nb\nc\n",
         "contentHexUtf8": "610a620a630a"
@@ -1694,13 +1694,13 @@
         "contentHexUtf8": "780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "b\n",
         "contentHexUtf8": "620a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\nb\nc\n",
         "contentHexUtf8": "610a620a630a"
@@ -1727,13 +1727,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nchanged\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
@@ -1760,13 +1760,13 @@
         "contentHexUtf8": "4c696e6520310a4c696e6520320a4c696e6520330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "Line 1\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a4c696e6520330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "Line 1\nchanged\nLine 3\n",
         "contentHexUtf8": "4c696e6520310a6368616e6765640a4c696e6520330a"
@@ -1793,13 +1793,13 @@
         "contentHexUtf8": "610a"
       },
       "left": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "l\n",
         "contentHexUtf8": "6c0a"
       },
       "right": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "r\n",
         "contentHexUtf8": "720a"
@@ -1826,13 +1826,13 @@
         "contentHexUtf8": "610a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "l\n",
         "contentHexUtf8": "6c0a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00.500Z",
         "content": "r\n",
         "contentHexUtf8": "720a"
@@ -1859,13 +1859,13 @@
         "contentHexUtf8": "610a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00.000Z",
         "content": "l\n",
         "contentHexUtf8": "6c0a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "r\n",
         "contentHexUtf8": "720a"
@@ -1892,13 +1892,13 @@
         "contentHexUtf8": "310a320a330a340a350a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "L1\n2\nL3\n4\nL5\n",
         "contentHexUtf8": "4c310a320a4c330a340a4c350a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "R1\n2\n3\n4\nR5\n",
         "contentHexUtf8": "52310a320a330a340a52350a"
@@ -1925,13 +1925,13 @@
         "contentHexUtf8": "310a320a330a340a350a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "1\nL2\nL3\n4\n5\n",
         "contentHexUtf8": "310a4c320a4c330a340a350a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "1\n2\nR3\nR4\n5\n",
         "contentHexUtf8": "310a320a52330a52340a350a"
@@ -1958,13 +1958,13 @@
         "contentHexUtf8": "310a320a330a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "1\nL2\n3\n",
         "contentHexUtf8": "310a4c320a330a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "1\nnew\n2\nR3\n",
         "contentHexUtf8": "310a6e65770a320a52330a"
@@ -1991,13 +1991,13 @@
         "contentHexUtf8": "696e74726f0a0a6b0a0a736f6d6520776f7264730a0a74686520717569636b20666f780a0a6f6c640a0a780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "INTRO\n\nk\nL\n\nsome  words\n\nthe slow fox\n\nn1\n\nxl\n",
         "contentHexUtf8": "494e54524f0a0a6b0a4c0a0a736f6d652020776f7264730a0a74686520736c6f7720666f780a0a6e310a0a786c0a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "intro\n\nk\nR\n\nmore words\n\nthe quick cat\n\nn1\nn2\n\nxr\n",
         "contentHexUtf8": "696e74726f0a0a6b0a520a0a6d6f726520776f7264730a0a74686520717569636b206361740a0a6e310a6e320a0a78720a"
@@ -2024,13 +2024,13 @@
         "contentHexUtf8": "610a620a63"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A\nb\nc",
         "contentHexUtf8": "410a620a63"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nb\nC",
         "contentHexUtf8": "610a620a43"
@@ -2057,13 +2057,13 @@
         "contentHexUtf8": "610a620a63"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "A\nb\nc",
         "contentHexUtf8": "410a620a63"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nb\nc\n",
         "contentHexUtf8": "610a620a630a"
@@ -2090,13 +2090,13 @@
         "contentHexUtf8": "610a620a630a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\nb\nc",
         "contentHexUtf8": "610a620a63"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "A\nb\nc\n",
         "contentHexUtf8": "410a620a630a"
@@ -2123,13 +2123,13 @@
         "contentHexUtf8": "6120620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a b",
         "contentHexUtf8": "612062"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a c\n",
         "contentHexUtf8": "6120630a"
@@ -2156,13 +2156,13 @@
         "contentHexUtf8": "6f6e652074776f"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "1 two",
         "contentHexUtf8": "312074776f"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "one 2",
         "contentHexUtf8": "6f6e652032"
@@ -2189,13 +2189,13 @@
         "contentHexUtf8": "61206b20620a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "x k b",
         "contentHexUtf8": "78206b2062"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a r b\n",
         "contentHexUtf8": "61207220620a"
@@ -2222,13 +2222,13 @@
         "contentHexUtf8": "61"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a\nb",
         "contentHexUtf8": "610a62"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "a\nc",
         "contentHexUtf8": "610a63"
@@ -2255,13 +2255,13 @@
         "contentHexUtf8": "780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "x\nL",
         "contentHexUtf8": "780a4c"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "x\nR",
         "contentHexUtf8": "780a52"
@@ -2288,13 +2288,13 @@
         "contentHexUtf8": "780a"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "x\nL\n",
         "contentHexUtf8": "780a4c0a"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "x\nR",
         "contentHexUtf8": "780a52"
@@ -2321,13 +2321,13 @@
         "contentHexUtf8": ""
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "content": "a",
         "contentHexUtf8": "61"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "content": "",
         "contentHexUtf8": ""
@@ -2362,7 +2362,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2379,7 +2379,7 @@
         "contentHash": "ad7ada678bc32616977e83d4dfa9d6136e411abdeb0497b0b1471014834f7c1f"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "runs": [
           {
@@ -2435,7 +2435,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2452,7 +2452,7 @@
         "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "runs": [
           {
@@ -2503,7 +2503,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2515,7 +2515,7 @@
         "contentHash": "2fa0040592984b6a735ce12bae897b890e711cb6744f228a171e12f0141a3b21"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "runs": [
           {
@@ -2560,7 +2560,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2577,7 +2577,7 @@
         "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "runs": [
           {
@@ -2628,7 +2628,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-02T00:00:00Z",
         "runs": [
           {
@@ -2645,7 +2645,7 @@
         "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2698,7 +2698,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2710,7 +2710,7 @@
         "contentHash": "2fa0040592984b6a735ce12bae897b890e711cb6744f228a171e12f0141a3b21"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "runs": [
           {
@@ -2755,7 +2755,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2772,7 +2772,7 @@
         "contentHash": "9d18d75430b4af6e72e39413d61532e5bc17bcf48f5a4e47b4581567259f86fb"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
         "runs": [
           {
@@ -2823,7 +2823,7 @@
         "contentHash": "378417bfa37dd99f0113ac331390195259734af1c406028c82f1c5186f50aded"
       },
       "left": {
-        "rev": "aaa",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {
@@ -2840,7 +2840,7 @@
         "contentHash": "699a008ade8db98dd8ff9dd7afc1e4a629ae28c6369fe2b65f986c552bf03f0e"
       },
       "right": {
-        "rev": "bbb",
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-01T00:00:00Z",
         "runs": [
           {

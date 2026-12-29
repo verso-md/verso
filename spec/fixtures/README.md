@@ -44,6 +44,7 @@ for case in json.load(open("spec/fixtures/revision-ids.json", encoding="utf-8"))
 **`object-ids.json`:** `parentCommentId`, `anchor` and `agent` are `null` if there is none.
 
 **`merge.json`:**
+- Each `rev` is a made-up ID of 64 hex characters, not the hash of a revision. Where Appendix A.3 has `aaa` and `bbb`, the cases have 64 times `a` and 64 times `b`.
 - Also run each case with the sides swapped, together with their `rev` and `createdAt`. The result has to be the same (Section 8.4).
 - `expected.content` is the output of the merge. A merge revision stores its canonical form, which can differ.
 - `expected.resolutions` counts the conflicts by the rule that resolved them (Sections 8.3.1 to 8.3.5). The spec only requires that `lww` is reported. The other counts help to find a mismatch.

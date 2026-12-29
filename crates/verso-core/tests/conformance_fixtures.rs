@@ -73,10 +73,26 @@ fn text<'a>(id: &str, v: &'a Value, key: &str) -> &'a str {
     text
 }
 
+/// A directory that didn't exist before: one with the same name can be left from a run
+/// that failed.
+fn new_temp_dir() -> std::path::PathBuf {
+    let base = std::env::temp_dir();
+    for n in 0.. {
+        let dir = base.join(format!("verso_conformance_{}_{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => {
+                result.unwrap();
+                return dir;
+            }
+        }
+    }
+    unreachable!()
+}
+
 #[test]
 fn canonicalization() {
-    let dir = std::env::temp_dir().join(format!("verso_conformance_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = new_temp_dir();
     let store = Store::init(&dir, "document").unwrap();
     for case in cases(&load("canonicalization", &["cases"]), "cases") {
         let id = s(case, "id");
