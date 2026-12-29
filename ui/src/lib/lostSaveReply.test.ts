@@ -222,6 +222,18 @@ it('keeps the save after "no changes" until it knows which revision has the text
   expect(head().text).toBe(SECOND);
 });
 
+// As the hosted server does for a save it already has.
+it('finds the revision after "no changes" when others saved since', async () => {
+  network = ['reply lost', reply({ error: 'no changes' }, 400)];
+  type(FIRST);
+  await save();
+  commit({}, ['r1'], `Preface.\n\n${FIRST}`);
+  type(SECOND);
+  await save();
+  expect(sent.at(-1)).toMatchObject({ content: SECOND, base_rev: 'r1' });
+  expect(paragraphs(head().text).sort()).toEqual(['Plan.', 'Preface.', 'We ship on Friday, after the review.']);
+});
+
 it('goes on from the first save if sending the newer text fails', async () => {
   network = ['reply lost', reply({ rev_id: 'r1', content: FIRST, merge: null, client_rev: 'r1' }), 'reply lost'];
   type(FIRST);
