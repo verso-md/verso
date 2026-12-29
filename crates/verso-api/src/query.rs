@@ -7,11 +7,12 @@
 
 use std::sync::Arc;
 
+use async_graphql::futures_util::{stream, StreamExt};
 use async_graphql::{Context, MergedObject, Object, SimpleObject, ID};
 use verso_core::objects;
 
 use crate::records;
-use crate::request::{read_once, selects};
+use crate::request::{read_once, selects, Results};
 use crate::types::{Comment, Contributor, Suggestion};
 use crate::{
     ApiError, Backend, Capabilities, DocumentBackend, DocumentState, ErrorCode, Loaded, Selection,
@@ -135,21 +136,22 @@ impl DocumentQuery {
         }
         let read = async {
             let states = backend(ctx).documents(selection(ctx)).await?;
-            let mut documents = Vec::with_capacity(states.len());
-            for state in states {
+            let loads = states.into_iter().map(|state| async {
                 let id = state.id.clone();
-                match load(ctx, Some(state)).await {
-                    Ok(document) => documents.extend(document),
-                    Err(e) => {
-                        backend(ctx).log(&format!("document {id} is left out of the list: {e}"))
-                    }
-                }
-            }
-            Ok(documents)
+                load(ctx, Some(state)).await.unwrap_or_else(|e| {
+                    backend(ctx).log(&format!("document {id} is left out of the list: {e}"));
+                    None
+                })
+            });
+            let loaded = stream::iter(loads.collect::<Vec<_>>()).buffered(LOADS_AT_ONCE);
+            Ok(loaded.filter_map(|d| async { d }).collect().await)
         };
         or_null(read_once(ctx, read).await.map(Some))
     }
 }
+
+/// How many documents of a list are loaded at the same time.
+pub(crate) const LOADS_AT_ONCE: usize = 8;
 
 /// What the current field, a document or a list of them, needs of each document.
 fn selection(ctx: &Context<'_>) -> Selection {
@@ -186,6 +188,7 @@ async fn load(
     Ok(Some(Arc::new(Document {
         state,
         revision_count,
+        revisions: Results::default(),
     })))
 }
 
@@ -203,6 +206,8 @@ pub(crate) struct Document {
     state: DocumentState,
     /// If it is selected.
     revision_count: Option<usize>,
+    /// What `revisions` and `revision` gave: a query can select each in several places.
+    revisions: Results<Vec<Arc<Revision>>>,
 }
 
 fn part<T>(loaded: &Loaded<T>) -> Result<&T, ApiError> {
@@ -287,19 +292,19 @@ impl Document {
                     the list is empty. An empty `from` gives an empty list."
         )]
         from: Option<Vec<String>>,
-    ) -> OrNull<Vec<Revision>> {
+    ) -> OrNull<Vec<Arc<Revision>>> {
         let revisions = async {
             let walk = Walk::new(self.state.head.as_deref(), first, since, from)?;
             let found = self.state.revisions.walk(&walk).await?;
             self.with_contents(ctx, found).await
         };
-        or_null(revisions.await.map(Some))
+        or_null(self.revisions.get(ctx, revisions).await.map(Some))
     }
 
     /// One revision, by its ID or a prefix of at least 8 characters. Null if the
     /// document has none that matches. Fails with `AMBIGUOUS_REVISION` if several match, and
     /// with `INVALID_INPUT` if `rev` can't be a revision ID.
-    async fn revision(&self, ctx: &Context<'_>, rev: String) -> OrNull<Revision> {
+    async fn revision(&self, ctx: &Context<'_>, rev: String) -> OrNull<Arc<Revision>> {
         let revision = async {
             let is_hex = rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
             if !(8..=64).contains(&rev.len()) || !is_hex {
@@ -315,9 +320,10 @@ impl Document {
                     format!("several revisions start with {rev}; use more of the ID"),
                 ));
             }
-            Ok(self.with_contents(ctx, found).await?.pop())
+            self.with_contents(ctx, found).await
         };
-        or_null(revision.await)
+        let found = self.revisions.get(ctx, revision).await;
+        or_null(found.map(|found| found.first().cloned()))
     }
 
     /// The people and agents who wrote something here, or changed its state. Can include
@@ -376,11 +382,13 @@ impl Document {
         &self,
         ctx: &Context<'_>,
         found: Vec<objects::Revision>,
-    ) -> Result<Vec<Revision>, ApiError> {
+    ) -> Result<Vec<Arc<Revision>>, ApiError> {
         if found.is_empty() || !selects(ctx, "content") {
-            let without = |record| Revision {
-                record,
-                content: None,
+            let without = |record| {
+                Arc::new(Revision {
+                    record,
+                    content: None,
+                })
             };
             return Ok(found.into_iter().map(without).collect());
         }
@@ -390,9 +398,11 @@ impl Document {
         }
         let both = found.into_iter().zip(contents);
         Ok(both
-            .map(|(record, content)| Revision {
-                record,
-                content: Some(content),
+            .map(|(record, content)| {
+                Arc::new(Revision {
+                    record,
+                    content: Some(content),
+                })
             })
             .collect())
     }
@@ -403,7 +413,7 @@ impl Document {
     }
 }
 
-struct Revision {
+pub(crate) struct Revision {
     record: objects::Revision,
     /// If it is selected.
     content: Option<String>,

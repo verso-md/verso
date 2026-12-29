@@ -1,6 +1,7 @@
 //! A backend that keeps documents in memory: the behavior tests must pass with storage
 //! other than files. Also tests for what a backend can do wrong.
 
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use async_graphql::{EmptyMutation, EmptySubscription, Request, Schema, Variables};
@@ -20,6 +21,26 @@ struct Memory {
     /// Change every document, and the order of the list, whenever one is read.
     is_changing: bool,
     log: Mutex<Vec<String>>,
+    reads: Arc<Reads>,
+}
+
+/// How often histories, revisions and texts were read.
+#[derive(Default)]
+struct Reads {
+    total: AtomicUsize,
+    now: AtomicUsize,
+    most_at_once: AtomicUsize,
+}
+
+impl Reads {
+    async fn add(&self) {
+        self.total.fetch_add(1, SeqCst);
+        let now = self.now.fetch_add(1, SeqCst) + 1;
+        self.most_at_once.fetch_max(now, SeqCst);
+        // So that others can start.
+        tokio::task::yield_now().await;
+        self.now.fetch_sub(1, SeqCst);
+    }
 }
 
 impl Memory {
@@ -89,6 +110,7 @@ impl Memory {
             revisions: Arc::new(MemoryRevisions {
                 revisions: document.revisions,
                 broken: self.broken,
+                reads: self.reads.clone(),
             }),
         })
     }
@@ -97,11 +119,13 @@ impl Memory {
 struct MemoryRevisions {
     revisions: Vec<(Revision, String)>,
     broken: &'static str,
+    reads: Arc<Reads>,
 }
 
 #[async_trait]
 impl Revisions for MemoryRevisions {
     async fn walk(&self, walk: &Walk) -> Result<Vec<Revision>, ApiError> {
+        self.reads.add().await;
         if self.broken == "revisions" {
             return Err(ApiError::new(ErrorCode::QueryTooComplex, "too many"));
         }
@@ -115,12 +139,14 @@ impl Revisions for MemoryRevisions {
     }
 
     async fn find(&self, prefix: &str) -> Result<Vec<Revision>, ApiError> {
+        self.reads.add().await;
         let all = self.revisions.iter().map(|(r, _)| r);
         let found = all.filter(|r| r.rev_id.starts_with(prefix));
         Ok(found.cloned().collect())
     }
 
     async fn contents(&self, revisions: &[Revision]) -> Result<Vec<String>, ApiError> {
+        self.reads.add().await;
         if self.broken == "contents" {
             return Err(ApiError::internal("no contents"));
         }
@@ -426,4 +452,40 @@ async fn what_is_skipped_is_not_read() {
     let found = server.execute(query, json!({ "no": false })).await;
     let expected = json!({ "revisions": [{ "message": "first" }] });
     assert_eq!(found, json!({ "data": { "document": expected } }));
+}
+
+#[tokio::test]
+async fn revisions_that_are_selected_twice_are_read_once() {
+    let server = Server::new(Memory::broken(""));
+    let document = TestDocument::new("# One\n");
+    let head = document.head().to_string();
+    server.add(document).await;
+    let query = "query($rev: String!) { document(id: \"doc-0\") {
+        revisions { id } revisions { content } ... { revisions { message } }
+        revision(rev: $rev) { id } revision(rev: $rev) { content }
+    } }";
+    let found = server.execute(query, json!({ "rev": head })).await;
+    let expected = json!({
+        "revisions": [{ "id": head, "content": "# One\n", "message": "first" }],
+        "revision": { "id": head, "content": "# One\n" },
+    });
+    assert_eq!(found, json!({ "data": { "document": expected } }));
+    // The history, the one revision, and the texts of each.
+    assert_eq!(server.backend.reads.total.load(SeqCst), 4);
+}
+
+#[tokio::test]
+async fn a_list_counts_several_histories_at_once_and_keeps_its_order() {
+    let server = Server::new(Memory::broken(""));
+    let count = crate::query::LOADS_AT_ONCE * 2 + 1;
+    for _ in 0..count {
+        server.add(TestDocument::new("text\n")).await;
+    }
+    let query = "{ workspaceDocuments { id revisionCount } }";
+    let found = server.execute(query, json!({})).await;
+    let expected = (0..count).map(|i| json!({ "id": format!("doc-{i}"), "revisionCount": 1 }));
+    let expected: Vec<_> = expected.collect();
+    assert_eq!(found["data"]["workspaceDocuments"], json!(expected));
+    let most = server.backend.reads.most_at_once.load(SeqCst);
+    assert_eq!(most, crate::query::LOADS_AT_ONCE);
 }

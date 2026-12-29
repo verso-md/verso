@@ -791,6 +791,9 @@ pub async fn incomplete_contributors_are_filled_in(server: &dyn TestServer) {
         json!({ "id": "0000000000000001", "name": "No Email" }),
         json!({ "id": "0000000000000002", "name": null, "email": "x@example.com" }),
         json!({ "name": "No ID", "email": "y@example.com" }),
+        // A malformed agent counts as none (spec §6.3).
+        json!({ "id": "0000000000000003", "name": "N", "email": "n@example.com", "agent": 1 }),
+        json!({ "id": "0000000000000004", "name": "S", "email": "s@example.com", "agent": " x" }),
     ]);
     let id = add(server, &document).await;
     let found = items(server, &id, "contributors", "name email agent").await;
@@ -798,6 +801,8 @@ pub async fn incomplete_contributors_are_filled_in(server: &dyn TestServer) {
         alice().id: { "name": "Alice", "email": "alice@example.com", "agent": null },
         "0000000000000001": { "name": "No Email", "email": "", "agent": null },
         "0000000000000002": { "name": "", "email": "x@example.com", "agent": null },
+        "0000000000000003": { "name": "N", "email": "n@example.com", "agent": null },
+        "0000000000000004": { "name": "S", "email": "s@example.com", "agent": null },
     });
     assert_eq!(found, expected);
 }

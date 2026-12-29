@@ -171,7 +171,12 @@ async fn an_author_is_unknown_or_an_error() {
     let found = send(&registry, query).await;
     assert_eq!(found["data"], expected);
     let error = &found["errors"][0];
-    assert_eq!(error["message"], "failed to parse config.toml");
+    // With the reason.
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("failed to parse config.toml: "),
+        "{message}"
+    );
     assert_eq!(error["path"], json!(["defaultDocument", "writesAs"]));
 }
 
@@ -332,7 +337,11 @@ async fn a_damaged_revision_is_not_missing() {
     let found = find(head[..8].to_string()).await;
     assert_eq!(found["data"]["defaultDocument"]["revision"]["id"], *head);
 
-    for damaged in [String::new(), stored.replace("first", "other")] {
+    for damaged in [
+        String::new(),
+        stored.replace("first", "other"),
+        stored.replace("verso-rev-v1", "verso-rev-v?"),
+    ] {
         std::fs::write(objects.join(head), damaged).unwrap();
         for rev in [head, &head[..8]] {
             let found = find(rev.to_string()).await;
@@ -349,9 +358,10 @@ async fn a_damaged_revision_is_not_missing() {
     assert_eq!(found, json!({ "data": expected }));
     std::fs::write(&objects, "").unwrap();
     let found = find(head[..8].to_string()).await;
-    assert_eq!(
-        found["errors"][0]["message"],
-        "failed to list the revisions"
+    let message = found["errors"][0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("failed to list the revisions: "),
+        "{message}"
     );
 }
 
@@ -384,6 +394,51 @@ fn only_so_many_messages_are_remembered() {
         backend.log(&format!("message {i}"));
     }
     assert_eq!(backend.logged.lock().unwrap().len(), 5);
+}
+
+/// `HEAD` and the parents of a revision come from files that others can have written.
+#[tokio::test]
+async fn a_head_or_parent_cannot_name_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = write(dir.path(), "notes", &TestDocument::new("one\n"));
+    // A revision, but outside of objects/.
+    let head = store.read_head().unwrap().unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::copy(store.verso_dir().join("objects").join(&head), &outside).unwrap();
+    let outside = outside.to_str().unwrap();
+    assert!(read_revision(&store, outside).unwrap().is_none());
+
+    std::fs::write(store.verso_dir().join("HEAD"), outside).unwrap();
+    let registry = DocRegistry::single(store);
+    let expected = format!("revision {outside} is missing from the document");
+    for (query, data) in [
+        (
+            "{ defaultDocument { revisionCount } }",
+            json!({ "defaultDocument": null }),
+        ),
+        (
+            "{ defaultDocument { revisions { id } } }",
+            json!({ "defaultDocument": { "revisions": null } }),
+        ),
+    ] {
+        let found = send(&registry, query).await;
+        assert_eq!(found["data"], data);
+        assert_eq!(found["errors"][0]["message"], *expected);
+    }
+}
+
+#[tokio::test]
+async fn a_text_that_looks_like_a_revision_is_not_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let document = TestDocument::new("verso-rev-v1\ntext\n");
+    let store = write(dir.path(), "notes", &document);
+    let registry = DocRegistry::single(store);
+    let hash = &document.revisions[0].0.content_hash;
+    for rev in [&hash[..], &hash[..8]] {
+        let query = format!("{{ defaultDocument {{ revision(rev: \"{rev}\") {{ id }} }} }}");
+        let expected = json!({ "defaultDocument": { "revision": null } });
+        assert_eq!(send(&registry, &query).await, json!({ "data": expected }));
+    }
 }
 
 #[test]

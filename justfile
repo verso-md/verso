@@ -50,9 +50,11 @@ wasm-check:
         echo "error: verso-core must not need JavaScript (see 'cargo tree -p verso-core --target wasm32-unknown-unknown -i wasm-bindgen')"; exit 1; \
     fi
 
+# nextest doesn't run doctests, and the example of verso-api shows how to use it.
 # Run all tests (requires cargo-nextest: cargo install cargo-nextest)
 test:
     cargo nextest run --workspace
+    cargo test --doc -p verso-api
 
 # Run tests with output
 test-verbose:

@@ -23,7 +23,7 @@ Before opening a PR, run the full check suite:
 just check
 ```
 
-This builds the UI if it changed, then runs `ui-check` (svelte-check), `ui-test` (vitest), `fmt-check`, `lint` (clippy with `-D warnings`), and `test` (nextest) — the same checks CI runs, there split into parallel jobs. Individual targets (`just fmt`, `just fmt-check`, `just lint`, `just test`, `just build`, `just ui-build`, `just ui-check`, `just ui-test`) are available while iterating.
+This builds the UI if it changed, then runs `ui-check` (svelte-check), `ui-test` (vitest), `fmt-check`, `lint` (clippy with `-D warnings`), and `test` (nextest, and the doctest of `verso-api`) — the same checks CI runs, there split into parallel jobs. Individual targets (`just fmt`, `just fmt-check`, `just lint`, `just test`, `just build`, `just ui-build`, `just ui-check`, `just ui-test`) are available while iterating.
 
 The local git hooks are a fast subset, not a full gate: the pre-commit hook runs `just fmt-check`, and the pre-push hook runs `just fmt-check && just lint`. Tests and the UI build only run in the full `just check` and in CI, so run `just check` before pushing anything you want to be confident about.
 

@@ -4,6 +4,7 @@
 use async_graphql::ID;
 use serde::Deserialize;
 use serde_json::Value;
+use verso_core::objects::validate_agent_name;
 
 use crate::types::{
     Anchor, AnchorState, Comment, CommentStatus, Contributor, Suggestion, SuggestionStatus,
@@ -55,7 +56,8 @@ struct ContributorRecord {
     id: String,
     name: Option<String>,
     email: Option<String>,
-    agent: Option<String>,
+    #[serde(default)]
+    agent: Value,
 }
 
 /// The comments among `records`. `left_out` is told about each that doesn't fit the
@@ -104,7 +106,12 @@ pub(crate) fn contributors(
                 doc_id: ID(doc_id.to_string()),
                 name: record.name.unwrap_or_default(),
                 email: record.email.unwrap_or_default(),
-                agent: record.agent,
+                // A malformed one counts as absent (spec §6.3).
+                agent: record
+                    .agent
+                    .as_str()
+                    .filter(|agent| validate_agent_name(agent).is_ok())
+                    .map(str::to_string),
             })
         },
     )

@@ -49,14 +49,41 @@ impl Extension for ReadOnce {
 
 type Documents = Result<Vec<Arc<Document>>, ApiError>;
 
+type Cell<T> = Arc<AsyncMutex<Option<Result<T, ApiError>>>>;
+
+/// What fields of the response gave, by their response paths.
+pub(crate) struct Results<T>(Mutex<HashMap<String, Cell<T>>>);
+
+impl<T> Default for Results<T> {
+    fn default() -> Self {
+        Results(Mutex::default())
+    }
+}
+
+impl<T: Clone> Results<T> {
+    /// What `read` gives, or gave for the same field of the response.
+    pub(crate) async fn get(
+        &self,
+        ctx: &Context<'_>,
+        read: impl Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
+        let path = response_path(ctx).join(".");
+        let cell = self.0.lock().unwrap().entry(path).or_default().clone();
+        let mut result = cell.lock().await;
+        if result.is_none() {
+            *result = Some(read.await);
+        }
+        result.clone().expect("it was read")
+    }
+}
+
 #[derive(Default)]
 struct Reads {
-    /// The documents that the request has read, by the response path of the field.
-    documents: Mutex<HashMap<String, Arc<AsyncMutex<Option<Documents>>>>>,
+    documents: Results<Vec<Arc<Document>>>,
     selected: OnceLock<Selected>,
 }
 
-/// What `read` gives, or gave for the same field of the response.
+/// The documents that `read` gives, or gave for the same field of the response.
 pub(crate) async fn read_once(
     ctx: &Context<'_>,
     read: impl Future<Output = Documents>,
@@ -72,16 +99,7 @@ pub(crate) async fn read_once(
             format!("{key:?} is selected as different fields, or with different arguments"),
         ));
     }
-    let path = response_path(ctx).join(".");
-    let result = {
-        let mut documents = reads.documents.lock().unwrap();
-        documents.entry(path).or_default().clone()
-    };
-    let mut result = result.lock().await;
-    if result.is_none() {
-        *result = Some(read.await);
-    }
-    result.clone().expect("it was read")
+    reads.documents.get(ctx, read).await
 }
 
 /// Whether the query selects the field `name` of what the current field returns, or of each

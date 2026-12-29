@@ -132,7 +132,7 @@ impl DocumentBackend for WorkingCopies {
 }
 
 fn to_api_error(error: anyhow::Error) -> ApiError {
-    let message = error.to_string();
+    let message = format!("{error:#}");
     match crate::catalog::is_held(&error) {
         true => ApiError::new(ErrorCode::Busy, message),
         false => ApiError::internal(message),
@@ -279,10 +279,14 @@ pub(super) fn walk_revisions(store: &Store, walk: &Walk) -> Result<Vec<Revision>
     walk.run(|id| read_revision(store, id).map_err(to_api_error))
 }
 
-/// The revision `id`, which must be a valid object name. `None` if there is no such object,
-/// or one that isn't a revision: objects/ also has the texts of revisions, under names of
-/// the same form. An error if it can't be read or is damaged.
+/// The revision `id`. `None` if there is no such object, or if it is a text: objects/ also
+/// has the texts of revisions, under names of the same form. An error if it can't be read
+/// or is damaged.
 fn read_revision(store: &Store, id: &str) -> Result<Option<Revision>> {
+    // It can come from `HEAD` or a revision's file, and names a file here.
+    if !is_valid_object_name(id) {
+        return Ok(None);
+    }
     let error = match store.read_revision(id) {
         Ok(revision) => return Ok(Some(revision)),
         Err(error) => error,
@@ -290,11 +294,12 @@ fn read_revision(store: &Store, id: &str) -> Result<Option<Revision>> {
     let is_missing = error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    // An empty one may have been a revision before it was damaged.
-    let is_other = store
-        .read_object(id)
-        .is_ok_and(|data| !data.is_empty() && !data.starts_with(b"verso-rev-v1\n"));
-    match is_missing || is_other {
+    // A text is stored under its hash, and a revision isn't.
+    let is_text = || {
+        let text = store.read_object(id).ok().map(String::from_utf8);
+        text.is_some_and(|text| text.is_ok_and(|text| canon::content_hash(&text) == id))
+    };
+    match is_missing || is_text() {
         true => Ok(None),
         false => Err(error),
     }
