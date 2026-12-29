@@ -246,7 +246,10 @@ fn confirm(candidates: &[Candidate], consent: Consent, quiet: bool) -> Result<bo
     eprint!("Switch {what}? Past revisions keep their author. [y/N] ");
     std::io::stderr().flush().ok();
     let mut answer = String::new();
-    input.read_line(&mut answer)?;
+    if input.read_line(&mut answer)? == 0 {
+        // The end of the input, as with Ctrl-D, leaves the cursor after the question.
+        eprintln!();
+    }
     let is_yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
     if !is_yes && !quiet {
         eprintln!("Nothing was changed");
@@ -279,7 +282,8 @@ fn switch(candidate: &Candidate) -> Result<()> {
     let _guard = store.lock()?;
     let saved = read_author(&store, &candidate.path)?;
     let has = |author: &AuthorConfig| saved.as_ref().is_some_and(|saved| is_same(saved, author));
-    // Such as by `verso config set author` in the meantime.
+    // Such as by `verso config set author` in the meantime. It counts as switched
+    // all the same, as it has the author that the user said yes to.
     if has(&candidate.new) {
         return Ok(());
     }
