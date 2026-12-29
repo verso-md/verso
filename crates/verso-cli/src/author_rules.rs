@@ -110,7 +110,10 @@ fn canonical(path: &Path) -> PathBuf {
     match folder.flatten() {
         // Like the index, which has only valid Unicode.
         Some(folder) => PathBuf::from(folder.to_string_lossy().into_owned()),
-        None => PathBuf::from(crate::index::canonical_entry_path(&path.to_string_lossy())),
+        // Resolves the symlinks before it makes the path text, as the name of one
+        // can be invalid Unicode.
+        None => crate::index::canonicalize_index_path(path)
+            .map_or_else(|_| path.to_path_buf(), PathBuf::from),
     }
 }
 
@@ -198,6 +201,22 @@ mod tests {
         symlink(real.join("a.md"), &other).unwrap();
         assert_eq!(email(&rule(&real, "work"), &other), None);
         assert_eq!(email(&rule(&other, "b"), &other).as_deref(), Some("b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_whose_name_is_invalid_unicode_is_resolved() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = dir(tmp.path(), "real");
+        let link = tmp.path().join(std::ffi::OsStr::from_bytes(b"li\xffnk"));
+        match std::os::unix::fs::symlink(&real, &link) {
+            // Its file systems don't allow such a name.
+            Err(_) if cfg!(target_os = "macos") => return,
+            made => made.unwrap(),
+        }
+        let file = link.join("a.md");
+        assert_eq!(email(&rule(&real, "work"), &file).as_deref(), Some("work"));
     }
 
     #[test]
