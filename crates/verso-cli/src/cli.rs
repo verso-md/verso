@@ -680,7 +680,7 @@ enum Command {
         #[command(subcommand)]
         action: RemoteAction,
     },
-    /// Show the settings in effect and where they come from, or set a document's author
+    /// Show the settings in effect and where they come from, or set the author of documents
     Config {
         /// Path to the .md file (inferred when the current directory contains exactly one verso document)
         file: Option<PathBuf>,
@@ -1045,6 +1045,22 @@ enum ConfigAction {
     Set {
         #[command(subcommand)]
         setting: ConfigSetting,
+    },
+    /// Switch documents to the author that `[[author_rules]]` in ~/.verso/config.toml give
+    ///
+    /// Lists the documents used on this machine whose saved author is another one,
+    /// and asks before changing any. Without a terminal, it only lists them. Past
+    /// revisions keep their author.
+    Authors {
+        /// Only these documents
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// Only the documents in this folder, at any depth
+        #[arg(long, value_name = "DIR", conflicts_with = "files")]
+        under: Option<PathBuf>,
+        /// Switch them without asking
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1416,6 +1432,16 @@ pub async fn run(cli: Cli) -> Result<()> {
             } => {
                 let usage = DocUsage::with_suffix("config", " set author \"<name> <<email>>\"");
                 crate::settings::set_author(&resolve_document(file, usage)?, &author, cli.quiet)
+            }
+            ConfigAction::Authors { files, under, yes } => {
+                // One before the action is named too, as for the other actions.
+                let files: Vec<_> = file.into_iter().chain(files).collect();
+                if under.is_some() && !files.is_empty() {
+                    let message = "--under can't be used with the names of documents";
+                    let kind = clap::error::ErrorKind::ArgumentConflict;
+                    Cli::command().error(kind, message).exit();
+                }
+                crate::settings::authors::run(files, under.as_deref(), yes, cli.quiet)
             }
         },
         Command::Migrate { file } => {

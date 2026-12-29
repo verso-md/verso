@@ -1,5 +1,6 @@
 //! `verso config`: `list` shows each setting with its source and what it
-//! overrides, and `set author` changes who the document's next changes are by.
+//! overrides, `set author` changes who the document's next changes are by, and
+//! `authors` does that for all documents that `[[author_rules]]` are for.
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -641,4 +642,223 @@ fn without_a_home_directory_the_warning_about_a_rule_says_so() {
         .env_remove("USERPROFILE");
     let (_, stderr) = ok(&mut cmd);
     assert!(stderr.contains("there is no home directory"), "{stderr}");
+}
+
+/// What `config authors` prints after the path for a document in `~/work` that has the personal email.
+const TO_WORK: &str = "alice@personal.example -> alice@work.example";
+
+/// [`Env`] with [`WORK_RULE`], and with documents that were made with the personal
+/// email before there was a rule.
+fn env_with_old_documents(files: &[&str]) -> Env {
+    let env = Env::new();
+    for file in files {
+        let path = env.path(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "one\n").unwrap();
+        let mut new = env.verso("docs", &["new", path.to_str().unwrap()]);
+        new.env("VERSO_AUTHOR_NAME", "Alice")
+            .env("VERSO_AUTHOR_EMAIL", "alice@personal.example");
+        ok(&mut new);
+    }
+    env.set_user_config(WORK_RULE);
+    env
+}
+
+/// The path of the config of the document at `file`.
+fn config_of(env: &Env, file: &str) -> PathBuf {
+    let file = env.path(file);
+    let stem = file.file_stem().unwrap().to_str().unwrap();
+    file.with_file_name(format!(".verso.{stem}/config.toml"))
+}
+
+/// The email saved for the document at `file`.
+fn saved_email(env: &Env, file: &str) -> String {
+    let config = std::fs::read_to_string(config_of(env, file)).unwrap();
+    let config: toml::Table = toml::from_str(&config).unwrap();
+    config["author"]["email"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn documents_in_a_folder_are_switched_to_the_author_of_its_rule() {
+    let files = [
+        "home/work/plan.md",
+        "home/work/q1/budget.md",
+        "home/other.md",
+    ];
+    let env = env_with_old_documents(&files);
+    let config = config_of(&env, files[0]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = format!("# Mine\nfuture = 1\n{text}\n[x-vendor]\na = 1 # one\n");
+    std::fs::write(&config, &text).unwrap();
+    // `docs/plan.md` has no rule, and neither has `other.md`.
+    let expected = format!("plan.md         {TO_WORK}\nq1/budget.md    {TO_WORK}\n");
+
+    let before = env.files();
+    for args in [
+        &["config", "authors"][..],
+        &["config", "authors", "--under", "."],
+    ] {
+        let (stdout, stderr) = ok(&mut env.verso("home/work", args));
+        assert_eq!(stdout, expected);
+        assert!(stderr.contains("Nothing was changed"), "{stderr}");
+    }
+    assert!(env.files() == before);
+
+    // A shell can leave the `~` to verso.
+    let args = ["config", "authors", "--under=~/work/q1", "--yes"];
+    let (stdout, _) = ok(&mut env.verso("empty", &args));
+    let line = format!("~/work/q1/budget.md    {TO_WORK}\n");
+    assert_eq!(stdout, line + "Switched 1 document\n");
+    assert_eq!(saved_email(&env, files[0]), "alice@personal.example");
+
+    let revisions = |file: &str| {
+        let objects = config_of(&env, file).with_file_name("objects");
+        std::fs::read_dir(objects).unwrap().count()
+    };
+    let count = revisions(files[0]);
+    let (stdout, _) = ok(&mut env.verso("home/work", &["config", "authors", "--yes"]));
+    assert_eq!(
+        stdout,
+        format!("plan.md    {TO_WORK}\nSwitched 1 document\n")
+    );
+    let expected = text.replace("alice@personal.example", "alice@work.example");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), expected);
+    assert_eq!(revisions(files[0]), count);
+    assert_eq!(saved_email(&env, files[2]), "alice@personal.example");
+
+    std::fs::write(env.path(files[0]), "two\n").unwrap();
+    let (stdout, _) = ok(&mut env.verso("home/work", &["commit", "-m", "edit"]));
+    assert!(
+        stdout.contains("(as Alice <alice@work.example>)"),
+        "{stdout}"
+    );
+    let store = verso_core::store::Store::open_for_file(&env.path(files[0])).unwrap();
+    let head = store.read_revision(&store.read_head().unwrap().unwrap());
+    let head = head.unwrap();
+    let id = verso_core::objects::compute_contributor_id;
+    assert_eq!(head.contributor, id("alice@work.example"));
+    let first = store.read_revision(&head.parents[0]).unwrap();
+    assert_eq!(first.contributor, id("alice@personal.example"));
+
+    let (stdout, stderr) = ok(&mut env.verso("docs", &["config", "authors", "--yes"]));
+    assert_eq!(stdout, "");
+    assert!(stderr.starts_with("note: no document"), "{stderr}");
+}
+
+#[test]
+fn only_the_documents_named_are_switched() {
+    let files = ["home/work/a.md", "home/work/b.md", "home/work/c.md"];
+    let env = env_with_old_documents(&files);
+    // One before the action counts too, and each only once.
+    let args = ["config", "a.md", "authors", "../work/b.md", "a.md", "--yes"];
+    let (stdout, _) = ok(&mut env.verso("home/work", &args));
+    let listed = format!("a.md    {TO_WORK}\nb.md    {TO_WORK}\n");
+    assert_eq!(stdout, listed + "Switched 2 documents\n");
+    assert_eq!(saved_email(&env, files[2]), "alice@personal.example");
+
+    let args = ["config", "authors", "a.md", "../../docs/plan.md", "--yes"];
+    let (stdout, stderr) = ok(&mut env.verso("home/work", &args));
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("a.md already has"), "{stderr}");
+    assert!(stderr.contains("plan.md isn't in the path"), "{stderr}");
+
+    let args = ["config", "authors", "missing.md", "c.md", "--yes"];
+    let stderr = fails(&mut env.verso("home/work", &args));
+    assert!(stderr.contains("skipped missing.md: no store"), "{stderr}");
+    assert_eq!(saved_email(&env, files[2]), "alice@work.example");
+
+    for args in [
+        ["config", "authors", "c.md", "--under", "."],
+        ["config", "c.md", "authors", "--under", "."],
+    ] {
+        let out = env.verso("home/work", &args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+    let args = ["config", "authors", "--under", "missing"];
+    let stderr = fails(&mut env.verso("home/work", &args));
+    assert!(stderr.contains("not a folder: missing"), "{stderr}");
+}
+
+#[test]
+fn documents_that_cant_be_switched_dont_stop_the_others() {
+    let files = [
+        "home/work/a-gone.md",
+        "home/work/b-broken.md",
+        "home/work/c-half.md",
+        "home/work/d-locked.md",
+        "home/work/e.md",
+    ];
+    let env = env_with_old_documents(&files);
+    std::fs::remove_file(env.path(files[0])).unwrap();
+    std::fs::write(config_of(&env, files[1]), "url = \"https://me:secret@").unwrap();
+    std::fs::write(config_of(&env, files[2]), "[author]\nname = \"A\"\n").unwrap();
+    let locked = verso_core::store::Store::open_for_file(&env.path(files[3])).unwrap();
+    let guard = locked.lock().unwrap();
+
+    let mut cmd = env.verso("home/work", &["config", "authors", "--yes"]);
+    let out = cmd.env("VERSO_LOCK_TIMEOUT", "1").output().unwrap();
+    drop(guard);
+    let (stdout, stderr) = output(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let listed = format!("d-locked.md    {TO_WORK}\ne.md           {TO_WORK}\n");
+    assert_eq!(stdout, listed + "Switched 1 document\n");
+    for problem in [
+        "skipped a-gone.md: file not found",
+        "skipped b-broken.md: failed to parse config.toml\n",
+        "skipped c-half.md: [author] in .verso.c-half/config.toml needs a name and an email",
+        "skipped d-locked.md: timed out",
+        "could not switch 1 document",
+    ] {
+        assert!(stderr.contains(problem), "{problem}: {stderr}");
+    }
+    assert_eq!(saved_email(&env, files[3]), "alice@personal.example");
+    assert_eq!(saved_email(&env, files[4]), "alice@work.example");
+
+    // Those that were never listed aren't failures, as they can stay for good.
+    ok(&mut env.verso("home/work", &["config", "authors", "d-locked.md", "--yes"]));
+    ok(&mut env.verso("home/work", &["config", "authors", "--yes"]));
+}
+
+#[test]
+fn names_are_listed_if_they_differ() {
+    let files = ["home/work/a.md", "home/work/b.md", "home/work/c.md"];
+    let env = env_with_old_documents(&files);
+    for (file, author) in [
+        ("a.md", "Al <alice@work.example>"),
+        ("b.md", "Bob <bob@example.com>"),
+        // The same contributor.
+        ("c.md", "Alice <Alice@Work.example>"),
+    ] {
+        ok(&mut env.verso("home/work", &["config", file, "set", "author", author]));
+    }
+    let (stdout, stderr) = ok(&mut env.verso("home/work", &["config", "authors"]));
+    let new = "Alice <alice@work.example>";
+    assert_eq!(
+        stdout,
+        format!(
+            "a.md    Al <alice@work.example> -> {new}\nb.md    Bob <bob@example.com> -> {new}\n"
+        )
+    );
+    assert!(stderr.contains("will show the new name"), "{stderr}");
+}
+
+#[test]
+fn a_rule_without_a_usable_author_switches_nothing() {
+    let env = env_with_old_documents(&["home/work/a.md"]);
+    let authors = ["config", "authors", "--yes"];
+    env.set_user_config("");
+    let (stdout, stderr) = ok(&mut env.verso("home/work", &authors));
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("no usable [[author_rules]]"), "{stderr}");
+    let named = ["config", "authors", "a.md", "--yes"];
+    fails(&mut env.verso("home/work", &named));
+
+    env.set_user_config(&WORK_RULE.replace("alice@work.example", "alice"));
+    let (stdout, stderr) = ok(&mut env.verso("home/work", &authors));
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("not an email address"), "{stderr}");
+    assert_eq!(
+        saved_email(&env, "home/work/a.md"),
+        "alice@personal.example"
+    );
 }

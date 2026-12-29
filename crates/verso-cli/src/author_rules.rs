@@ -18,29 +18,50 @@ struct Rule {
     email: String,
 }
 
-/// The author that the rules in `config` give the document at `file`, or any
-/// document in it if it is a directory. Also returns a warning for each rule that
-/// can't be used, wherever it is for.
-pub(crate) fn find(config: &UserConfig, file: &Path) -> (Option<Identity>, Vec<String>) {
-    let (rules, warnings) = read(config);
-    if rules.is_empty() {
-        return (None, warnings);
+/// The rules that can be used.
+pub(crate) struct Rules(Vec<Rule>);
+
+impl Rules {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
-    let file = canonical(file);
-    // All that match are ancestors of one path, so the one with the most
-    // components is the longest. Of several for the same path, this is the last.
-    let found = rules
-        .into_iter()
-        .filter(|rule| file.starts_with(&rule.path))
-        .max_by_key(|rule| rule.path.components().count());
-    let found = found.map(|rule| {
-        let source = AuthorSource::Rule { path: rule.written };
-        (rule.name, rule.email, source)
-    });
-    (found, warnings)
+
+    /// The author for the document at `file`, or for any document in it if it is a
+    /// directory.
+    pub(crate) fn find(&self, file: &Path) -> Option<Identity> {
+        if self.is_empty() {
+            return None;
+        }
+        let file = canonical(file);
+        // All that match are ancestors of one path, so the one with the most
+        // components is the longest. Of several for the same path, this is the last.
+        let found = self
+            .0
+            .iter()
+            .filter(|rule| file.starts_with(&rule.path))
+            .max_by_key(|rule| rule.path.components().count())?;
+        let source = AuthorSource::Rule {
+            path: found.written.clone(),
+        };
+        Some((found.name.clone(), found.email.clone(), source))
+    }
 }
 
-fn read(config: &UserConfig) -> (Vec<Rule>, Vec<String>) {
+/// The author that the rules in `config` give the document at `file`, or any
+/// document in it if it is a directory. Also returns the warnings of [`read`].
+pub(crate) fn find(config: &UserConfig, file: &Path) -> (Option<Identity>, Vec<String>) {
+    let (rules, warnings) = read(config);
+    (rules.find(file), warnings)
+}
+
+/// The rules in `config`, and a warning for each one that can't be used, wherever
+/// it is for.
+pub(crate) fn read(config: &UserConfig) -> (Rules, Vec<String>) {
+    let (rules, warnings) = read_list(config);
+    (Rules(rules), warnings)
+}
+
+fn read_list(config: &UserConfig) -> (Vec<Rule>, Vec<String>) {
     let mut rules = Vec::new();
     let mut warnings = Vec::new();
     let Some(value) = &config.author_rules else {
@@ -105,7 +126,7 @@ fn read_rule(value: &Value, default_name: Option<&str>) -> Result<Rule, &'static
 /// The path that rules and documents are compared by. A document's is the one in
 /// the index, where a symlinked `.md` file is a document of its own. A folder's
 /// has every symlink resolved, as those of the documents in it have.
-fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical(path: &Path) -> PathBuf {
     let folder = path.is_dir().then(|| std::fs::canonicalize(path).ok());
     match folder.flatten() {
         // Like the index, which has only valid Unicode.

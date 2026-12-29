@@ -51,6 +51,7 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 - `src/cli.rs` — Clap CLI for every command (`verso --help` lists them)
 - `src/author_rules.rs` — `[[author_rules]]` in the user config: which author the documents in a folder get
 - `src/settings.rs` — `verso config`: lists the settings in effect with their sources, and sets a document's author
+- `src/settings/authors.rs` — `verso config authors`: switches documents to the author that `author_rules` give
 - `src/serve.rs` — `verso serve`: the document HTTP and WebSocket API, and the embedded SPA
 - `src/serve/document_api.rs` — The working copy as a backend for `verso-api`, and `/graphql` of `verso serve`; the REST routes read documents through it too
 - `src/daemon.rs` — The local daemon behind `verso open` and `verso daemon`
