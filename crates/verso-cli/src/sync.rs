@@ -369,7 +369,9 @@ pub(crate) async fn sync_document_with(
         }
         let server_head = report.remote_head.clone();
         let may_push = || ensure_may_push(store, remote_name, &remote, options.local_id);
-        match cli::push_from_server_head(store, &remote, server_head, true, may_push).await {
+        let pushed =
+            cli::push_from_server_head(store, remote_name, &remote, server_head, true, may_push);
+        match pushed.await {
             Ok(pushed) => {
                 report.pushed = !pushed.already_up_to_date;
                 report.remote_head = Some(pushed.server_head);

@@ -208,6 +208,9 @@ struct RemoteDoc {
     refusal: Option<Value>,
     /// How the next push fails, if it does.
     failure: Option<Failure>,
+    /// Pushes are stored, but answered with this instead of the new head.
+    /// `null` leaves `head` out.
+    wrong_head: Option<Value>,
     /// The input of the last push, whatever became of it.
     last_push: Value,
     /// The error for a push that is not a fast-forward, instead of the old
@@ -292,6 +295,7 @@ pub(crate) async fn serve_remote(store: Store, replicas: &[&Store]) -> Remote {
         checks: 0,
         refusal: None,
         failure: None,
+        wrong_head: None,
         last_push: Value::Null,
         conflict: None,
         events: tokio::sync::broadcast::channel(16).0,
@@ -383,7 +387,13 @@ fn answer(remote: &Remote, req: &Value) -> Value {
                 if failure == Some(Failure::Stored) {
                     return failed;
                 }
-                json!({ "data": { "push": { "head": head, "revisionCount": 1 } } })
+                let mut result = json!({ "head": head, "revisionCount": 1 });
+                match &state.wrong_head {
+                    Some(Value::Null) => drop(result.as_object_mut().unwrap().remove("head")),
+                    Some(wrong) => result["head"] = wrong.clone(),
+                    None => {}
+                }
+                json!({ "data": { "push": result } })
             }
             Err(e) => {
                 let message = format!("{e:#}");
@@ -1313,6 +1323,37 @@ async fn a_push_that_may_have_been_stored_is_followed_by_one_that_works() {
                 // A sync compares the comments too, so it sends nothing.
                 assert_eq!(remote.pushes(), if by_hand { 2 } else { 1 });
             }
+        }
+    }
+}
+
+/// The answer to a push has to have the head that was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_answered_with_another_head_fails() {
+    let other = "0".repeat(64);
+    for wrong in [json!(other), json!(""), Value::Null] {
+        for by_hand in [true, false] {
+            let (_tmp, a, remote) = setup().await;
+            commit_an_image(&a);
+            review(&a);
+            let sent = a.read_head().unwrap().unwrap();
+            remote.0.lock().unwrap().wrong_head = Some(wrong.clone());
+
+            let err = push_from(&a, by_hand).await.unwrap_err();
+            assert_eq!(is_push_failure(&err), !by_hand, "{err:#}");
+            let err = format!("{err:#}");
+            let returned = match wrong == other.as_str() {
+                true => format!("returned head {other} instead of {sent}"),
+                false => format!("returned no head instead of {sent}"),
+            };
+            assert!(err.contains(&returned), "{err}");
+            assert!(err.contains("run `verso pull "), "{err}");
+            assert_eq!(remote.pushes(), 1);
+
+            // This server had stored it.
+            remote.0.lock().unwrap().wrong_head = None;
+            push_from(&a, by_hand).await.unwrap();
+            assert_all_arrived(&remote, &a);
         }
     }
 }
