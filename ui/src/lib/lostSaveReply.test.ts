@@ -21,6 +21,8 @@ let sent: Save[];
 /** What happens to each save in turn: answered (the default), its reply lost, or never received. */
 let network: ('reply lost' | 'not received' | Response)[];
 let lookupFails: boolean;
+/** A save of this text never gets an answer, and isn't made. */
+let cutOff: string | null;
 let apps: object[];
 
 const head = () => revs.at(-1)!;
@@ -65,6 +67,7 @@ beforeEach(() => {
   network = [];
   apps = [];
   lookupFails = false;
+  cutOff = null;
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
@@ -75,7 +78,7 @@ beforeEach(() => {
     if (init?.method !== 'POST') return reply(url.endsWith('/api/doc') ? { content: head().text, head: head().id } : []);
     const save = JSON.parse(init.body as string) as Save;
     sent.push(save);
-    const fate = network.shift();
+    const fate = save.content === cutOff ? 'not received' : network.shift();
     if (fate instanceof Response) return fate;
     if (fate === 'not received') throw new TypeError('Failed to fetch');
     const res = answer(save);
@@ -169,9 +172,53 @@ it('still knows of the save after its reply is lost twice', async () => {
   type(FIRST);
   await save();
   type(SECOND);
+  lookupFails = true;
   await save();
   expect(sent).toHaveLength(2);
+  lookupFails = false;
   await save();
+  expect(head().text).toBe(SECOND);
+});
+
+it('finds the first save itself if the second reply is lost too', async () => {
+  network = ['reply lost', 'reply lost'];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  await save();
+  expect(sent.at(-1)).toMatchObject({ content: SECOND, base_rev: 'r1' });
+  expect(head().text).toBe(SECOND);
+});
+
+it('gives up on a save that never gets an answer, and saves the newer text', async () => {
+  cutOff = FIRST;
+  type(FIRST);
+  await save();
+  type(SECOND);
+  // While the server can't be reached at all, nothing is known about the save.
+  lookupFails = true;
+  await save();
+  await save();
+  lookupFails = false;
+  // It may still be on its way.
+  await save();
+  expect(sent.map(s => s.content)).toEqual([FIRST, FIRST, FIRST, FIRST]);
+  await save();
+  expect(sent.at(-1)).toMatchObject({ content: SECOND, base_rev: 'r0', base_content: BASE });
+  expect(head().text).toBe(SECOND);
+});
+
+it('keeps the save after "no changes" until it knows which revision has the text', async () => {
+  network = ['reply lost', reply({ error: 'no changes' }, 400), reply({ error: 'no changes' }, 400)];
+  type(FIRST);
+  await save();
+  type(SECOND);
+  lookupFails = true;
+  await save();
+  expect(sent).toHaveLength(2);
+  lookupFails = false;
+  await save();
+  expect(sent.at(-1)).toMatchObject({ content: SECOND, base_rev: 'r1', base_content: FIRST });
   expect(head().text).toBe(SECOND);
 });
 

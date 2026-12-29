@@ -17,7 +17,7 @@
   import { homeButton, isDaemonList, IS_HOME_PAGE } from '../lib/localNav';
   import { IS_VSO_PUB } from '../lib/vsoPub';
   import { editBlockedReason, isOffline, saveFailure, saveState, savedMessage, visibleControls, SAVE_FAILED_OFFLINE, SAVE_OFFLINE_REASON, type SaveFailure } from '../lib/docControls';
-  import { draftKey, draftDocKeys, draftDocPath, tabDraftKey, listDrafts, releaseAdopted, draftVersion, loadDraft, saveDraft, clearDraft, restorableDraft, draftPersisted, DRAFT_KEPT_MESSAGE, DRAFT_UNSTORED_MESSAGE } from '../lib/editDraft';
+  import { draftKey, draftDocKeys, draftDocPath, tabDraftKey, listDrafts, releaseAdopted, draftVersion, loadDraft, saveDraft, clearDraft, restorableDraft, draftPersisted, DRAFT_KEPT_MESSAGE, DRAFT_UNSTORED_MESSAGE, type EditDraft } from '../lib/editDraft';
   import IdentityForm from './IdentityForm.svelte';
   import IdentityNote from './IdentityNote.svelte';
   import HelpButton from './HelpButton.svelte';
@@ -667,13 +667,19 @@
     // If it closed, another (with a restored draft of its own) may be open
     // now: this save's baseline and base revision aren't that one's.
     const sameEditor = () => origin !== null && get(editorDraftOrigin) === origin;
+    // Change the draft this save's editor left when it closed. False if it is still
+    // open (it writes its own draft) or left none.
+    const updateLeftDraft = (change: Partial<EditDraft>): boolean => {
+      const left = loadDraft(key);
+      if (sameEditor() || !left || origin === null || left.origin !== origin) return false;
+      const d = { ...left, ...change };
+      saveDraft(key, d.content, d.baseRev, d.savedAt, origin, d.adoptedFrom, d.baseContent, d.unconfirmedSave);
+      return true;
+    };
     // Keep `save` until it is answered (null: it was), with the text it came from.
     const setUnconfirmed = (save: UnconfirmedSave | null) => {
-      if (sameEditor()) { editorUnconfirmedSave.set(save); return; }
-      const left = loadDraft(key);
-      if (left && origin !== null && left.origin === origin) {
-        saveDraft(key, left.content, left.baseRev, left.savedAt, origin, left.adoptedFrom, left.baseContent, save);
-      }
+      if (sameEditor()) editorUnconfirmedSave.set(save);
+      else updateLeftDraft({ unconfirmedSave: save ?? undefined });
     };
     saving = true;
     saveError = null;
@@ -691,7 +697,7 @@
       const earlier = overwrite ? null : get(editorUnconfirmedSave);
       let result: CommitDocResponse | null | 'not saved' = 'not saved';
       if (earlier) {
-        const again = await sendAgain(earlier, docId);
+        const again = await sendAgain(earlier, docId, setUnconfirmed);
         if (again !== 'not saved' && earlier.content === content) {
           result = again.result;
         } else if (again !== 'not saved') {
@@ -702,10 +708,7 @@
             window.dispatchEvent(new CustomEvent('verso:earlier-saved', { detail: earlier.content }));
             editorBaseRev.set(baseRev);
           } else {
-            const left = loadDraft(key);
-            if (left && origin !== null && left.origin === origin) {
-              saveDraft(key, left.content, baseRev, left.savedAt, origin, left.adoptedFrom, earlier.content);
-            }
+            updateLeftDraft({ baseRev, baseContent: earlier.content, unconfirmedSave: undefined });
           }
           // Say so if it was merged only now and replaced someone's text.
           if (again.result?.merge && !stale()) void reconcileHead(again.result, earlierBase);
@@ -732,16 +735,17 @@
       if (left?.content === content) {
         releaseAdopted(left.adoptedFrom);
         clearDraft(key);
-      } else if (result !== null && left && origin !== null && left.origin === origin && !sameEditor()) {
+      } else if (result !== null && updateLeftDraft({
+        baseRev: savedRevision(result), baseContent: content, savedAt: Date.now(), adoptedFrom: undefined, unconfirmedSave: undefined,
+      })) {
         // Text typed after this save started, left in the draft when its
         // editor closed (the editor would otherwise do this itself). It now
         // descends from the save's revision; keeping the old base would
-        // merge from too far back and could undo edits made since. The
-        // save committed whatever it was copied from, too.
-        releaseAdopted(left.adoptedFrom);
-        // It descends from the text this save sent, which after a disk
-        // merge is less than the new revision holds.
-        saveDraft(key, left.content, savedRevision(result), Date.now(), origin, undefined, content);
+        // merge from too far back and could undo edits made since. Its base
+        // text is what this save sent, which after a disk merge is less than
+        // the new revision holds. The save committed whatever it was copied
+        // from, too.
+        releaseAdopted(left?.adoptedFrom);
       }
       if (stale()) return;
       if (message && commitMessage === message) commitMessage = '';

@@ -14636,9 +14636,11 @@ mod tests {
                 "base_rev": base,
                 "base_content": loaded,
             });
+            let mut saved = None;
             if arrived {
                 let (status, lost) = post_doc_as(&state, "Alice", first.clone()).await;
                 assert_eq!(status, StatusCode::OK, "{lost}");
+                saved = Some(lost["rev_id"].clone());
             }
             let head = store.read_head().unwrap().unwrap();
             let now = store.read_working_copy().unwrap();
@@ -14652,6 +14654,9 @@ mod tests {
 
             let (status, again) = post_doc_as(&state, "Alice", first.clone()).await;
             assert_eq!(status, StatusCode::OK, "{again}");
+            if let Some(saved) = saved {
+                assert_eq!(again["client_rev"], saved);
+            }
             let (status, next) = post_doc_as(
                 &state,
                 "Alice",

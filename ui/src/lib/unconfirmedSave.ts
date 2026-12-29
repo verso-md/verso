@@ -13,6 +13,8 @@ export interface UnconfirmedSave {
   message: string;
   identity: WriteIdentity;
   overwriteDisk?: string;
+  /** Sent again without an answer, and then not found in the history. */
+  wentMissing?: boolean;
 }
 
 /** A stored save, or undefined if `v` isn't one. */
@@ -53,35 +55,44 @@ async function findSaved(save: UnconfirmedSave, docId: string | null): Promise<s
 }
 
 /**
- * Send `save` again. Resolves to the revision that holds it (null: unknown) and the
- * server's answer, null as for `postDoc`. Resolves to `'not saved'` if it wasn't
+ * Send `save` again. Resolves to the revision that holds it and the server's answer, null
+ * as for `postDoc`. `rev` is null if the server has no changes to save and neither HEAD nor
+ * a revision made from the same base has this text. Resolves to `'not saved'` if it wasn't
  * committed and the server won't take it. Rejects if that is still unknown.
+ *
+ * `keep` gets the save to send next time, when that differs from `save`.
  */
 export async function sendAgain(
   save: UnconfirmedSave,
   docId: string | null,
+  keep: (save: UnconfirmedSave) => void,
 ): Promise<{ rev: string | null; result: CommitDocResponse | null } | 'not saved'> {
   let result: CommitDocResponse | null;
   try {
     result = await sendSave(save, docId);
   } catch (err) {
-    // A conflict is reported only for a save that isn't in the history. Any other refusal
+    // A conflict is reported only for a save that isn't in the history. Any other failure
     // can come before the server looks for it (too large, say, or the author changed), and
-    // sending it again could be refused forever. So look for it here.
+    // sending it again could fail forever. So look for it here.
     if (err instanceof DiskConflictError) return 'not saved';
-    if (!(err instanceof HttpError) || [502, 503, 504].includes(err.status)) throw err;
     let rev: string | null;
     try {
       rev = await findSaved(save, docId);
     } catch {
       throw err;
     }
-    return rev === null ? 'not saved' : { rev, result: null };
+    if (rev !== null) return { rev, result: null };
+    // Without an answer from the server itself, it may still be working on the save. Give
+    // up on it only the second time, or a save that is always cut off would block all others.
+    const refused = err instanceof HttpError && ![502, 503, 504].includes(err.status);
+    if (refused || save.wentMissing) return 'not saved';
+    keep({ ...save, wentMissing: true });
+    throw err;
   }
   if (result) return { rev: savedRevision(result), result };
-  // "No changes" doesn't say which revision has the text.
-  const rev = await findSaved(save, docId).catch(() => null) ?? await headHolding(save.content, docId);
-  return { rev, result };
+  // "No changes" doesn't say which revision has the text. If that can't be found out, fail:
+  // newer text sent on the old base could be merged with this save.
+  return { rev: await findSaved(save, docId) ?? await headHolding(save.content, docId), result };
 }
 
 /** The revision holding exactly the text a save sent: what the next save is based on. */
@@ -89,12 +100,8 @@ export function savedRevision(result: CommitDocResponse): string {
   return result.client_rev ?? result.merge?.client_rev ?? result.rev_id;
 }
 
-/** HEAD, if its text is `content`; null if not, or if that can't be found out. */
+/** HEAD, if its text is `content`, else null. */
 async function headHolding(content: string, docId: string | null): Promise<string | null> {
-  try {
-    const { content: now, head } = await getDoc(docId);
-    return canonicalize(now) === canonicalize(content) ? head : null;
-  } catch {
-    return null;
-  }
+  const { content: now, head } = await getDoc(docId);
+  return canonicalize(now) === canonicalize(content) ? head : null;
 }
