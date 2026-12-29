@@ -240,8 +240,8 @@ fn follow_lines(name: &str, own_line: OwnLine) -> Course {
 ///
 /// What ends on other text is mostly a comment on a whole line. That often happens in a
 /// single commit, where the line moves and another copy of it is closer to where it was.
-/// One that is stale is only attached to such a copy if that gets to its old offsets, or if
-/// it is the only one left.
+/// One that is stale is only attached to such a copy if that gets to its old offsets, if it is
+/// the only one left, or after the comment was orphaned in between.
 const OVER_COMMITS: &str = "\
 | Short paragraphs, any words edited | 1000 | 2 | 0 | 998 | 1 | 1 | 0 | 3482 | 836 |
 | Short paragraphs, words nearby edited | 1000 | 6 | 0 | 994 | 1 | 5 | 0 | 5923 | 288 |

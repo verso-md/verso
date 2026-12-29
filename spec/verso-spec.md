@@ -1432,6 +1432,8 @@ Conformance cases are in `spec/fixtures/reanchor.json`, under `commitCases`.
 >
 > If the text is there several times, such as in two lines `Limit: 10`, often nothing in the stored context tells the copies apart. If the anchored one was edited and then moved, the anchor would become ATTACHED to the other, and nobody would be told. So a STALE anchor is only ATTACHED to such text at its old offsets. An occurrence inside a word counts, because the edit may have put the anchored text there, as in `Limit: 100`. The price is that the anchor stays STALE if the edit is undone after the text has moved, even where the context would tell the copies apart. And if another copy moves to exactly the old offsets, the anchor can still become ATTACHED to that.
 >
+> The rule only applies to an anchor that was STALE directly before. One that becomes ORPHANED in between is re-anchored like any other ORPHANED anchor: if its text is there again later, even several times, it can become ATTACHED to any copy of it.
+>
 > A suggestion can only be applied if its anchor is for the current revision, so that is always stored.
 >
 > The result depends on which revisions a copy of a document was re-anchored to, not only on the last one. A copy that gets several revisions in one pull or merge is re-anchored to the last of them only (protocol §2.2), so it compares all of their edits at once. A comment can then be STALE there, and stay so, while it is ATTACHED in the copy where they were committed one by one. The cases `commits/comment-context-edited-on-both-sides` and `commits/both-sides-edited-at-once` show this for the same two edits. A merge doesn't change that, as each copy keeps its own anchors (protocol §4.1).

@@ -110,10 +110,11 @@ document several times, it is only attached again at the position where it was,
 because another copy could be the wrong one. So it stays stale if the edit is
 undone after the text has moved. Other edits can still change it: it becomes
 orphaned if its text moves far away, and it can be attached to another copy of
-the quote if that is the only one left, or moves to exactly the old position. If
-a stale comment still applies, make a new one on the current text, or leave it.
-Resolve it once it is dealt with. Reject a stale or orphaned suggestion, and
-make a new one.
+the quote if that is the only one left, or moves to exactly the old position.
+Once orphaned, it can also be attached to any copy of the quote that a later
+commit has. If a stale comment still applies, make a new one on the current
+text, or leave it. Resolve it once it is dealt with. Reject a stale or orphaned
+suggestion, and make a new one.
 
 Each copy of a document keeps its own anchors. A pull or merge that brings
 several revisions compares only the last one with the anchors, so small edits on
