@@ -203,16 +203,16 @@ export function syncStatusOf(d: DaemonDocument): DocSyncStatus | null {
   }
   if (error) return { kind: 'offline', label: 'offline', detail: error };
   if (d.matchesRemote) return { kind: 'synced', label: 'synced', detail: `What is committed here is the same as on ${d.remoteUrl}` };
+  // Also without a sync: the remote may never be contacted.
+  if (d.upload === 'KEPT_LOCAL') {
+    return { kind: 'not-uploaded', label: 'not uploading', detail: `Changes made here stay on this machine, as you chose. To allow uploads, run: ${command('daemon allow')}` };
+  }
   // Where uploads are allowed, a sync or a check is still to come.
   if (d.syncState === 'SYNCED' && d.upload !== 'ALLOWED') {
     const detail = d.upload === 'HELD'
       ? `Uploads not allowed yet. Changes made here stay on this machine until you run: ${command('daemon allow')}`
       : `Changes made here stay on this machine. To send them, run: ${command('push')}`;
     return { kind: 'not-uploaded', label: 'not uploading', detail };
-  }
-  // The remote may never be contacted.
-  if (d.upload === 'KEPT_LOCAL') {
-    return { kind: 'not-uploaded', label: 'not uploading', detail: 'Changes made here stay on this machine, as you chose' };
   }
   return { kind: 'unchecked', label: 'not checked yet', detail: `The document as it is now hasn't been compared with ${d.remoteUrl} yet` };
 }

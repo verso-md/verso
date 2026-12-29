@@ -728,7 +728,7 @@ pinned = ["~/notes/plan.md"]
 | `[author]` `name`, `email` | string | Contributor identity, used when both are non-empty. |
 | `[defaults]` `home` | string | Directory where documents fetched by URL are stored (default `~/verso`). |
 | `[daemon]` `max_active_sync` | integer | How many of the most recently used documents with a remote are Active (default 50). |
-| `[daemon]` `pinned` | list of strings | Documents that are always Active if they have a remote. Each is the path of an `.md` file, absolute or starting with `~/`; others are ignored with a warning. A running daemon follows changes. |
+| `[daemon]` `pinned` | list of strings | Documents that are always Active if they have a remote. Each is the path of an `.md` file, absolute or starting with `~/`; others are ignored with a warning. A running daemon follows changes to the file; if it is a symlink, a change to its target can take longer to be noticed. |
 
 Server values (`--server`, the positional server argument of `verso share`, `VERSO_SERVER`, `default_server`) are resolved the same way:
 

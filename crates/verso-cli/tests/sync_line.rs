@@ -245,3 +245,20 @@ fn an_index_that_cant_be_read() {
     let line = env.line();
     assert!(line.starts_with("unknown ("), "{line}");
 }
+
+/// `status` fails then, as the assets can't be checked, but not before this.
+#[test]
+fn a_config_that_cant_be_parsed() {
+    let env = Env::with_remote();
+    let path = env.path("docs").join(CONFIG);
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{config}\n[sync\n")).unwrap();
+    let out = env
+        .command("docs", &["status", "plan.md"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let (_, sync) = stdout.split_once("\nSync: unknown (").expect(&stdout);
+    assert!(sync.contains("\n") && sync.contains("[sync"), "{sync}");
+    assert!(!sync.contains('\u{fffd}'), "{sync}");
+}

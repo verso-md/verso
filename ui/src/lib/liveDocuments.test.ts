@@ -47,6 +47,8 @@ describe('syncStatusOf', () => {
     [{ excluded: true }, 'verso daemon include'],
     [{ upload: 'UNKNOWN_REMOTE' }, 'verso daemon allow'],
     [{ syncState: 'SYNCED', upload: 'HELD' }, 'verso daemon allow'],
+    [{ syncState: 'SYNCED', upload: 'KEPT_LOCAL' }, 'verso daemon allow'],
+    [{ upload: 'KEPT_LOCAL' }, 'verso daemon allow'],
     [{ syncState: 'SYNCED', upload: 'OFF' }, 'verso push'],
   ])('names the document in the command to run: %o', (over, command) => {
     const shellPath = "'/Users/ann/my notes/plan.md'";

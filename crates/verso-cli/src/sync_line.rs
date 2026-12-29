@@ -17,11 +17,17 @@ use crate::{consent, index, serve};
 
 /// The line for the document in `store`, which the user knows as `file`.
 pub(crate) fn of(store: &Store, file: &Path) -> String {
-    let state = describe(store, file)
+    match describe(store, file) {
+        // A remote's name and URL can come with a copy of the document.
+        Ok(state) => format!("Sync: {}", printable(&state)),
         // Not a failure: the rest of the status is still true.
-        .unwrap_or_else(|e| format!("unknown ({e:#})"));
-    // A remote's name and URL can come with a copy of the document.
-    format!("Sync: {}", printable(&state))
+        Err(e) => {
+            // One for a config that can't be parsed has several lines.
+            let problem = format!("{e:#}");
+            let lines: Vec<_> = problem.lines().map(printable).collect();
+            format!("Sync: unknown ({})", lines.join("\n"))
+        }
+    }
 }
 
 /// If several things hold it back, says the one to change first.
