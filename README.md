@@ -95,7 +95,7 @@ verso new draft.md
 
 This creates a `.verso.draft/` directory alongside your file (the suffix matches the document's filename stem), stores the initial revision, and sets `draft.md` as your working copy.
 
-> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, edit its `config.toml`. `verso status` shows who the next commit will be by, and commands warn if the saved email isn't the one you would otherwise use, as in a copy of someone else's document. With another email you count as another contributor, and earlier revisions keep the old one. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves. Edits made in the browser are by the same author, and the page asks who you are only if none is configured.
+> When you create a document, verso saves your name and email in `.verso.<stem>/config.toml` under `[author]`. They come from `VERSO_AUTHOR_NAME`/`VERSO_AUTHOR_EMAIL`, then `~/.verso/config.toml`, then `git config`. To change them for that document later, run `verso config draft.md set author "Alice <alice@work.example>"`. `verso status` shows who the next commit will be by, and commands warn if the saved email isn't the one you would otherwise use, as in a copy of someone else's document. With another email you count as another contributor, and earlier revisions keep the old one. `verso pack` leaves them out, so whoever unpacks the bundle commits as themselves. Edits made in the browser are by the same author, and the page asks who you are only if none is configured.
 
 ### Edit and commit
 
@@ -314,6 +314,8 @@ The changes are recorded as yours. Use `"args": ["mcp", "--agent", "claude"]` to
 | `verso unpack <BUNDLE>` | Recreate the document and its store next to a `.verso` bundle, and show who the next commit will be by |
 | `verso validate <FILE> [--strict] [--json]` | Check the store's structure, config, objects, HEAD, assets and comments, and warn about referenced assets missing from disk and `#fragment` links to missing headings. `--strict` fails on warnings; `--json` prints findings for CI |
 | `verso search <QUERY> [--dir <PATH>] [--json]` | Search the text of the documents you've used on this machine, or of those under a directory. Tolerates typos and shows the matching section and line. Quote phrases: `verso search '"token refresh"'` |
+| `verso config [FILE] list [--json]` | Show the settings in effect, where each comes from and what it overrides. Outside a document, shows your own settings |
+| `verso config [FILE] set author "<NAME> <<EMAIL>>"` | Set who the document's next revisions, comments and suggestions are by. Past ones keep their author |
 | `verso recent` | List documents you've recently used (not ones only viewed with `verso serve`) |
 | `verso guide [topic]` | Print short workflow notes for this version: `remotes`, `anchors`, `review`, `merge`, `mcp` |
 | `verso licenses` | Print verso's license, and those of the other projects' code in it |

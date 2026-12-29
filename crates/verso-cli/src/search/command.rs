@@ -305,7 +305,7 @@ fn render_json<'a>(results: &'a [SearchResult], entries: &[IndexEntry]) -> Resul
 /// `json` with the characters a terminal would act on as `\u` escapes, which
 /// keeps the values the same: outside of strings JSON has none of them but line
 /// breaks. The ones below U+0020 are escaped in strings already.
-fn escape_controls(json: &str) -> String {
+pub(crate) fn escape_controls(json: &str) -> String {
     let mut escaped = String::with_capacity(json.len());
     for c in json.chars() {
         if c >= ' ' && is_control(c) {

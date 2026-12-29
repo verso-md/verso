@@ -313,8 +313,8 @@ fn unpack_says_who_commits_and_how_to_change_it() {
     let text = stdout(&succeed(&mut env.verso(&unpack)));
     let by = "by Git Bob <git@example.com> (from git config)";
     assert!(text.contains(by), "{text}");
-    let hint = format!("set name and email under [author] in {config}\n");
-    assert!(text.contains(&hint), "{text}");
+    let hint = "set author 'Name <email>'`\n";
+    assert!(text.contains(hint), "{text}");
 
     let user = "[author]\nname = \"User Bob\"\nemail = \"user@example.com\"\n";
     std::fs::write(env.path("home/config.toml"), user).unwrap();
@@ -348,10 +348,7 @@ fn unpack_says_who_commits_and_how_to_change_it() {
         text.contains(&format!("by {BOB} (from {config})")),
         "{text}"
     );
-    assert!(
-        text.contains("edit name and email in its [author]\n"),
-        "{text}"
-    );
+    assert!(text.contains("set author 'Name <email>'`\n"), "{text}");
 
     let quiet = env.ok("Bob", &["unpack", "--force", "--quiet", "bob/doc.verso"]);
     assert_eq!(stdout(&quiet) + &stderr(&quiet), "");

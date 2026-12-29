@@ -36,6 +36,7 @@ Cargo workspace with two crates + a Svelte SPA. The hosted server (`vso.pub`) is
 
 ### verso-cli
 - `src/cli.rs` — Clap CLI for every command (`verso --help` lists them)
+- `src/settings.rs` — `verso config`: lists the settings in effect with their sources, and sets a document's author
 - `src/serve.rs` — `verso serve`: the document HTTP and WebSocket API, and the embedded SPA
 - `src/daemon.rs` — The local daemon behind `verso open` and `verso daemon`
 - `src/guard.rs` — Host, origin, token and session checks for both local servers

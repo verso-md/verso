@@ -83,6 +83,21 @@ pub fn config_path() -> Option<PathBuf> {
     verso_home_dir().map(|d| d.join("config.toml"))
 }
 
+/// The path of `file` in the state directory for people to read, such as
+/// `~/.verso/config.toml`.
+pub fn state_display(file: &str) -> String {
+    let path = verso_home_dir().unwrap_or_default().join(file);
+    // `display_path` needs a canonical path. Only the directory, so that a
+    // symlinked file is still shown where verso looks for it.
+    let path = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => dir
+            .canonicalize()
+            .map_or_else(|_| path.clone(), |dir| dir.join(name)),
+        _ => path,
+    };
+    display_path(&path.to_string_lossy())
+}
+
 /// Create the state directory, if it isn't there, for the user alone. Parents
 /// that are missing too get the usual permissions.
 pub fn create_state_dir(dir: &Path) -> std::io::Result<()> {

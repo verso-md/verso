@@ -1591,16 +1591,7 @@ fn doc_author(
 ) -> DocAuthor {
     let person = verso_core::identity::contributor_for(name, email, None);
     let document_config = format!(".verso.{}/config.toml", store.stem);
-    let user_config = crate::cli::user_config_path().unwrap_or_default();
-    // `display_path` needs a canonical path. Only the directory, so that a
-    // symlinked file is still shown where verso looks for it.
-    let user_config = match (user_config.parent(), user_config.file_name()) {
-        (Some(dir), Some(name)) => dir
-            .canonicalize()
-            .map_or_else(|_| user_config.clone(), |dir| dir.join(name)),
-        _ => user_config,
-    };
-    let user_config = crate::home::display_path(&user_config.to_string_lossy());
+    let user_config = crate::home::state_display("config.toml");
     DocAuthor {
         id: person.id,
         name: person.name,

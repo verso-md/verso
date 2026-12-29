@@ -365,6 +365,29 @@ fn a_blank_email_is_no_author() {
     assert_eq!(by, [(); 3].map(|()| person.clone()));
 }
 
+/// Also in a server that is already running.
+#[test]
+fn after_config_set_author_the_browser_and_the_cli_use_the_new_author() {
+    for server in [Server::Serve, Server::Daemon] {
+        let env = Env::new(&SOURCES);
+        let (_server, port, page) = env.start(server);
+        let old = compute_contributor_id("document@example.com");
+        let by = env.write_over_http(port, &page, &dana());
+        assert_eq!(by, [(); 3].map(|()| old.clone()));
+
+        let author = "Alice <alice@work.example>";
+        run(&mut env.verso(&["config", "docs/doc.md", "set", "author", author]));
+        let doc = request(port, "GET", &format!("{page}/api/doc"), &Value::Null);
+        assert_eq!(doc["author"]["email"], "alice@work.example");
+        assert_eq!(doc["author"]["source"], "document");
+        let alice = compute_contributor_id("alice@work.example");
+        let by = env.write_over_http(port, &page, &dana());
+        assert_eq!(by, [(); 3].map(|()| alice.clone()));
+        let by = env.write_with_the_cli();
+        assert_eq!(by, [(); 3].map(|()| alice.clone()));
+    }
+}
+
 /// A page that shows another author than the one configured by now is told so,
 /// and nothing is recorded.
 #[test]

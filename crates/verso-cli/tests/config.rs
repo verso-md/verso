@@ -1,0 +1,490 @@
+//! `verso config`: `list` shows each setting with its source and what it
+//! overrides, and `set author` changes who the document's next changes are by.
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+const CONFIG: &str = ".verso.plan/config.toml";
+const USER_CONFIG: &str = "~/.verso/config.toml";
+
+/// `docs/plan.md`, without a saved author, and `empty`, without documents. In
+/// neither does anyone have an identity.
+struct Env {
+    tmp: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let env = Env {
+            tmp: tempfile::tempdir().unwrap(),
+        };
+        for dir in ["home/.verso", "docs", "empty"] {
+            std::fs::create_dir_all(env.path(dir)).unwrap();
+        }
+        std::fs::write(env.path("docs/plan.md"), "one\n").unwrap();
+        let mut new = env.verso("docs", &["new", "plan.md"]);
+        new.env("VERSO_AUTHOR_NAME", "Setup")
+            .env("VERSO_AUTHOR_EMAIL", "setup@example.com");
+        ok(&mut new);
+        env.set_config("spec_version = \"1.0\"\n");
+        env
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.tmp.path().join(path)
+    }
+
+    fn verso(&self, dir: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_verso"));
+        for (name, _) in std::env::vars_os() {
+            let text = name.to_string_lossy();
+            if text.starts_with("GIT_") || text.starts_with("VERSO_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.args(args)
+            .current_dir(self.path(dir))
+            .stdin(Stdio::null())
+            .env("HOME", self.path("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("VERSO_DAEMON_PORT", "0")
+            .env("GIT_CONFIG_GLOBAL", self.path("home/.gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", self.tmp.path());
+        cmd
+    }
+
+    fn set_config(&self, text: &str) {
+        std::fs::write(self.path("docs").join(CONFIG), text).unwrap();
+    }
+
+    fn config(&self) -> String {
+        std::fs::read_to_string(self.path("docs").join(CONFIG)).unwrap()
+    }
+
+    fn set_user_config(&self, text: &str) {
+        std::fs::write(self.path("home/.verso/config.toml"), text).unwrap();
+    }
+
+    fn set_git_author(&self) {
+        let text = "[user]\n\tname = Git\n\temail = git@example.com\n";
+        std::fs::write(self.path("home/.gitconfig"), text).unwrap();
+    }
+
+    /// The settings that `list --json` gives in `dir`.
+    fn list(&self, dir: &str) -> Listed {
+        listed(&mut self.verso(dir, &["config", "list", "--json"]))
+    }
+
+    /// Every file in `docs` and the home directory, with its contents.
+    fn files(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut dirs = vec![self.path("docs"), self.path("home")];
+        let mut files = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let content = std::fs::read(&path).unwrap();
+                    files.push((path, content));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// Change the text and commit it. Returns what that prints.
+    fn commit(&self) -> String {
+        let path = self.path("docs/plan.md");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, text + "\nmore\n").unwrap();
+        ok(&mut self.verso("docs", &["commit", "-m", "edit"])).0
+    }
+}
+
+fn ok(cmd: &mut Command) -> (String, String) {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {out:?}");
+    output(&out)
+}
+
+fn fails(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "{cmd:?}: {out:?}");
+    output(&out).1
+}
+
+fn output(out: &Output) -> (String, String) {
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    (text(&out.stdout), text(&out.stderr))
+}
+
+struct Listed(Value);
+
+fn listed(cmd: &mut Command) -> Listed {
+    Listed(serde_json::from_str(&ok(cmd).0).unwrap())
+}
+
+impl Listed {
+    fn keys(&self) -> Vec<&str> {
+        let settings = self.0["settings"].as_array().unwrap();
+        settings
+            .iter()
+            .map(|s| s["key"].as_str().unwrap())
+            .collect()
+    }
+
+    fn find(&self, key: &str) -> &Value {
+        let settings = self.0["settings"].as_array().unwrap();
+        let found: Vec<_> = settings.iter().filter(|s| s["key"] == key).collect();
+        assert_eq!(found.len(), 1, "{key}: {}", self.0);
+        found[0]
+    }
+
+    /// Check the values of `key`, from the one in effect to the one used last,
+    /// each with its source and the source's name.
+    #[track_caller]
+    fn check(&self, key: &str, expected: &[(Value, &str, &str)]) {
+        let setting = self.find(key);
+        let overrides = setting["overrides"].as_array().unwrap();
+        let given: Vec<_> = std::iter::once(setting)
+            .chain(overrides)
+            .map(|g| {
+                let text = |key: &str| g[key].as_str().unwrap();
+                (g["value"].clone(), text("source"), text("source_name"))
+            })
+            .collect();
+        assert_eq!(given, expected, "{key}");
+    }
+}
+
+#[test]
+fn an_author_is_listed_with_its_source_and_what_it_overrides() {
+    let env = Env::new();
+    env.set_config(
+        "spec_version = \"1.0\"\n[author]\nname = \"Doc\"\nemail = \"doc@example.com\"\n",
+    );
+    env.set_user_config("[author]\nname = \"User\"\nemail = \"user@example.com\"\n");
+    env.set_git_author();
+    let sources = [
+        ("Doc", "document", CONFIG, CONFIG),
+        (
+            "Env",
+            "environment",
+            "VERSO_AUTHOR_NAME",
+            "VERSO_AUTHOR_EMAIL",
+        ),
+        ("User", "user_config", USER_CONFIG, USER_CONFIG),
+        ("Git", "git", "git config", "git config"),
+    ];
+    // Without the first source, then without the first two, and so on.
+    for skipped in 0..=sources.len() {
+        match skipped {
+            1 => env.set_config("spec_version = \"1.0\"\n"),
+            3 => env.set_user_config(""),
+            4 => std::fs::remove_file(env.path("home/.gitconfig")).unwrap(),
+            _ => {}
+        }
+        let mut cmd = env.verso("docs", &["config", "list", "--json"]);
+        if skipped < 2 {
+            cmd.env("VERSO_AUTHOR_NAME", "Env")
+                .env("VERSO_AUTHOR_EMAIL", " env@example.com ");
+        }
+        let (stdout, stderr) = ok(&mut cmd);
+        let listed = Listed(serde_json::from_str(&stdout).unwrap());
+        let sources = &sources[skipped..];
+        if sources.is_empty() {
+            assert!(!listed.keys().iter().any(|key| key.starts_with("author")));
+            assert!(stderr.contains("no author is configured"), "{stderr}");
+            continue;
+        }
+        assert_eq!(stderr, "");
+        let names: Vec<_> = sources
+            .iter()
+            .map(|(name, source, from, _)| (json!(name), *source, *from))
+            .collect();
+        listed.check("author.name", &names);
+        let email = |name: &str| json!(format!("{}@example.com", name.to_lowercase()));
+        let emails: Vec<_> = sources
+            .iter()
+            .map(|(name, source, _, from)| (email(name), *source, *from))
+            .collect();
+        listed.check("author.email", &emails);
+    }
+}
+
+/// As when verso looks for an author.
+#[test]
+fn half_an_author_isnt_listed() {
+    let env = Env::new();
+    env.set_config("spec_version = \"1.0\"\n[author]\nname = \"Doc\"\nemail = \" \"\n");
+    env.set_user_config("[author]\nemail = \"user@example.com\"\n");
+    env.set_git_author();
+    let mut cmd = env.verso("docs", &["config", "list", "--json"]);
+    cmd.env("VERSO_AUTHOR_EMAIL", "env@example.com");
+    let listed = listed(&mut cmd);
+    listed.check("author.name", &[(json!("Git"), "git", "git config")]);
+}
+
+#[test]
+fn settings_that_arent_set_have_their_defaults() {
+    let env = Env::new();
+    let home = env.path("home/verso");
+    let listed = env.list("docs");
+    assert_eq!(
+        listed.0["document"]
+            .as_str()
+            .map(|d| d.ends_with("plan.md")),
+        Some(true)
+    );
+    let expected = [
+        ("document.assets_dirs", json!(["assets"])),
+        ("merge.auto_resolve", json!(true)),
+        ("sync.auto_push", json!(true)),
+        ("sync.excluded", json!(false)),
+        ("default_server", json!("https://vso.pub")),
+        ("defaults.home", json!(home.to_str().unwrap())),
+        ("daemon.max_active_sync", json!(50)),
+        ("daemon.pinned", json!([])),
+    ];
+    assert_eq!(listed.keys(), expected.clone().map(|(key, _)| key));
+    for (key, value) in expected {
+        listed.check(key, &[(value, "default", "default")]);
+    }
+}
+
+#[test]
+fn a_documents_settings_are_listed() {
+    let env = Env::new();
+    env.set_config(
+        "spec_version = \"1.0\"\n[document]\nassets_dirs = [\"img\", \"media\"]\n\
+         [defaults]\nmessage_required = false\n[merge]\nauto_resolve = false\n\
+         [sync]\nauto_push = false\nexcluded = true\n[remotes]\n\
+         origin = { url = \"https://me:secret@example.com\", doc_id = \"abc\", auto_push = true }\n\
+         backup = { url = \"https://backup.example\" }\n",
+    );
+    let listed = env.list("docs");
+    let in_file = |value: Value| (value, "document", CONFIG);
+    let general = format!("sync.auto_push in {CONFIG}");
+    listed.check("document.assets_dirs", &[in_file(json!(["img", "media"]))]);
+    listed.check("merge.auto_resolve", &[in_file(json!(false))]);
+    listed.check("sync.auto_push", &[in_file(json!(false))]);
+    listed.check("sync.excluded", &[in_file(json!(true))]);
+    listed.check(
+        "remotes.origin.url",
+        &[in_file(json!("https://example.com"))],
+    );
+    listed.check("remotes.origin.doc_id", &[in_file(json!("abc"))]);
+    listed.check(
+        "remotes.origin.auto_push",
+        &[in_file(json!(true)), (json!(false), "document", &general)],
+    );
+    listed.check(
+        "remotes.backup.auto_push",
+        &[(json!(false), "document", &general)],
+    );
+    let has = |part: &str| listed.keys().iter().any(|key| key.contains(part));
+    assert!(!has("message_required") && !has("backup.doc_id"));
+
+    // The old name of a setting, and a remote without any `auto_push`.
+    env.set_config(
+        "spec_version = \"1.0\"\n[document]\nassets_dir = \"img\"\n[remotes]\n\
+         origin = { url = \"https://example.com\" }\n",
+    );
+    let listed = env.list("docs");
+    let old_name = format!("document.assets_dir in {CONFIG}");
+    listed.check(
+        "document.assets_dirs",
+        &[(json!(["img"]), "document", &old_name)],
+    );
+    listed.check(
+        "remotes.origin.auto_push",
+        &[(json!(true), "default", "default")],
+    );
+}
+
+/// As an older verso left it.
+#[test]
+fn an_exclusion_only_in_the_index_is_listed() {
+    let env = Env::new();
+    ok(&mut env.verso("docs", &["daemon", "exclude"]));
+    env.set_config("spec_version = \"1.0\"\n");
+    let index = "~/.verso/state.db";
+    env.list("docs")
+        .check("sync.excluded", &[(json!(true), "index", index)]);
+    env.set_config("spec_version = \"1.0\"\n[sync]\nexcluded = false\n");
+    env.list("docs")
+        .check("sync.excluded", &[(json!(false), "document", CONFIG)]);
+}
+
+#[test]
+fn outside_a_document_the_users_settings_are_listed() {
+    let env = Env::new();
+    env.set_user_config(
+        "default_server = \"local\"\n[servers]\nlocal = \"http://localhost:3894\"\n\
+         [author]\nname = \"User\"\nemail = \"user@example.com\"\n[defaults]\nhome = \"/docs\"\n\
+         [daemon]\nmax_active_sync = 5\npinned = [\"~/a.md\"]\n",
+    );
+    let mut cmd = env.verso("empty", &["config", "list", "--json"]);
+    let listed_in = |cmd: &mut Command| listed(cmd);
+    let listed = listed_in(cmd.env("VERSO_SERVER", "https://env.example"));
+    assert_eq!(listed.0["document"], Value::Null);
+    let in_file = |value: Value| (value, "user_config", USER_CONFIG);
+    for (key, value) in [
+        ("author.name", json!("User")),
+        ("author.email", json!("user@example.com")),
+        ("servers.local", json!("http://localhost:3894")),
+        ("defaults.home", json!("/docs")),
+        ("daemon.max_active_sync", json!(5)),
+        ("daemon.pinned", json!(["~/a.md"])),
+    ] {
+        listed.check(key, &[in_file(value)]);
+    }
+    let env_server = (json!("https://env.example"), "environment", "VERSO_SERVER");
+    listed.check("default_server", &[env_server, in_file(json!("local"))]);
+    assert_eq!(listed.keys().len(), 7, "{:?}", listed.keys());
+
+    // A blank one doesn't count.
+    let listed = listed_in(cmd.env("VERSO_SERVER", " "));
+    listed.check("default_server", &[in_file(json!("local"))]);
+}
+
+#[test]
+fn text_output_is_in_columns() {
+    let env = Env::new();
+    env.set_config(
+        "spec_version = \"1.0\"\n[author]\nname = \"Al\\u001b[31m\"\nemail = \"alice@work.example\"\n",
+    );
+    env.set_user_config("[author]\nname = \"Alice\"\nemail = \"alice@personal.example\"\n");
+    let (stdout, stderr) = ok(&mut env.verso("docs", &["config", "plan.md", "list"]));
+    assert_eq!(stderr, "");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(lines[0].contains("Al\u{fffd}[31m"), "{stdout}");
+    let column = lines[2].find(CONFIG).unwrap();
+    assert!(lines[2].starts_with("author.email "), "{stdout}");
+    assert!(lines[2].contains("  alice@work.example  "), "{stdout}");
+    assert!(lines[3].trim_start().starts_with("alice@personal.example"));
+    assert_eq!(&lines[3][column..], format!("{USER_CONFIG} (overridden)"));
+    let line = lines
+        .iter()
+        .find(|l| l.starts_with("sync.auto_push "))
+        .unwrap();
+    assert_eq!(&line[column..], "default");
+}
+
+#[test]
+fn list_writes_nothing() {
+    let env = Env::new();
+    env.set_git_author();
+    let before = env.files();
+    ok(&mut env.verso("docs", &["config", "list"]));
+    ok(&mut env.verso("empty", &["config", "list"]));
+    assert!(env.files() == before);
+}
+
+#[test]
+fn with_several_documents_the_file_is_needed() {
+    let env = Env::new();
+    std::fs::write(env.path("docs/other.md"), "one\n").unwrap();
+    let mut new = env.verso("docs", &["new", "other.md"]);
+    new.env("VERSO_AUTHOR_NAME", "Setup")
+        .env("VERSO_AUTHOR_EMAIL", "setup@example.com");
+    ok(&mut new);
+    let err = fails(&mut env.verso("docs", &["config", "list"]));
+    assert!(err.contains("verso config plan.md list"), "{err}");
+    let author = "Alice <alice@example.com>";
+    let err = fails(&mut env.verso("docs", &["config", "set", "author", author]));
+    let command = "verso config plan.md set author \"<name> <<email>>\"";
+    assert!(err.contains(command), "{err}");
+}
+
+#[test]
+fn set_author_changes_only_the_author() {
+    let env = Env::new();
+    env.set_config(
+        "# Mine\nspec_version = \"1.0\"\nfuture = 1\n\n# Who\n[author]\nname = \"Old\" # me\n\
+         email = \"old@example.com\"\nx = 2\n\n[x-vendor]\na = 1 # one\n",
+    );
+    let expected = env
+        .config()
+        .replace("Old", "Alice Author")
+        .replace("old@example.com", "alice@work.example");
+    let author = " Alice Author  <alice@work.example> ";
+    let (stdout, stderr) = ok(&mut env.verso("docs", &["config", "set", "author", author]));
+    assert_eq!(env.config(), expected);
+    assert_eq!(stderr, "");
+    let first = "The next changes to plan.md will be by Alice Author <alice@work.example>\n";
+    assert!(stdout.starts_with(first), "{stdout}");
+    assert!(
+        stdout.ends_with("\nPast revisions keep their author\n"),
+        "{stdout}"
+    );
+    let quiet = ["--quiet", "config", "plan.md", "set", "author", author];
+    assert_eq!(ok(&mut env.verso("docs", &quiet)), Default::default());
+}
+
+#[test]
+fn set_author_needs_a_name_and_an_email() {
+    let env = Env::new();
+    let before = env.config();
+    for author in [
+        "Alice",
+        "alice@example.com",
+        "<a@example.com>",
+        "Alice <>",
+        "Alice < >",
+        "",
+    ] {
+        let err = fails(&mut env.verso("docs", &["config", "set", "author", author]));
+        assert!(err.contains("invalid author format"), "{author}: {err}");
+        assert_eq!(env.config(), before);
+    }
+}
+
+/// Nothing else can read such a config.
+#[test]
+fn set_author_repairs_half_an_author() {
+    let env = Env::new();
+    env.set_config("spec_version = \"1.0\"\n[author]\nemail = \"alice@example.com\"\n");
+    let err = fails(&mut env.verso("docs", &["config", "list"]));
+    assert!(err.contains("needs a name and an email"), "{err}");
+    assert!(
+        err.contains("run `verso config plan.md set author 'Name <email>'`"),
+        "{err}"
+    );
+    let author = "Alice <alice@example.com>";
+    ok(&mut env.verso("docs", &["config", "set", "author", author]));
+    let stdout = env.commit();
+    assert!(stdout.ends_with(&format!("(as {author})\n")), "{stdout}");
+}
+
+#[test]
+fn past_revisions_keep_their_author() {
+    let env = Env::new();
+    let set = |author: &str| ok(&mut env.verso("docs", &["config", "set", "author", author])).0;
+    set("Alice <alice@example.com>");
+    env.commit();
+    set("Alice <alice@work.example>");
+    let stdout = env.commit();
+    assert!(
+        stdout.ends_with("(as Alice <alice@work.example>)\n"),
+        "{stdout}"
+    );
+    let log = ok(&mut env.verso("docs", &["log"])).0;
+    let newest = log.find("alice@work.example").unwrap();
+    assert!(newest < log.find("alice@example.com").unwrap(), "{log}");
+
+    // The names of contributors are looked up by email.
+    let stdout = set("Alice Author <alice@example.com>");
+    assert!(stdout.contains("will show the new name"), "{stdout}");
+    env.commit();
+    let log = ok(&mut env.verso("docs", &["log"])).0;
+    assert_eq!(
+        log.matches("Alice Author <alice@example.com>").count(),
+        2,
+        "{log}"
+    );
+}

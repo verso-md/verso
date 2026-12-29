@@ -315,6 +315,37 @@ Remove a remote. `<stem>.md` is optional, as for `verso remote add`.
 
 List remotes, one per line: the name, a tab, and the URL. If the remote has a `doc_id`, the URL is followed by ` (doc: <first 8 characters of doc_id>)`. `<stem>.md` is optional, as for `verso remote add`.
 
+## `verso config [<stem>.md] list [--json]`
+
+List the settings in effect, where each one comes from, and what it overrides. For both `verso config` actions, `<stem>.md` comes before the action and MAY be omitted as for `verso remote`. If `list` has no `<stem>.md` and the current directory contains no verso document, it lists the user's settings: the author that a document there would get, and the settings of Section 9. For a document, it lists its own settings (spec Appendix E) first, and then the user's.
+
+**Output:** a line per value, in columns: the key, the value and the source. Values that are overridden follow the one in effect, without the key, from the one that would be used next, with ` (overridden)` after the source:
+
+```
+author.email     alice@work.example       .verso.plan/config.toml
+                 alice@personal.example   ~/.verso/config.toml (overridden)
+sync.auto_push   true                     default
+```
+
+- The keys are those in the two `config.toml` files, such as `merge.auto_resolve` or `servers.<name>`. `default_server` can also come from `VERSO_SERVER`. A default is only listed if it is in effect. A setting without a value or a default is left out.
+- `author.name` and `author.email` always have the same source, as Section 8 resolves them together. A source that lacks one of them isn't listed. If there is no author, a note on stderr says so.
+- `remotes.<name>.auto_push` is what applies to that remote. If that is the value of `[sync]`, its source is `sync.auto_push in <path>`.
+- `sync.excluded` comes from the document index if only that has it (see "Background sync" under `verso daemon`).
+- Not listed: `spec_version`, `[defaults] message_required`, keys that verso doesn't know, and the agent name. A user name and password in a server's URL are left out.
+
+With `--json`, the output is an object with `document` (the path of the `.md` file, or `null`) and `settings`, a list of objects with `key`, `value`, `source` (`document`, `environment`, `user_config`, `git`, `index` or `default`), `source_name` (the same for people to read) and `overrides`, a list of objects with `value`, `source` and `source_name`.
+
+It MUST NOT change anything, such as save an author in the document.
+
+**Errors:** The document's config or the global config is invalid → exit 1. If that is because `[author]` lacks a name or an email, the error has the command that sets both.
+
+## `verso config [<stem>.md] set author "<name> <<email>>"`
+
+Set `name` and `email` in `[author]` of the document's `config.toml`, the cached identity of Section 8, whatever it was. It takes both, in the format that `verso mcp --author` takes. Everything else in the file is kept, except a `contributor_id` in `[author]` (Section 8). This also works if `[author]` lacks a name or an email.
+
+**Output:** `The next changes to <file> will be by <name> <<email>>`, and that past revisions keep their author. If the document has a contributor with this email and another name, also that theirs will show the new name.
+**Errors:** No name or no email → exit 1, and nothing is written.
+
 ## `verso pack [<stem>.md] [--output <path>] [--force] [--assets <all|recent:N|head>]`
 
 Pack the document into a portable `<stem>.verso` bundle in the same directory, or into the file `<path>` with `--output` (see spec §22.5 and Section 14.1). Aborts if the working copy has uncommitted changes unless `--force` is given. `--assets` narrows which asset blobs are included (default `all`; see spec §23.6).
@@ -610,7 +641,7 @@ In each source, whitespace around the email is ignored. If nothing is left, that
 
 The resolved name and email populate the contributor record in `contributors.jsonl`. The contributor ID MUST be computed from the resolved email (spec §5.1.1). A `contributor_id` in `[author]`, which older versions saved, MUST be ignored, and is removed when `[author]` is next written. After the email in `[author]` is edited, new revisions, comments and suggestions therefore have another contributor ID. Earlier ones keep theirs, and the old email's record stays as it is.
 
-**Warning about a cached identity.** A store can be a copy of someone else's, with their `[author]`. When a command or a tool of `verso mcp` records something as the cached identity, and sources 2–4 would give another email, ignoring case, it MUST warn, with both names and emails, the source of the other one, and how to change the cached one, with the full path of its `config.toml`. The warning goes to stderr, also with `--quiet`, and is given once per command or call. A command MUST give it before it records anything. The write still succeeds. There is no warning if sources 2–4 give no author, if the emails are the same, or if a command-line option names the author. If sources 2–4 can't be read, for example because the global config or git's is invalid, the warning says that instead. `verso apply --dry-run` warns too.
+**Warning about a cached identity.** A store can be a copy of someone else's, with their `[author]`. When a command or a tool of `verso mcp` records something as the cached identity, and sources 2–4 would give another email, ignoring case, it MUST warn, with both names and emails, the source of the other one, the full path of the document's `config.toml`, and the `verso config` command that changes the cached one. The warning goes to stderr, also with `--quiet`, and is given once per command or call. A command MUST give it before it records anything. The write still succeeds. There is no warning if sources 2–4 give no author, if the emails are the same, or if a command-line option names the author. If sources 2–4 can't be read, for example because the global config or git's is invalid, the warning says that instead. `verso apply --dry-run` warns too.
 
 `verso serve` and the daemon MUST attribute writes made over HTTP to the author that sources 2–4, or a cached identity, give for the document, whatever name and email the request has. They use those of the request, which the browser asks the user for, only if there is no such author. If the document's config or the global config that has to be read is invalid, the write fails. The environment is that of the server: for the daemon, of the command that started it. Neither serving a page nor a write over HTTP changes the document's `config.toml`.
 

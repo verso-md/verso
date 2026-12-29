@@ -122,7 +122,7 @@ fn assert_warned(stderr: &str) {
     for part in [
         ALICE,
         "\"Bob <bob@example.com>\" (from VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL)",
-        "edit name and email under [author] in that file",
+        "set author",
     ] {
         assert!(stderr.contains(part), "{part}: {stderr}");
     }

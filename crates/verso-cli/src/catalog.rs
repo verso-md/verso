@@ -40,7 +40,7 @@ use crate::sync::{LocalState, SyncState, SyncTarget};
 
 /// How many documents can be Active, not counting pinned ones, unless
 /// `[daemon] max_active_sync` says otherwise.
-const MAX_ACTIVE: usize = 50;
+pub(crate) const MAX_ACTIVE: usize = 50;
 /// How many activity items are kept per document, which is also the most
 /// `recentActivity` returns.
 pub(crate) const MAX_ACTIVITY: usize = 50;
