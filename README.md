@@ -212,9 +212,10 @@ New documents anywhere under `~/work/` then get the work email. The name is that
 To switch documents that you already have, run `verso config authors`. It lists the ones whose saved author differs from what the rules give, and asks before it changes them:
 
 ```
-$ verso config authors --under ~/work
-plan.md      alice@personal.example -> alice@work.example
+$ cd ~/work
+$ verso config authors --under .
 budget.md    alice@personal.example -> alice@work.example
+plan.md      alice@personal.example -> alice@work.example
 Switch these 2 documents? Past revisions keep their author. [y/N]
 ```
 

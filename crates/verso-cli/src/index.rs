@@ -731,7 +731,7 @@ pub(crate) fn is_at(entry: &IndexEntry, store: &Store) -> Result<bool> {
 
 /// Whether two canonical paths lead to the same document. On a disk that
 /// ignores case, they can differ in the case of the file name.
-fn is_same_document(a: &str, b: &str) -> bool {
+pub(crate) fn is_same_document(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }

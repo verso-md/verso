@@ -1,7 +1,7 @@
 //! `verso config authors`: switches documents that already have a saved author to
 //! the one that `[[author_rules]]` give them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -97,13 +97,10 @@ fn switch_all(
         }
         return Ok(());
     }
-    // Sorted, and each once, however it is written.
-    let paths: BTreeSet<_> = paths
-        .iter()
-        .map(|path| PathBuf::from(index::canonical_entry_path(&path.to_string_lossy())))
-        .collect();
+    let paths = distinct(paths);
     let mut candidates = Vec::new();
     let mut failed = 0;
+    let mut has_skipped = false;
     for path in &paths {
         match examine(path, rules) {
             Ok(Found::Differs(candidate)) => candidates.push(candidate),
@@ -113,6 +110,7 @@ fn switch_all(
             Ok(Found::Unchanged(_)) => {}
             Err(e) => {
                 report_skipped(path, &e);
+                has_skipped = true;
                 // A document that is gone can stay in the index forever.
                 failed += usize::from(is_named);
             }
@@ -120,7 +118,7 @@ fn switch_all(
     }
 
     if candidates.is_empty() {
-        if !is_named && !quiet {
+        if !is_named && !has_skipped && !quiet {
             eprintln!("note: no document here has another saved author than author_rules give it");
         }
     } else if confirm(&candidates, consent, quiet)? {
@@ -135,13 +133,36 @@ fn switch_all(
             }
         }
         if !quiet && switched > 0 {
-            println!("Switched {}", documents(switched));
+            cli::write_stdout(&format!("Switched {}\n", documents(switched)))?;
         }
     }
     if failed > 0 {
         bail!("could not switch {}", documents(failed));
     }
     Ok(())
+}
+
+/// The canonical form of `paths`, sorted, with each document once: on a disk that
+/// ignores case, two paths can be for the same one.
+fn distinct(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let paths: BTreeSet<_> = paths
+        .iter()
+        // Resolves symlinks before it makes the path text.
+        .map(|path| {
+            index::canonicalize_index_path(path)
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+        })
+        .collect();
+    let mut seen: HashMap<String, Vec<String>> = HashMap::new();
+    let mut distinct = Vec::new();
+    for path in paths {
+        let alike = seen.entry(path.to_lowercase()).or_default();
+        if !alike.iter().any(|a| index::is_same_document(a, &path)) {
+            distinct.push(PathBuf::from(&path));
+            alike.push(path);
+        }
+    }
+    distinct
 }
 
 /// Compare the saved author of the document at `path` with that of the rules.
@@ -258,7 +279,7 @@ fn switch(candidate: &Candidate) -> Result<()> {
     let _guard = store.lock()?;
     let saved = read_author(&store, &candidate.path)?;
     let has = |author: &AuthorConfig| saved.as_ref().is_some_and(|saved| is_same(saved, author));
-    // Such as by another spelling of its path.
+    // Such as by `verso config set author` in the meantime.
     if has(&candidate.new) {
         return Ok(());
     }

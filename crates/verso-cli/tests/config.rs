@@ -857,8 +857,43 @@ fn a_rule_without_a_usable_author_switches_nothing() {
     let (stdout, stderr) = ok(&mut env.verso("home/work", &authors));
     assert_eq!(stdout, "");
     assert!(stderr.contains("not an email address"), "{stderr}");
+    assert!(!stderr.contains("note:"), "{stderr}");
     assert_eq!(
         saved_email(&env, "home/work/a.md"),
         "alice@personal.example"
     );
+}
+
+#[test]
+fn a_document_is_listed_once_however_its_path_is_written() {
+    let env = env_with_old_documents(&["home/work/a.md"]);
+    let mut args = vec!["config", "authors", "a.md", "../work/a.md", "--yes"];
+    // On a disk that ignores case.
+    if env.path("home/work/A.md").exists() {
+        args.push("A.md");
+    }
+    let (stdout, _) = ok(&mut env.verso("home/work", &args));
+    assert!(stdout.ends_with("\nSwitched 1 document\n"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_folder_is_for_the_documents_in_it() {
+    let env = env_with_old_documents(&["home/work/a.md"]);
+    std::os::unix::fs::symlink(env.path("home/work"), env.path("empty/link")).unwrap();
+    let args = ["config", "authors", "--under", "link"];
+    let (stdout, _) = ok(&mut env.verso("empty", &args));
+    assert_eq!(stdout, format!("~/work/a.md    {TO_WORK}\n"));
+}
+
+/// As with `| head`.
+#[test]
+fn a_closed_stdout_is_no_failure() {
+    let env = env_with_old_documents(&["home/work/a.md"]);
+    let mut cmd = env.verso("home/work", &["config", "authors", "--yes"]);
+    let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(saved_email(&env, "home/work/a.md"), "alice@work.example");
 }
