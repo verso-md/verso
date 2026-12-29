@@ -1,5 +1,5 @@
-// The local daemon's GraphQL API (`/graphql`). `verso serve` and hosted
-// servers don't have it; `getCapabilities` tells.
+// What only the local daemon has in its GraphQL API (`/graphql`). `verso serve`
+// has just the document API there; `getCapabilities` tells.
 import { apiFetch, HttpError, readJson, UnreadableReplyError } from './api';
 import { keepSocketOpen } from './liveSocket';
 
@@ -110,7 +110,8 @@ export async function getCapabilities(): Promise<ServerCapabilities | null> {
     );
     return capabilities;
   } catch (e) {
-    // `verso serve` answers 405, as it has only pages at such a path.
+    // `verso serve` answers with an error, as it doesn't know these fields. A
+    // server without `/graphql` can answer 404, 405 or a page.
     const hasNone = e instanceof HttpError && (e.status === 404 || e.status === 405);
     if (hasNone || e instanceof UnreadableReplyError || e instanceof GraphqlError) return null;
     throw e;

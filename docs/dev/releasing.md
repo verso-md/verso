@@ -1,8 +1,8 @@
 # Releasing the verso CLI
 
 Pushing a `v<version>` tag runs `.github/workflows/release.yml`, which builds
-`verso`, publishes a GitHub Release, and then publishes `verso-core` and
-`verso-cli` to crates.io and updates the Homebrew tap (full releases only; see
+`verso`, publishes a GitHub Release, and then publishes `verso-core`,
+`verso-api` and `verso-cli` to crates.io and updates the Homebrew tap (full releases only; see
 [crates.io](#cratesio) and [Homebrew](#homebrew)).
 Each GitHub Release contains:
 
@@ -23,7 +23,7 @@ above, so change both together.
 ## Cut a release
 
 1. Bump `version` under `[workspace.package]` in `Cargo.toml`, and the
-   `verso-core` version under `[workspace.dependencies]` to match. Run
+   `verso-core` and `verso-api` versions under `[workspace.dependencies]` to match. Run
    `cargo check` so `Cargo.lock` picks up the new version.
 2. Open a PR with the bump and merge it to `main`.
 3. Tag the merge commit and push the tag:
@@ -48,12 +48,12 @@ release but failed partway through uploading, re-running it uploads the
 assets again over the partial ones. Re-runs build the same tagged commit, so
 a fix that needs a code change means a new tag: delete the old one (and the
 release, if it was created, with `gh release delete v0.2.0 --cleanup-tag`),
-merge the fix, then tag and push again. That only works while neither
-crate has reached crates.io: once `verso-core` or `verso-cli` is published
+merge the fix, then tag and push again. That only works while no
+crate has reached crates.io: once one of them is published
 at a version, that version's code is fixed there. Retagging changed code at
 the same version would give the GitHub binaries and the crates.io packages
 different code under one version number, because the `crates` job skips
-versions that are already published. So after either crate is published,
+versions that are already published. So after any crate is published,
 ship a fix as a new version: bump it, merge, and tag that. Re-running jobs
 on the unchanged tagged commit is still fine.
 
@@ -184,7 +184,7 @@ gh release download v0.2.0-rc.1 --pattern SHA256SUMS --dir /tmp/sums
 ## crates.io
 
 After the GitHub Release is published, the `crates` job publishes
-`verso-core` and then `verso-cli`, so `cargo install --locked verso-cli` installs
+`verso-core`, `verso-api` and then `verso-cli`, so `cargo install --locked verso-cli` installs
 the same version. Without `--locked`, cargo uses the newest compatible version of
 each dependency.
 
@@ -260,33 +260,34 @@ cargo sees the gitignored copy as an uncommitted change, publishing uses
 `--allow-dirty`; the job first checks that nothing else in the checkout is
 modified.
 
-`crates/verso-core/LICENSE` and `crates/verso-cli/LICENSE` are symlinks to
-the root `LICENSE`, so both packages ship it. On a checkout with
+`LICENSE` in `crates/verso-core/`, `crates/verso-api/` and `crates/verso-cli/` is a
+symlink to the root `LICENSE`, so all packages ship it. On a checkout with
 `core.symlinks=false` (the Git for Windows default), each becomes a text
 file containing `../../LICENSE`, and a package built there would ship that
 instead. Package and publish from macOS or Linux. `verso licenses` works in such a
 checkout too, since `crates/verso-cli/build.rs` uses the root `LICENSE` in the repo.
 
 CI runs `just publish-check` on every PR, which stages the UI and runs
-`cargo publish --dry-run` for both crates. `--dry-run` doesn't apply
-crates.io's 10 MB upload limit, so `publish-check` also fails if either
+`cargo publish --dry-run` for all crates. `--dry-run` doesn't apply
+crates.io's 10 MB upload limit, so `publish-check` also fails if any
 `.crate` is over 8 MB. The release job runs the same recipe before
 publishing. To try the package locally:
 
 ```sh
 just ui-build && just stage-cli-ui
-cargo package --allow-dirty -p verso-core -p verso-cli
+cargo package --allow-dirty -p verso-core -p verso-api -p verso-cli
 ```
 
-`cargo package -p verso-cli` on its own fails until `verso-core` is on
-crates.io, since the packaged `verso-cli` depends on it by version. Packaging
-both together resolves it from a local registry instead. To install the
-result before verso-core is published, point the dependency at the packaged
-copy:
+`cargo package -p verso-cli` on its own fails until the other two are on
+crates.io, since the packaged `verso-cli` depends on them by version. Packaging
+all together resolves them from a local registry instead. To install the
+result before they are published, point the dependencies at the packaged
+copies:
 
 ```sh
 cargo install --path target/package/verso-cli-0.1.0 \
-  --config "patch.crates-io.verso-core.path=\"$PWD/target/package/verso-core-0.1.0\""
+  --config "patch.crates-io.verso-core.path=\"$PWD/target/package/verso-core-0.1.0\"" \
+  --config "patch.crates-io.verso-api.path=\"$PWD/target/package/verso-api-0.1.0\""
 ```
 
 ## Pre-releases

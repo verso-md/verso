@@ -1,0 +1,29 @@
+[package]
+name = "verso-api"
+description = "The document API of a verso server, as GraphQL resolvers over any storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+# The behavior tests, for a server to run against its own backend.
+testing = []
+
+[dependencies]
+verso-core = { workspace = true }
+# Defaults off, as in verso-cli: they add GraphiQL, dynamic schemas and an email
+# validator.
+async-graphql = { version = "7", default-features = false }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

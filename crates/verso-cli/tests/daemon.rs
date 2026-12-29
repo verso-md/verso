@@ -961,8 +961,22 @@ fn serve_needs_no_auth_and_leaves_the_index_alone() {
         assert_eq!(http(port, "POST", &comments, cross_site).0, 403);
         let (_, head, _) = http_full(port, "GET", "/api/doc", "");
         assert!(!head.contains("access-control-allow-origin"), "{head}");
-        // GraphQL is the daemon's.
-        assert_eq!(http(port, "POST", "/graphql", "").0, 405);
+
+        let query = format!("{{ document(id: {id}) {{ title comments {{ body }} }} }}");
+        let document = graphql(port, "", &query)["document"].take();
+        assert_eq!(document["title"], "Title of doc", "{args:?}");
+        // One was added in each round.
+        assert_eq!(document["comments"][0]["body"], "hi", "{args:?}");
+        // Without a body, as in `graphql_requests_need_credentials_and_this_origin`.
+        for refused in [foreign, cross_site, "Host: evil.example\r\n"] {
+            assert_eq!(http(port, "POST", "/graphql", refused).0, 403, "{refused}");
+        }
+        // What a page of another site can send without asking first isn't JSON.
+        let plain = "Content-Type: text/plain\r\nContent-Length: 2\r\n";
+        assert_eq!(http(port, "POST", "/graphql", plain).0, 415);
+        // Queries aren't run by following a link.
+        let link = "/graphql?query=%7Bcapabilities%7Bsync%7D%7D";
+        assert_eq!(http(port, "GET", link, "").0, 405);
     }
     assert!(!env.delete_index());
 }
@@ -980,6 +994,7 @@ fn serve_auth_prints_a_link_and_a_token() {
     });
 
     assert_eq!(http(port, "GET", "/api/doc", "").0, 401);
+    assert_eq!(http(port, "POST", "/graphql", "").0, 401);
     assert_eq!(http(port, "GET", "/health", "").0, 200);
     let (_, token) = log.split_once("Bearer ").unwrap();
     let bearer = format!("Authorization: Bearer {}\r\n", &token[..64]);
@@ -987,6 +1002,10 @@ fn serve_auth_prints_a_link_and_a_token() {
     let (_, link) = log.split_once(&format!("localhost:{port}")).unwrap();
     let cookie = sign_in(port, link.lines().next().unwrap());
     assert_eq!(http(port, "GET", "/api/doc", &cookie).0, 200);
+    for auth in [&bearer, &cookie] {
+        let document = graphql(port, auth, "{ defaultDocument { title } }");
+        assert_eq!(document["defaultDocument"]["title"], "Title of doc");
+    }
 }
 
 /// Send a GraphQL request, and return the status and body.
@@ -1203,6 +1222,54 @@ fn graphql_lists_and_registers_documents() {
     assert!(refused.contains("needs the token"), "{refused}");
     assert!(register("local.md").contains("not absolute"));
     assert!(register(&gone).contains("file not found"));
+}
+
+#[test]
+fn the_daemon_has_the_document_api() {
+    let env = Env::new();
+    let doc = env.doc("docs", "doc");
+    env.ok(&["commit", "-m", "write", &doc]);
+    env.ok(&["comment", &doc, "add", "Why?"]);
+    let (port, page) = split_url(&env.ok(&["open", "--no-open", &doc]));
+    let (id, auth) = (page.strip_prefix("/d/").unwrap(), env.bearer());
+
+    let fields = "id title revisions { message } comments { body status }";
+    let query = format!(
+        "{{ capabilities {{ features localDocuments }} defaultDocument {{ id }}
+            document(id: \"{id}\") {{ {fields} }} workspaceDocuments {{ {fields} }}
+            documents {{ id }} }}"
+    );
+    let found = graphql(port, &auth, &query);
+    let expected = serde_json::json!({
+        "id": id,
+        "title": "Title of doc",
+        "revisions": [{ "message": "write" }, { "message": "Initial revision" }],
+        "comments": [{ "body": "Why?", "status": "ACTIVE" }],
+    });
+    assert_eq!(found["document"], expected);
+    assert_eq!(found["defaultDocument"], Value::Null);
+    assert_eq!(found["workspaceDocuments"], Value::from(vec![expected]));
+    // The daemon's own.
+    assert_eq!(found["documents"][0]["id"], id);
+    assert_eq!(found["capabilities"]["localDocuments"], true);
+    let features = &found["capabilities"]["features"];
+    let expected = [
+        "workspace",
+        "assetsByRevision",
+        "localDocuments",
+        "backgroundSync",
+        "documentControls",
+    ];
+    assert_eq!(*features, Value::from(expected.to_vec()));
+
+    // One that was added since is found too.
+    let other = env.doc("more", "other");
+    let (_, page) = split_url(&env.ok(&["open", "--no-open", &other]));
+    let id = page.strip_prefix("/d/").unwrap();
+    let query = format!("{{ document(id: \"{id}\") {{ title }} }}");
+    let found = graphql(port, &auth, &query);
+    let expected = serde_json::json!({ "title": "Title of other" });
+    assert_eq!(found["document"], expected);
 }
 
 #[test]

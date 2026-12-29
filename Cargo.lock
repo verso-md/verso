@@ -3644,12 +3644,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "verso-api"
+version = "0.1.0"
+dependencies = [
+ "async-graphql",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "verso-core",
+]
+
+[[package]]
 name = "verso-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "apollo-compiler",
  "async-graphql",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -3681,6 +3694,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tungstenite",
  "unicode-normalization",
+ "verso-api",
  "verso-core",
  "zstd",
 ]

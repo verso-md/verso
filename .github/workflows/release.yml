@@ -1,7 +1,7 @@
 name: Release
 
 # Push a `v<version>` tag to build the `verso` CLI for macOS and Linux,
-# publish it as a GitHub Release, and (for full releases) publish verso-core
+# publish it as a GitHub Release, and (for full releases) publish verso-core, verso-api
 # and verso-cli to crates.io. See docs/dev/releasing.md.
 
 on:
@@ -275,15 +275,15 @@ jobs:
             exit 1
           fi
 
-      # Package and compile both crates the way crates.io will, and check the
+      # Package and compile the crates the way crates.io will, and check the
       # .crate sizes, before the token is exposed to any step: the verify build
       # runs every dependency's build script. The publish step below then
       # skips verification.
       - name: Verify packages
         run: just publish-check
 
-      # verso-cli depends on verso-core by version, so verso-core goes first;
-      # cargo waits for it to appear in the index before the second publish.
+      # Each crate depends on those before it by version, so the order matters;
+      # cargo waits for one to appear in the index before the next publish.
       # A version already on crates.io is skipped, so re-running the job after
       # a partial publish finishes the rest.
       - name: Publish
@@ -306,7 +306,7 @@ jobs:
             index=$(curl -fsS "https://index.crates.io/$path" 2>/dev/null) || return 1
             printf '%s\n' "$index" | grep -qF "\"vers\":\"$VERSION\""
           }
-          for crate in verso-core verso-cli; do
+          for crate in verso-core verso-api verso-cli; do
             if published "$crate"; then
               echo "$crate $VERSION is already on crates.io; skipping"
               continue

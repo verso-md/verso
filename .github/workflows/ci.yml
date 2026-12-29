@@ -84,7 +84,7 @@ jobs:
       - name: Clippy
         run: just lint
 
-      # Packages verso-core and verso-cli (with the UI built above) and compiles
+      # Packages verso-core, verso-api and verso-cli (with the UI built above) and compiles
       # them the way crates.io would, without uploading. This is also the
       # non-test build of the CLI.
       - name: crates.io publish dry run
