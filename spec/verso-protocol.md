@@ -233,6 +233,8 @@ mutation CreateDocument($input: CreateDocumentInput!) {
 
 The `initialHead` MUST reference a revision present in the provided `objects` array. Objects carry no separate ID: the server computes each `rev_id` from the text storage format, and `initialHead` MUST match one of them. It MUST validate each `contentBlob` as for `push`, rejecting the request before assigning a document ID if any check fails. If any object in `objects` has a non-empty asset list, `assetBlobs` MUST include every blob those lists reference, except any the client knows the server holds; the server MUST verify each blob's SHA256 against its declared `hash` (Section 5.3) and reject the request — before assigning a document ID — if it neither receives nor holds a required blob, or if one fails verification. This mirrors push's validation (see "push" below) so a document can never be created with a head whose required asset blobs were never uploaded. The server assigns a new document ID, which MUST be valid (Section 3.1), and returns it. A client MUST reject an invalid one.
 
+The returned `head` MUST be the document's head once the request is stored, so it equals `initialHead`. A client SHOULD check that, and report a failure if `head` is missing or different. The document exists by then, so the client MUST still save its `doc_id` as below, and not send `createDocument` again.
+
 Comments, suggestions, and contributors in the input are validated as for `push`: the server MUST apply the same comment and suggestion validation, including the contributor-registration rules (spec §4.2 and §4.3).
 
 The client MUST save the server URL and returned `doc_id` in the `[remotes]` section of `.verso.<stem>/config.toml`.
@@ -286,6 +288,8 @@ mutation Push($id: ID!, $input: PushInput!) {
   }
 }
 ```
+
+The returned `head` MUST be the document's head once this push is stored, so it equals `newHead`, even if another push has moved the head by the time the server answers. A client SHOULD check that, and report a failed push if `head` is missing or different. The push may then have been stored or not, as after a lost response (below).
 
 The server computes the `rev_id` of each revision object. `newHead` MUST match one of them or a revision the server already has. If it does, but is neither the server's current head nor a descendant of it, the server MUST reject the push as not a fast-forward, with a GraphQL error whose `extensions.code` is `CONFLICT` (Section 3.4). A server MUST NOT use `CONFLICT` for any other error on `push`, such as a `newHead` that matches no revision. The message is for people, and clients MUST NOT depend on its wording, except that a client MAY recognize an error without a code by its text, for servers written before the code was specified.
 

@@ -98,6 +98,11 @@ impl Env {
 struct MockServer {
     url: String,
     hits: Arc<AtomicUsize>,
+    /// How many of the requests were a `createDocument`.
+    creates: Arc<AtomicUsize>,
+    /// The `head` returned for `createDocument` and `push`, instead of the one
+    /// sent. `null` leaves it out.
+    wrong_head: Arc<Mutex<Option<Value>>>,
 }
 
 impl MockServer {
@@ -109,6 +114,10 @@ impl MockServer {
     fn with_doc_id(doc_id: &'static str) -> Self {
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = hits.clone();
+        let creates = Arc::new(AtomicUsize::new(0));
+        let create_counter = creates.clone();
+        let wrong_head = Arc::new(Mutex::new(None::<Value>));
+        let wrong = wrong_head.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -121,17 +130,36 @@ impl MockServer {
                     "/graphql",
                     axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
                         let (counter, shared) = (counter.clone(), shared.clone());
+                        let (create_counter, wrong) = (create_counter.clone(), wrong.clone());
                         async move {
                             counter.fetch_add(1, Ordering::SeqCst);
                             let mut shared = shared.lock().unwrap();
-                            if req["query"].as_str().unwrap().contains("pull(") {
+                            let query = req["query"].as_str().unwrap();
+                            let input = &req["variables"]["input"];
+                            if query.contains("pull(") {
                                 return axum::Json(json!({ "data": { "pull": *shared } }));
                             }
-                            *shared = req["variables"]["input"].clone();
+                            if query.contains("document(") {
+                                // As if it had stored nothing.
+                                return axum::Json(json!({ "data": { "document": null } }));
+                            }
+                            let answer = |mut result: Value, sent: &Value| {
+                                match wrong.lock().unwrap().clone() {
+                                    Some(Value::Null) => {}
+                                    Some(head) => result["head"] = head,
+                                    None => result["head"] = sent.clone(),
+                                }
+                                result
+                            };
+                            if query.contains("push(") {
+                                let push = answer(json!({ "revisionCount": 1 }), &input["newHead"]);
+                                return axum::Json(json!({ "data": { "push": push } }));
+                            }
+                            create_counter.fetch_add(1, Ordering::SeqCst);
+                            let created = answer(json!({ "id": doc_id }), &input["initialHead"]);
+                            *shared = input.clone();
                             shared["head"] = shared["initialHead"].take();
-                            axum::Json(json!({
-                                "data": { "createDocument": { "id": doc_id, "head": "x" } }
-                            }))
+                            axum::Json(json!({ "data": { "createDocument": created } }))
                         }
                     }),
                 );
@@ -144,7 +172,17 @@ impl MockServer {
         MockServer {
             url: format!("http://{}", addr),
             hits,
+            creates,
+            wrong_head,
         }
+    }
+
+    fn return_head(&self, head: Option<Value>) {
+        *self.wrong_head.lock().unwrap() = head;
+    }
+
+    fn creates(&self) -> usize {
+        self.creates.load(Ordering::SeqCst)
     }
 
     fn hits(&self) -> usize {
@@ -730,4 +768,54 @@ fn share_keeps_comments_and_unknown_settings() {
     let id = "x-region = \"eu\", doc_id = \"mockdoc12345\"";
     let expected = text.replace("x-region = \"eu\"", id);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+}
+
+/// The answers to `createDocument` and `push` have to have the head that was
+/// sent. The document exists after a `createDocument`, so its remote is kept.
+#[test]
+fn share_and_push_fail_if_the_server_returns_another_head() {
+    // A server's answer can hold anything, also an escape sequence.
+    for (wrong, returned) in [
+        (json!("f00d\u{1b}[2J"), "head f00d\u{fffd}[2J"),
+        (Value::Null, "no head"),
+    ] {
+        let env = Env::new();
+        let head = Store::open_for_file(&env.work.join("doc.md"))
+            .unwrap()
+            .read_head()
+            .unwrap()
+            .unwrap();
+        let server = MockServer::start();
+        let returned = format!("the server returned {returned} instead of {head}");
+        let fails = |args: &[&str]| {
+            let out = env.run(args);
+            let err = stderr(&out);
+            assert!(!out.status.success(), "{args:?}: {err}");
+            assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+            assert!(err.contains(&returned), "{args:?}: {err}");
+            assert!(err.contains("run `verso pull "), "{args:?}: {err}");
+            err
+        };
+
+        server.return_head(Some(wrong));
+        let err = fails(&["share", "doc.md", "--server", &server.url]);
+        let url = format!("{}/d/mockdoc12345/doc", server.url);
+        assert!(err.contains(&format!("{url} was created")), "{err}");
+        let config = std::fs::read_to_string(env.work.join(".verso.doc/config.toml")).unwrap();
+        assert!(config.contains(&server.url), "{config}");
+        assert!(config.contains("mockdoc12345"), "{config}");
+
+        // Sharing again pushes to that document.
+        fails(&["share", "doc.md"]);
+        fails(&["push", "doc.md"]);
+        fails(&["push", "doc.md", &url]);
+        assert_eq!(server.creates(), 1);
+
+        server.return_head(None);
+        for args in [&["share", "doc.md"][..], &["push", "doc.md"]] {
+            let out = env.run_ok(args);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{url}\n"));
+        }
+        assert_eq!(server.creates(), 1);
+    }
 }

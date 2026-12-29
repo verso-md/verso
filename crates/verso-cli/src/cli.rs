@@ -6089,14 +6089,46 @@ async fn cmd_share_inner(
     );
     note_shared(&server_url, doc_id);
 
+    let stem = file.file_stem().and_then(|s| s.to_str());
+    let url = share_url(&server_url, doc_id, stem);
+    // Only now: the document exists, and without the remote, sharing again
+    // would create another.
+    check_returned_head(result, &head, &file, remote_name).with_context(|| {
+        format!(
+            "{} was created and saved as remote '{remote_name}', but may be incomplete",
+            printable(&url)
+        )
+    })?;
+
     if !quiet {
-        let stem = file.file_stem().and_then(|s| s.to_str());
-        print!(
-            "{}",
-            format_first_share_result(&share_url(&server_url, doc_id, stem), &file, remote_name)
-        );
+        print!("{}", format_first_share_result(&url, &file, remote_name));
     }
     Ok(())
+}
+
+/// Check the `head` in `result`, the server's answer to a `push` or
+/// `createDocument` that sent `sent` as the head. If it is another one or
+/// missing, the server may not have stored what it was sent (protocol §3.2).
+fn check_returned_head(
+    result: &serde_json::Value,
+    sent: &str,
+    file: &Path,
+    remote_name: &str,
+) -> Result<()> {
+    let head = result.get("head").and_then(|v| v.as_str()).unwrap_or("");
+    if head == sent {
+        return Ok(());
+    }
+    let returned = if head.is_empty() {
+        "no head".to_string()
+    } else {
+        format!("head {}", printable(head))
+    };
+    bail!(
+        "the server returned {returned} instead of {sent}, the revision sent, so it may not have \
+         stored the changes\n  hint: to see what the server has, run `{}`",
+        pull_hint(file, remote_name, cfg!(windows))
+    )
 }
 
 /// Whoever shares a document wants it kept up to date there.
@@ -6207,10 +6239,11 @@ pub(crate) async fn push_to_remote(store: &Store, remote_name: &str) -> Result<P
 
     let graphql_url = format!("{}/graphql", remote.url.trim_end_matches('/'));
     let server_head = query_server_head(&graphql_url, doc_id).await?;
-    push_from_server_head(store, &remote, server_head, false, || Ok(())).await
+    push_from_server_head(store, remote_name, &remote, server_head, false, || Ok(())).await
 }
 
-/// [`push_to_remote`], given the server's HEAD as last seen. Sends every
+/// [`push_to_remote`], given the remote named `remote_name` and the server's
+/// HEAD as last seen. Sends every
 /// committed revision the server's history lacks, the asset blobs they need,
 /// all contributors, comments and suggestions. Never reads the working copy.
 /// Without `always`, skips sending when there are no revisions, blobs,
@@ -6219,11 +6252,14 @@ pub(crate) async fn push_to_remote(store: &Store, remote_name: &str) -> Result<P
 /// passes `always`. Sends nothing if `may_push` fails, which is called under
 /// the store's lock, just before reading what to send.
 ///
+/// Fails if the server doesn't return the HEAD it was sent.
+///
 /// If this fails, the server may still have stored the whole push, as when
 /// only the answer was lost (protocol §3.2). Ask for its HEAD again before
 /// another push.
 pub(crate) async fn push_from_server_head(
     store: &Store,
+    remote_name: &str,
     remote: &verso_core::store::RemoteConfig,
     server_head: Option<String>,
     always: bool,
@@ -6294,16 +6330,12 @@ pub(crate) async fn push_from_server_head(
 
     let data = graphql_post(&graphql_url, remote_api::PUSH, variables).await?;
     let result = data.get("push").context("missing push in response")?;
-    let new_server_head = result
-        .get("head")
-        .and_then(|v| v.as_str())
-        .unwrap_or("?")
-        .to_string();
+    check_returned_head(result, &head, &store.working_copy_path(), remote_name)?;
 
     Ok(PushToRemoteResult {
         url: share_url(&remote.url, doc_id, Some(store.stem.as_str())),
         already_up_to_date: false,
-        server_head: new_server_head,
+        server_head: head,
     })
 }
 
@@ -16592,12 +16624,13 @@ mod tests {
         let counter = hits.clone();
         let app = axum::Router::new().route(
             "/graphql",
-            axum::routing::post(move || {
+            axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| {
                 let counter = counter.clone();
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
+                    let head = &req["variables"]["input"]["initialHead"];
                     axum::Json(serde_json::json!({
-                        "data": { "createDocument": { "id": "mockdoc12345", "head": "x" } }
+                        "data": { "createDocument": { "id": "mockdoc12345", "head": head } }
                     }))
                 }
             }),
@@ -18583,14 +18616,16 @@ mod tests {
                 let pull = pull.clone();
                 async move {
                     let q = req["query"].as_str().unwrap_or("").to_string();
+                    let input = req["variables"]["input"].clone();
                     log.lock().unwrap().push(req);
                     let data = if q.contains("document(") {
                         let document = server_head.map(|head| serde_json::json!({ "head": head }));
                         serde_json::json!({ "document": document })
                     } else if q.contains("push(") {
-                        serde_json::json!({ "push": { "head": "h", "revisionCount": 1 } })
+                        serde_json::json!({ "push": { "head": input["newHead"], "revisionCount": 1 } })
                     } else if q.contains("createDocument(") {
-                        serde_json::json!({ "createDocument": { "id": "new123456789", "head": "h" } })
+                        let head = &input["initialHead"];
+                        serde_json::json!({ "createDocument": { "id": "new123456789", "head": head } })
                     } else if q.contains("documentSyncStates(") {
                         serde_json::json!({ "documentSyncStates": [
                             { "docId": "doc123456789", "head": null, "commentsDigest": "d" },
