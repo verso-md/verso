@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 4,
+  "fixtureSetVersion": 5,
   "cases": [
     {
       "id": "empty-both/nearest-occurrence",
@@ -3292,7 +3292,7 @@
     {
       "id": "commits/stale-then-another-copy",
       "section": "14.9",
-      "description": "one of two equal lines is edited: STALE. Then it moves, and as nothing tells the two apart, the anchor is attached to the other",
+      "description": "one of two equal lines is edited: STALE. Then it moves. The text is there twice, also as a part of the edited line, so the anchor isn't attached to the other line. It isn't either when the edit is undone, as the line isn't at its old offsets. It is once it is back there",
       "type": "comment",
       "anchor": {
         "rev": "rev1",
@@ -3337,14 +3337,196 @@
           "rev": "rev4",
           "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
           "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev6",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "# Login\n\nLimit: 10\n\n# Search\n\n",
+              "suffix": "\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/suggestion-stale-then-another-copy",
+      "section": "14.9",
+      "description": "the same for a suggestion",
+      "type": "suggestion",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 39,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev6",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "# Login\n\nLimit: 10\n\n# Search\n\n",
+              "suffix": "\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-there-twice",
+      "section": "14.9",
+      "description": "the edit is undone after the text has moved, and the same text is also there with a line break in it: STALE, although the context fits only one. When the other is gone, it is ATTACHED",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 14,
+        "exact": "10 dollars",
+        "prefix": "Pay ",
+        "suffix": " now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "Pay 100 dollars now.\n\nThe fee is 10\ndollars too.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 14,
+              "exact": "10 dollars",
+              "prefix": "Pay ",
+              "suffix": " now."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New.\n\nPay 10 dollars now.\n\nThe fee is 10\ndollars too.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 14,
+              "exact": "10 dollars",
+              "prefix": "Pay ",
+              "suffix": " now."
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New.\n\nPay 10 dollars now.\n\nThe fee is gone.\n",
+          "expected": {
             "state": "ATTACHED",
             "anchor": {
               "rev": "rev4",
-              "start": 21,
-              "end": 30,
-              "exact": "Limit: 10",
-              "prefix": "New intro.\n\n# Login\n\n",
-              "suffix": "\n\n# Search\n\nLimit: 100\n\nMore.\n"
+              "start": 10,
+              "end": 20,
+              "exact": "10 dollars",
+              "prefix": "New.\n\nPay ",
+              "suffix": " now.\n\nThe fee is gone.\n"
             }
           }
         }

@@ -1400,7 +1400,14 @@ Conformance cases are in `spec/fixtures/reanchor.json`.
 
 ## 14.9 Storing the Result
 
-Re-anchoring starts from the stored anchor each time, so what is stored decides how the edits of several revisions are judged. Implementations MUST always store the new anchor state (Section 15.2), and the anchor as follows.
+Re-anchoring starts from the stored anchor each time, so what is stored decides how the edits of several revisions are judged. Implementations MUST always store the new anchor state (Section 15.2), and the anchor as said below.
+
+**Repeated text.** If the anchor state was STALE before, and the result is ATTACHED, the new anchor state MUST be **STALE** instead if both of these are true:
+
+- the match is not at the old offsets: its source span is not `[A.start, A.end)`;
+- `normalize_ws(A.exact)` occurs more than once in `normalize_ws(R_new content)`, counted as in Step 2b (Section 14.2b), including occurrences inside words and in tables.
+
+The anchor is stored as follows:
 
 - **STALE** or **ORPHANED**: the stored anchor MUST stay as it is, with its `rev`, offsets, quote and context. The match that made an anchor STALE is not stored.
 - **ATTACHED**, for a pending suggestion: a new anchor MUST be stored.
@@ -1420,7 +1427,9 @@ Conformance cases are in `spec/fixtures/reanchor.json`, under `commitCases`.
 >
 > A STALE anchor may be on other text. With the context of that text, it would fit there in the next revision, and be ATTACHED without anybody having looked at it. With its own, each revision is compared with the one that the anchor names, as if all edits since then were made at once. The price is that after an edit of the text itself, or of both sides of it in one revision, a comment usually stays STALE until that is undone or the comment is resolved.
 >
-> Edits elsewhere can still change its state, as they could in a single revision. If edited text moves out of the search window of Step 4, the anchor becomes ORPHANED. And if nothing in the stored context tells two copies of the text apart, such as two lines `Limit: 10`, and the anchored one is edited and then moves, the anchor becomes ATTACHED to the other.
+> Edits elsewhere can still change its state, as they could in a single revision. If edited text moves out of the search window of Step 4, the anchor becomes ORPHANED. And if the anchored text was edited and only one other copy of it is left, the anchor can become ATTACHED to that copy.
+>
+> If the text is there several times, such as in two lines `Limit: 10`, often nothing in the stored context tells the copies apart. If the anchored one was edited and then moved, the anchor would become ATTACHED to the other, and nobody would be told. So a STALE anchor is only ATTACHED to such text at its old offsets. An occurrence inside a word counts, because the edit may have put the anchored text there, as in `Limit: 100`. The price is that the anchor stays STALE if the edit is undone after the text has moved, even where the context would tell the copies apart.
 >
 > A suggestion can only be applied if its anchor is for the current revision, so that is always stored.
 >
@@ -1444,7 +1453,7 @@ Replies within a thread MUST be displayed in `created_at` order (ascending). If 
 | STALE | Text found that may not be the anchored text any more: it, or the text on both sides of it, has changed, or it is now part of a longer word or number, or in a table it may be in another cell; flagged for review |
 | ORPHANED | Anchor text removed or unrecoverable |
 
-Threads MUST never be silently deleted. STALE and ORPHANED threads retain their anchor, with the original `exact` text for reference, and become ATTACHED again if that is the result of re-anchoring them to a later revision (Section 14.9). The offsets of such an anchor are for the revision that it names, and not for the current one.
+Threads MUST never be silently deleted. STALE and ORPHANED threads retain their anchor, with the original `exact` text for reference, and become ATTACHED again if that is the result of re-anchoring them to a later revision (Section 14.9, which limits this for a STALE anchor whose text is there several times). The offsets of such an anchor are for the revision that it names, and not for the current one.
 
 A reply has no anchor state of its own; it inherits its thread root's anchor state.
 
@@ -1479,7 +1488,7 @@ A change of state records who made it (Section 4.3):
 
 - Implementations MUST NOT apply suggestions with STALE anchors, automatically or on request.
 - A suggestion's `anchor.exact` MUST be the source text at `[start, end)` of the revision `anchor.rev` names, not rendered text: its replacement is spliced over that source span. A server accepting a new suggestion against a revision it holds SHOULD reject one whose `exact` differs.
-- A suggestion's replacement is written for its anchored text, so re-anchoring (Section 14) MUST NOT move a pending suggestion onto changed text. When re-anchoring a pending suggestion, if the source span the algorithm selects differs from `A.exact` after both are passed through `normalize_ws` (Section 14.2b; whitespace runs, including leading and trailing ones, collapse to a single space but are not removed), or if the algorithm's result is STALE, the suggestion keeps its original anchor unchanged (Section 14.9) and its anchor state is **STALE**. It remains `pending`, so restoring the text re-attaches it on a later re-anchor; implementations MUST refuse to apply it while it is STALE. Moving the anchor instead would splice the replacement over an approximate range, leaving part of the edited text behind or silently reverting the edit.
+- A suggestion's replacement is written for its anchored text, so re-anchoring (Section 14) MUST NOT move a pending suggestion onto changed text. When re-anchoring a pending suggestion, if the source span the algorithm selects differs from `A.exact` after both are passed through `normalize_ws` (Section 14.2b; whitespace runs, including leading and trailing ones, collapse to a single space but are not removed), or if the algorithm's result is STALE, the suggestion keeps its original anchor unchanged (Section 14.9) and its anchor state is **STALE**. It remains `pending`, so restoring the text re-attaches it on a later re-anchor (unless the text is there several times and has moved, Section 14.9); implementations MUST refuse to apply it while it is STALE. Moving the anchor instead would splice the replacement over an approximate range, leaving part of the edited text behind or silently reverting the edit.
 - When applying a suggestion, implementations MUST check all other pending suggestions for anchor overlap. Overlapping suggestions MUST be marked `not_applicable`.
 - Applying a suggestion modifies the working copy but does NOT auto-commit; creating a revision from the result is a separate step (CLI §4, `verso suggest apply`).
 

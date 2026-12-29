@@ -515,6 +515,8 @@ struct NewText<'a> {
     chars: Vec<char>,
     /// [`markdown_plaintext_ws_map`] of the text, for Step 2c.
     plaintext: OnceCell<(String, Vec<PlainTextMapEntry>)>,
+    /// [`normalize_ws`] of the text, to count the copies of a stale anchor's text.
+    normalized: OnceCell<String>,
     tables: OnceCell<Tables>,
     code: CodeLines,
 }
@@ -528,6 +530,7 @@ impl<'a> NewText<'a> {
             text,
             chars: text.chars().collect(),
             plaintext: OnceCell::new(),
+            normalized: OnceCell::new(),
             tables: OnceCell::new(),
             code: CodeLines::new(true),
         }
@@ -535,6 +538,12 @@ impl<'a> NewText<'a> {
 
     fn tables(&self) -> &Tables {
         self.tables.get_or_init(|| Tables::new(&self.chars))
+    }
+
+    /// Whether `exact` is in the text more than once, any run of whitespace matching any other.
+    fn has_copies_of(&self, exact: &str) -> bool {
+        let text = self.normalized.get_or_init(|| normalize_ws(self.text));
+        find_all_overlapping(text, &normalize_ws(exact), 2).len() > 1
     }
 }
 
@@ -1949,6 +1958,16 @@ fn is_context_outdated(stored: &Anchor, now: &Anchor, new: &NewText) -> bool {
             .is_unchanged()
 }
 
+/// Whether `now`, where the STALE anchor `stored` would be ATTACHED again, may be another
+/// copy of its text: it is elsewhere, and the text is in `new` several times
+/// (Section 14.9). Copies within words count too: the edit that made the anchor STALE may
+/// have made its text a part of one.
+fn is_maybe_other_copy(stored: &Anchor, now: &ReanchorResult, new: &NewText) -> bool {
+    now.state == AnchorState::Attached
+        && (now.anchor.start, now.anchor.end) != (stored.start, stored.end)
+        && new.has_copies_of(&stored.exact)
+}
+
 /// Re-anchor all comments and suggestions in the store against new content.
 /// Returns the records to append to comments.jsonl for those whose stored anchor or
 /// state changes (Section 14.9). Nothing else in a record does, `last_modified` included:
@@ -2011,6 +2030,10 @@ pub fn reanchor_all_comments(
             continue;
         }
 
+        let prev_state = obj
+            .get("anchor_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("attached");
         let mut result = reanchor_to(&anchor, &new, new_rev);
 
         // A suggestion's replacement was written for the text it anchors, so it
@@ -2026,8 +2049,12 @@ pub fn reanchor_all_comments(
             && !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact);
         // What is STALE keeps its original anchor, as if ORPHANED (spec §14.9). The match
         // may be other text: with the context there, it would be ATTACHED to that on
-        // the next commit. With its own, it is only when its text is found again.
-        if is_on_changed_text || result.state == AnchorState::Stale {
+        // the next commit. With its own, it is only when its text is found again, and if
+        // that is there several times, only where it was.
+        if is_on_changed_text
+            || result.state == AnchorState::Stale
+            || (prev_state == "stale" && is_maybe_other_copy(&anchor, &result, &new))
+        {
             result = ReanchorResult {
                 state: AnchorState::Stale,
                 anchor: anchor.clone(),
@@ -2046,10 +2073,6 @@ pub fn reanchor_all_comments(
         // an untouched suggestion unappliable. The `anchor.rev == new_rev` check
         // above keeps this idempotent: each suggestion is rewritten at most once
         // per revision.
-        let prev_state = obj
-            .get("anchor_state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("attached");
         let position_unchanged = result.anchor.start == anchor.start
             && result.anchor.end == anchor.end
             && result.anchor.exact == anchor.exact;
