@@ -374,7 +374,7 @@ Switch documents that already have a cached identity (Section 8) to the author t
 
 - Left out are documents that no rule is for, and those without a saved author. Emails that differ only in case count as the same, as they give the same contributor ID. `VERSO_AUTHOR_*` have no influence.
 - Without `--yes`, it MUST NOT change a document unless the user answers `y` or `yes`. If stdin, stdout or stderr isn't a terminal, it doesn't ask, and changes nothing. `--yes` switches the listed documents without asking.
-- A document is skipped, with a warning that has the reason, if it is gone, if its config can't be read, if its lock can't be had in time, if its saved author changed after it was listed, or if `verso config set author` wouldn't take the rule's author. The others are still switched.
+- A document is skipped, with a warning that has the reason, if it is gone, if its path isn't valid Unicode, if its config can't be read, if its lock can't be had in time, if its saved author changed after it was listed, or if `verso config set author` wouldn't take the rule's author. The others are still switched.
 
 **Output:** a line per document, sorted by path: the path, relative to the current directory if the document is in there, the saved email and the new one. If the names differ too, the line has both names and emails, as the document can be a copy of someone else's:
 

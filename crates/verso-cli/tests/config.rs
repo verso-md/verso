@@ -897,3 +897,38 @@ fn a_closed_stdout_is_no_failure() {
     assert!(child.wait().unwrap().success());
     assert_eq!(saved_email(&env, "home/work/a.md"), "alice@work.example");
 }
+
+/// With the invalid bytes replaced, its path is that of another document.
+#[cfg(unix)]
+#[test]
+fn a_path_with_invalid_unicode_isnt_mistaken_for_another() {
+    use std::os::unix::ffi::OsStrExt;
+    let other = "home/work/x\u{fffd}/plan.md";
+    let env = env_with_old_documents(&[other, "home/work/a.md"]);
+    let folder = std::ffi::OsStr::from_bytes(b"x\xff");
+    let work = env.path("home/work");
+    // Not all file systems allow such a name. Without the folder, the path is still
+    // not the other document's.
+    let copied = Command::new("cp")
+        .arg("-R")
+        .args([work.join("x\u{fffd}"), work.join(folder)])
+        .output();
+    let is_there = copied.unwrap().status.success();
+    assert!(is_there || cfg!(target_os = "macos"));
+
+    let mut cmd = env.verso("home/work", &["config", "authors", "--yes", "a.md"]);
+    let stderr = fails(cmd.arg(std::path::Path::new(folder).join("plan.md")));
+    assert!(stderr.contains("isn't valid Unicode"), "{stderr}");
+    assert_eq!(saved_email(&env, other), "alice@personal.example");
+    assert_eq!(saved_email(&env, "home/work/a.md"), "alice@work.example");
+
+    if is_there {
+        // A folder in the index that became a symlink to it.
+        std::fs::rename(work.join("x\u{fffd}"), work.join("y")).unwrap();
+        std::os::unix::fs::symlink(folder, work.join("x\u{fffd}")).unwrap();
+        let (_, stderr) = ok(&mut env.verso("home/work", &["config", "authors", "--yes"]));
+        assert!(stderr.contains("isn't valid Unicode"), "{stderr}");
+        let copy = std::fs::read_to_string(work.join(folder).join(CONFIG)).unwrap();
+        assert!(copy.contains("alice@personal.example"), "{copy}");
+    }
+}

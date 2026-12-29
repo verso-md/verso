@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 use crate::author_rules::{self, Rules};
 use crate::terminal::{printable, printable_path};
@@ -66,14 +66,14 @@ fn indexed(under: Option<&Path>) -> Result<Vec<PathBuf>> {
         // A shell leaves the `~` of `--under=~/work` as it is.
         let dir = dir.to_str().map_or(dir.to_path_buf(), home::expand_tilde);
         ensure!(dir.is_dir(), "not a folder: {}", printable_path(&dir));
-        Ok(author_rules::canonical(&dir))
+        std::fs::canonicalize(&dir).with_context(|| format!("can't open {}", printable_path(&dir)))
     });
     let under = under.transpose()?;
     let entries = index::read_index().context("failed to read the document index")?;
     let paths = entries
         .iter()
         // A folder may have become a symlink since.
-        .map(|entry| PathBuf::from(index::canonical_entry_path(&entry.path)))
+        .map(|entry| canonical(Path::new(&entry.path)))
         .filter(|path| under.as_ref().is_none_or(|dir| path.starts_with(dir)));
     Ok(paths.collect())
 }
@@ -97,11 +97,26 @@ fn switch_all(
         }
         return Ok(());
     }
-    let paths = distinct(paths);
     let mut candidates = Vec::new();
     let mut failed = 0;
     let mut has_skipped = false;
-    for path in &paths {
+    let mut texts = BTreeSet::new();
+    for path in paths {
+        let path = canonical(path);
+        match path.to_str() {
+            Some(text) => {
+                texts.insert(text.to_string());
+            }
+            // Rules and the index have paths as text. With the bytes replaced, this
+            // one could be another document's.
+            None => {
+                report_skipped(&path, &anyhow!("its path isn't valid Unicode"));
+                has_skipped = true;
+                failed += usize::from(is_named);
+            }
+        }
+    }
+    for path in &distinct(texts) {
         match examine(path, rules) {
             Ok(Found::Differs(candidate)) => candidates.push(candidate),
             Ok(Found::Unchanged(why)) if is_named && !quiet => {
@@ -142,17 +157,9 @@ fn switch_all(
     Ok(())
 }
 
-/// The canonical form of `paths`, sorted, with each document once: on a disk that
+/// `paths`, which are canonical, sorted and with each document once: on a disk that
 /// ignores case, two paths can be for the same one.
-fn distinct(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let paths: BTreeSet<_> = paths
-        .iter()
-        // Resolves symlinks before it makes the path text.
-        .map(|path| {
-            index::canonicalize_index_path(path)
-                .unwrap_or_else(|_| path.to_string_lossy().into_owned())
-        })
-        .collect();
+fn distinct(paths: BTreeSet<String>) -> Vec<PathBuf> {
     let mut seen: HashMap<String, Vec<String>> = HashMap::new();
     let mut distinct = Vec::new();
     for path in paths {
@@ -163,6 +170,11 @@ fn distinct(paths: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     distinct
+}
+
+/// The path of the file itself, which can have invalid Unicode.
+fn canonical(path: &Path) -> PathBuf {
+    index::canonicalize_path(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Compare the saved author of the document at `path` with that of the rules.

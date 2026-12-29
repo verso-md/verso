@@ -126,7 +126,7 @@ fn read_rule(value: &Value, default_name: Option<&str>) -> Result<Rule, &'static
 /// The path that rules and documents are compared by. A document's is the one in
 /// the index, where a symlinked `.md` file is a document of its own. A folder's
 /// has every symlink resolved, as those of the documents in it have.
-pub(crate) fn canonical(path: &Path) -> PathBuf {
+fn canonical(path: &Path) -> PathBuf {
     let folder = path.is_dir().then(|| std::fs::canonicalize(path).ok());
     match folder.flatten() {
         // Like the index, which has only valid Unicode.
