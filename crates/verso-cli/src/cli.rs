@@ -6243,9 +6243,9 @@ pub(crate) async fn push_to_remote(store: &Store, remote_name: &str) -> Result<P
 }
 
 /// [`push_to_remote`], given the remote named `remote_name` and the server's
-/// HEAD as last seen. Sends every
-/// committed revision the server's history lacks, the asset blobs they need,
-/// all contributors, comments and suggestions. Never reads the working copy.
+/// HEAD as last seen. Sends every committed revision the server's history
+/// lacks, the asset blobs they need, all contributors, comments and
+/// suggestions. Never reads the working copy.
 /// Without `always`, skips sending when there are no revisions, blobs,
 /// comments or suggestions to send ([`push_is_up_to_date`], which doesn't
 /// look at contributors); a caller that has compared the remote's records
@@ -6330,7 +6330,12 @@ pub(crate) async fn push_from_server_head(
 
     let data = graphql_post(&graphql_url, remote_api::PUSH, variables).await?;
     let result = data.get("push").context("missing push in response")?;
-    check_returned_head(result, &head, &store.working_copy_path(), remote_name)?;
+    check_returned_head(
+        result,
+        &head,
+        Path::new(&display_doc_path(store)),
+        remote_name,
+    )?;
 
     Ok(PushToRemoteResult {
         url: share_url(&remote.url, doc_id, Some(store.stem.as_str())),
@@ -6349,7 +6354,8 @@ pub(crate) async fn push_from_server_head(
 /// `see: verso guide remotes` on the missing-remote and missing-doc_id errors
 /// (`read_remote`, `push_to_remote`, `pull_from_remote_inner`) is the
 /// exception: it can reach the UI, but only for a misconfigured remote, and
-/// the line is harmless there.
+/// the line is harmless there. So is the `verso pull` command in the error for
+/// a faulty server (`check_returned_head`), which background sync logs too.
 fn push_rejection_hint(
     e: anyhow::Error,
     file: &Path,
