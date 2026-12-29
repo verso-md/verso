@@ -236,30 +236,41 @@ proptest! {
     /// base words stay in order, and no inserted word is lost or doubled.
     #[test]
     fn sub_line_merge_keeps_every_word_edit(
-        // Per word and side: insert a word before it, and keep (0), delete (1) or replace (2) it.
-        edits_l in prop::collection::vec((prop::bool::weighted(0.3), 0u8..3), 1..7),
-        edits_r in prop::collection::vec((prop::bool::weighted(0.3), 0u8..3), 7),
+        // Per word: whether each side inserts a word before it, and who changes it: left
+        // (0 or 1), right (2 or 3) or nobody. Even numbers delete the word, odd ones
+        // replace it. No word is changed by both, so that few edits overlap.
+        words in prop::collection::vec(
+            (prop::bool::weighted(0.25), prop::bool::weighted(0.25), 0u8..10),
+            3..8,
+        ),
         swap_ids in any::<bool>(),
     ) {
-        let n = edits_l.len();
-        let build = |edits: &[(bool, u8)], tag: &str| {
+        let build = |edits: Vec<(bool, Option<u8>)>, tag: &str| {
             let mut line = String::new();
-            for (i, (insert, change)) in edits.iter().take(n).enumerate() {
-                if *insert { line.push_str(&format!("{tag}ins{i} ")); }
+            for (i, (insert, change)) in edits.into_iter().enumerate() {
+                if insert { line.push_str(&format!("{tag}ins{i} ")); }
                 match change {
-                    0 => line.push_str(&format!("w{i} ")),
-                    1 => {}
-                    _ => line.push_str(&format!("{tag}new{i} ")),
+                    None => line.push_str(&format!("w{i} ")),
+                    Some(0) => {}
+                    Some(_) => line.push_str(&format!("{tag}new{i} ")),
                 }
             }
             line + "end\n"
         };
-        let base = build(&vec![(false, 0); n], "");
-        let (left, right) = (build(&edits_l, "l"), build(&edits_r, "r"));
+        let base = build(vec![(false, None); words.len()], "");
+        let left = build(
+            words.iter().map(|w| (w.0, (w.2 < 2).then_some(w.2 % 2))).collect(),
+            "l",
+        );
+        let right = build(
+            words.iter().map(|w| (w.1, (2..4).contains(&w.2).then_some(w.2 % 2))).collect(),
+            "r",
+        );
         let (lr, rr) = if swap_ids { ("bbbb", "aaaa") } else { ("aaaa", "bbbb") };
         let (out, stats) = three_way_merge_with_auto_resolve(
             &base, &left, &right, lr, rr, TIMESTAMPS[0], TIMESTAMPS[0], true,
         );
+        // Not if a side changed nothing, or inserted inside a longer edit of the other.
         prop_assume!(stats.sub_line == 1);
 
         let is_base_word = |w: &&str| w.starts_with('w');

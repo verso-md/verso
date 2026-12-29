@@ -816,6 +816,8 @@ Edits that only touch do not overlap. In particular, an insertion directly befor
 - **An insertion and a replacement or deletion:** the inserted tokens come first, then the other edit, whichever side has the smaller revision ID. The replaced or deleted tokens MUST NOT appear in the output.
 - **Two different insertions:** both are kept. The tokens from the side with the **lexicographically smaller revision ID** MUST appear first.
 
+This section does not yet define the result when both sides insert the same tokens at the same position.
+
 For example, with base `a b c`, one side `a X c` and the other `a new b c`, the merged line is `a new X c`. If the first side is `a c` instead, it is `a new c` (Appendix A.3, Tests 6a to 6c).
 
 > **Compatibility note:** The order was added during the 1.0 draft (Appendix D.5). Earlier versions of the reference implementation could write the replaced or deleted token again after an insertion directly before it. They produce different merge output for such lines, and therefore different merge `rev_id`s, for the same parents, with the consequences described in Section 8.3.1. Collaborators on a shared document should upgrade together.
