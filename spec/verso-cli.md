@@ -58,7 +58,7 @@ The new store is laid out as spec §6.4 requires. If a file argument has an exte
 
 Create a new revision from the working copy. Canonicalize, compare with HEAD, create revision if different. Asset handling and commit-time warnings are in Section 15.1.
 
-**Output:** `[<rev_id_short>] <message>` or `no changes`. When a running daemon will push the revision (see "Background sync" under `verso daemon`), also `syncing to <remote>` on stderr; when it would, but the user hasn't allowed uploads, `not syncing to <remote> until you allow it` and the command for that.
+**Output:** `[<rev_id_short>] <message> (as [<agent> for ]<name> <<email>>)`, with the author that the revision is recorded as, or `no changes`. If the message has several lines, the author follows the first one. When a running daemon will push the revision (see "Background sync" under `verso daemon`), also `syncing to <remote>` on stderr; when it would, but the user hasn't allowed uploads, `not syncing to <remote> until you allow it` and the command for that.
 **Errors:** No `.verso.<stem>/` → exit 1. No message → exit 2.
 
 ## `verso status <stem>.md`
@@ -71,6 +71,7 @@ On revision: <rev_id_short>
 Contributor: [<agent> for ]<name> <<email>>
 Message: <last_commit_message>
 
+Next commit as: [<agent> for ]<name> <<email>> (from <source>)
 Working copy: <modified|clean|unknown>
 Comments: <N> active, <N> resolved
 Suggestions: <N> pending, <N> applied
@@ -79,6 +80,8 @@ Suggestions: <N> pending, <N> applied
 The working copy is `modified` if its canonicalized text differs from HEAD's, or if any asset is **new**, **modified** or **de-referenced** (spec §23.7): then `verso commit` records a new revision. A **missing** asset alone leaves it `clean`, as a commit records nothing for it. If the text is unchanged but the assets can't be checked, for example because one can't be read, it is `unknown`.
 
 `Comments` counts threads, not replies. A thread is active or resolved as its first comment is, whatever the status of its replies; if that comment is deleted, the thread is neither. A reply whose thread is missing counts as a thread of its own. The active ones are the `open_comments` of `verso mcp`.
+
+`Next commit as` is the author that Section 8 resolves, unlike `Contributor`, which is that of HEAD. The source is the path of the document's or the global `config.toml`, `VERSO_AUTHOR_NAME and VERSO_AUTHOR_EMAIL`, or `git config`. If no author can be resolved, the line is `Next commit as: (none: <reason>)`, and that is not an error. If a write would warn about the saved author (Section 8), so does `verso status`, on stderr.
 
 **Errors:** The assets can't be checked → the output above without them, then the reason (exit 1).
 
@@ -150,6 +153,8 @@ Push if needed, then return a shareable URL from the remote. `<server>` is a URL
 This is the order in Section 10.
 
 Before uploading, implementations SHOULD print the resolved server and the rule that selected it (e.g. `Server: https://vso.pub (built-in default)`) to stderr, unless `--quiet` is given.
+
+Before it creates a document, and before it asks for the confirmation below, `verso share` also prints to stderr, unless `--quiet` is given, the author that Section 8 resolves and its source (e.g. `Next commit as: Alice <alice@work.example> (from .verso.plan/config.toml)`), with any warning about it, and that anyone with the link can see the names and emails of all the document's contributors. If no author can be resolved, it leaves the author out and shares the document all the same.
 
 **Confirmation for the default server.** Sharing makes a document readable by anyone with the URL, so publishing to a default server (rule 4 or 5) when nothing more specific selected one MUST NOT happen silently:
 
@@ -552,6 +557,8 @@ Results are given as structured content, and as the same JSON in a text block; `
 | `invalid_input` | An argument is missing, unknown, malformed or out of range |
 | `other` | Anything else, such as an I/O error |
 
+If a call gives the warning about a cached identity (Section 8), its result also has it as `author_warning`, a string, besides it going to stderr. A failed call's result doesn't.
+
 Comments, suggestions, revisions, and decisions on comments and suggestions are by the contributor that Section 8 resolves, with the agent of `--agent` or `VERSO_AGENT` (Section 8.1). `--author` names another person instead. That author is recorded as a contributor of the document, but MUST NOT be written to its `config.toml`. If `--author` or the agent name is malformed, the server doesn't start (exit 1).
 
 ## `verso licenses`
@@ -602,6 +609,8 @@ If a name and email cannot be resolved when a command requires a contributor ide
 In each source, whitespace around the email is ignored. If nothing is left, that counts as no author, and the next source is used.
 
 The resolved name and email populate the contributor record in `contributors.jsonl`. The contributor ID MUST be computed from the resolved email (spec §5.1.1). A `contributor_id` in `[author]`, which older versions saved, MUST be ignored, and is removed when `[author]` is next written. After the email in `[author]` is edited, new revisions, comments and suggestions therefore have another contributor ID. Earlier ones keep theirs, and the old email's record stays as it is.
+
+**Warning about a cached identity.** A store can be a copy of someone else's, with their `[author]`. When a command or a tool of `verso mcp` records something as the cached identity, and sources 2–4 would give another email, ignoring case, it MUST warn, with both names and emails, the source of the other one, and how to change the cached one, with the full path of its `config.toml`. The warning goes to stderr, also with `--quiet`, and is given once per command or call. A command MUST give it before it records anything. The write still succeeds. There is no warning if sources 2–4 give no author, if the emails are the same, or if a command-line option names the author. If sources 2–4 can't be read, for example because the global config or git's is invalid, the warning says that instead. `verso apply --dry-run` warns too.
 
 `verso serve` and the daemon MUST attribute writes made over HTTP to the author that sources 2–4, or a cached identity, give for the document, whatever name and email the request has. They use those of the request, which the browser asks the user for, only if there is no such author. If the document's config or the global config that has to be read is invalid, the write fails. The environment is that of the server: for the daemon, of the command that started it. Neither serving a page nor a write over HTTP changes the document's `config.toml`.
 

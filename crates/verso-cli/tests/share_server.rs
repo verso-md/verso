@@ -250,6 +250,34 @@ fn server_flag_publishes_without_prompt() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("/d/mockdoc12345/doc"));
 }
 
+/// Sharing makes the email public, so also if it then isn't confirmed.
+#[test]
+fn first_share_shows_the_author_before_publishing() {
+    let env = Env::new();
+    let author = "Next commit as: Test <test@example.com> (from .verso.doc/config.toml)\n";
+    let err = stderr(&env.run(&["share", "doc.md"]));
+    let (before, _) = err.split_once("refusing to publish").unwrap();
+    assert!(before.contains(author), "{err}");
+    assert!(!err.contains("warning: "), "{err}");
+
+    let server = MockServer::start();
+    let share = ["share", "doc.md", "--server", &server.url];
+    let mut cmd = env.verso(&share);
+    cmd.env("VERSO_AUTHOR_EMAIL", "other@example.com");
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains(author), "{err}");
+    assert!(err.contains("warning: the author saved in"), "{err}");
+    assert!(err.contains("other@example.com"), "{err}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("test@example.com"), "{stdout}");
+
+    // It is public by now.
+    let err = stderr(&env.run(&share));
+    assert!(!err.contains("Next commit as: "), "{err}");
+}
+
 #[test]
 fn positional_url_publishes_without_prompt() {
     let env = Env::new();
@@ -289,7 +317,7 @@ fn quiet_suppresses_server_line() {
     let server = MockServer::start();
     let out = env.run_ok(&["--quiet", "share", "doc.md", "--server", &server.url]);
     assert_eq!(server.hits(), 1);
-    assert!(!stderr(&out).contains("Server:"), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
 }
 
 #[test]
