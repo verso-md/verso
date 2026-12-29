@@ -763,7 +763,7 @@ fn the_daemon_stops_syncing_a_deleted_document() {
     let count = || server.state().requests.len();
     let mut last = 0;
     wait_for("the daemon to finish", || {
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(3));
         std::mem::replace(&mut last, count()) == count()
     });
     user.commit("Not sent.");
