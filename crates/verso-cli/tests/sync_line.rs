@@ -115,6 +115,40 @@ fn a_document_without_a_remote() {
     assert_eq!(env.line(), expected);
 }
 
+/// `verso share` has to name the remote: without that it means `origin`, which
+/// can be on another server.
+#[test]
+fn a_remote_without_a_document() {
+    let env = Env::new();
+    let without = |name: &str| {
+        env.edit_config(|c| {
+            let mut remote = toml::Table::new();
+            remote.insert("url".into(), env.url().into());
+            remote.insert("doc_id".into(), "".into());
+            table(c, "remotes").insert(name.into(), remote.into());
+        });
+    };
+    let expected = |name: &str, args: &str| {
+        format!(
+            "not syncing. The remote '{name}' has no document. \
+             To share the document, run: verso share {args}"
+        )
+    };
+    without("backup");
+    assert_eq!(env.line(), expected("backup", "--remote=backup plan.md"));
+    // `origin` is the one that would be synced with, whatever the other has.
+    env.ok(&["remote", "plan.md", "remove", "backup"]);
+    env.add_remote("backup");
+    without("origin");
+    assert_eq!(env.line(), expected("origin", "plan.md"));
+    env.edit_config(|c| c["remotes"] = toml::Table::new().into());
+    without("my backup");
+    if cfg!(unix) {
+        let args = "--remote='my backup' plan.md";
+        assert_eq!(env.line(), expected("my backup", args));
+    }
+}
+
 #[test]
 fn uploads_wait_until_allowed_and_can_be_kept_local() {
     let env = Env::with_remote();
@@ -232,6 +266,16 @@ fn nothing_from_the_config_reaches_the_terminal_as_it_is() {
         !line.contains('\u{1b}') && !line.contains("secret"),
         "{line}"
     );
+    // Not allowed in a remote's URL, but the file can have it.
+    for part in ["?token=secret", "#secret"] {
+        let url = format!("https://vso.example/x{part}");
+        env.edit_config(|c| {
+            table(table(c, "remotes"), "origin").insert("url".into(), url.into());
+        });
+        let line = env.line();
+        assert!(line.contains("https://vso.example/x"), "{line}");
+        assert!(!line.contains("secret"), "{line}");
+    }
 }
 
 /// The rest of the status is still shown.
@@ -252,13 +296,14 @@ fn a_config_that_cant_be_parsed() {
     let env = Env::with_remote();
     let path = env.path("docs").join(CONFIG);
     let config = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("{config}\n[sync\n")).unwrap();
+    let broken = "[remotes.backup]\nurl = \"https://me:secret@vso.example\n";
+    std::fs::write(&path, format!("{config}\n{broken}")).unwrap();
     let out = env
         .command("docs", &["status", "plan.md"])
         .output()
         .unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
-    let (_, sync) = stdout.split_once("\nSync: unknown (").expect(&stdout);
-    assert!(sync.contains("\n") && sync.contains("[sync"), "{sync}");
-    assert!(!sync.contains('\u{fffd}'), "{sync}");
+    let line = stdout.lines().find(|l| l.starts_with("Sync: "));
+    let expected = "Sync: unknown (failed to parse config.toml)";
+    assert_eq!(line, Some(expected), "{stdout}");
 }

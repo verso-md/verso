@@ -99,8 +99,20 @@ pub(crate) fn load_user_config() -> Result<UserConfig> {
     load_user_config_from(&path)
 }
 
-pub(crate) fn load_daemon_config() -> Result<UserDaemonConfig> {
-    Ok(load_user_config()?.daemon)
+/// `[daemon]` in `content`, what reading the user config gave.
+pub(crate) fn parse_daemon_config(
+    content: &std::result::Result<Vec<u8>, std::io::ErrorKind>,
+) -> Result<UserDaemonConfig> {
+    let content = match content {
+        Ok(content) => content,
+        Err(std::io::ErrorKind::NotFound) => return Ok(UserDaemonConfig::default()),
+        Err(e) => return Err(std::io::Error::from(*e)).context("failed to read the user config"),
+    };
+    let config: UserConfig = toml::from_slice(content).with_context(|| {
+        let path = user_config_path().unwrap_or_default();
+        format!("invalid user config {}", path.display())
+    })?;
+    Ok(config.daemon)
 }
 
 fn load_user_config_from(path: &Path) -> Result<UserConfig> {

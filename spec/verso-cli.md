@@ -94,7 +94,7 @@ It comes from the document's config and `state.db` alone. `verso status` MUST NO
 
 | Reason | State | Command |
 |--------|-------|---------|
-| No remote with a `doc_id` | `not syncing` | `verso share` |
+| No remote, or the one it would sync with has no `doc_id` | `not syncing` | `verso share`, with `--remote` unless that remote is `origin` |
 | Archived | `not syncing` | `verso open`, for the home page |
 | Excluded | `paused` | `verso daemon include` |
 | The user chose to keep it local | `not uploading`, or `not syncing` if this machine hasn't used the remote | `verso daemon allow` |
@@ -102,7 +102,7 @@ It comes from the document's config and `state.db` alone. `verso status` MUST NO
 | `auto_push = false`, for the document or the remote | `not uploading` | `verso push`, which sends the changes once; the line names the config that has the setting |
 | Uploads wait for consent | `not uploading` | `verso daemon allow` |
 
-Otherwise it is `on`. If the config or `state.db` can't be read, the line is `Sync: unknown (<reason>)`, and that is not an error.
+Otherwise it is `on`. If the config or `state.db` can't be read, the line is `Sync: unknown (<reason>)`, and that is not an error. A URL in the line MUST NOT show credentials, a query string or a fragment.
 
 **Errors:** The assets can't be checked → the output above without them, then the reason (exit 1).
 

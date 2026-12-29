@@ -12,7 +12,8 @@ use std::path::Path;
 use verso_core::store::{Config, Store};
 
 use crate::catalog::UploadState;
-use crate::cli::{config_display, file_and_remote, verso_command};
+use crate::cli::{config_display, file_and_remote, quote_for_shell, verso_command};
+use crate::settings::redacted;
 use crate::sync::SyncTarget;
 use crate::terminal::printable;
 use crate::{consent, index, serve};
@@ -23,12 +24,7 @@ pub(crate) fn of(store: &Store, file: &Path) -> String {
         // A remote's name and URL can come with a copy of the document.
         Ok(state) => format!("Sync: {}", printable(&state)),
         // Not a failure: the rest of the status is still true.
-        Err(e) => {
-            // One for a config that can't be parsed has several lines.
-            let problem = format!("{e:#}");
-            let lines: Vec<_> = problem.lines().map(printable).collect();
-            format!("Sync: unknown ({})", lines.join("\n"))
-        }
+        Err(e) => format!("Sync: unknown ({})", printable(&format!("{e:#}"))),
     }
 }
 
@@ -36,13 +32,24 @@ pub(crate) fn of(store: &Store, file: &Path) -> String {
 fn describe(store: &Store, file: &Path) -> Result<String> {
     let name = file.to_string_lossy();
     let command = |words: &[&str]| verso_command(words, &[&name], cfg!(windows));
-    let config = store.read_config()?;
+    // Without the cause: a parse error has the line it is about, which can be a
+    // URL with a password.
+    let config = store.read_config().map_err(|e| anyhow::anyhow!("{e}"))?;
     let Some(target) = SyncTarget::of(&config) else {
-        let what = match config.remotes.is_empty() {
-            true => "No remote",
-            false => "No remote with a document",
+        let (what, share) = match serve::default_remote(&config) {
+            None => ("No remote".to_string(), command(&["share"])),
+            // Another remote may have a document, but isn't synced with.
+            Some((remote, ..)) => {
+                let what = format!("The remote '{remote}' has no document");
+                // Without the option, `share` uses `origin`, or a default server.
+                let option = format!("--remote={}", quote_for_shell(&remote, cfg!(windows)));
+                let share = match remote.as_str() {
+                    "origin" => command(&["share"]),
+                    _ => command(&["share", &option]),
+                };
+                (what, share)
+            }
         };
-        let share = command(&["share"]);
         return Ok(format!(
             "not syncing. {what}. To share the document, run: {share}"
         ));
@@ -58,7 +65,7 @@ fn describe(store: &Store, file: &Path) -> Result<String> {
             "paused. Excluded from syncing. To sync it again, run: {include}"
         ));
     }
-    let url = serve::redact_url_userinfo(&target.url);
+    let url = redacted(&target.url);
     let allow = command(&["daemon", "allow"]);
     let consent = consent::of(&target.url, &target.doc_id)?;
     Ok(match UploadState::of(&target, consent) {

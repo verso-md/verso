@@ -2724,10 +2724,16 @@ fn a_change_of_the_pinned_documents_in_the_config_is_noticed_at_once() {
     std::thread::sleep(Duration::from_secs(2));
     let config = env.home().join("config.toml");
     for is_pinned in [true, false] {
-        let pinned = if is_pinned { vec![&file] } else { vec![] };
+        // The second one is as long as the first, and as old.
+        let other = file.replace("plan.md", "none.md");
+        let pinned = [if is_pinned { &file } else { &other }];
         // As editors save: another file takes its place.
         let new = env.home().join("config.toml.new");
         std::fs::write(&new, format!("[daemon]\npinned = {pinned:?}\n")).unwrap();
+        let new_file = std::fs::File::options().write(true).open(&new).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        new_file.set_modified(time).unwrap();
+        drop(new_file);
         std::fs::rename(&new, &config).unwrap();
         let edited = Instant::now();
         let event = events.wait_for("daemonEvents", |e| {

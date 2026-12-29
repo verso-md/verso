@@ -34,7 +34,7 @@ use verso_core::store::{Config, FileLockGuard, Store};
 
 use crate::consent::{Consent, Consents};
 use crate::index::IndexEntry;
-use crate::serve::{self, DocRegistry};
+use crate::serve::DocRegistry;
 use crate::state;
 use crate::sync::{LocalState, SyncState, SyncTarget};
 
@@ -835,7 +835,7 @@ impl Record {
             head: details.and_then(|d| d.head.clone()),
             dirty: details.and_then(|d| d.dirty),
             last_used_at: self.last_used(Utc::now()).map(format_time),
-            remote_url: self.remote.url().map(serve::redact_url_userinfo),
+            remote_url: self.remote.url().map(crate::settings::redacted),
             unresolved_comment_count: details.and_then(|d| d.unresolved_comments),
             pending_suggestion_count: details.and_then(|d| d.pending_suggestions),
             last_activity_at: details.and_then(|d| d.last_activity).map(format_time),
@@ -888,8 +888,9 @@ impl Limits {
     }
 }
 
-/// The user config's state when [`Limits`] were read from it.
-type ConfigStamp = Option<(SystemTime, u64)>;
+/// The user config's content when [`Limits`] were read from it, or why there
+/// was none. Not its time and size: an edit can keep both.
+type ConfigContent = std::result::Result<Vec<u8>, std::io::ErrorKind>;
 
 /// Work out which documents the config pins, and which are Active. Returns
 /// those for which either changed.
@@ -957,7 +958,7 @@ pub(crate) struct Syncable {
 
 pub(crate) struct Catalog {
     registry: Arc<DocRegistry>,
-    limits: Mutex<(ConfigStamp, Limits)>,
+    limits: Mutex<(ConfigContent, Limits)>,
     /// Signalled when [`Self::syncable`] may have changed.
     changed: tokio::sync::Notify,
     /// Never held while reading files.
@@ -979,7 +980,8 @@ impl Catalog {
     pub(crate) fn new(registry: Arc<DocRegistry>) -> Arc<Self> {
         Arc::new(Catalog {
             registry,
-            limits: Mutex::default(),
+            // What there is without a config.
+            limits: Mutex::new((Err(std::io::ErrorKind::NotFound), Limits::default())),
             changed: tokio::sync::Notify::new(),
             records: Mutex::default(),
             refreshing: Mutex::default(),
@@ -1234,15 +1236,16 @@ impl Catalog {
 
     /// Read `[daemon]` in the user config again if the file changed.
     fn read_limits(&self) {
-        let stamp = crate::home::config_path()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let content = crate::home::config_path()
+            .ok_or(std::io::ErrorKind::NotFound)
+            .and_then(|path| std::fs::read(path).map_err(|e| e.kind()));
         let mut limits = self.limits.lock().unwrap();
-        if limits.0 == stamp {
+        if limits.0 == content {
             return;
         }
-        limits.0 = stamp;
-        match crate::cli::load_daemon_config() {
+        limits.0 = content;
+        // Not read again: it could be another content by now, or none.
+        match crate::cli::parse_daemon_config(&limits.0) {
             Ok(config) => limits.1 = Limits::new(&config),
             Err(e) => eprintln!("warning: {e:#}; keeping the [daemon] settings from before"),
         }
@@ -1932,6 +1935,20 @@ mod tests {
     }
 
     #[test]
+    fn test_a_token_in_the_url_of_a_remote_is_not_shown() {
+        let docs = Docs::new();
+        let entry = docs.entry("doc", 1, true);
+        let store = docs.store("doc");
+        let mut config = store.read_config().unwrap();
+        let origin = config.remotes.get_mut("origin").unwrap();
+        origin.url = "https://me:secret@vso.example/?token=secret#secret".into();
+        store.write_config(&config).unwrap();
+        docs.load(&[entry]);
+        let shown = docs.get("doc").remote_url.unwrap();
+        assert_eq!(shown, "https://vso.example/?…");
+    }
+
+    #[test]
     fn test_a_document_can_be_pinned_and_archived_in_the_index() {
         let docs = Docs::new();
         let mut entries = vec![docs.entry("old", 1, true), docs.entry("new", 2, true)];
@@ -2375,7 +2392,7 @@ mod tests {
         conn.execute(write, []).unwrap();
         // As when the process that wrote it exits.
         drop(conn);
-        assert!(signalled(&mut changed, serve::ARRIVES).await);
+        assert!(signalled(&mut changed, crate::serve::ARRIVES).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2393,7 +2410,7 @@ mod tests {
         let mut events = docs.catalog.subscribe();
         let reading = tokio::spawn(docs.catalog.clone().read_in_background());
         for _ in 0..5 {
-            let event = tokio::time::timeout(serve::ARRIVES, events.recv());
+            let event = tokio::time::timeout(crate::serve::ARRIVES, events.recv());
             let event = event.await.unwrap().unwrap();
             let doc = event.document.unwrap();
             assert_eq!(doc.unresolved_comment_count, Some(1));
