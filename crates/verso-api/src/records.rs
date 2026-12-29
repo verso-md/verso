@@ -1,11 +1,13 @@
-//! Comments and suggestions as they are stored (spec §4.2, §4.3), and as the API has
-//! them. Old and damaged records can lack fields that can't be null there.
+//! Comments, suggestions and contributors as they are stored (spec §4.2, §4.3, §5), and
+//! as the API has them. Old and damaged records can lack fields that can't be null there.
 
 use async_graphql::ID;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::types::{Anchor, AnchorState, Comment, CommentStatus, Suggestion, SuggestionStatus};
+use crate::types::{
+    Anchor, AnchorState, Comment, CommentStatus, Contributor, Suggestion, SuggestionStatus,
+};
 
 #[derive(Deserialize)]
 struct CommentRecord {
@@ -18,8 +20,11 @@ struct CommentRecord {
     body: String,
     created_at: String,
     last_modified: Option<String>,
-    anchor: Option<Anchor>,
-    anchor_state: Option<AnchorState>,
+    /// Like `anchor_state`, only read if the comment shows it.
+    #[serde(default)]
+    anchor: Value,
+    #[serde(default)]
+    anchor_state: Value,
     status: CommentStatus,
     resolved_at: Option<String>,
     resolved_by: Option<String>,
@@ -45,6 +50,14 @@ struct SuggestionRecord {
     rejection_reason: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ContributorRecord {
+    id: String,
+    name: Option<String>,
+    email: Option<String>,
+    agent: Option<String>,
+}
+
 /// The comments among `records`. `left_out` is told about each that doesn't fit the
 /// schema.
 pub(crate) fn comments(
@@ -53,7 +66,10 @@ pub(crate) fn comments(
     left_out: impl FnMut(String),
 ) -> Vec<Comment> {
     // A record from before there were suggestions has no `type`.
-    let is_comment = |r: &Value| r.get("type").is_none_or(|t| t == "comment");
+    let is_comment = |r: &Value| {
+        let kind = r.get("type").filter(|t| !t.is_null());
+        kind.is_none_or(|t| t == "comment")
+    };
     convert(records, is_comment, left_out, |record| {
         comment(doc_id, record)
     })
@@ -69,6 +85,29 @@ pub(crate) fn suggestions(
     convert(records, is_suggestion, left_out, |record| {
         suggestion(doc_id, record)
     })
+}
+
+/// The contributors in `records`, as [`comments`].
+pub(crate) fn contributors(
+    doc_id: &str,
+    records: &[Value],
+    left_out: impl FnMut(String),
+) -> Vec<Contributor> {
+    convert(
+        records,
+        |_| true,
+        left_out,
+        |record| {
+            let record = ContributorRecord::deserialize(record).map_err(|e| e.to_string())?;
+            Ok(Contributor {
+                id: ID(record.id),
+                doc_id: ID(doc_id.to_string()),
+                name: record.name.unwrap_or_default(),
+                email: record.email.unwrap_or_default(),
+                agent: record.agent,
+            })
+        },
+    )
 }
 
 fn convert<T>(
@@ -99,10 +138,16 @@ fn comment(doc_id: &str, record: &Value) -> Result<Comment, String> {
         None if is_reply => return Err("a reply without `thread_id`".into()),
         None => record.id.clone(),
     };
-    let anchor = record.anchor.filter(|_| !is_reply);
-    let anchor_state = anchor
-        .is_some()
-        .then(|| record.anchor_state.unwrap_or(AnchorState::Attached));
+    // A reply has none of its own, whatever is in the record.
+    let (anchor, anchor_state) = match is_reply || record.anchor.is_null() {
+        true => (None, None),
+        false => {
+            let anchor = Anchor::deserialize(record.anchor).map_err(|e| e.to_string())?;
+            let state = Option::<AnchorState>::deserialize(record.anchor_state)
+                .map_err(|e| e.to_string())?;
+            (Some(anchor), Some(state.unwrap_or(AnchorState::Attached)))
+        }
+    };
     Ok(Comment {
         id: ID(record.id),
         doc_id: ID(doc_id.to_string()),

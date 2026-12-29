@@ -62,7 +62,7 @@ tower-http = { version = "0.7", features = ["cors", "set-header"] }
 # an email validator. async-graphql-axum isn't needed: axum's `Json` takes the
 # requests, with its body limit, and `http::WebSocket` here does the protocol.
 async-graphql = { version = "7", default-features = false }
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 notify = "8"
 include_dir = "0.7"
 open = "5"

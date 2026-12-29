@@ -5,10 +5,13 @@
 //! So everything that can't be null is loaded before its object is returned, and a
 //! field that can fail is an [`OrNull`].
 
+use std::sync::Arc;
+
 use async_graphql::{Context, MergedObject, Object, SimpleObject, ID};
 use verso_core::objects;
 
 use crate::records;
+use crate::request::{read_once, selected};
 use crate::types::{Comment, Contributor, Suggestion};
 use crate::{
     ApiError, Backend, Capabilities, DocumentBackend, DocumentState, ErrorCode, Loaded, Selection,
@@ -98,44 +101,60 @@ pub struct DocumentQuery;
 #[Object]
 impl DocumentQuery {
     // As in the sync schema, where it has no description.
-    async fn document(&self, ctx: &Context<'_>, id: ID) -> OrNull<Document> {
-        let state = backend(ctx).document(&id, selection(ctx)).await;
-        or_null(load(ctx, state).await)
+    async fn document(&self, ctx: &Context<'_>, id: ID) -> OrNull<Arc<Document>> {
+        let read = async {
+            let state = backend(ctx).document(&id, selection(ctx)).await?;
+            Ok(load(ctx, state).await?.into_iter().collect())
+        };
+        or_null(
+            read_once(ctx, read)
+                .await
+                .map(|found| found.first().cloned()),
+        )
     }
 
     /// The document that a local server shows at `/`, if it has one, as `verso serve`
     /// does. Null on a hosted server.
-    async fn default_document(&self, ctx: &Context<'_>) -> OrNull<Document> {
-        let state = backend(ctx).default_document(selection(ctx)).await;
-        or_null(load(ctx, state).await)
+    async fn default_document(&self, ctx: &Context<'_>) -> OrNull<Arc<Document>> {
+        let read = async {
+            let state = backend(ctx).default_document(selection(ctx)).await?;
+            Ok(load(ctx, state).await?.into_iter().collect())
+        };
+        or_null(
+            read_once(ctx, read)
+                .await
+                .map(|found| found.first().cloned()),
+        )
     }
 
     /// The documents that the server lists. Empty without the `workspace` capability.
     /// One that can't be read is left out. Null only with an error.
-    async fn workspace_documents(&self, ctx: &Context<'_>) -> OrNull<Vec<Document>> {
+    async fn workspace_documents(&self, ctx: &Context<'_>) -> OrNull<Vec<Arc<Document>>> {
         if !backend(ctx).capabilities().workspace {
             return Some(Ok(Vec::new()));
         }
-        let states = match backend(ctx).documents(selection(ctx)).await {
-            Ok(states) => states,
-            Err(e) => return or_null(Err(e)),
-        };
-        let mut documents = Vec::with_capacity(states.len());
-        for state in states {
-            let id = state.id.clone();
-            match load(ctx, Ok(Some(state))).await {
-                Ok(document) => documents.extend(document),
-                Err(e) => backend(ctx).log(&format!("document {id} is left out of the list: {e}")),
+        let read = async {
+            let states = backend(ctx).documents(selection(ctx)).await?;
+            let mut documents = Vec::with_capacity(states.len());
+            for state in states {
+                let id = state.id.clone();
+                match load(ctx, Some(state)).await {
+                    Ok(document) => documents.extend(document),
+                    Err(e) => {
+                        backend(ctx).log(&format!("document {id} is left out of the list: {e}"))
+                    }
+                }
             }
-        }
-        Some(Ok(documents))
+            Ok(documents)
+        };
+        or_null(read_once(ctx, read).await.map(Some))
     }
 }
 
-/// What the current field, a document or a list of them, needs of each document. One
-/// that is only selected with `@skip` or `@include` may count too.
+/// What the current field, a document or a list of them, needs of each document.
 fn selection(ctx: &Context<'_>) -> Selection {
-    let selected = |name: &str| ctx.look_ahead().field(name).exists();
+    let fields = selected(ctx);
+    let selected = |name: &str| fields.contains(name);
     let has_remotes = backend(ctx).capabilities().remotes;
     Selection {
         content: selected("content"),
@@ -151,9 +170,9 @@ fn selection(ctx: &Context<'_>) -> Selection {
 /// Check that what can't be null is there, and load the rest of it.
 async fn load(
     ctx: &Context<'_>,
-    state: Result<Option<DocumentState>, ApiError>,
-) -> Result<Option<Document>, ApiError> {
-    let Some(state) = state? else {
+    state: Option<DocumentState>,
+) -> Result<Option<Arc<Document>>, ApiError> {
+    let Some(state) = state else {
         return Ok(None);
     };
     let want = selection(ctx);
@@ -161,14 +180,14 @@ async fn load(
         return Err(not_loaded());
     }
     let revision_count = match &state.head {
-        _ if !ctx.look_ahead().field("revisionCount").exists() => None,
+        _ if !selected(ctx).contains("revisionCount") => None,
         Some(head) => Some(state.revisions.count(head).await?),
         None => Some(0),
     };
-    Ok(Some(Document {
+    Ok(Some(Arc::new(Document {
         state,
         revision_count,
-    }))
+    })))
 }
 
 /// Only by a mistake in the backend, or in [`selection`].
@@ -181,7 +200,7 @@ fn loaded(text: &Option<String>) -> async_graphql::Result<&str> {
     text.as_deref().ok_or_else(|| not_loaded().into_graphql())
 }
 
-struct Document {
+pub(crate) struct Document {
     state: DocumentState,
     /// If it is selected.
     revision_count: Option<usize>,
@@ -305,16 +324,11 @@ impl Document {
     /// The people and agents who wrote something here, or changed its state. Can include
     /// reserved identities such as `verso-merge` (spec §5.5). A `contributorId` may have
     /// no entry here, so a client needs something to show for it. Null only with an error.
-    async fn contributors(&self) -> OrNull<Vec<Contributor>> {
+    async fn contributors(&self, ctx: &Context<'_>) -> OrNull<Vec<Contributor>> {
         let contributors = part(&self.state.contributors).map(|all| {
-            let contributors = all.iter().map(|c| Contributor {
-                id: ID(c.id.clone()),
-                doc_id: ID(self.state.id.clone()),
-                name: c.name.clone(),
-                email: c.email.clone(),
-                agent: c.agent.clone(),
-            });
-            Some(contributors.collect())
+            Some(records::contributors(&self.state.id, all, |problem| {
+                self.log_left_out(ctx, "contributor", &problem)
+            }))
         });
         or_null(contributors)
     }
@@ -358,13 +372,13 @@ impl Document {
 }
 
 impl Document {
-    /// `found`, with their texts if the current field selects those.
+    /// `found`, with their texts if the query selects those.
     async fn with_contents(
         &self,
         ctx: &Context<'_>,
         found: Vec<objects::Revision>,
     ) -> Result<Vec<Revision>, ApiError> {
-        if found.is_empty() || !ctx.look_ahead().field("content").exists() {
+        if found.is_empty() || !selected(ctx).contains("content") {
             let without = |record| Revision {
                 record,
                 content: None,

@@ -6,10 +6,12 @@
 use super::*;
 use async_graphql::{EmptyMutation, EmptySubscription, Schema};
 use async_trait::async_trait;
+use futures_util::{stream, StreamExt};
 use verso_api::{
     ApiError, Backend, Capabilities, DocumentBackend, DocumentState, ErrorCode, Revisions,
     Selection, SyncStatusState, Walk,
 };
+use verso_core::store::is_valid_object_name;
 
 type ServeSchema = Schema<verso_api::Query, EmptyMutation, EmptySubscription>;
 
@@ -20,6 +22,7 @@ fn schema(registry: Arc<DocRegistry>) -> ServeSchema {
         EmptySubscription,
     )
     .data(backend(registry))
+    .extension(verso_api::ReadOnce)
     .finish()
 }
 
@@ -60,6 +63,12 @@ pub(crate) fn backend(registry: Arc<DocRegistry>) -> Backend {
     })
 }
 
+/// How many documents of a list are read at the same time.
+const READS_AT_ONCE: usize = 8;
+
+/// How many messages [`WorkingCopies`] remembers.
+const MAX_LOGGED: usize = 1000;
+
 struct WorkingCopies {
     registry: Arc<DocRegistry>,
     /// What was logged already: a page asks for a damaged record again and again.
@@ -96,19 +105,25 @@ impl DocumentBackend for WorkingCopies {
     async fn documents(&self, want: Selection) -> Result<Vec<DocumentState>, ApiError> {
         let registry = self.registry.clone();
         let listed = spawn_blocking(move || registry.workspace_docs()).await;
-        let mut states = Vec::new();
-        for doc in listed.map_err(to_api_error)? {
+        // Together, as finding the author can run `git` for each.
+        let reads = listed.map_err(to_api_error)?.into_iter().map(|doc| async {
             let name = doc.path.clone();
-            match load(doc, want).await {
-                Ok(state) => states.push(state),
-                Err(e) => self.log(&format!("{name}.md is left out of the list: {e}")),
-            }
-        }
-        Ok(states)
+            let state = load(doc, want).await;
+            state.map_err(|e| self.log(&format!("{name}.md is left out of the list: {e}")))
+        });
+        let states = stream::iter(reads.collect::<Vec<_>>()).buffered(READS_AT_ONCE);
+        Ok(states
+            .filter_map(|state| async { state.ok() })
+            .collect()
+            .await)
     }
 
     fn log(&self, message: &str) {
-        if self.logged.lock().unwrap().insert(message.to_string()) {
+        let mut logged = self.logged.lock().unwrap();
+        if logged.len() >= MAX_LOGGED {
+            logged.clear();
+        }
+        if logged.insert(message.to_string()) {
             eprintln!("warning: {}", crate::terminal::printable(message));
         }
     }
@@ -164,7 +179,7 @@ pub(super) fn read_document(doc: &DocRuntime, want: Selection) -> Result<Documen
         writes_as,
         contributors: want
             .contributors
-            .then(|| store.read_contributors().map_err(to_api_error)),
+            .then(|| read_contributors(store).map_err(to_api_error)),
         annotations: want
             .annotations
             .then(|| store.read_comments().map_err(to_api_error)),
@@ -172,6 +187,35 @@ pub(super) fn read_document(doc: &DocRuntime, want: Selection) -> Result<Documen
         sync_status: None,
         revisions: Arc::new(StoreRevisions(store.clone())),
     })
+}
+
+/// [`Store::read_contributors`], but with the records as they are stored. It fails if one
+/// of them is incomplete.
+fn read_contributors(store: &Store) -> Result<Vec<serde_json::Value>> {
+    let path = store.verso_dir().join("contributors.jsonl");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("failed to read contributors.jsonl"),
+    };
+    let mut records: Vec<serde_json::Value> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let record: serde_json::Value =
+            serde_json::from_str(line).context("invalid JSON in contributors.jsonl")?;
+        let id = record.get("id").and_then(|id| id.as_str());
+        match id.map(|id| (id.to_string(), by_id.get(id))) {
+            Some((_, Some(&index))) => {
+                records[index] = objects::merge_contributor_json(record, &records[index]);
+            }
+            Some((id, None)) => {
+                by_id.insert(id, records.len());
+                records.push(record);
+            }
+            None => records.push(record),
+        }
+    }
+    Ok(records)
 }
 
 pub(super) fn filename(store: &Store) -> String {
@@ -208,8 +252,14 @@ impl Revisions for StoreRevisions {
 
     async fn find(&self, prefix: &str) -> Result<Vec<Revision>, ApiError> {
         let prefix = prefix.to_string();
-        self.read(move |store| Ok(find_revisions(store, &prefix)))
-            .await
+        self.read(move |store| {
+            let found = find_revisions(store, &prefix).map_err(to_api_error)?;
+            found
+                .into_iter()
+                .collect::<Result<_>>()
+                .map_err(to_api_error)
+        })
+        .await
     }
 
     async fn contents(&self, revisions: &[Revision]) -> Result<Vec<String>, ApiError> {
@@ -224,45 +274,59 @@ impl Revisions for StoreRevisions {
 
 /// The revisions that `walk` finds in `store`.
 pub(super) fn walk_revisions(store: &Store, walk: &Walk) -> Result<Vec<Revision>, ApiError> {
-    walk.run(|id| match store.read_revision(id) {
-        Ok(revision) => Ok(Some(revision)),
-        // objects/ also has the texts of revisions, under names of the same form.
-        Err(_) if !is_revision_object(store, id) => Ok(None),
-        Err(e) => Err(to_api_error(e)),
-    })
+    walk.run(|id| read_revision(store, id).map_err(to_api_error))
 }
 
-/// Whether there is an object `id` that is a revision or, as it is empty, may have been
-/// one before it was damaged.
-fn is_revision_object(store: &Store, id: &str) -> bool {
-    store
+/// The revision `id`, which must be a valid object name. `None` if there is no such object,
+/// or one that isn't a revision: objects/ also has the texts of revisions, under names of
+/// the same form. An error if it can't be read or is damaged.
+fn read_revision(store: &Store, id: &str) -> Result<Option<Revision>> {
+    let error = match store.read_revision(id) {
+        Ok(revision) => return Ok(Some(revision)),
+        Err(error) => error,
+    };
+    let is_missing = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    // An empty one may have been a revision before it was damaged.
+    let is_other = store
         .read_object(id)
-        .is_ok_and(|data| data.is_empty() || data.starts_with(b"verso-rev-v1\n"))
+        .is_ok_and(|data| !data.is_empty() && !data.starts_with(b"verso-rev-v1\n"));
+    match is_missing || is_other {
+        true => Ok(None),
+        false => Err(error),
+    }
 }
 
-/// The revisions in `store` whose IDs start with `prefix`, which must be lowercase hex.
-pub(super) fn find_revisions(store: &Store, prefix: &str) -> Vec<Revision> {
-    // objects/ also holds content blobs, so a name only counts if it parses
-    // as a revision. Otherwise a content hash would 500 in read_revision, and
-    // a blob sharing a prefix with a revision would make the prefix ambiguous.
-    let read = |name: &str| store.read_revision(name).ok();
-    if prefix.len() == 64 {
-        return read(prefix).into_iter().collect();
+/// The revisions in `store` whose IDs start with `prefix`, which must be lowercase hex. An
+/// error among them is one that can't be read.
+pub(super) fn find_revisions(store: &Store, prefix: &str) -> Result<Vec<Result<Revision>>> {
+    if is_valid_object_name(prefix) {
+        return Ok(read_revision(store, prefix)
+            .transpose()
+            .into_iter()
+            .collect());
     }
+    let mut found = Vec::new();
     let entries = std::fs::read_dir(store.verso_dir().join("objects"));
-    let names = entries
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned());
-    names
-        .filter(|name| name.starts_with(prefix))
-        .filter_map(|name| read(&name))
-        .collect()
+    for entry in entries.context("failed to list the revisions")? {
+        let name = entry.context("failed to list the revisions")?.file_name();
+        // Others are temporary files.
+        let name = name.to_str().filter(|name| is_valid_object_name(name));
+        if let Some(name) = name.filter(|name| name.starts_with(prefix)) {
+            found.extend(read_revision(store, name).transpose());
+        }
+    }
+    Ok(found)
 }
 
 pub(super) fn revision_content(store: &Store, revision: &Revision) -> Result<String> {
-    let bytes = store.read_object(&revision.content_hash)?;
+    let hash = &revision.content_hash;
+    // It comes from the revision's file, and names a file here.
+    if !is_valid_object_name(hash) {
+        anyhow::bail!("revision {} has an invalid content hash", revision.rev_id);
+    }
+    let bytes = store.read_object(hash)?;
     String::from_utf8(bytes).context("content is not valid UTF-8")
 }
 

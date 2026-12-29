@@ -35,14 +35,15 @@ pub struct TestDocument {
     pub revisions: Vec<(Revision, String)>,
     /// Comments and suggestions, as they are stored.
     pub annotations: Vec<Value>,
-    pub contributors: Vec<Contributor>,
+    /// As they are stored.
+    pub contributors: Vec<Value>,
 }
 
 impl TestDocument {
     /// A document with one revision.
     pub fn new(text: &str) -> Self {
         let mut document = TestDocument {
-            contributors: vec![alice()],
+            contributors: vec![json!(alice())],
             ..TestDocument::default()
         };
         document.commit(&[], "first", text);
@@ -104,9 +105,11 @@ macro_rules! behavior_tests {
             wrong_arguments_for_revisions_are_errors
             a_revision_is_found_by_a_prefix
             texts_are_found_through_fragments_and_aliases
+            fields_that_are_selected_twice_are_merged
             comments_and_suggestions_are_separate
             incomplete_records_are_filled_in
             damaged_records_are_left_out
+            incomplete_contributors_are_filled_in
         );
     };
     (@each $server:expr; $($name:ident)+) => {
@@ -171,6 +174,10 @@ pub async fn capabilities_and_what_depends_on_them_agree(server: &dyn TestServer
     let found = data(server, query, json!({ "id": id })).await;
     let capabilities = &found["capabilities"];
     let features = capabilities["features"].as_array().unwrap();
+    let mut names: Vec<_> = features.iter().map(|f| f.as_str().unwrap()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), features.len(), "a feature twice: {features:?}");
     for name in ["sync", "workspace", "remotes", "assetsByRevision"] {
         let is_listed = features.contains(&name.into());
         assert_eq!(capabilities[name], is_listed, "{name}: {capabilities}");
@@ -417,7 +424,7 @@ const ALIKE: [&str; 2] = ["alike 28829", "alike 113405"];
 
 pub async fn a_revision_is_found_by_a_prefix(server: &dyn TestServer) {
     let mut document = TestDocument {
-        contributors: vec![alice()],
+        contributors: vec![json!(alice())],
         ..TestDocument::default()
     };
     let one = document.commit(&[], ALIKE[0], "text\n");
@@ -491,6 +498,37 @@ pub async fn texts_are_found_through_fragments_and_aliases(server: &dyn TestServ
         "ids": [{ "id": document.head() }, { "id": first }],
     });
     assert_eq!(found["page"], expected);
+}
+
+pub async fn fields_that_are_selected_twice_are_merged(server: &dyn TestServer) {
+    let document = TestDocument::new("# One\n");
+    let head = document.head();
+    let id = add(server, &document).await;
+    // Each of the fields that are only read if they are needed is only in one place.
+    let query = "query($id: ID!, $rev: String!) {
+        document(id: $id) { head revision(rev: $rev) { id } revisions { id } }
+        document(id: $id) { title ...Rest }
+        ... { document(id: $id) { content revisionCount } }
+        document(id: $id) { revision(rev: $rev) { content } }
+    }
+    fragment Rest on Document { revisions { content } contributors { name } comments { id } }";
+    let found = data(server, query, json!({ "id": id, "rev": head })).await;
+    let revision = json!({ "id": head, "content": "# One\n" });
+    let expected = json!({
+        "head": head, "revision": revision, "revisions": [revision], "title": "One",
+        "contributors": [{ "name": "Alice" }], "comments": [], "content": "# One\n",
+        "revisionCount": 1,
+    });
+    assert_eq!(found, json!({ "document": expected }));
+
+    let once = "{ workspaceDocuments { id title content revisionCount } }";
+    let twice = "{
+        workspaceDocuments { id content }
+        ... { workspaceDocuments { title } }
+        workspaceDocuments { revisionCount }
+    }";
+    let once = data(server, once, json!({})).await;
+    assert_eq!(data(server, twice, json!({})).await, once);
 }
 
 fn anchor(rev: &str) -> Value {
@@ -652,6 +690,8 @@ pub async fn comments_and_suggestions_are_separate(server: &dyn TestServer) {
 pub async fn incomplete_records_are_filled_in(server: &dyn TestServer) {
     let mut document = TestDocument::new("Some text\n");
     let head = document.head().to_string();
+    let mut null_type = comment("null-type", json!({}));
+    null_type["type"] = Value::Null;
     document.annotations = vec![
         comment(
             "old",
@@ -663,6 +703,15 @@ pub async fn incomplete_records_are_filled_in(server: &dyn TestServer) {
             json!({ "thread_id": "old", "parent_comment_id": "old", "anchor": anchor(&head),
                     "anchor_state": "stale" }),
         ),
+        // So nothing that is wrong with it matters.
+        comment(
+            "reply-with-broken-anchor",
+            json!({ "thread_id": "old", "parent_comment_id": "old", "anchor": { "start": 0 },
+                    "anchor_state": "lost" }),
+        ),
+        // Without an anchor, its state isn't shown either.
+        comment("whole-document", json!({ "anchor_state": "lost" })),
+        null_type,
         suggestion(
             "suggestion",
             &head,
@@ -681,6 +730,18 @@ pub async fn incomplete_records_are_filled_in(server: &dyn TestServer) {
         "reply": {
             "threadId": "old", "contributorId": alice().id, "lastModified": CREATED_AT,
             "anchorState": null, "anchor": null,
+        },
+        "reply-with-broken-anchor": {
+            "threadId": "old", "contributorId": alice().id, "lastModified": CREATED_AT,
+            "anchorState": null, "anchor": null,
+        },
+        "whole-document": {
+            "threadId": "whole-document", "contributorId": alice().id,
+            "lastModified": CREATED_AT, "anchorState": null, "anchor": null,
+        },
+        "null-type": {
+            "threadId": "null-type", "contributorId": alice().id,
+            "lastModified": CREATED_AT, "anchorState": null, "anchor": null,
         },
     });
     assert_eq!(items(server, &id, "comments", fields).await, expected);
@@ -722,4 +783,21 @@ pub async fn damaged_records_are_left_out(server: &dyn TestServer) {
     assert_eq!(comments, json!({ "c": { "body": "Why?" } }));
     let suggestions = items(server, &id, "suggestions", "replacement").await;
     assert_eq!(suggestions, json!({ "s": { "replacement": "Any" } }));
+}
+
+pub async fn incomplete_contributors_are_filled_in(server: &dyn TestServer) {
+    let mut document = TestDocument::new("text\n");
+    document.contributors.extend([
+        json!({ "id": "0000000000000001", "name": "No Email" }),
+        json!({ "id": "0000000000000002", "name": null, "email": "x@example.com" }),
+        json!({ "name": "No ID", "email": "y@example.com" }),
+    ]);
+    let id = add(server, &document).await;
+    let found = items(server, &id, "contributors", "name email agent").await;
+    let expected = json!({
+        alice().id: { "name": "Alice", "email": "alice@example.com", "agent": null },
+        "0000000000000001": { "name": "No Email", "email": "", "agent": null },
+        "0000000000000002": { "name": "", "email": "x@example.com", "agent": null },
+    });
+    assert_eq!(found, expected);
 }

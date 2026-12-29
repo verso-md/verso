@@ -35,9 +35,9 @@ fn write(dir: &Path, stem: &str, document: &TestDocument) -> Arc<Store> {
         store.overwrite_working_copy(text).unwrap();
         store.write_head(&revision.rev_id).unwrap();
     }
-    for contributor in &document.contributors {
-        store.append_contributor(contributor).unwrap();
-    }
+    let lines = document.contributors.iter().map(|c| format!("{c}\n"));
+    let path = store.verso_dir().join("contributors.jsonl");
+    std::fs::write(path, lines.collect::<String>()).unwrap();
     for record in &document.annotations {
         store.append_comment(&record.to_string()).unwrap();
     }
@@ -292,6 +292,107 @@ async fn a_damaged_revision_is_not_taken_for_a_mistake_in_the_request() {
     let error = &found["errors"][0];
     assert!(error["message"].as_str().unwrap().contains("truncated"));
     assert!(!crate::error_code::ErrorCode::is_present(error), "{error}");
+}
+
+/// Nor for one that isn't there.
+#[tokio::test]
+async fn a_damaged_revision_is_not_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let document = TestDocument::new("one\n");
+    let store = write(dir.path(), "notes", &document);
+    let head = document.head();
+    let registry = DocRegistry::single(store.clone());
+    let objects = store.verso_dir().join("objects");
+    let stored = std::fs::read_to_string(objects.join(head)).unwrap();
+    // A file that is being written isn't a revision.
+    std::fs::write(objects.join(format!("{}.tmp", &head[..10])), "").unwrap();
+    let find = |rev: String| {
+        let query =
+            format!("{{ defaultDocument {{ revision(rev: \"{rev}\") {{ id content }} }} }}");
+        let registry = &registry;
+        async move { send(registry, &query).await }
+    };
+    let found = find(head[..8].to_string()).await;
+    assert_eq!(found["data"]["defaultDocument"]["revision"]["id"], *head);
+
+    for damaged in [String::new(), stored.replace("first", "other")] {
+        std::fs::write(objects.join(head), damaged).unwrap();
+        for rev in [head, &head[..8]] {
+            let found = find(rev.to_string()).await;
+            let expected = json!({ "defaultDocument": { "revision": null } });
+            assert_eq!(found["data"], expected);
+            let error = &found["errors"][0];
+            assert!(error["message"].as_str().unwrap().contains(head), "{found}");
+            assert!(!crate::error_code::ErrorCode::is_present(error), "{error}");
+        }
+    }
+    std::fs::remove_dir_all(&objects).unwrap();
+    let found = find(head[..8].to_string()).await;
+    assert_eq!(
+        found["errors"][0]["message"],
+        "failed to list the revisions"
+    );
+}
+
+#[test]
+fn a_content_hash_cannot_name_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let document = TestDocument::new("one\n");
+    let store = write(dir.path(), "notes", &document);
+    let mut revision = document.revisions[0].0.clone();
+    assert_eq!(revision_content(&store, &revision).unwrap(), "one\n");
+    revision.content_hash = "../config.toml".into();
+    let error = revision_content(&store, &revision).unwrap_err();
+    assert!(
+        error.to_string().contains("invalid content hash"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_contributor_has_the_last_name_and_any_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut document = TestDocument::new("one\n");
+    let bob = |name: &str, more: Value| {
+        let mut record = json!({ "id": "b", "name": name, "email": "bob@example.com" });
+        let more = more.as_object().unwrap().clone();
+        record.as_object_mut().unwrap().extend(more);
+        record
+    };
+    document.contributors = vec![
+        bob("Bob", json!({ "agent": "helper" })),
+        bob("Rob", json!({})),
+    ];
+    let store = write(dir.path(), "notes", &document);
+    let registry = DocRegistry::single(store);
+    let query = "{ defaultDocument { contributors { id name email agent } } }";
+    let found = send(&registry, query).await;
+    let rest = send(&registry, "GET /api/contributors").await;
+    assert_eq!(found["data"]["defaultDocument"]["contributors"], rest);
+    assert_eq!(rest, json!([bob("Rob", json!({ "agent": "helper" }))]));
+}
+
+/// The page can still show them, next to an error for the document.
+#[tokio::test]
+async fn rest_lists_do_not_need_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut document = TestDocument::new("one\n");
+    document.annotations = vec![
+        json!({ "id": "c", "type": "comment" }),
+        json!({ "id": "s", "type": "suggestion" }),
+    ];
+    let store = write(dir.path(), "notes", &document);
+    let head = store.verso_dir().join("HEAD");
+    std::fs::remove_file(&head).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    assert!(store.read_head().is_err());
+    let registry = DocRegistry::single(store);
+    let comments = send(&registry, "GET /api/comments").await;
+    assert_eq!(comments.as_array().unwrap().len(), 2);
+    let suggestions = send(&registry, "GET /api/suggestions").await;
+    assert_eq!(suggestions, json!([{ "id": "s", "type": "suggestion" }]));
+    let contributors = send(&registry, "GET /api/contributors").await;
+    assert_eq!(contributors[0]["name"], "Alice");
 }
 
 #[test]

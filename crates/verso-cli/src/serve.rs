@@ -2692,22 +2692,17 @@ fn build_revision_detail_response(store: &Store, id: &str) -> Result<RevisionDet
 }
 
 async fn get_contributors(Doc(doc): Doc) -> Result<Json<Vec<Contributor>>, AppError> {
-    let want = Selection {
-        contributors: true,
-        ..Selection::default()
-    };
-    let state = run_blocking_store(|| document_api::read_document(&doc, want))?;
-    Ok(Json(state.contributors.expect("asked for")?))
+    let contributors = run_blocking_store(|| doc.store.read_contributors())?;
+    Ok(Json(contributors))
 }
 
-/// The comments and suggestions of `doc`, and its `HEAD`.
+/// The comments and suggestions of `doc`, and its `HEAD` if that can be read.
 fn read_annotations(doc: &DocRuntime) -> Result<(Vec<serde_json::Value>, Option<String>)> {
-    let want = Selection {
-        annotations: true,
-        ..Selection::default()
-    };
-    let state = run_blocking_store(|| document_api::read_document(doc, want))?;
-    Ok((state.annotations.expect("asked for")?, state.head))
+    run_blocking_store(|| {
+        let _guard = doc.store.read_lock()?;
+        let annotations = doc.store.read_comments()?;
+        Ok((annotations, doc.store.read_head().ok().flatten()))
+    })
 }
 
 async fn get_comments(Doc(doc): Doc) -> impl IntoResponse {
@@ -5623,7 +5618,9 @@ fn resolve_revision(store: &Store, prefix: &str) -> Result<Revision> {
         return Err(RevisionLookupError::Invalid(prefix.to_string()).into());
     }
 
-    let matches = document_api::find_revisions(store, prefix);
+    // One that can't be read isn't found, and doesn't make another one ambiguous.
+    let matches = document_api::find_revisions(store, prefix)?;
+    let matches: Vec<Revision> = matches.into_iter().flatten().collect();
     match matches.len() {
         0 => Err(RevisionLookupError::NotFound(prefix.to_string()).into()),
         1 => Ok(matches.into_iter().next().unwrap()),

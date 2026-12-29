@@ -30,7 +30,7 @@ use crate::guard::Sessions;
 use crate::index;
 use crate::serve::{document_api, spawn_blocking, DocMessage, DocMessages, DocRegistry};
 use crate::sync::{DiscardedText, HeadChange, LastSync, SyncState};
-use verso_api::{Backend, CapabilityFields, DocumentQuery};
+use verso_api::{Backend, CapabilityFields, DocumentQuery, ReadOnce};
 
 const PROTOCOL: &str = "graphql-transport-ws";
 
@@ -63,6 +63,7 @@ pub(crate) fn sdl() -> String {
 pub(crate) fn with_backend(backend: Backend) -> DaemonSchema {
     Schema::build(Query::default(), Mutation, Subscriptions)
         .data(backend)
+        .extension(ReadOnce)
         .finish()
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn router(
         .data(registry)
         .data(catalog)
         .data(coordinator)
+        .extension(ReadOnce)
         .finish();
     Router::new()
         // `GET` is for WebSockets only, so a link can't run a mutation.

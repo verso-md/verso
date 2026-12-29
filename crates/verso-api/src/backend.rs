@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use verso_core::objects::{Contributor, Revision};
+use verso_core::objects::Revision;
 
 use crate::{ApiError, ShareInfo, SyncStatus, Walk, WriteIdentity};
 
@@ -73,7 +73,8 @@ pub struct DocumentState {
     /// If asked for. See [`title_of`].
     pub title: Option<String>,
     pub writes_as: Loaded<Option<WriteIdentity>>,
-    pub contributors: Loaded<Vec<Contributor>>,
+    /// The contributors as they are stored (spec §5), one record for each ID.
+    pub contributors: Loaded<Vec<Value>>,
     /// The comments and suggestions, as they are stored (spec §4.2, §4.3).
     pub annotations: Loaded<Vec<Value>>,
     pub share: Loaded<ShareInfo>,

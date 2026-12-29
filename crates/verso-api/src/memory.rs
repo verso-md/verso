@@ -17,6 +17,8 @@ struct Memory {
     documents: Mutex<Vec<TestDocument>>,
     /// Fail to read this part.
     broken: &'static str,
+    /// Change every document, and the order of the list, whenever one is read.
+    is_changing: bool,
     log: Mutex<Vec<String>>,
 }
 
@@ -35,7 +37,15 @@ impl Memory {
     }
 
     fn state(&self, index: usize, want: Selection) -> Option<DocumentState> {
-        let document = self.documents.lock().unwrap().get(index)?.clone();
+        let mut documents = self.documents.lock().unwrap();
+        let document = documents.get(index)?.clone();
+        if self.is_changing {
+            let changed = &mut documents[index];
+            let count = changed.revisions.len();
+            let head = changed.head().to_string();
+            changed.commit(&[&head], "more", &format!("# {index}, {count}\n"));
+        }
+        drop(documents);
         let part = |name: &str| match self.broken == name {
             true => Err(ApiError::internal(format!("no {name}"))),
             false => Ok(()),
@@ -144,7 +154,12 @@ impl DocumentBackend for Memory {
     async fn documents(&self, want: Selection) -> Result<Vec<DocumentState>, ApiError> {
         assert!(self.capabilities.workspace);
         let count = self.documents.lock().unwrap().len();
-        Ok((0..count).filter_map(|i| self.state(i, want)).collect())
+        let states = (0..count).filter_map(|i| self.state(i, want));
+        let mut states: Vec<_> = states.collect();
+        if self.is_changing && want.content {
+            states.reverse();
+        }
+        Ok(states)
     }
 
     fn log(&self, message: &str) {
@@ -162,6 +177,7 @@ impl Server {
         let backend = Arc::new(backend);
         let schema = Schema::build(Query::default(), EmptyMutation, EmptySubscription)
             .data::<Backend>(backend.clone())
+            .extension(ReadOnce)
             .finish();
         Server { backend, schema }
     }
@@ -311,5 +327,68 @@ async fn a_history_with_a_gap_is_an_error() {
         );
         // Not the client's mistake.
         assert!(error["extensions"].get("code").is_none(), "{error}");
+    }
+}
+
+/// Several selections of one field don't mix what the document was at different times, or
+/// several documents.
+#[tokio::test]
+async fn a_field_that_is_selected_twice_is_read_once() {
+    let server = Server::new(Memory {
+        is_changing: true,
+        ..Memory::broken("")
+    });
+    for index in 0..2 {
+        let text = format!("# {index}, 0\n");
+        server.add(TestDocument::new(&text)).await;
+    }
+    let head = |index: usize| {
+        let documents = server.backend.documents.lock().unwrap();
+        documents[index].head().to_string()
+    };
+    let (first, second) = (head(0), head(1));
+    let query = "{
+        document(id: \"doc-0\") { head }
+        ... { document(id: \"doc-0\") { content } }
+        document(id: \"doc-0\") { title revisionCount }
+    }";
+    let found = server.execute(query, json!({})).await;
+    let expected = json!({
+        "head": first, "content": "# 0, 0\n", "title": "0, 0", "revisionCount": 1,
+    });
+    assert_eq!(found, json!({ "data": { "document": expected } }));
+
+    let query = "{
+        workspaceDocuments { id head }
+        workspaceDocuments { content }
+        ...More
+    }
+    fragment More on Query { workspaceDocuments { title } }";
+    let changed = head(0);
+    let found = server.execute(query, json!({})).await;
+    let expected = json!([
+        { "id": "doc-1", "head": second, "content": "# 1, 0\n", "title": "1, 0" },
+        { "id": "doc-0", "head": changed, "content": "# 0, 1\n", "title": "0, 1" },
+    ]);
+    assert_eq!(found, json!({ "data": { "workspaceDocuments": expected } }));
+
+    // Under another name, it is another field.
+    let query = "{ a: document(id: \"doc-0\") { title } b: document(id: \"doc-1\") { title } }";
+    let found = server.execute(query, json!({})).await;
+    let expected = json!({ "a": { "title": "0, 2" }, "b": { "title": "1, 1" } });
+    assert_eq!(found, json!({ "data": expected }));
+}
+
+#[tokio::test]
+async fn a_schema_without_the_extension_says_so() {
+    let schema = Schema::build(Query::default(), EmptyMutation, EmptySubscription)
+        .data::<Backend>(Arc::new(Memory::broken("")))
+        .finish();
+    for query in [
+        "{ document(id: \"x\") { id } }",
+        "{ workspaceDocuments { id } }",
+    ] {
+        let response = schema.execute(query).await;
+        assert!(response.errors[0].message.contains("ReadOnce"));
     }
 }

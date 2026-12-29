@@ -12,12 +12,14 @@
 //! ) -> Schema<verso_api::Query, EmptyMutation, EmptySubscription> {
 //!     Schema::build(verso_api::Query::default(), EmptyMutation, EmptySubscription)
 //!         .data::<verso_api::Backend>(Arc::new(backend))
+//!         .extension(verso_api::ReadOnce)
 //!         .finish()
 //! }
 //! ```
 //!
 //! A server whose schema has more in it merges [`DocumentQuery`] into its own query
-//! type, and [`CapabilityFields`] into its own `ServerCapabilities`.
+//! type, and [`CapabilityFields`] into its own `ServerCapabilities`. It needs the
+//! extension [`ReadOnce`] too: documents can't be read without it.
 //!
 //! **This is a part of the API so far:** reading documents. The mutations and
 //! `documentEvents` are still to come.
@@ -32,6 +34,7 @@ mod history;
 mod memory;
 mod query;
 mod records;
+mod request;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod types;
@@ -42,4 +45,5 @@ pub use backend::{
 pub use error::{ApiError, ErrorCode};
 pub use history::Walk;
 pub use query::{CapabilityFields, DocumentQuery, Query, ServerCapabilities};
+pub use request::ReadOnce;
 pub use types::{ShareInfo, SyncStatus, SyncStatusState, WriteIdentity};
