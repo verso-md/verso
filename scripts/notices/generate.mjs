@@ -665,7 +665,7 @@ async function rustCrates() {
       .filter(Boolean)
       .map((line) => line.split(' ').slice(0, 2).join(' ').replace(' v', ' ')),
   );
-  const own = ['verso-cli', 'verso-core'];
+  const own = ['verso-cli', 'verso-api', 'verso-core'];
   const inBinary = (crate) => !own.includes(crate.name) && linked.has(`${crate.name} ${crate.version}`);
 
   const notices = new Notices();

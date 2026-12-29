@@ -6,6 +6,9 @@
 # Core library — algorithms, data model, storage, merge, re-anchoring
 /crates/verso-core/    @fotoetienne
 
+# Document API — what every server that uses it does
+/crates/verso-api/     @fotoetienne
+
 # Normative specification
 /spec/                 @fotoetienne
 

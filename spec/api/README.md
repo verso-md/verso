@@ -2,7 +2,7 @@
 
 [`verso.graphqls`](verso.graphqls) describes the API for reading, editing and reviewing documents: what the web page needs from a server, and what a client or server in another language can build against.
 
-**This is a draft.** No server has all of it yet. The web page still uses the REST routes listed below, and the local daemon has `capabilities` and `documentEvents` in a smaller form. The document format and the sync protocol don't depend on it.
+**This is a draft.** No server has all of it yet. `verso serve` and the local daemon have the queries, except those for syncing, and the daemon has `documentEvents` in a smaller form. They have no mutations of this API yet. The web page still uses the REST routes listed below. The document format and the sync protocol don't depend on it.
 
 ## One schema in two files
 
@@ -14,6 +14,12 @@
 - **It has an endpoint of its own.** Names such as `Document` and `Comment` would clash in a larger graph, so this schema isn't meant to be merged into one.
 - **The operations are at `{url}/graphql`,** as for sync: `POST` for queries and mutations, and a WebSocket with the `graphql-transport-ws` subprotocol for subscriptions.
 
+## In Rust
+
+The crate [`verso-api`](../../crates/verso-api) has resolvers for this schema. A server brings its storage, as a `DocumentBackend`. `verso serve` and the daemon use the crate, and tests check that what they serve is the same as in `verso.graphqls`. For now it can only read documents.
+
+With the feature `testing`, the crate has behavior tests that any server can run against itself, also one that doesn't use the crate otherwise.
+
 ## Rules for servers
 
 1. A server that has this API MUST have every type, field and argument in `verso.graphqls`, with the same types, including whether they can be null. What it doesn't support is null or empty, or fails with `NOT_SUPPORTED`, and `capabilities` says so. `capabilities.features` MUST list the names of the capabilities that are true, and nothing that the server doesn't have.
@@ -22,7 +28,7 @@
 4. The names of the three root types aren't part of the API. All other names are.
 5. Old or damaged records can lack fields that can't be null here. A server fills them in where that is safe: `threadId` with `id`, unless it is a reply, `lastModified` with `createdAt`, and a missing anchor state with `ATTACHED`, if there is an anchor. A record that still doesn't fit, for example without a status or with one that isn't in the schema, is left out of lists, and the server SHOULD log that. Otherwise one such record would take the whole list with it. It stays in the document, and sync still transfers it. In the same way, a document that can't be read is left out of `workspaceDocuments`. Mutations fail with `NOT_FOUND` for a record that is left out.
 6. A mutation that fails MUST change nothing in the document. One that made its change MUST NOT fail because the `document` in its result can't be read: that is null then, with an error. Everything else in the result MUST be ready before the change is made, or come from what was written, so that it can't fail afterwards: a client takes a result that is null to mean that nothing changed. So if the result isn't null, the mutation didn't fail, even if there are errors. Whether anything was changed is in `outcome`.
-7. A response MUST follow GraphQL's rules for null: if a field that can't be null fails, the closest parent that can be null becomes null. Not every library does this. async-graphql 7, for one, leaves out the field that failed and keeps the parent, and leaves out a parent whose own resolver returns an error. With it, before returning an object, load those of its selected fields that can't be null (`ctx.look_ahead()` tells which). If one fails, call `ctx.add_error` and return `None` for the closest parent that can be null.
+7. A response MUST follow GraphQL's rules for null: if a field that can't be null fails, the closest parent that can be null becomes null. Not every library does this. async-graphql 7, for one, leaves out the field that failed and keeps the parent, and leaves out a parent whose own resolver returns an error. With it, before returning an object, load those of its selected fields that can't be null (`ctx.look_ahead()` misses some if a query selects the same field in several places, for example through a fragment, so collect them from all of these). If one fails, call `ctx.add_error` and return `None` for the closest parent that can be null.
 8. A server MAY refuse a query that is too expensive, such as the `content` of every revision, with `QUERY_TOO_COMPLEX`. It MUST NOT shorten a list instead. It MUST accept the `content` of a single revision.
 
 ## Documents

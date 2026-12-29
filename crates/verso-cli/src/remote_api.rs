@@ -157,10 +157,10 @@ pub(crate) mod check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apollo_compiler::ast::OperationType;
+    use apollo_compiler::ast::{FieldDefinition, OperationType};
     use apollo_compiler::schema::{ComponentOrigin, ExtendedType};
     use apollo_compiler::validation::Valid;
-    use apollo_compiler::{ExecutableDocument, Schema};
+    use apollo_compiler::{ExecutableDocument, Node, Schema};
     use serde_json::{json, Value};
 
     /// The contents of the `graphql` code blocks in the spec's section 3.2.
@@ -314,68 +314,194 @@ mod tests {
         assert_eq!(listed, expected);
     }
 
-    /// What the daemon's own schema and the document API both have must be the
-    /// same, so that the daemon can have both.
+    /// The operations that no server here has yet. What only they use is missing too.
+    /// When one is added, take it out here.
+    const NOT_SERVED: &[&str] = &[
+        "acceptSuggestion",
+        "addComment",
+        "addSuggestion",
+        "applyEdits",
+        "createDocument",
+        "documentEvents",
+        "documentSyncStates",
+        "pull",
+        "push",
+        "pushToRemote",
+        "rejectSuggestion",
+        "resolveComment",
+        "saveDocument",
+    ];
+
+    /// `verso serve` has the document API and nothing else.
     #[test]
-    fn test_the_document_api_fits_the_daemon() {
+    fn test_serve_has_the_document_api() {
+        let sdl = crate::serve::document_api::sdl();
+        let (missing, added) = compare_with_the_document_api(sdl, &[]);
+        assert_eq!(missing, NOT_SERVED);
+        assert_eq!(added, [""; 0]);
+    }
+
+    /// The daemon has more of its own (README, rule 3), and events in a smaller form.
+    #[test]
+    fn test_the_daemon_has_the_document_api() {
+        let smaller = ["DocumentEvent", "DocumentEventType"];
+        let (missing, added) = compare_with_the_document_api(crate::graphql::sdl(), &smaller);
+        let not_served = NOT_SERVED.iter().filter(|name| **name != "documentEvents");
+        assert_eq!(missing, not_served.copied().collect::<Vec<_>>());
+        assert!(added.contains(&"daemonStatus".to_string()));
+        assert!(added.contains(&"ServerCapabilities.localDocuments".to_string()));
+    }
+
+    /// Check that what a server has of the document API is the same as in
+    /// `spec/api/verso.graphqls`, descriptions included. Returns the operations that it
+    /// doesn't have, and what it has besides, both sorted. The types `smaller` can lack
+    /// fields and values, and have other descriptions.
+    fn compare_with_the_document_api(sdl: String, smaller: &[&str]) -> (Vec<String>, Vec<String>) {
         let api = document_api();
-        let sdl = crate::graphql::sdl();
-        let daemon = Schema::parse_and_validate(sdl, "daemon.graphql").unwrap();
-        let mut shared = Vec::new();
-        for (name, ours) in &api.types {
-            let Some(theirs) = daemon.types.get(name) else {
-                continue;
-            };
-            match (ours, theirs) {
-                (ExtendedType::Object(ours), ExtendedType::Object(theirs)) => {
-                    for (field, theirs) in &theirs.fields {
-                        if let Some(ours) = ours.fields.get(field) {
-                            assert_eq!(ours.ty, theirs.ty, "{name}.{field}");
-                        }
-                    }
-                }
-                (ExtendedType::Enum(ours), ExtendedType::Enum(theirs)) => {
-                    for value in theirs.values.keys() {
-                        assert!(ours.values.contains_key(value), "{name}.{value}");
-                    }
-                }
-                (ExtendedType::Scalar(_), ExtendedType::Scalar(_)) => continue,
-                _ => panic!("{name} is a different kind of type in the daemon"),
-            }
-            if !name.starts_with("__") {
-                shared.push(name.as_str());
-            }
-        }
-        shared.sort_unstable();
-        assert_eq!(
-            shared,
-            ["DocumentEvent", "DocumentEventType", "ServerCapabilities"]
-        );
-        // The root types have different names, which aren't part of the API.
-        let mut shared = Vec::new();
+        let served = Schema::parse_and_validate(sdl, "served.graphql").unwrap();
+        let (mut missing, mut added) = (Vec::new(), Vec::new());
+
+        // The root types have other names, which aren't part of the API.
+        let mut roots = Vec::new();
         for kind in [
             OperationType::Query,
             OperationType::Mutation,
             OperationType::Subscription,
         ] {
-            let root = |schema: &Valid<Schema>| {
-                let name = schema.root_operation(kind).unwrap().clone();
-                schema.get_object(&name).unwrap().fields.clone()
+            let ours = api.root_operation(kind).unwrap();
+            let ours = api.get_object(ours).unwrap();
+            let Some(theirs) = served.root_operation(kind) else {
+                missing.extend(ours.fields.keys().map(|f| f.to_string()));
+                continue;
             };
-            let ours = root(&api);
-            for (field, theirs) in root(&daemon) {
-                if let Some(ours) = ours.get(&field) {
-                    shared.push(field.to_string());
-                    assert_eq!(ours.ty, theirs.ty, "{kind} {field}");
-                    let args = |f: &apollo_compiler::schema::FieldDefinition| -> Vec<String> {
-                        let args = f.arguments.iter();
-                        args.map(|a| format!("{}: {}", a.name, a.ty)).collect()
-                    };
-                    assert_eq!(args(ours), args(&theirs), "{kind} {field}");
+            roots.push(theirs.to_string());
+            let theirs = served.get_object(theirs).unwrap();
+            for (name, field) in &ours.fields {
+                match theirs.fields.get(name) {
+                    // In the smaller form, its description can be another one too.
+                    Some(theirs) => compare_fields(name, field, theirs, smaller),
+                    None => missing.push(name.to_string()),
                 }
             }
+            let is_new = |f: &&_| !ours.fields.contains_key(*f);
+            added.extend(theirs.fields.keys().filter(is_new).map(|f| f.to_string()));
         }
-        assert_eq!(shared, ["capabilities", "documentEvents"]);
+
+        for (name, theirs) in &served.types {
+            if theirs.is_built_in() || roots.contains(&name.to_string()) {
+                continue;
+            }
+            let Some(ours) = api.types.get(name) else {
+                added.push(name.to_string());
+                continue;
+            };
+            let is_smaller = smaller.contains(&name.as_str());
+            if !is_smaller {
+                assert_eq!(
+                    text(ours.description()),
+                    text(theirs.description()),
+                    "{name}"
+                );
+            }
+            match (ours, theirs) {
+                (ExtendedType::Object(ours), ExtendedType::Object(theirs)) => {
+                    for (field, ours) in &ours.fields {
+                        let path = format!("{name}.{field}");
+                        match theirs.fields.get(field) {
+                            Some(theirs) => compare_fields(&path, ours, theirs, smaller),
+                            None => assert!(is_smaller, "{path} is missing"),
+                        }
+                    }
+                    let is_new = |f: &&_| !ours.fields.contains_key(*f);
+                    let new = theirs.fields.keys().filter(is_new);
+                    added.extend(new.map(|f| format!("{name}.{f}")));
+                }
+                (ExtendedType::Enum(ours), ExtendedType::Enum(theirs)) => {
+                    for (value, ours) in &ours.values {
+                        let path = format!("{name}.{value}");
+                        match theirs.values.get(value) {
+                            _ if is_smaller => {}
+                            Some(theirs) => assert_eq!(
+                                text(ours.description.as_ref()),
+                                text(theirs.description.as_ref()),
+                                "{path}"
+                            ),
+                            None => panic!("{path} is missing"),
+                        }
+                    }
+                    // Clients can't tell that such a value is only this server's.
+                    for value in theirs.values.keys() {
+                        assert!(ours.values.contains_key(value), "{name}.{value} is new");
+                    }
+                }
+                (ExtendedType::Scalar(_), ExtendedType::Scalar(_)) => {}
+                _ => panic!("{name} is a different kind of type, or one to compare here"),
+            }
+        }
+        missing.sort_unstable();
+        added.sort_unstable();
+        (missing, added)
+    }
+
+    /// Lines are broken in other places in the code than in the file.
+    fn text(description: Option<&Node<str>>) -> String {
+        let words = description
+            .map(|d| d.split_whitespace())
+            .into_iter()
+            .flatten();
+        words.collect::<Vec<_>>().join(" ")
+    }
+
+    fn compare_fields(
+        path: &str,
+        ours: &FieldDefinition,
+        theirs: &FieldDefinition,
+        smaller: &[&str],
+    ) {
+        assert_eq!(ours.ty, theirs.ty, "{path}");
+        let is_smaller = path
+            .split('.')
+            .chain([ours.ty.inner_named_type().as_str()])
+            .any(|name| smaller.contains(&name));
+        let is_deprecated = |f: &FieldDefinition| f.directives.has("deprecated");
+        assert_eq!(is_deprecated(ours), is_deprecated(theirs), "{path}");
+        let describe = |f: &FieldDefinition| match is_smaller {
+            true => String::new(),
+            false => text(f.description.as_ref()),
+        };
+        assert_eq!(describe(ours), describe(theirs), "{path}");
+        for ours in &ours.arguments {
+            let path = format!("{path}({}:)", ours.name);
+            let theirs = theirs.argument_by_name(&ours.name);
+            let theirs = theirs.unwrap_or_else(|| panic!("{path} is missing"));
+            assert_eq!(ours.ty, theirs.ty, "{path}");
+            assert_eq!(ours.default_value, theirs.default_value, "{path}");
+            assert_eq!(
+                text(ours.description.as_ref()),
+                text(theirs.description.as_ref()),
+                "{path}"
+            );
+        }
+        for theirs in &theirs.arguments {
+            let is_known = ours.argument_by_name(&theirs.name).is_some();
+            assert!(
+                is_known || !theirs.is_required(),
+                "{path}({}:)",
+                theirs.name
+            );
+        }
+    }
+
+    /// The table of error codes in the document API's README has those in the code.
+    #[test]
+    fn test_the_document_api_lists_the_error_codes() {
+        let readme = check::read_spec("api/README.md");
+        let (_, table) = readme.split_once("\n| Code | Meaning |").unwrap();
+        let (table, _) = table.split_once("\n\n").unwrap();
+        let rows = table.lines().skip(2);
+        let listed: Vec<&str> = rows.map(|row| row.split('`').nth(1).unwrap()).collect();
+        let known = verso_api::ErrorCode::ALL.iter().map(|code| code.as_str());
+        assert_eq!(listed, known.collect::<Vec<_>>());
     }
 
     fn document_api() -> Valid<Schema> {
