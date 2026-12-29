@@ -84,6 +84,9 @@ fn read_rule(value: &Value, default_name: Option<&str>) -> Result<Rule, &'static
     let written = value["path"].as_str().unwrap_or_default();
     let path = crate::home::expand_tilde(written);
     if !path.is_absolute() {
+        if written.starts_with("~/") {
+            return Err("there is no home directory for the ~ in its path");
+        }
         return Err("its path is not absolute and doesn't start with ~/");
     }
     let email = text("email", "its email is not a string")?.ok_or("it has no email")?;

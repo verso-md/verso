@@ -630,3 +630,15 @@ fn a_bad_rule_gives_a_warning_and_other_settings_still_work() {
         "{stdout}"
     );
 }
+
+#[test]
+fn without_a_home_directory_the_warning_about_a_rule_says_so() {
+    let env = Env::new();
+    env.set_user_config(WORK_RULE);
+    let mut cmd = env.verso("docs", &["config", "list"]);
+    cmd.env("VERSO_HOME", env.path("home/.verso"))
+        .env_remove("HOME")
+        .env_remove("USERPROFILE");
+    let (_, stderr) = ok(&mut cmd);
+    assert!(stderr.contains("there is no home directory"), "{stderr}");
+}
