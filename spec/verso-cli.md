@@ -909,6 +909,21 @@ warning: 'notes/plan.png' differs from the last revision, but is not in a tracke
 warning: asset not read, because it is one of verso's own files: .verso/config.toml
 ```
 
+**Files that aren't written.** Revisions can come from someone else, so no command writes a file for an asset if it is hidden, is in a hidden folder, or doesn't end like an image, video or audio file; spec §23.9 has the exact rule and the list. That goes for `verso pull`, `verso merge`, `verso unpack`, `verso show --assets`, and the sync of the daemon and `verso serve`, and also for replacing a file. The other assets are still written, and the command succeeds. It warns, unless the file is there with the same contents (`verso show --assets` says `not extracted`, and always warns):
+
+```
+warning: asset file not restored, because it is hidden, or in a hidden folder: .config/a.png
+warning: asset file not restored, because its name doesn't end like that of an image, video or audio file: assets/plan.pdf
+```
+
+A commit records new contents of such a file as of any other, and warns the author:
+
+```
+warning: 'assets/plan.pdf' is recorded, but verso won't write the file for others, because its name doesn't end like that of an image, video or audio file
+```
+
+Someone who has an older version of such a file keeps it when HEAD moves. Their next commit doesn't bring that version back: if the contents are those of an earlier revision, HEAD's entry stays, with a warning. `verso validate` doesn't suggest copying such a file from its blob.
+
 **Untracked image references.** An image that is not in scope (spec §23.3), such as one outside every assets directory, gets no asset entry. To surface this, both commands SHOULD also warn about each **image** (Markdown images and `<img>`, not links or other media) that spec §23.3 finds to refer to a file of the document, if its path is allowed by spec §23.9, is not in scope, has at least one directory component, and exists as a file on disk, e.g.:
 
 ```

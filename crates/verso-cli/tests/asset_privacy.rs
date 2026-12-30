@@ -1,5 +1,6 @@
 //! End-to-end tests that a document can't make `verso` read a file its user
-//! didn't choose to put in it, whoever wrote the document (spec §23.3, §23.9).
+//! didn't choose to put in it, or write one that isn't an image or other media,
+//! whoever wrote the document (spec §23.3, §23.9).
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -97,6 +98,11 @@ fn paths(rev: &Revision) -> Vec<&str> {
 /// Commit `text` with assets at `paths`, whatever they are, as a changed program
 /// could.
 fn forge(store: &Store, text: &str, paths: &[&str]) -> Revision {
+    forge_with(store, text, paths, b"dummy")
+}
+
+/// [`forge`], with `data` as the contents of the assets.
+fn forge_with(store: &Store, text: &str, paths: &[&str], data: &[u8]) -> Revision {
     let content_hash = verso_core::canon::content_hash(text);
     store.store_object(&content_hash, text.as_bytes()).unwrap();
     let mut rev = head(store);
@@ -104,8 +110,8 @@ fn forge(store: &Store, text: &str, paths: &[&str]) -> Revision {
     rev.content_hash = content_hash;
     let mut paths = paths.to_vec();
     paths.sort_unstable();
-    let (hash, size) = compute_asset_hash(b"dummy");
-    store.store_asset_blob(&hash, b"dummy").unwrap();
+    let (hash, size) = compute_asset_hash(data);
+    store.store_asset_blob(&hash, data).unwrap();
     let entry = |path: &&str| AssetEntry {
         path: path.to_string(),
         hash: hash.clone(),
@@ -314,14 +320,17 @@ fn assets_are_never_in_versos_own_folders() {
     assert!(status.contains("Working copy: clean"), "{status}");
 
     // Nor written, by the same rule.
-    forge(&store, "![x](state/config.toml)\n", &["state/config.toml"]);
+    let paths = ["state/config.toml", "state/a.png", "assets/a.png"];
+    forge(&store, "![x](state/config.toml)\n", &paths);
     succeed(&mut with_state(&["pack", "doc.md"]));
     env.write("bob/state/daemon.token", SECRET);
     std::fs::rename(env.path("alice/doc.verso"), env.path("bob/doc.verso")).unwrap();
     let mut unpack = env.verso("bob", &["unpack", "doc.verso"]);
-    let out = unpack.env("VERSO_HOME", "state").output().unwrap();
-    assert!(!out.status.success());
+    let (_, warnings) = succeed(unpack.env("VERSO_HOME", "state"));
+    assert!(warnings.contains("own files: state/a.png"), "{warnings}");
     assert!(!env.path("bob/state/config.toml").exists());
+    assert!(!env.path("bob/state/a.png").exists());
+    assert_eq!(env.read("bob/assets/a.png"), "dummy");
 }
 
 /// A bundle's `assets_dirs` doesn't say which files of the recipient a commit
@@ -362,25 +371,179 @@ fn a_bundle_does_not_choose_the_assets_directories() {
     assert!(notes.contains("files from \"assets\", add it"), "{notes}");
 }
 
-/// Two people who both change and add images in the default directory.
+/// Paths that a program may run or read, or that a file system may take for one.
+const UNWANTED: [&str; 9] = [
+    ".zdir/.zshenv",
+    ".zshenv",
+    ".vscode/a.png",
+    "\u{200d}.config/a.png",
+    "Library/LaunchAgents/x.plist",
+    "assets/.a.png",
+    "assets/run.png.sh",
+    "assets/run.sh. ",
+    "assets/x.png\u{200d}",
+];
+
+/// Whether `warnings` says of each unwanted file that it isn't written.
+fn assert_all_named(warnings: &str) {
+    for path in UNWANTED {
+        let named = warnings.lines().any(|line| {
+            line.starts_with("warning: asset file not restored, because")
+                && line.ends_with(&format!(": {path}"))
+        });
+        assert!(named, "{path}: {warnings}");
+    }
+}
+
+/// Somebody else's revision has files that aren't media. They aren't written,
+/// neither as new files nor over ones with known contents, but nothing is lost.
 #[test]
-fn images_in_the_assets_directory_go_both_ways() {
+fn a_pull_writes_only_media_files() {
     let env = Env::new();
     let server = MockServer::start();
-    env.write("alice/notes.md", "![a](assets/a.png)\n");
-    env.write("alice/assets/a.png", "a 1");
+    env.write("alice/notes.md", "# Notes\n");
     env.ok("alice", &["new", "notes.md"]);
+    env.ok("alice", &["share", "notes.md", "--server", &server.url]);
+    env.ok("bob", &["pull", &server.link()]);
+    let bobs = env.store("bob/verso/notes.md");
+    let images = ["assets/a.png", "images/B.JPG", "c.mp4"];
+    let all = [&UNWANTED[..], &images].concat();
+    let shown = all.iter().map(|path| {
+        // As a browser needs them.
+        let path = path.replace(' ', "%20").replace('\u{200d}', "%E2%80%8D");
+        format!("![x]({path})\n")
+    });
+    let text = "# Notes\n\n".to_string() + &shown.collect::<String>();
+
+    // One that everybody has, and that the first revision has as it is.
+    env.write("alice/.zshenv", "known");
+    forge_with(&bobs, &text, &all, b"known");
+    env.ok("bob", &["push", "verso/notes.md"]);
+    let (_, warnings) = env.ok("alice", &["pull", "notes.md"]);
+    assert!(!warnings.contains(": .zshenv\n"), "it is there: {warnings}");
+    for path in images {
+        assert_eq!(env.read(&format!("alice/{path}")), "known");
+    }
+
+    let forged = forge_with(&bobs, &text, &all, b"changed");
+    env.ok("bob", &["push", "verso/notes.md"]);
+    let (_, warnings) = env.ok("alice", &["pull", "notes.md"]);
+    assert_all_named(&warnings);
+    for path in images {
+        assert_eq!(env.read(&format!("alice/{path}")), "changed");
+    }
+    assert_eq!(env.read("alice/.zshenv"), "known");
+    for path in UNWANTED.iter().filter(|path| **path != ".zshenv") {
+        assert!(!env.path(&format!("alice/{path}")).exists(), "{path}");
+    }
+
+    // The revision is as it was, and so are the entries in the next one.
+    let store = env.store("alice/notes.md");
+    assert_eq!(head(&store).to_storage_format(), forged.to_storage_format());
+    assert!(store.asset_blob_exists(&forged.assets[0].hash));
+    let (status, _) = env.ok("alice", &["status", "notes.md"]);
+    assert!(status.contains("Working copy: clean"), "{status}");
+    env.write("alice/notes.md", text + "\nMore.\n");
+    env.ok("alice", &["commit", "notes.md"]);
+    assert_eq!(head(&store).assets, forged.assets);
+    env.ok("alice", &["push", "notes.md"]);
+
+    let args = ["show", "notes.md", &forged.rev_id, "--assets", "--out", "o"];
+    let (_, warnings) = env.ok("alice", &args);
+    assert!(warnings.contains("a hidden folder: .zshenv"), "{warnings}");
+    assert_eq!(env.read("alice/o/c.mp4"), "changed");
+    assert!(!env.path("alice/o/.zshenv").exists());
+    assert!(!env.path("alice/o/Library").exists());
+}
+
+/// The same for a bundle.
+#[test]
+fn unpacking_writes_only_media_files() {
+    let env = Env::new();
+    env.write("bob/doc.md", "# Doc\n");
+    env.ok("bob", &["new", "doc.md"]);
+    let all = [&UNWANTED[..], &["assets/a.png", "images/b.svg"]].concat();
+    let forged = forge(&env.store("bob/doc.md"), "# Doc\n", &all);
+    env.ok("bob", &["pack", "doc.md", "--output", "../alice/doc.verso"]);
+
+    env.write("alice/.zshenv", "mine");
+    let (_, warnings) = env.ok("alice", &["unpack", "doc.verso"]);
+    assert_all_named(&warnings);
+    assert_eq!(env.read("alice/assets/a.png"), "dummy");
+    assert_eq!(env.read("alice/images/b.svg"), "dummy");
+    assert_eq!(env.read("alice/.zshenv"), "mine");
+    for path in UNWANTED.iter().filter(|path| **path != ".zshenv") {
+        assert!(!env.path(&format!("alice/{path}")).exists(), "{path}");
+    }
+    let store = env.store("alice/doc.md");
+    assert_eq!(head(&store).rev_id, forged.rev_id);
+    env.ok("alice", &["pack", "doc.md", "--output", "again.verso"]);
+}
+
+/// A file that others don't get is recorded, with a warning. Somebody who has an
+/// earlier version of it doesn't bring that back with their next commit.
+#[test]
+fn a_file_that_others_do_not_get_is_recorded() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.write("alice/notes.md", "![a](assets/a.pdf)\n");
+    env.write("alice/assets/a.pdf", "v1");
+    let expected = "'assets/a.pdf' is recorded, but verso won't write the file for others";
+    let (_, warnings) = env.ok("alice", &["new", "notes.md"]);
+    assert!(warnings.contains(expected), "{warnings}");
+    env.ok("alice", &["share", "notes.md", "--server", &server.url]);
+    env.ok("bob", &["pull", &server.link()]);
+    env.write("bob/verso/assets/a.pdf", "v1");
+
+    env.write("alice/notes.md", "![a](assets/a.pdf)\n\nMore.\n");
+    let (_, warnings) = env.ok("alice", &["commit", "notes.md"]);
+    assert_eq!(warnings, "", "the file didn't change");
+    env.write("alice/assets/a.pdf", "v2");
+    let (_, warnings) = env.ok("alice", &["commit", "notes.md"]);
+    assert!(warnings.contains(expected), "{warnings}");
+    let latest = head(&env.store("alice/notes.md"));
+    env.ok("alice", &["push", "notes.md"]);
+
+    env.ok("bob", &["pull", "verso/notes.md"]);
+    let (status, _) = env.ok("bob", &["status", "verso/notes.md"]);
+    assert!(status.contains("Working copy: clean"), "{status}");
+    env.write("bob/verso/notes.md", "![a](assets/a.pdf)\n\nEven more.\n");
+    let (_, warnings) = env.ok("bob", &["commit", "verso/notes.md"]);
+    assert!(warnings.contains("an earlier revision"), "{warnings}");
+    let bobs = env.store("bob/verso/notes.md");
+    assert_eq!(head(&bobs).assets, latest.assets);
+    // A change of their own counts.
+    env.write("bob/verso/assets/a.pdf", "v3");
+    env.ok("bob", &["commit", "verso/notes.md"]);
+    assert_eq!(head(&bobs).assets[0].hash, compute_asset_hash(b"v3").0);
+}
+
+/// Two people who both change and add images, in the default directory and another.
+#[test]
+fn images_in_the_assets_directories_go_both_ways() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.write("alice/notes.md", "![a](assets/a.png) ![c](images/c.png)\n");
+    env.write("alice/assets/a.png", "a 1");
+    env.write("alice/images/c.png", "c 1");
+    env.ok("alice", &["new", "notes.md"]);
+    env.set_assets_dirs("alice/notes.md", &["assets", "images"]);
+    let (_, warnings) = env.ok("alice", &["commit", "notes.md"]);
+    assert_eq!(warnings, "");
     env.ok("alice", &["share", "notes.md", "--server", &server.url]);
 
     env.ok("bob", &["pull", &server.link()]);
     assert_eq!(env.read("bob/verso/assets/a.png"), "a 1");
+    assert_eq!(env.read("bob/verso/images/c.png"), "c 1");
+    env.set_assets_dirs("bob/verso/notes.md", &["assets", "images"]);
     env.write("bob/verso/assets/a.png", "a 2");
+    env.write("bob/verso/images/c.png", "c 2");
     env.write("bob/verso/assets/b.png", "b 1");
-    let text = "![a](assets/a.png)\n![b](assets/b.png)\n";
+    let text = "![a](assets/a.png) ![c](images/c.png)\n![b](assets/b.png)\n";
     env.write("bob/verso/notes.md", text);
     let (status, _) = env.ok("bob", &["status", "verso/notes.md"]);
     assert!(
-        status.contains("Assets: 1 new, 1 modified, 0 de-referenced"),
+        status.contains("Assets: 1 new, 2 modified, 0 de-referenced"),
         "{status}"
     );
     let (_, warnings) = env.ok("bob", &["commit", "verso/notes.md"]);
@@ -390,6 +553,7 @@ fn images_in_the_assets_directory_go_both_ways() {
     env.ok("alice", &["pull", "notes.md"]);
     assert_eq!(env.read("alice/assets/a.png"), "a 2");
     assert_eq!(env.read("alice/assets/b.png"), "b 1");
+    assert_eq!(env.read("alice/images/c.png"), "c 2");
     env.write("alice/assets/b.png", "b 2");
     let (_, warnings) = env.ok("alice", &["commit", "notes.md"]);
     assert_eq!(warnings, "");

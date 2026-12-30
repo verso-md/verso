@@ -2106,6 +2106,68 @@ async fn a_failed_image_replacement_is_retried() {
     assert_eq!(a.read_head().unwrap().unwrap(), r3);
 }
 
+/// A file that isn't media is left out, and that is no failure to try again. The
+/// image beside it arrives, whether the daemon fast-forwards or merges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_may_not_be_written_is_skipped() {
+    let (_tmp, a, remote) = setup().await;
+    let server = remote.store();
+    let unwanted = [
+        ".zdir/.zshenv",
+        ".zshenv",
+        ".verso.a/x.png",
+        "Library/x.plist",
+    ];
+    let shown = unwanted.iter().chain([&PIC]);
+    let shown: String = shown.map(|path| format!("\n![x]({path})\n")).collect();
+    let push = |text: &str, data: &[u8]| {
+        let image = pic(&server, data);
+        let entry = |path: &str| AssetEntry {
+            path: path.to_string(),
+            ..image.clone()
+        };
+        let mut assets: Vec<_> = unwanted.iter().map(|path| entry(path)).collect();
+        assets.push(image.clone());
+        assets.sort_by(|a, b| a.path.cmp(&b.path));
+        let head = remote.head();
+        let id = revision(&server, &[&head], &contributor("Bob"), text, assets);
+        server.write_head(&id).unwrap();
+        id
+    };
+    // The user has one of the files, with contents that the first revision has.
+    std::fs::write(a.root.join(".zshenv"), b"v1").unwrap();
+    let text = format!("{BASE}{shown}");
+    let id = register(&a);
+    let syncer = Syncer::default();
+    for data in [b"v1", b"v2"] {
+        let head = push(&text, data);
+        let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
+        assert_eq!(last.report.state, SyncState::Synced);
+        assert_eq!(last.report.asset_restore_error, None);
+        assert!(last.report.asset_retry.is_none());
+        assert_eq!(a.read_head().unwrap().unwrap(), head);
+        assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), data);
+    }
+
+    let ours = format!("# Ours\n\n{text}");
+    let head = a.read_head().unwrap().unwrap();
+    let assets = a.read_revision(&head).unwrap().assets;
+    commit_with_assets(&a, &contributor("Ann"), &ours, assets);
+    push(&format!("{text}\nTheirs.\n"), b"v3");
+    let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
+    assert_eq!(last.report.state, SyncState::Synced);
+    assert_eq!(last.report.change, HeadChange::Merge);
+    assert_eq!(last.report.asset_restore_error, None);
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"v3");
+    let merged = a.read_revision(&a.read_head().unwrap().unwrap()).unwrap();
+    assert_eq!(merged.assets.len(), unwanted.len() + 1);
+
+    assert_eq!(std::fs::read(a.root.join(".zshenv")).unwrap(), b"v1");
+    for path in unwanted.iter().filter(|path| **path != ".zshenv") {
+        assert!(!a.root.join(path).exists(), "{path}");
+    }
+}
+
 /// The command a conflict suggests leaves the winning image on disk.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manual_merge_restores_the_image_that_won() {

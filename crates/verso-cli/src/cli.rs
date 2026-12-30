@@ -2910,10 +2910,15 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
     let mut extracted = Vec::new();
     let mut missing = Vec::new();
     let mut invalid = Vec::new();
+    let mut not_written = Vec::new();
 
     for asset in &without_dot_segments(&rev.assets) {
         if objects::validate_asset_path(&asset.path).is_err() {
             invalid.push(asset.path.clone());
+            continue;
+        }
+        if let Some(why) = ops::why_not_written(&canonical_out, &asset.path) {
+            not_written.push((why, asset.path.clone()));
             continue;
         }
         let dest = match safe_join(&canonical_out, &asset.path) {
@@ -2968,6 +2973,12 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
             "Extracted {} asset(s) to {}",
             extracted.len(),
             out_dir.display()
+        );
+    }
+    for (why, path) in &not_written {
+        eprintln!(
+            "warning: asset file not extracted, because {why}: {}",
+            printable(path)
         );
     }
     for path in &invalid {
@@ -4739,7 +4750,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
         // Restore asset working copies from HEAD's asset list (§22.6 step 7).
         for entry in &without_dot_segments(&head_rev.assets) {
-            if is_restorable(entry, quiet)
+            if is_restorable(&store, entry, quiet)
                 && restore_asset_working_copy(&store, entry, quiet, &mut created_dirs)?
             {
                 written_paths.push(store.root.join(&entry.path));
@@ -5122,28 +5133,24 @@ fn create_asset_dirs_no_symlink(root: &Path, relative: &Path) -> Result<Vec<Path
     Ok(created)
 }
 
-/// Reject asset paths that point into a verso metadata store or the state
-/// directory, by the rule for reading them. One would let a remote-supplied
-/// asset list overwrite `.verso.<stem>/objects/` and similar immutable data.
-fn reject_metadata_asset_path(store: &Store, path: &str) -> Result<()> {
-    if ops::is_verso_file(&store.root, &store.root.join(path)) {
-        bail!("asset path points into verso metadata: {}", printable(path));
-    }
-    Ok(())
-}
-
-/// Whether `entry`'s file may be on disk, with a warning if not. A path with a
-/// `\` was allowed before v0.1.0, so a revision that has one is valid, and its
-/// blob is kept (spec §23.9). But on Windows it names a file somewhere else.
-fn is_restorable(entry: &objects::AssetEntry, quiet: bool) -> bool {
-    let is_restorable = !entry.path.contains('\\');
-    if !is_restorable && !quiet {
+/// Whether `entry`'s file may be on disk (spec §23.9), with a warning if not. The
+/// revision is valid all the same, and its blob is kept. There is no warning if
+/// the file is there already with these contents.
+fn is_restorable(store: &Store, entry: &objects::AssetEntry, quiet: bool) -> bool {
+    let Some(why) = ops::why_not_written(&store.root, &entry.path) else {
+        return true;
+    };
+    let is_there = || {
+        let data = fs::read(resolve_asset_file(store, &entry.path)?).ok()?;
+        Some(objects::compute_asset_hash(&data).0 == entry.hash)
+    };
+    if !quiet && is_there() != Some(true) {
         warn_once(format!(
-            "asset file not restored, because its path has a backslash: {}",
+            "asset file not restored, because {why}: {}",
             printable(&entry.path)
         ));
     }
-    is_restorable
+    false
 }
 
 /// Validate `entry.path`, create its parent directories without following
@@ -5156,7 +5163,12 @@ fn prepare_asset_destination(
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
     objects::validate_asset_path(&entry.path).context("asset list contains an unsafe path")?;
-    reject_metadata_asset_path(store, &entry.path)?;
+    if let Some(why) = ops::why_not_written(&store.root, &entry.path) {
+        bail!(
+            "no file may be written for an asset, because {why}: {}",
+            printable(&entry.path)
+        );
+    }
     let dest = store.root.join(&entry.path);
     if let Some(parent_relative) = Path::new(&entry.path).parent() {
         if !parent_relative.as_os_str().is_empty() {
@@ -7181,7 +7193,7 @@ pub(crate) fn restore_fast_forward_assets(
     };
     let mut created_dirs = Vec::new();
     for entry in &new_assets {
-        if !is_restorable(entry, false) {
+        if !is_restorable(store, entry, false) {
             continue;
         }
         if !store.asset_blob_exists(&entry.hash) {
@@ -8457,10 +8469,16 @@ fn check_asset_references(
             ),
             Some(entry) if store.asset_blob_exists(&entry.hash) => (
                 Rule::V03,
-                format!(
-                    "asset {name} is not on disk; to restore it, copy it from {}",
-                    store.asset_blob_path(&entry.hash).display()
-                ),
+                match ops::why_not_written(&store.root, path) {
+                    // Someone else may have made it up.
+                    Some(why) => {
+                        format!("asset {name} is not on disk, and isn't restored, because {why}")
+                    }
+                    None => format!(
+                        "asset {name} is not on disk; to restore it, copy it from {}",
+                        store.asset_blob_path(&entry.hash).display()
+                    ),
+                },
             ),
             Some(_) => continue,
         };
@@ -19369,7 +19387,7 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_fast_forward_assets_rejects_metadata_paths() {
+    fn test_restore_fast_forward_assets_skips_metadata_paths() {
         let dir = setup_doc("# Title\n");
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let head = store.read_head().unwrap().unwrap();
@@ -19380,11 +19398,8 @@ mod tests {
             "a/.verso/b",
         ] {
             let rev = mk_asset_rev(&store, &head, path, b"zzz");
-            let err = restore_fast_forward_assets(&store, None, &rev).unwrap_err();
-            assert!(
-                err.to_string().contains("verso metadata"),
-                "{path}: {err:#}"
-            );
+            restore_fast_forward_assets(&store, None, &rev).unwrap();
+            assert!(!dir.join(path).exists(), "{path}");
         }
         assert_eq!(fs::read(store.verso_dir().join("HEAD")).ok(), before);
         fs::remove_dir_all(&dir).unwrap();

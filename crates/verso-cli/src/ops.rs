@@ -3551,6 +3551,55 @@ pub(crate) fn is_verso_file(root: &Path, file: &Path) -> bool {
     })
 }
 
+/// What a file that verso writes for an asset can end in: the image, video and
+/// audio formats that a document can show.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico", "bmp", "apng", "tif", "tiff",
+    "heic", "mp4", "m4v", "webm", "mov", "ogv", "mp3", "m4a", "wav", "ogg", "oga", "opus", "flac",
+    "aac",
+];
+
+/// Why no file may be written for the asset `path` below the directory `root`, if
+/// so (spec §23.9). A revision can come from someone else, and a new
+/// `.zshenv` or `x.plist` can run code. So this goes by the path alone, also
+/// where the file system reads it differently.
+pub(crate) fn why_not_written(root: &Path, path: &str) -> Option<&'static str> {
+    if path.contains('\\') {
+        return Some("its path has a backslash");
+    }
+    if path.contains(char::is_control) {
+        return Some("its path has a control character");
+    }
+    let file = root.join(path);
+    if is_verso_file(root, &file) {
+        return Some("it is one of verso's own files");
+    }
+    // Some file systems ignore characters that aren't seen, and Windows has a
+    // second name for `.git`, `GIT~1`.
+    let is_hidden = |name: &str| name.trim_start_matches(is_unseen).starts_with('.');
+    let real_dir = real_path(file.parent().unwrap_or(root));
+    let is_really_hidden = real_dir.strip_prefix(real_path(root)).is_ok_and(|dir| {
+        dir.components()
+            .any(|c| is_hidden(&c.as_os_str().to_string_lossy()))
+    });
+    if path.split('/').any(is_hidden) || is_really_hidden {
+        return Some("it is hidden, or in a hidden folder");
+    }
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let is_media = MEDIA_EXTENSIONS
+        .iter()
+        .any(|media| media.eq_ignore_ascii_case(extension));
+    (!is_media).then_some("its name doesn't end like that of an image, video or audio file")
+}
+
+/// Whether `c` is a space, or a character that shows nothing.
+fn is_unseen(c: char) -> bool {
+    c.is_whitespace()
+        || crate::terminal::is_control(c)
+        || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+}
+
 /// In uppercase, because some file systems also take `ſ` for an `s`.
 fn ignoring_case(path: &std::ffi::OsStr) -> String {
     path.to_string_lossy().to_uppercase()
@@ -3657,6 +3706,24 @@ pub(crate) fn collect_commit_assets(
                     assets.extend(kept);
                     continue;
                 }
+                if head_entry.is_none_or(|head| head.hash != hash) {
+                    if head_entry.is_some() && is_left_behind(store, path, &hash) {
+                        warnings.push(format!(
+                            "'{}' has the contents of an earlier revision, and verso doesn't \
+                             update this file, so those of the last revision stay recorded",
+                            printable(path)
+                        ));
+                        assets.extend(kept);
+                        continue;
+                    }
+                    if let Some(why) = why_not_written(&store.root, path) {
+                        warnings.push(format!(
+                            "'{}' is recorded, but verso won't write the file for others, \
+                             because {why}",
+                            printable(path)
+                        ));
+                    }
+                }
                 assets.push(PendingAsset {
                     entry: objects::AssetEntry {
                         path: path.to_string(),
@@ -3705,6 +3772,13 @@ pub(crate) fn collect_commit_assets(
 
     assets.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
     Ok((assets, warnings))
+}
+
+/// Whether the file of an asset, which has contents with this `hash` and not
+/// HEAD's, is one that verso didn't update when HEAD moved. It then has what an
+/// earlier revision has, and committing that would undo someone else's change.
+fn is_left_behind(store: &Store, path: &str, hash: &str) -> bool {
+    why_not_written(&store.root, path).is_some() && store.asset_blob_exists(hash)
 }
 
 /// The warning for a changed file that is an asset only because HEAD has it.
@@ -3780,7 +3854,10 @@ pub(crate) fn asset_status(
                 let data = fs::read(&full_path)
                     .with_context(|| format!("failed to read asset: {}", printable(&entry.path)))?;
                 let (hash, _) = objects::compute_asset_hash(&data);
-                if hash != entry.hash && configured.contains(&entry.path) {
+                if hash != entry.hash
+                    && configured.contains(&entry.path)
+                    && !is_left_behind(store, &entry.path, &hash)
+                {
                     status.modified.push(entry.path.clone());
                 }
             }
@@ -7620,5 +7697,44 @@ pub(crate) mod tests {
             };
             scope.spawn(wait).join().unwrap();
         });
+    }
+
+    #[test]
+    fn asset_files_are_only_written_for_media() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "a.png",
+            "assets/a b.JpEg",
+            "assets//sub/a.svg",
+            "Acme Inc./a.v2.webm",
+            "a\u{200d}b/é.opus",
+        ] {
+            assert_eq!(why_not_written(dir.path(), path), None, "{path:?}");
+        }
+        for (path, why) in [
+            ("a", "end like"),
+            ("png", "end like"),
+            ("a.png/b", "end like"),
+            ("a.png.", "end like"),
+            ("a.png ", "end like"),
+            ("a.png\u{200b}", "end like"),
+            ("a.\u{17f}vg", "end like"),
+            ("tasks.json", "end like"),
+            (".png", "hidden"),
+            (".a/b.png", "hidden"),
+            ("a/.b.png", "hidden"),
+            (".//a.png", "hidden"),
+            ("\u{200c}\u{feff}.a/b.png", "hidden"),
+            (" .a/b.png", "hidden"),
+            ("a\0.png", "control"),
+            ("a\\b.png", "backslash"),
+            (".Verso.x/a.png", "own files"),
+        ] {
+            let found = why_not_written(dir.path(), path);
+            assert!(
+                found.is_some_and(|w| w.contains(why)),
+                "{path:?}: {found:?}"
+            );
+        }
     }
 }
