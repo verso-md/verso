@@ -453,7 +453,7 @@ By default the search covers the documents in the document index (Section 9) tha
 - **A local URL,** `http://<host>/d/<id>[/<slug>]` with a loopback host (`localhost`, `127.0.0.0/8` or `::1`): finds the document with that `local_id`, whatever the port, as the daemon's can change. A sync server can also run on a loopback address, so share links to the same server, including its port, are found too.
 - **A share link,** `<server>/d/<doc_id>[/<slug>]`: finds the documents with that `doc_id` and server, as IDs are only unique per server. All working copies of the document are listed.
 
-The slug and query string of a URL are ignored. With `#<heading_slug>`, the section with that anchor ID is the one shown. If there is none, or no fragment, the result shows the start of the document.
+The slug and query string of a URL are ignored. With `#<heading_slug>`, the section with that anchor ID is the one shown. An ID that is the same but for Unicode normalization is used only if there is no exact one. The heading can also be one in raw HTML (`<h2 id="custom">`). Its section ends before the next heading of either kind, its excerpt starts with the heading's own text, and `heading` in `--json` has the Markdown headings leading to it. If there is no such heading, or no fragment, the result shows the start of the document.
 
 A URL of this form is not searched as text, with one exception: other sites have such URLs below a path, such as `https://docs.google.com/document/d/<id>/edit`. So if no document is found, and the server's URL has a path and isn't that of any document in the document index, the URL is searched as text.
 

@@ -756,6 +756,59 @@ fn a_heading_in_the_url_selects_the_section() {
 }
 
 #[test]
+fn a_heading_in_raw_html_can_be_linked_to() {
+    let env = Env::new();
+    let long = "many words here\n\n".repeat(600);
+    env.add(
+        "a.md",
+        &format!(
+            "<h1>Top</h1>\n\nintro\n\n## Part\n\nbefore\n\n<h2 id=\"target\">Target</h2>\n\n\
+             its text\n\n<h3>\nNo id\n</h3>\n\nmore\n\n## Next\n\n{long}\
+             <h2 id=\"late\">Late</h2>\n\nend\n"
+        ),
+    );
+    let url = format!("http://localhost/d/{}", env.local_id("a"));
+    let (stdout, _) = env.run(&["search", &format!("{url}#target")]);
+    assert_eq!(
+        stdout,
+        "1. a (a.md)\n   Part  (line 9)\n   Target its text\n"
+    );
+    let late = 21 + 2 * 600;
+    for (id, heading, lines, snippet) in [
+        ("top", "", (1, 3), "Top intro"),
+        ("target", "Part", (9, 11), "Target its text"),
+        ("no-id", "Part", (13, 17), "No id more"),
+        ("late", "Next", (late, late + 2), "Late end"),
+    ] {
+        let results = env.json(&[&format!("{url}#{id}")]);
+        let expected = serde_json::json!([{
+            "heading": heading, "heading_slug": id,
+            "line_start": lines.0, "line_end": lines.1, "snippet": snippet,
+        }]);
+        assert_eq!(results[0]["sections"], expected, "{id}");
+    }
+}
+
+#[test]
+fn headings_that_differ_in_normalization_are_told_apart() {
+    let env = Env::new();
+    env.add("a.md", "# T\n");
+    // Committing would make them the same.
+    env.write(
+        "a.md",
+        "# T\n\n## Caf\u{e9}\n\nfirst\n\n## Cafe\u{301}\n\nsecond\n",
+    );
+    let url = format!("http://localhost/d/{}", env.local_id("a"));
+    for (fragment, line, snippet) in [("caf%C3%A9", 3, "first"), ("cafe%CC%81", 7, "second")] {
+        let results = env.json(&[&format!("{url}#{fragment}")]);
+        let section = &results[0]["sections"][0];
+        assert_eq!(section["line_start"], line, "{fragment}");
+        assert_eq!(section["line_end"], line + 2, "{fragment}");
+        assert_eq!(section["snippet"], snippet, "{fragment}");
+    }
+}
+
+#[test]
 fn a_url_of_no_document_is_not_searched_as_text() {
     let env = Env::new();
     env.add(

@@ -161,6 +161,38 @@ pub fn chunk(source: &str, fallback_title: &str) -> ChunkedDoc {
     }
 }
 
+/// A heading that a URL can link to, in Markdown or in raw HTML. Only the
+/// former start a [`Section`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    pub id: String,
+    /// 1-based source line of the heading.
+    pub line_start: usize,
+    /// 1-based source line of the last text or syntax before the next heading.
+    pub line_end: usize,
+}
+
+/// The headings of `source` in document order, with the anchor IDs that the
+/// reader gives them.
+pub fn anchors(source: &str) -> Vec<Anchor> {
+    let markdown = normalize_source(source);
+    let markdown = markdown.as_ref();
+    let lines = LineIndex::new(markdown);
+    let ids = slug::heading_ids(markdown);
+    let starts: Vec<usize> = ids.iter().map(|h| lines.line_of(h.start)).collect();
+    let anchor = |(i, heading): (usize, slug::HeadingId)| {
+        let line_start = starts[i];
+        let next = starts.get(i + 1).copied().unwrap_or(lines.count() + 1);
+        Anchor {
+            id: heading.id,
+            line_start,
+            // Two can be on one line.
+            line_end: lines.last_text_line(markdown, next).max(line_start),
+        }
+    };
+    ids.into_iter().enumerate().map(anchor).collect()
+}
+
 /// Drop a byte order mark and use `\n` line endings, as committing the
 /// document would. Neither changes the line numbers.
 fn normalize_source(source: &str) -> Cow<'_, str> {

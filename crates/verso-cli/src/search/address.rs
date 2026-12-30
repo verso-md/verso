@@ -29,7 +29,7 @@ pub struct DocumentUrl {
     /// Whether the host is this machine. The ID is then a `local_id`, or a
     /// `doc_id` if a sync server runs here.
     pub is_local: bool,
-    /// The anchor ID after `#`.
+    /// The anchor ID after `#`, as it is written.
     heading: Option<String>,
 }
 
@@ -49,7 +49,7 @@ impl Address {
         };
         let heading = url.fragment().filter(|f| !f.is_empty()).map(|fragment| {
             let decoded = percent_decode_str(fragment).decode_utf8_lossy();
-            chunker::nfc(&decoded)
+            decoded.into_owned()
         });
         url.set_fragment(None);
         url.set_query(None);
@@ -130,7 +130,7 @@ impl Address {
         };
         let doc = chunker::chunk(&content, &slug);
         let heading = self.url.as_ref().and_then(|url| url.heading.as_deref());
-        let section = heading.and_then(|heading| linked_section(&doc, heading));
+        let section = heading.and_then(|heading| linked_section(&doc, &content, heading));
         let result = SearchResult {
             path: path.to_string(),
             slug,
@@ -156,23 +156,45 @@ fn is_loopback(host: &str) -> bool {
     host == "localhost" || address.is_ok_and(|ip| ip.is_loopback())
 }
 
-fn linked_section(doc: &chunker::ChunkedDoc, heading: &str) -> Option<SectionHit> {
-    let is_linked = |section: &&chunker::Section| {
-        let slug = section.heading_slug.as_deref();
-        slug.is_some_and(|slug| chunker::nfc(slug) == heading)
-    };
-    // A long section is in several pieces.
-    let first = doc.sections.iter().find(is_linked)?;
-    let last = doc.sections.iter().rfind(is_linked)?;
-    Some(SectionHit {
-        heading: first.heading.clone(),
-        heading_slug: first.heading_slug.clone(),
-        line_start: first.line_start,
-        line_end: last.line_end,
-        line: first.line_start,
-        snippet: snippet::preview(&first.body),
+/// The section of the heading that `fragment` links to in `content`, which is
+/// split into `doc`.
+fn linked_section(doc: &chunker::ChunkedDoc, content: &str, fragment: &str) -> Option<SectionHit> {
+    let anchors = chunker::anchors(content);
+    // IDs can differ in only how an accent is encoded, so the exact one first.
+    let anchor = anchors.iter().find(|a| a.id == fragment).or_else(|| {
+        let fragment = chunker::nfc(fragment);
+        anchors.iter().find(|a| chunker::nfc(&a.id) == fragment)
+    })?;
+    let line = anchor.line_start;
+    let hit = |heading: &str, line_end, snippet| SectionHit {
+        heading: heading.to_string(),
+        heading_slug: Some(anchor.id.clone()),
+        line_start: line,
+        line_end,
+        line,
+        snippet,
         highlights: Vec::new(),
-    })
+    };
+
+    let has_id = |s: &&chunker::Section| s.heading_slug.as_ref() == Some(&anchor.id);
+    let first = doc.sections.iter().find(has_id);
+    if let Some(first) = first.filter(|section| section.line_start == line) {
+        // A long section is in several pieces.
+        let last = doc.sections.iter().rfind(has_id)?;
+        let snippet = snippet::preview(&first.body);
+        return Some(hit(&first.heading, last.line_end, snippet));
+    }
+
+    // A heading in raw HTML is text of the section it is in.
+    let around = doc.sections.iter().rfind(|s| s.line_start <= line);
+    let from_here = doc.sections.iter().find(|s| s.line_end >= line);
+    let text = from_here.map_or_else(String::new, |section| {
+        let numbered = (section.line_start..).zip(section.body.lines());
+        let lines = numbered.filter(|(n, _)| (line..=anchor.line_end).contains(n));
+        lines.map(|(_, text)| text).collect::<Vec<_>>().join("\n")
+    });
+    let heading = around.map_or("", |section| &section.heading);
+    Some(hit(heading, anchor.line_end, snippet::preview(&text)))
 }
 
 /// The same as for a document whose title matches a text query.
