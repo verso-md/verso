@@ -806,9 +806,27 @@ For example, the line `"the quick\u{00A0}fox"` tokenizes as `["the ", "quick\u{0
 When both sides have the same number of lines as the base:
 
 - For each line, compute a word-level diff using the tokenization above from base to each side.
-- If no word-level edit ranges overlap between the two sides, merge both sets of word-level edits into the output line.
+- If no word-level edit ranges overlap between the two sides, merge both sets of word-level edits into the output line, in the order defined below.
 - If any word-level ranges overlap on any line, this strategy does not apply.
 - The merged line MUST preserve the newline terminator if the base line had one. If it does not, this strategy does not apply.
+
+**Overlap.** A **word-level edit** replaces the base tokens from position `start` up to, but not including, position `end` with zero or more tokens. Deletions and insertions with no unchanged token between them are one edit. An edit with `start` = `end` is an **insertion**. Edits `[s1, e1)` and `[s2, e2)` of the two sides overlap if and only if one of these holds:
+
+- They replace or delete at least one common base token.
+- One is an insertion strictly inside the other: `s2 < s1 = e1 < e2`, or the reverse.
+
+Edits that only touch do not overlap. In particular, an insertion directly before or directly after the tokens that the other side replaces or deletes does not overlap that edit, and neither do two insertions at the same position.
+
+**Order.** The edits MUST be applied in ascending order of `start`. For edits of the two sides with the same `start`:
+
+- **An insertion and a replacement or deletion:** the inserted tokens MUST come first, then the other edit. This order does not depend on the revision IDs. The base tokens at the positions that the other edit covers MUST NOT be copied to the output as unchanged text. Inserted or replacement tokens can still have the same value as one of them: with base `a b c d`, one side `a d` and the other `a c x b c d`, the merged line is `a c x d`.
+- **Two different insertions:** both are kept. The tokens from the side with the **lexicographically smaller revision ID** MUST appear first.
+
+This section does not yet define the result when both sides insert the same tokens at the same position.
+
+For example, with base `a b c`, one side `a X c` and the other `a new b c`, the merged line is `a new X c`. If the first side is `a c` instead, it is `a new c` (Appendix A.3, Tests 6a to 6c).
+
+> **Compatibility note:** The order was added during the 1.0 draft (Appendix D.5). Earlier versions of the reference implementation could write the replaced or deleted token again after an insertion directly before it. They produce different merge output for such lines, and therefore different merge `rev_id`s, for the same parents, with the consequences described in Section 8.3.1. Collaborators on a shared document should upgrade together.
 
 ### 8.3.4 Superset Edits (Contiguous Subset)
 
@@ -2046,6 +2064,24 @@ Base: `Line 1\nLine 2\nLine 3\n`
 - Right: `the quick brown cat\n`
 - Expected (auto-resolve on): `the slow brown cat\n` (non-overlapping word edits merged)
 - Expected (auto-resolve off): resolved by LWW
+
+**Test 6a: Auto-resolve — Words inserted before a replaced word (Section 8.3.3)**
+- Base: `a b c\n`
+- Left (rev `aaa`): `a X c\n`
+- Right (rev `bbb`): `a new b c\n`
+- Expected (auto-resolve on): `a new X c\n` (insertion first; the same if Left is `bbb` and Right is `aaa`)
+
+**Test 6b: Auto-resolve — Words inserted before a deleted word (Section 8.3.3)**
+- Base: `a b c\n`
+- Left (rev `aaa`): `a c\n`
+- Right (rev `bbb`): `a new b c\n`
+- Expected (auto-resolve on): `a new c\n` (the deletion holds; the same if Left is `bbb` and Right is `aaa`)
+
+**Test 6c: Auto-resolve — Different words inserted at the same place (Section 8.3.3)**
+- Base: `a b c\n`
+- Left (rev `aaa`): `a one b c\n`
+- Right (rev `bbb`): `a two b c\n`
+- Expected (auto-resolve on): `a one two b c\n` (lex-smaller rev's insertion first; `a two one b c\n` if Left is `bbb` and Right is `aaa`)
 
 **Test 7: Auto-resolve — Sub-line overlap (LWW fallback)**
 - Base: `the quick brown fox\n`
