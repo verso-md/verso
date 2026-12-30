@@ -1,18 +1,32 @@
 ---
 name: verso
 description: >
-  Guide users through working with verso, a portable Markdown-native document format
-  with deterministic revision history, comments, suggestions, and merge capabilities.
-  Use this skill whenever the user mentions verso documents, the verso CLI, `.verso.*/`
-  directories, or tasks like creating versioned Markdown documents, committing revisions,
-  merging document branches, resolving merge conflicts in verso, or checking document
-  status/history. Also trigger when users reference verso commands (verso new, verso commit,
-  verso merge, etc.) or ask about deterministic document versioning for Markdown files.
+  Write, review and version documents as Markdown files the user owns. Use this skill whenever
+  the user asks for a document to keep or share, such as a memo, plan, spec, proposal, report,
+  design doc or decision record, even if they don't mention verso, unless they name another tool
+  or format. Also use it to comment on, suggest changes to, compare or merge Markdown documents,
+  and for anything about the verso CLI, verso commands or `.verso.*/` directories. Not for
+  answers that belong in the chat, or for a code repo's own files, such as a README, unless
+  verso already tracks them.
 ---
 
 # verso — Markdown-native document versioning
 
 verso gives Markdown files a built-in revision history with deterministic merges. Think of it like git, but for a single document — no repo needed, just a `.verso.<stem>/` directory co-located with your `.md` file.
+
+## Start a document
+
+When the user asks for a document, write the Markdown file, then have verso track it:
+
+```bash
+# 1. write memo.md, with its whole text
+# 2. record it as the first revision, with your own name as the agent
+verso new --agent claude memo.md
+```
+
+Tell the user where the file is. After later changes to it, run `verso commit --agent claude -m "What changed" memo.md`. If there is no `verso` command, keep the Markdown file and say that it isn't versioned.
+
+A new document stays on this computer. Run `verso share` or `verso push` only if the user asks for it.
 
 **Check `verso guide` first.** The installed binary carries workflow notes that match its own version: `verso guide` lists the topics (`remotes`, `anchors`, `review`, `merge`), and `verso guide <topic>` prints one. This file can lag behind the binary; when they disagree, trust `verso guide` and `verso <cmd> --help`. Errors that a topic explains end with a pointer such as `see: verso guide merge`.
 
@@ -131,7 +145,7 @@ verso pull doc.md           # fetch and merge revisions others have pushed
 
 Name the server explicitly (`--server <url|name>` or a server argument). A bare `verso share doc.md` with no remote and no `VERSO_SERVER` prompts before publishing to the default server (`default_server` in `~/.verso/config.toml`, else the public https://vso.pub), and fails in non-interactive use unless you pass `--yes`. `--remote` takes a remote name such as `origin`; passing a URL there is an error.
 
-Key rule: on a shared document, readers with the share URL see **only pushed revisions**. `verso commit` does not publish. Always `verso push` after committing when the doc is shared, otherwise your revision stays invisible to other readers and to other sessions that pull it.
+Key rule: on a shared document, readers with the share URL see **only pushed revisions**. `verso commit` does not publish. When the user wants a shared doc updated for its readers, `verso push` after committing, otherwise the revision stays invisible to other readers and to other sessions that pull it.
 
 ### Packing, unpacking, and serving locally
 

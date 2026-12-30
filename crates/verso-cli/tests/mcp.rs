@@ -238,6 +238,7 @@ fn lists_and_calls_every_tool() {
     assert_eq!(
         names,
         [
+            "create",
             "guide",
             "read",
             "status",
@@ -255,7 +256,7 @@ fn lists_and_calls_every_tool() {
         let name = tool["name"].as_str().unwrap();
         let edits = ["edit", "accept"].contains(&name);
         let decides = ["reject", "resolve"].contains(&name);
-        let writes = edits || decides || ["comment", "suggest"].contains(&name);
+        let writes = edits || decides || ["create", "comment", "suggest"].contains(&name);
         assert_eq!(tool["annotations"]["readOnlyHint"], !writes, "{tool}");
         assert_eq!(
             tool["annotations"]["destructiveHint"],
@@ -1124,4 +1125,144 @@ fn a_share_url_with_an_ambiguous_revision_is_refused() {
     }
     let error = client.err("read", json!({ "path": format!("{link}?rev={other}") }));
     assert_eq!(error["code"], "head_moved", "{error}");
+}
+
+/// The names in the test directory that aren't there in every test.
+fn made_files(env: &Env) -> Vec<String> {
+    let entries = std::fs::read_dir(env.tmp.path()).unwrap();
+    let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let known = ["gitconfig", "doc.md", ".verso.doc", "home"];
+    let mut names: Vec<_> = names.filter(|n| !known.contains(&n.as_str())).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn create_writes_a_new_document() {
+    let env = Env::new();
+    let mut client = env.serve(&["--agent", "claude"]);
+    // Not canonical, and in a directory that isn't there yet.
+    let args = json!({ "path": "memos/2026/memo.md", "text": "# Memo \r\n\r\nHéllo" });
+    let created = client.ok("create", args);
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    assert!(path.is_absolute());
+    assert!(path.ends_with("memos/2026/memo.md"), "{created}");
+    assert_eq!(created["created"], true);
+    assert_eq!(created["author"], "claude for Git User <git@example.com>");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Memo\n\nHéllo\n");
+
+    let document = client.ok("read", json!({ "path": path }));
+    assert_eq!(document["modified"], false);
+    assert_eq!(document["head"], created["rev_id"]);
+    let log = client.ok("log", json!({ "path": path }));
+    assert_eq!(log["revisions"].as_array().unwrap().len(), 1);
+    assert_eq!(log["revisions"][0]["author"], created["author"]);
+    // The other tools can go on from there.
+    let edits = json!([{ "exact": "Héllo", "replacement": "Bye" }]);
+    client.ok("edit", json!({ "path": path, "edits": edits }));
+    client.close();
+    assert!(env.cli(&["recent"]).contains("memo.md"));
+}
+
+#[test]
+fn create_records_the_given_author_without_saving_it() {
+    let env = Env::new();
+    let mut client = env.serve(&["--author", "Bot <bot@example.com>"]);
+    let created = client.ok("create", json!({ "path": "new.md", "text": "Hi" }));
+    assert_eq!(created["author"], "Bot <bot@example.com>");
+    client.close();
+    let config = env.tmp.path().join(".verso.new/config.toml");
+    let config = std::fs::read_to_string(config).unwrap();
+    assert!(!config.contains("bot@example.com"), "{config}");
+}
+
+#[test]
+fn create_tracks_an_existing_file_but_never_overwrites_it() {
+    let env = Env::new();
+    let file = env.tmp.path().join("notes.md");
+    std::fs::write(&file, "# Notes\n").unwrap();
+    let mut client = env.serve(&[]);
+    for text in ["Other", ""] {
+        let error = client.err("create", json!({ "path": "notes.md", "text": text }));
+        assert_eq!(error["code"], "already_exists", "{error}");
+        assert_eq!(made_files(&env), ["notes.md"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Notes\n");
+    }
+
+    let tracked = client.ok("create", json!({ "path": "notes.md" }));
+    assert_eq!(tracked["created"], false);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Notes\n");
+    let document = client.ok("read", json!({ "path": "notes.md" }));
+    assert_eq!(document["head"], tracked["rev_id"]);
+    assert_eq!(document["modified"], false);
+    client.close();
+}
+
+#[test]
+fn create_leaves_an_existing_store_alone() {
+    let env = Env::new();
+    let (head, config) = (env.read("HEAD"), env.read("config.toml"));
+    let mut client = env.serve(&[]);
+    for args in [
+        json!({ "path": "doc.md" }),
+        json!({ "path": "doc.md", "text": "x" }),
+    ] {
+        let error = client.err("create", args);
+        assert_eq!(error["code"], "already_exists", "{error}");
+        assert_eq!(env.text(), TEXT);
+    }
+    // Nor does it write a file for a store that has lost its own.
+    std::fs::remove_file(env.tmp.path().join("doc.md")).unwrap();
+    let error = client.err("create", json!({ "path": "doc.md", "text": "x" }));
+    assert_eq!(error["code"], "already_exists", "{error}");
+    assert!(!env.tmp.path().join("doc.md").exists());
+    client.close();
+    assert_eq!((env.read("HEAD"), env.read("config.toml")), (head, config));
+}
+
+#[test]
+fn create_without_an_author_leaves_nothing_behind() {
+    let env = Env::new();
+    std::fs::write(env.tmp.path().join("gitconfig"), "").unwrap();
+    let file = env.tmp.path().join("notes.md");
+    // Not canonical, so any rewrite would show.
+    std::fs::write(&file, "Notes \r\n").unwrap();
+    let mut client = env.serve(&["--agent", "claude"]);
+    for args in [
+        json!({ "path": "new.md", "text": "Hi" }),
+        json!({ "path": "a/b/new.md", "text": "Hi" }),
+        json!({ "path": "notes.md" }),
+    ] {
+        let error = client.err("create", args);
+        assert_eq!(error["code"], "no_author", "{error}");
+        assert!(error["hint"].as_str().unwrap().contains("--author"));
+        assert_eq!(made_files(&env), ["notes.md"]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"Notes \r\n");
+    }
+    client.close();
+}
+
+#[test]
+fn create_refuses_paths_it_cannot_mean() {
+    let env = Env::new();
+    let mut client = env.serve(&[]);
+    for path in [
+        "",
+        "/",
+        "memos/",
+        "memo",
+        "memo.txt",
+        ".md",
+        "~/memo.md",
+        "https://verso.example/d/abc.md",
+    ] {
+        let error = client.err("create", json!({ "path": path, "text": "Hi" }));
+        assert_eq!(error["code"], "invalid_input", "{path:?}: {error}");
+    }
+    // Most likely a mistake in the path.
+    let error = client.err("create", json!({ "path": "missing.md" }));
+    assert_eq!(error["code"], "invalid_input", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("missing.md"));
+    client.close();
+    assert_eq!(made_files(&env), [""; 0]);
 }

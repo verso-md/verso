@@ -582,11 +582,12 @@ A suggestion made in the browser on uncommitted text is refused with `409` and t
 
 ## `verso mcp [--author "<name> <<email>>"]`
 
-Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to read, review and edit documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr. The tools MUST keep working if the client doesn't read stderr; notes may then be dropped. There is no note about uncommitted changes, as `read` returns `modified`.
+Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is closed, for programs to create, read, review and edit documents. It works on files directly, taking the store lock like other commands, and doesn't need the daemon. stdout MUST carry only protocol messages; notes and warnings go to stderr. The tools MUST keep working if the client doesn't read stderr; notes may then be dropped. There is no note about uncommitted changes, as `read` returns `modified`.
 
 | Tool | Arguments | Result |
 |------|-----------|--------|
 | `guide` | `topic?` | The text of `verso guide <topic>`, or the list of topics |
+| `create` | `path`, `text?` | `path` (absolute), `rev_id`, `created` (false if the file was there already) and `author` of a new document, made as `verso new` does. With `text`, that is the text of a new file. Without, the existing file at `path` is tracked |
 | `read` | `path`, `offset?`, `limit?`, `max_block_chars?`, `grep?` | As `verso read --json`, with `remaining_blocks` (how many blocks follow) and, if there are any, `next_offset` (the `offset` that continues) |
 | `status` | `path` | `head`, `modified` (whether the text has uncommitted changes, as in `read`), `open_comments` (unresolved threads) and `pending_suggestions` |
 | `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
@@ -598,10 +599,11 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `resolve` | `path`, `id` | The resolved comment, as `verso comment resolve`. `id` MUST be that of a thread's first comment: for a reply, the call fails with `invalid_input` and names the first comment |
 | `log` | `path`, `limit?` | `revisions`, in the order of `verso log`, each with `rev_id`, `parents`, `author`, `created_at` and `message` if it has one, or, if it can't be read, `rev_id` and `error`. `remaining_revisions` is how many were left out |
 
-- Only `edit` and `accept` change the `.md` file or create a revision. They MUST fail, changing nothing, if the working copy or an asset it refers to has uncommitted changes, or if another program changes the file meanwhile. `comment`, `suggest`, `reject` and `resolve` write only to the document's store and the document index, and the other tools write nothing.
+- `create` MUST NOT replace a file or a store: it fails with `already_exists` if the document has a store, or, with `text`, if there is a file. Without `text`, it fails with `invalid_input` if there is no file. If it fails, also for lack of an author, it MUST leave no store, file or directory of its own behind. `path` MUST end in `.md`, can't be a share URL, and MUST NOT start with a `~` directory, which isn't expanded.
+- Of the tools for existing documents, only `edit` and `accept` change the `.md` file or create a revision. They MUST fail, changing nothing, if the working copy or an asset it refers to has uncommitted changes, or if another program changes the file meanwhile. `comment`, `suggest`, `reject` and `resolve` write only to the document's store and the document index, and the other tools write nothing.
 - In the tool annotations, `readOnlyHint` is true for the tools that write nothing, and `destructiveHint` for `edit`, `accept`, `reject` and `resolve`, which do more than add something, so that clients can ask for approval.
 - The server doesn't push. A running daemon that syncs the document pushes what the tools write, as for other commands, unless `auto_push = false`.
-- `path` is absolute, or relative to the server's working directory. It can also be a document share URL (`…/d/<doc_id>[/<slug>]`, protocol §3.5) of a document that the document index locates on this machine and that has a remote with that server and `doc_id`. Otherwise the call MUST fail. It MUST NOT download the document or make any other network request.
+- `path` is absolute, or relative to the server's working directory. Except for `create`, it can also be a document share URL (`…/d/<doc_id>[/<slug>]`, protocol §3.5) of a document that the document index locates on this machine and that has a remote with that server and `doc_id`. Otherwise the call MUST fail. It MUST NOT download the document or make any other network request.
 - A share URL can name a revision with `?rev=<rev_id>`, by its ID or at least the first 8 characters of it (protocol §3.5). The call MUST fail unless that is HEAD, and with `ambiguous` if it is the start of another revision's ID too. `read` still returns the working copy, as with a path: if that has uncommitted changes, `modified` is true and the text is not exactly that of the named revision. `edit` and `accept` MUST check that it is HEAD while they hold the store lock. No other form names a revision, but a value for `revision` in the query, or for `rev` or `revision` in the fragment (`#rev=<rev_id>`), MUST NOT be ignored: the call fails with `invalid_input`, and the message says to use `?rev=`. Other parts of the query and fragment are ignored, such as `#revision`, which is a link to a heading.
 - `edits` is an array of 1 to 100 edits as in `verso apply`. `base` and `dry_run` are its `--base` and `--dry-run`. A blank `message` counts as none.
 - `id` is an ID or a unique prefix of it of at least 8 characters.
@@ -617,6 +619,7 @@ Results are given as structured content, and as the same JSON in a text block; `
 | Code | Meaning |
 |------|---------|
 | `not_a_document` | The path isn't a verso document, or there is no copy of the share URL's document on this machine |
+| `already_exists` | `create` would replace a document or a file |
 | `dirty_working_copy` | The target can't be used, or nothing can be committed, because of uncommitted changes |
 | `working_copy_changed`, `busy` | Another program was using the document. Trying again may work |
 | `no_match` | No such text, block, comment or suggestion |

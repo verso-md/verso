@@ -1,4 +1,4 @@
-//! What the read, comment, suggest, apply, commit, status and log commands do, as
+//! What the new, read, comment, suggest, apply, commit, status and log commands do, as
 //! functions that return data. Nothing here prints or exits: results, and anything the
 //! user should be told along the way ([`Notice`]), go back to the caller. That
 //! lets callers without a terminal use them, such as an MCP server, whose
@@ -78,6 +78,8 @@ pub(crate) enum NoticeKind {
     MalformedAnchor,
     /// The text read has uncommitted changes.
     Uncommitted,
+    /// An operation failed, and something it made could not be removed.
+    Leftover,
 }
 
 /// Shows a [`NoticeKind::Author`] at once, before the write it is about: what
@@ -144,6 +146,8 @@ impl Candidate {
 pub(crate) enum ErrorKind {
     /// The path isn't a verso document.
     NotADocument,
+    /// The document or the file to create is already there.
+    AlreadyExists,
     /// The working copy has uncommitted changes, so text can't be anchored.
     DirtyWorkingCopy,
     /// Another program changed the working copy meanwhile. Trying again may work.
@@ -2852,6 +2856,200 @@ pub(crate) fn unified_diff(old: &str, new: &str, old_label: &str, new_label: &st
         .to_string()
 }
 
+/// What [`new_document`] did.
+#[derive(Debug, Serialize)]
+pub(crate) struct NewDocument {
+    /// The `.md` file, as an absolute path.
+    pub(crate) path: PathBuf,
+    /// The first revision.
+    pub(crate) rev_id: String,
+    /// Whether the file is new too. False if it was there and is now tracked.
+    pub(crate) created: bool,
+    /// Who the revision is by, as shown to people.
+    pub(crate) author: String,
+    /// As in [`Commit`]. Only for the CLI's text output.
+    #[serde(skip)]
+    pub(crate) changed_meanwhile: bool,
+}
+
+/// Create a document. With `text`, `file` must not exist, and gets that text.
+/// Without, an existing file keeps its text and is tracked from now on, and a
+/// missing one is created empty. `file` may leave out the extension `.md`.
+///
+/// Never replaces a file or a store. If it fails, it leaves neither behind, nor
+/// any directory it made for them.
+pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<NewDocument> {
+    run(|notices| {
+        let (dir, stem) = new_document_place(file)?;
+        let path = dir.join(format!("{stem}.md"));
+        let verso_dir = dir.join(format!(".verso.{stem}"));
+        let md_existed = path.symlink_metadata().is_ok();
+        // Follows symlinks, unlike `md_existed`: a dangling link has no text to adopt.
+        let adopting = path.exists();
+        if verso_dir.exists() {
+            fail!(
+                AlreadyExists,
+                ".verso.{stem}/ already exists in {}",
+                dir.display()
+            );
+        }
+        if text.is_some() && md_existed {
+            fail!(AlreadyExists, "{} already exists", path.display());
+        }
+        // Innermost first, as they have to be removed.
+        let new_dirs: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+
+        // Whether the store is one that this call made. Never roll back another,
+        // also if another command created it just now.
+        let mut is_ours = false;
+        let result = init_document(&dir, &stem, text, by, notices, &mut is_ours);
+        let (store, rev_id, author, undisturbed) = match result {
+            Ok(done) => done,
+            Err(e) => {
+                let mut remove = |path: &Path, result: std::io::Result<()>| {
+                    if let Err(e) = result {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            let path = path.display();
+                            let message =
+                                format!("could not remove {path}: {e}; delete it before retrying");
+                            notices.push(Notice::new(NoticeKind::Leftover, message));
+                        }
+                    }
+                };
+                if is_ours {
+                    remove(&verso_dir, fs::remove_dir_all(&verso_dir));
+                    if !md_existed && holds_only(&path, text.unwrap_or_default()) {
+                        remove(&path, fs::remove_file(&path));
+                    }
+                }
+                // Fails for one that has something in it by now, as it should.
+                for dir in new_dirs {
+                    let _ = fs::remove_dir(dir);
+                }
+                return Err(e);
+            }
+        };
+        record_in_index(&store, notices);
+        Ok(NewDocument {
+            path,
+            rev_id,
+            created: !adopting,
+            author,
+            changed_meanwhile: !undisturbed,
+        })
+    })
+}
+
+/// The directory, as an absolute path, and the stem of the document that
+/// [`new_document`] is to create at `file`.
+fn new_document_place(file: &Path) -> Result<(PathBuf, String)> {
+    // It would be the name of the current directory.
+    if file.as_os_str().is_empty() {
+        fail!(InvalidInput, "the path is empty");
+    }
+    let file = std::env::current_dir()
+        .context("failed to get current directory")?
+        .join(file);
+    let Some(filename) = file.file_name().and_then(|name| name.to_str()) else {
+        fail!(InvalidInput, "invalid filename: {}", file.display());
+    };
+    if let Some(ext) = Path::new(filename).extension().filter(|ext| *ext != "md") {
+        let ext = ext.to_string_lossy();
+        fail!(InvalidInput, "unsupported file type: .{ext}");
+    }
+    // Without `.md`, it is all stem.
+    let stem = match filename.strip_suffix(".md") {
+        Some(_) => verso_core::store::stem_from_md_filename(filename),
+        None => Some(filename).filter(|name| !name.contains('\\')),
+    };
+    let (Some(stem), Some(dir)) = (stem, file.parent()) else {
+        fail!(InvalidInput, "invalid document name: {filename}");
+    };
+    Ok((dir.to_path_buf(), stem.to_string()))
+}
+
+/// Make the store of [`new_document`] and its first revision. Returns the store,
+/// the revision's ID and author, and whether the file is as recorded. Sets
+/// `is_ours` while the store is one to remove if this fails.
+fn init_document(
+    dir: &Path,
+    stem: &str,
+    text: Option<&str>,
+    by: By,
+    notices: &mut Vec<Notice>,
+    is_ours: &mut bool,
+) -> Result<(Store, String, String, bool)> {
+    let verso_dir = dir.join(format!(".verso.{stem}"));
+    let store = Store::init(dir, stem).map_err(|e| {
+        // Another command was first.
+        if verso_dir.exists() {
+            Failure::new(ErrorKind::AlreadyExists, format!("{e:#}")).into()
+        } else {
+            e
+        }
+    })?;
+    *is_ours = true;
+    #[cfg(test)]
+    crate::cli::tests::before_new_locks(&store);
+    let guard = store.lock()?;
+    // Until it was locked, `unpack --force` could replace it.
+    if store.read_head()?.is_some() {
+        *is_ours = false;
+        fail!(
+            AlreadyExists,
+            "{} was just changed by another command",
+            verso_dir.display()
+        );
+    }
+    let seen = store.read_working_copy()?;
+    if text.is_some() && !seen.is_empty() {
+        fail!(
+            AlreadyExists,
+            "{} was just created by another program",
+            store.working_copy_path().display()
+        );
+    }
+    let canonical = canon::canonicalize(text.unwrap_or(&seen));
+    let content_hash = canon::content_hash(&canonical);
+    // By the rules a commit follows (spec §23.3).
+    let (pending_assets, warnings) = collect_commit_assets(&store, &canonical, &[])?;
+    let warnings = warnings.into_iter();
+    notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
+    let (contributor, _, email) = by.register(&store, notices)?;
+    let contributors = store.read_contributors()?;
+    let record = contributors.iter().find(|c| c.id == contributor);
+    let author = record.and_then(format_contributor_record).unwrap_or(email);
+
+    write_commit_asset_blobs(&store, &pending_assets)?;
+    store.store_object(&content_hash, canonical.as_bytes())?;
+
+    let assets: Vec<_> = pending_assets.into_iter().map(|p| p.entry).collect();
+    let message = "Initial revision";
+    let rev_id = Revision::compute_id(&[], &contributor, Some(message), &content_hash, &assets);
+    store.store_revision(&Revision {
+        rev_id: rev_id.clone(),
+        parents: vec![],
+        contributor,
+        message: Some(message.to_string()),
+        content_hash,
+        assets,
+        created_at: now_iso8601(),
+        session: None,
+    })?;
+    let undisturbed = canonicalize_working_copy(&store, &seen, &canonical)?;
+    store.write_head(&rev_id)?;
+    drop(guard);
+    Ok((store, rev_id, author, undisturbed))
+}
+
+/// Whether the file is empty or has just `text`, so that nothing of another
+/// program's is lost with it.
+fn holds_only(path: &Path, text: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|held| {
+        held.is_empty() || canon::canonicalize(&held) == canon::canonicalize(text)
+    })
+}
+
 /// What a commit did.
 #[derive(Debug, Serialize)]
 pub(crate) struct Commit {
@@ -5014,6 +5212,55 @@ pub(crate) mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.kind, kind, "{:#}", error.cause);
         format!("{:#}", error.cause)
+    }
+
+    /// It is kept, and the revision has the text that was asked for.
+    #[test]
+    fn a_file_written_while_its_document_is_created_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.md");
+        let by = By {
+            author: Some("Bot <bot@example.com>"),
+            ..By::default()
+        };
+        let _guard = outside_edit::before_next_write("theirs\n");
+        let new = new_document(&file, Some("ours"), by).unwrap().value;
+        assert!(new.changed_meanwhile);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
+        let store = open(&file).unwrap();
+        let rev = store.read_revision(&new.rev_id).unwrap();
+        assert_eq!(store.read_object(&rev.content_hash).unwrap(), b"ours\n");
+    }
+
+    /// Rolling back doesn't delete what another program wrote.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_creation_keeps_a_file_written_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        for theirs in [true, false] {
+            let file = dir.path().join("sub/new.md");
+            let by = By {
+                author: Some("Bot <bot@example.com>"),
+                ..By::default()
+            };
+            // HEAD can't be written over a directory.
+            let _guard = outside_edit::before_each_write(move |store| {
+                let head = store.verso_dir().join("HEAD");
+                fs::remove_file(&head).unwrap();
+                fs::create_dir_all(head.join("x")).unwrap();
+                if theirs {
+                    fs::write(store.working_copy_path(), "theirs\n").unwrap();
+                }
+            });
+            new_document(&file, Some("ours"), by).unwrap_err();
+            assert!(!dir.path().join("sub/.verso.new").exists());
+            if theirs {
+                assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
+                fs::remove_dir_all(dir.path().join("sub")).unwrap();
+            } else {
+                assert!(!dir.path().join("sub").exists());
+            }
+        }
     }
 
     #[test]
