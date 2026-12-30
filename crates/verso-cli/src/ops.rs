@@ -3987,11 +3987,11 @@ struct Untouched {
     /// The text of `HEAD`, which the offsets are for.
     committed: Vec<char>,
     /// The part of it that was changed before the edit.
-    changed_before: Range<usize>,
+    changed_before: Option<Range<usize>>,
     /// The text before the edit.
     text: Vec<char>,
     /// The part of it that the edit changed.
-    changed: Range<usize>,
+    changed: Option<Range<usize>>,
     /// The text after the edit.
     edited: Vec<char>,
 }
@@ -4040,7 +4040,10 @@ impl Untouched {
             let (exact, all) = (start + exact.start..start + exact.end, start..start + all);
             let read_from = all.start.min(read_before(from, exact.start));
             let read_to = all.end.max(read_after(from, exact.end));
-            let changed: &Range<usize> = changed;
+            let changed: &Option<Range<usize>> = changed;
+            let Some(changed) = changed else {
+                return Some(start);
+            };
             // Not right next to the change either: that could extend a word.
             if read_to < changed.start {
                 Some(start)
@@ -4098,11 +4101,15 @@ fn read_after(text: &[char], at: usize) -> usize {
 }
 
 /// The part of `old` that isn't the same in `new`, between what both begin and end with.
-fn changed_part(old: &[char], new: &[char]) -> Range<usize> {
+/// `None` if they are the same.
+fn changed_part(old: &[char], new: &[char]) -> Option<Range<usize>> {
+    if old == new {
+        return None;
+    }
     let same = |(a, b): &(&char, &char)| a == b;
     let start = old.iter().zip(new).take_while(same).count();
     let rest = old[start..].iter().rev().zip(new[start..].iter().rev());
-    start..old.len() - rest.take_while(same).count()
+    Some(start..old.len() - rest.take_while(same).count())
 }
 
 /// Whether `line`, from where a line begins, may have only markers: of quotes, headings,
