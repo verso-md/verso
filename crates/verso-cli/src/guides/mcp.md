@@ -58,12 +58,20 @@ should decide on it first.
 1. `read`, and keep its `head`.
 2. `edit` with that as `base`, and up to 100 `edits`. Each has a `replacement`
    and either `anchor` or `exact`. All apply, or none do. With `dry_run: true`
-   you get the `diff` only.
+   nothing changes, and you get the `diff`.
 3. If it fails, correct the edits that the error lists in `edits`, for example
    with the token of a candidate, and send all of them again.
 
 An empty `replacement` deletes the text. To delete a list item, use `exact` with
 its marker (`- Old item`): `anchor` leaves the marker there.
+
+`anchor_changes` in the result of `edit`, also with `dry_run`, and of `accept`
+lists the comments and suggestions that the change makes stale or orphaned: `id`,
+`type`, `old_state`, `new_state`, and the text it was on as `exact`. Look at it
+with `dry_run: true` first: if it isn't empty, replace a smaller part of the
+text, so that those words stay. If they have to go, make the edit, and then
+`comment` with the ID as `reply_to` to say what happened to them. For a
+suggestion, `reject` it, and `suggest` again if it still applies.
 
 `edit` and `accept` refuse while there are uncommitted changes, so as not to
 commit someone's unfinished work.

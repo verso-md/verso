@@ -530,8 +530,8 @@ fn has_other_revision(store: &Store, prefix: &str, rev_id: &str) -> Result<bool>
     Ok(false)
 }
 
-/// How well an anchor is known to match the text at `HEAD`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// How well an anchor is known to match the text at `HEAD`, from best to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AnchorState {
     Attached,
@@ -1832,6 +1832,9 @@ pub(crate) struct AppliedSuggestion {
     pub(crate) commit: Option<Commit>,
     /// IDs of the pending suggestions that overlapped it, now `not_applicable`.
     pub(crate) not_applicable: Vec<String>,
+    /// The other comments and suggestions that the commit made stale or orphaned
+    /// or, without one, that committing this change will.
+    pub(crate) anchor_changes: Vec<AnchorChange>,
 }
 
 /// What [`span_after_applied`] found in a file that is exactly `HEAD` with
@@ -2268,6 +2271,19 @@ fn apply_suggestion_as(
             }
         };
 
+        let accepted = Accepted {
+            id: &id,
+            anchor: &typed,
+            replacement,
+            replaced,
+        };
+        // Those that this rules out (spec Section 16.2).
+        let overlapping = target.overlapping(&all_comments, &accepted);
+        // Re-anchoring finds that these have lost their text, but they are done with.
+        let is_decided = |change: &AnchorChange| {
+            change.id == id || overlapping.iter().any(|other| other["id"] == change.id)
+        };
+
         // Before anything is written, as it fails when no author is configured.
         let (accepter, _, _) = by.register(store, notices)?;
 
@@ -2295,11 +2311,22 @@ fn apply_suggestion_as(
             &now,
         ));
 
-        let commit = if mode == ApplyMode::CommitAll {
+        let mut commit = if mode == ApplyMode::CommitAll {
             Some(commit_locked(store, Some(&message), by, notices, changed)?)
         } else {
             commit
         };
+        let (mut anchor_changes, when) = match &mut commit {
+            Some(commit) => (std::mem::take(&mut commit.anchor_changes), ChangeTime::Now),
+            None => {
+                let edited = canon::canonicalize(&content);
+                let texts = [&committed, &canonical, &edited].map(String::as_str);
+                let changes = uncommitted_anchor_changes(&all_comments, texts);
+                (changes, ChangeTime::NextCommit)
+            }
+        };
+        anchor_changes.retain(|change| !is_decided(change));
+        notices.extend(anchor_notices(&anchor_changes, when));
         if let Some(commit) = &commit {
             updated["applied_in_rev"] = serde_json::Value::String(commit.rev_id.clone());
         }
@@ -2317,14 +2344,7 @@ fn apply_suggestion_as(
         *changed = true;
 
         let mut not_applicable = Vec::new();
-        // Mark overlapping pending suggestions as not_applicable (spec Section 16.2)
-        let accepted = Accepted {
-            id: &id,
-            anchor: &typed,
-            replacement,
-            replaced,
-        };
-        for other in target.overlapping(&all_comments, &accepted) {
+        for other in overlapping {
             let other_id = other["id"].as_str().unwrap_or("");
             let mut invalidated = other.clone();
             invalidated["status"] = serde_json::Value::String("not_applicable".to_string());
@@ -2349,6 +2369,7 @@ fn apply_suggestion_as(
             suggestion: suggestion_info(store, &updated),
             commit,
             not_applicable,
+            anchor_changes,
         })
     })
 }
@@ -2463,6 +2484,8 @@ pub(crate) struct AppliedEdits {
     pub(crate) author: Option<String>,
     /// Where each edit is in the new text, in the order they were given.
     pub(crate) edits: Vec<EditedLines>,
+    /// The comments and suggestions that this makes stale or orphaned.
+    pub(crate) anchor_changes: Vec<AnchorChange>,
     /// The changes to the text, in a dry run only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) diff: Option<String>,
@@ -2511,7 +2534,7 @@ pub(crate) fn apply_edits<'a>(
         check_text_committed(&working, &content)?;
 
         // Re-anchoring reads them only once HEAD has moved.
-        store.read_comments()?;
+        let comments = store.read_comments()?;
 
         let spans = resolve_edits(&content, edits)?;
         let (edited, places) = splice_edits(&content, &spans);
@@ -2523,12 +2546,15 @@ pub(crate) fn apply_edits<'a>(
         check_assets_committed(store, &content, &head_assets)?;
 
         if options.dry_run {
+            let mut anchor_changes = Vec::new();
             if text != content {
                 // What the commit would fail on or warn about.
                 by.check(store, notices)?;
                 let (_, warnings) = collect_commit_assets(store, &text, &head_assets)?;
                 let warnings = warnings.into_iter();
                 notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
+                (_, anchor_changes) = reanchored(comments, &text, UNCOMMITTED, notices);
+                notices.extend(anchor_notices(&anchor_changes, ChangeTime::DryRun));
             }
             let label = format!("revision/{}", crate::cli::abbreviate(&head));
             return Ok(AppliedEdits {
@@ -2537,6 +2563,7 @@ pub(crate) fn apply_edits<'a>(
                 rev_id: head,
                 author: None,
                 edits: lines,
+                anchor_changes,
             });
         }
 
@@ -2549,11 +2576,13 @@ pub(crate) fn apply_edits<'a>(
             notices,
             changed,
         )?;
+        notices.extend(anchor_notices(&commit.anchor_changes, ChangeTime::Now));
         Ok(AppliedEdits {
             committed: commit.committed,
             rev_id: commit.rev_id,
             author: commit.author,
             edits: lines,
+            anchor_changes: commit.anchor_changes,
             diff: None,
         })
     })
@@ -2865,12 +2894,17 @@ pub(crate) struct Commit {
     /// Another program changed or deleted the file during the commit. That
     /// change was kept, uncommitted; the revision holds the text from before it.
     pub(crate) changed_meanwhile: bool,
+    /// The comments and suggestions that this made stale or orphaned. Within this
+    /// module, whoever makes the commit adds the [`anchor_notices`].
+    pub(crate) anchor_changes: Vec<AnchorChange>,
 }
 
 /// Commit the working copy.
 pub(crate) fn commit(store: &Store, message: Option<&str>, agent: Agent) -> OpResult<Commit> {
     run_write(store, |notices, changed| {
-        commit_locked(store, message, agent.into(), notices, changed)
+        let commit = commit_locked(store, message, agent.into(), notices, changed)?;
+        notices.extend(anchor_notices(&commit.anchor_changes, ChangeTime::Now));
+        Ok(commit)
     })
 }
 
@@ -2933,6 +2967,7 @@ fn commit_text(
             message: head_rev.message,
             author: None,
             changed_meanwhile: false,
+            anchor_changes: Vec::new(),
         });
     }
 
@@ -2970,7 +3005,7 @@ fn commit_text(
     store.write_head(&rev_id)?;
 
     // Re-anchor comments and suggestions to the new revision
-    reanchor(store, canonical, &rev_id, notices).with_context(|| {
+    let anchor_changes = reanchor(store, canonical, &rev_id, notices).with_context(|| {
         format!("committed as {rev_id}, but could not re-anchor comments and suggestions")
     })?;
 
@@ -2980,6 +3015,7 @@ fn commit_text(
         message: rev.message,
         author: Some(author.unwrap_or(email)),
         changed_meanwhile: !undisturbed,
+        anchor_changes,
     })
 }
 
@@ -4069,14 +4105,303 @@ pub(crate) fn canonicalize_working_copy(
 // Anchors
 // ---------------------------------------------------------------------------
 
-/// Re-anchor all active comments and pending suggestions to a new revision.
+/// A comment or suggestion that a change to the text makes stale or orphaned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AnchorChange {
+    pub(crate) id: String,
+    /// `comment` or `suggestion`.
+    #[serde(rename = "type")]
+    pub(crate) obj_type: String,
+    pub(crate) old_state: AnchorState,
+    pub(crate) new_state: AnchorState,
+    /// The text it was on when it was last attached.
+    pub(crate) exact: String,
+}
+
+/// When the anchors change that [`anchor_notices`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChangeTime {
+    Now,
+    /// If the edits are made.
+    DryRun,
+    /// The text has changed, but isn't committed.
+    NextCommit,
+}
+
+/// How many comments and suggestions a warning names.
+const MAX_NAMED_ANCHORS: usize = 5;
+
+/// Warnings that name the comments and suggestions in `changes`: one for the stale,
+/// one for the orphaned.
+pub(crate) fn anchor_notices(changes: &[AnchorChange], when: ChangeTime) -> Vec<Notice> {
+    let are = match when {
+        ChangeTime::Now => "are",
+        ChangeTime::DryRun => "would be",
+        ChangeTime::NextCommit => "will, once this is committed, be",
+    };
+    let kinds = [
+        (
+            AnchorState::Stale,
+            "STALE (the text or its surroundings changed, review recommended)",
+        ),
+        (
+            AnchorState::Orphaned,
+            "ORPHANED (text removed or unrecoverable)",
+        ),
+    ];
+    let mut notices = Vec::new();
+    for (state, description) in kinds {
+        let changes: Vec<_> = changes.iter().filter(|c| c.new_state == state).collect();
+        if changes.is_empty() {
+            continue;
+        }
+        let mut message = format!("{} anchor(s) {are} {description}:", changes.len());
+        for change in changes.iter().take(MAX_NAMED_ANCHORS) {
+            message.push_str(&format!(
+                "\n  {} {} on \"{}\"",
+                change.obj_type,
+                printable(&change.id),
+                escape_for_display(&change.exact, 60)
+            ));
+        }
+        if changes.len() > MAX_NAMED_ANCHORS {
+            let more = changes.len() - MAX_NAMED_ANCHORS;
+            message.push_str(&format!("\n  and {more} more"));
+        }
+        notices.push(Notice::new(NoticeKind::Anchor, message));
+    }
+    notices
+}
+
+/// Re-anchor all active comments and pending suggestions to a new revision. Returns
+/// those that became stale or orphaned, for [`anchor_notices`].
 pub(crate) fn reanchor(
     store: &Store,
     content: &str,
     rev_id: &str,
     notices: &mut Vec<Notice>,
-) -> Result<()> {
-    let mut comments = store.read_comments()?;
+) -> Result<Vec<AnchorChange>> {
+    let (records, changes) = reanchored(store.read_comments()?, content, rev_id, notices);
+    for record in &records {
+        store.append_comment(&to_storage_json(record))?;
+    }
+    Ok(changes)
+}
+
+/// In place of a revision ID, to re-anchor to text that isn't committed.
+const UNCOMMITTED: &str = "uncommitted";
+
+/// The most text to search for a forecast: the number of open annotations times the
+/// bytes of the text. Up to this, all are re-anchored, so the forecast is what the commit
+/// will do. Above it, those that are [`Untouched`] are left out, and it can miss some.
+const MAX_FORECAST_SEARCH: usize = 50_000_000;
+
+/// What committing `edited` will make stale or orphaned. If `before`, the text
+/// that was edited, isn't `committed`, what its changes do is left out.
+fn uncommitted_anchor_changes(
+    comments: &[serde_json::Value],
+    texts: [&str; 3],
+) -> Vec<AnchorChange> {
+    forecast_anchor_changes(comments, texts, MAX_FORECAST_SEARCH)
+}
+
+fn forecast_anchor_changes(
+    comments: &[serde_json::Value],
+    [committed, before, edited]: [&str; 3],
+    max_search: usize,
+) -> Vec<AnchorChange> {
+    let is_open = |obj: &&serde_json::Value| {
+        let is_open = obj["status"] == "active" || obj["status"] == "pending";
+        // Nothing is worse than orphaned.
+        is_open && !obj["anchor"].is_null() && AnchorState::stored(obj) < AnchorState::Orphaned
+    };
+    let mut near: Vec<serde_json::Value> = comments.iter().filter(is_open).cloned().collect();
+    if near.len().saturating_mul(edited.len()) > max_search {
+        let untouched = Untouched::new(committed, before, edited);
+        near.retain(|obj| !untouched.has(obj));
+    }
+    // The commit will warn about malformed anchors.
+    let changes_in = |comments, text| reanchored(comments, text, UNCOMMITTED, &mut Vec::new()).1;
+    let mut changes = changes_in(near, edited);
+    if before != committed && !changes.is_empty() {
+        let is_changed = |obj: &&serde_json::Value| changes.iter().any(|c| obj["id"] == c.id);
+        let changed = comments.iter().filter(is_changed).cloned().collect();
+        let earlier = changes_in(changed, before);
+        for change in &mut changes {
+            if let Some(earlier) = earlier.iter().find(|c| c.id == change.id) {
+                change.old_state = earlier.new_state;
+            }
+        }
+        changes.retain(|change| change.new_state > change.old_state);
+    }
+    changes
+}
+
+/// The parts of a text that an edit left alone. Re-anchoring looks for each anchor in
+/// the whole text, which takes long for many of them in a large document. For these, it
+/// should find the same text again, but this only predicts that: it doesn't follow all of
+/// the rules of re-anchoring. So it is only for a forecast above [`MAX_FORECAST_SEARCH`].
+struct Untouched {
+    /// The text of `HEAD`, which the offsets are for.
+    committed: Vec<char>,
+    /// The part of it that was changed before the edit.
+    changed_before: Option<Range<usize>>,
+    /// The text before the edit.
+    text: Vec<char>,
+    /// The part of it that the edit changed.
+    changed: Option<Range<usize>>,
+    /// The text after the edit.
+    edited: Vec<char>,
+}
+
+impl Untouched {
+    fn new(committed: &str, before: &str, edited: &str) -> Self {
+        let [committed, text, edited] =
+            [committed, before, edited].map(|text| text.chars().collect::<Vec<char>>());
+        Untouched {
+            changed_before: changed_part(&committed, &text),
+            changed: changed_part(&text, &edited),
+            committed,
+            text,
+            edited,
+        }
+    }
+
+    /// Whether the text that `obj` is on is there, with all of the stored text around it.
+    /// False if in doubt, such as in a table, where other rows and cells count too, or if
+    /// the edit moved the same words to where `obj` was: re-anchoring looks there first.
+    fn has(&self, obj: &serde_json::Value) -> bool {
+        let Ok(anchor) = Anchor::deserialize(&obj["anchor"]) else {
+            return false;
+        };
+        let stored = [&*anchor.prefix, &*anchor.exact, &*anchor.suffix].concat();
+        if anchor.exact.is_empty() || stored.contains('|') {
+            return false;
+        }
+        let stored: Vec<char> = stored.chars().collect();
+        let prefix = anchor.prefix.chars().count();
+        let exact = &stored[prefix..stored.len() - anchor.suffix.chars().count()];
+        let at_old_offset = self.edited.get(anchor.start..);
+        let is_at_old_offset = at_old_offset.is_some_and(|text| text.starts_with(exact));
+        let Some(start) = anchor.start.checked_sub(prefix) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(stored.len()) else {
+            return false;
+        };
+        if self.committed.get(start..end) != Some(&stored[..]) {
+            return false;
+        }
+        // Where it is after the changes that were made before the edit, and after the edit.
+        let (exact, all) = (prefix..prefix + exact.len(), stored.len());
+        let moved = |start: usize, from: &[char], changed, to: &[char]| {
+            let (exact, all) = (start + exact.start..start + exact.end, start..start + all);
+            let read_from = all.start.min(read_before(from, exact.start));
+            let read_to = all.end.max(read_after(from, exact.end));
+            let changed: &Option<Range<usize>> = changed;
+            let Some(changed) = changed else {
+                return Some(start);
+            };
+            // Not right next to the change either: that could extend a word.
+            if read_to < changed.start {
+                Some(start)
+            } else if read_from > changed.end {
+                Some(to.len() - (from.len() - start))
+            } else {
+                None
+            }
+        };
+        let now = moved(start, &self.committed, &self.changed_before, &self.text)
+            .and_then(|start| moved(start, &self.text, &self.changed, &self.edited));
+        now.is_some_and(|now| !is_at_old_offset || now + prefix == anchor.start)
+    }
+}
+
+/// From where on the text before `at` counts for an anchor that begins there. If it
+/// begins its block, or may, that is the line before: it can make them one block. If
+/// one of the two is indented, all lines above say whether that is code.
+fn read_before(text: &[char], at: usize) -> usize {
+    let is_break = |c: &char| *c == '\n';
+    // Re-anchoring takes no more than this for markers.
+    let from = at.saturating_sub(65);
+    let is_indented = |line: &[char]| {
+        let markers = line.iter().take_while(|c| **c == '>' || c.is_whitespace());
+        markers.clone().count() >= 4 || markers.clone().any(|c| *c == '\t')
+    };
+    let begin = match text[from..at].iter().rposition(is_break) {
+        Some(i) => from + i + 1,
+        None if from == 0 => 0,
+        None => return at,
+    };
+    if !may_be_markers(&text[begin..at]) {
+        return at;
+    }
+    let above = &text[..begin.saturating_sub(1)];
+    let above_begin = above.iter().rposition(is_break).map_or(0, |i| i + 1);
+    if is_indented(&above[above_begin..]) || is_indented(&text[begin..]) {
+        return 0;
+    }
+    above_begin
+}
+
+/// The same for the text after `at`, where an anchor ends.
+fn read_after(text: &[char], at: usize) -> usize {
+    let is_break = |c: &char| *c == '\n';
+    let line = &text[at..];
+    match line.iter().position(|c| is_break(c) || c.is_alphanumeric()) {
+        Some(i) if is_break(&line[i]) => {
+            let next = line[i + 1..].iter().position(is_break);
+            next.map_or(text.len(), |len| at + i + 1 + len)
+        }
+        Some(_) => at,
+        None => text.len(),
+    }
+}
+
+/// The part of `old` that isn't the same in `new`, between what both begin and end with.
+/// `None` if they are the same.
+fn changed_part(old: &[char], new: &[char]) -> Option<Range<usize>> {
+    if old == new {
+        return None;
+    }
+    let same = |(a, b): &(&char, &char)| a == b;
+    let start = old.iter().zip(new).take_while(same).count();
+    let rest = old[start..].iter().rev().zip(new[start..].iter().rev());
+    Some(start..old.len() - rest.take_while(same).count())
+}
+
+/// Whether `line`, from where a line begins, may have only markers: of quotes, headings,
+/// list items with their number and checkbox, and `[label]:`. True if in doubt.
+fn may_be_markers(line: &[char]) -> bool {
+    let mut rest = line;
+    while let Some(c) = rest.first() {
+        let len = if *c == '[' {
+            let close = rest.iter().position(|&c| c == ']');
+            close.map_or(rest.len(), |i| i + 1)
+        } else if c.is_ascii_digit() {
+            let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+            if !matches!(rest.get(digits), None | Some('.' | ')')) {
+                return false;
+            }
+            digits
+        } else if c.is_alphanumeric() {
+            return false;
+        } else {
+            1
+        };
+        rest = &rest[len..];
+    }
+    true
+}
+
+/// `comments` re-anchored to `content`: the records to append, and what became
+/// stale or orphaned. Writes nothing.
+fn reanchored(
+    mut comments: Vec<serde_json::Value>,
+    content: &str,
+    rev_id: &str,
+    notices: &mut Vec<Notice>,
+) -> (Vec<serde_json::Value>, Vec<AnchorChange>) {
     // `reanchor_all_comments` skips these too, but reports them on stderr, where
     // that can block while the store is locked.
     comments.retain(|obj| {
@@ -4099,29 +4424,28 @@ pub(crate) fn reanchor(
     });
     let updates = reanchor::reanchor_all_comments(&comments, content, rev_id);
 
-    let mut stale_count = 0;
-    let mut orphaned_count = 0;
-
-    for (updated_obj, state) in &updates {
-        match state {
-            reanchor::AnchorState::Stale => stale_count += 1,
-            reanchor::AnchorState::Orphaned => orphaned_count += 1,
-            _ => {}
+    let old_states: HashMap<&str, AnchorState> = comments
+        .iter()
+        .filter_map(|obj| Some((obj["id"].as_str()?, AnchorState::stored(obj))))
+        .collect();
+    let mut changes = Vec::new();
+    for (updated, _) in &updates {
+        let id = updated["id"].as_str().unwrap_or("?");
+        let old_state = old_states.get(id).copied();
+        let old_state = old_state.unwrap_or(AnchorState::Attached);
+        let new_state = AnchorState::stored(updated);
+        if new_state > old_state {
+            changes.push(AnchorChange {
+                id: id.to_string(),
+                obj_type: text(updated, "type").unwrap_or_default(),
+                old_state,
+                new_state,
+                exact: text(&updated["anchor"], "exact").unwrap_or_default(),
+            });
         }
-        store.append_comment(&to_storage_json(updated_obj))?;
     }
-
-    if stale_count > 0 {
-        let message =
-            format!("{stale_count} anchor(s) are STALE (the text or its surroundings changed, review recommended)");
-        notices.push(Notice::new(NoticeKind::Anchor, message));
-    }
-    if orphaned_count > 0 {
-        let message =
-            format!("{orphaned_count} anchor(s) are ORPHANED (text removed or unrecoverable)");
-        notices.push(Notice::new(NoticeKind::Anchor, message));
-    }
-    Ok(())
+    let records = updates.into_iter().map(|(updated, _)| updated).collect();
+    (records, changes)
 }
 
 /// What a comment or suggestion is about.
@@ -5968,6 +6292,313 @@ pub(crate) mod tests {
             assert_eq!((after.1, after.2), (before.1, before.2));
             assert_eq!(after.0, if meddle { "1\n\nmine\n" } else { "one\n" });
         }
+    }
+
+    /// The type, old and new state, and text of each.
+    fn changes(changes: &[AnchorChange]) -> Vec<(&str, AnchorState, AnchorState, &str)> {
+        changes
+            .iter()
+            .map(|c| {
+                (
+                    c.obj_type.as_str(),
+                    c.old_state,
+                    c.new_state,
+                    c.exact.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    /// The `anchor_changes` of a batch, which must be the same in a dry run.
+    #[track_caller]
+    fn changes_of(store: &Store, json: serde_json::Value) -> Vec<AnchorChange> {
+        let options = ApplyOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let before = state(store);
+        let dry = apply_edits(store, &edits(json.clone()), options, AGENT).unwrap();
+        assert_eq!(state(store), before);
+        let real = apply(store, json).unwrap();
+        assert_eq!(dry.value.anchor_changes, real.value.anchor_changes);
+        let count = |notices: &[Notice]| {
+            let kinds = notices.iter().map(|n| n.kind);
+            kinds.filter(|kind| *kind == NoticeKind::Anchor).count()
+        };
+        assert_eq!(count(&dry.notices), count(&real.notices));
+        assert_eq!(
+            count(&real.notices) == 0,
+            real.value.anchor_changes.is_empty()
+        );
+        real.value.anchor_changes
+    }
+
+    #[test]
+    fn edits_list_what_they_make_stale_or_orphaned() {
+        use AnchorState::{Attached, Orphaned, Stale};
+        const FOX: &str = "The quick brown fox jumps over the lazy dog.";
+        let (_dir, store) = doc(&format!("{FOX}\n\nWe launch in May.\n\nLast one.\n"));
+        let on_fox = comment(&store, quoting(FOX)).unwrap().value.id;
+        comment(&store, quoting("in May")).unwrap();
+        create_suggestion(&store, &quote("May", None), "June", None, AGENT).unwrap();
+
+        // Attached still, though it moves.
+        let moved = json!([{ "exact": "Last one.", "replacement": "The last." },
+            { "exact": "We launch", "replacement": "They will launch" }]);
+        assert_eq!(changes_of(&store, moved), []);
+        // An edit that changes nothing.
+        let same = json!([{ "exact": "in May", "replacement": "in May" }]);
+        assert_eq!(changes_of(&store, same), []);
+
+        let stale = changes_of(
+            &store,
+            json!([{ "exact": "lazy", "replacement": "sleepy" }]),
+        );
+        assert_eq!(changes(&stale), [("comment", Attached, Stale, FOX)]);
+        assert_eq!(stale[0].id, on_fox);
+
+        // What was stale already isn't listed again.
+        let rewritten = json!([
+            { "exact": "They will launch in May.", "replacement": "The release date is not set." },
+        ]);
+        let orphaned = changes_of(&store, rewritten);
+        assert_eq!(
+            changes(&orphaned),
+            [
+                ("comment", Attached, Orphaned, "in May"),
+                ("suggestion", Attached, Orphaned, "May"),
+            ]
+        );
+
+        // Nor what was orphaned, but a stale one that is orphaned now is.
+        let removed = json!([
+            { "exact": FOX.replace("lazy", "sleepy"), "replacement": "" },
+            { "exact": "The release date is not set.", "replacement": "Not yet." },
+        ]);
+        let removed = changes_of(&store, removed);
+        assert_eq!(changes(&removed), [("comment", Stale, Orphaned, FOX)]);
+    }
+
+    #[test]
+    fn the_commit_warning_names_the_first_few() {
+        let (_dir, store) = doc("a1 b2 c3 d4 e5 f6 g7\n\nzzz\n");
+        let on = ["a1", "b2", "c3", "d4", "e5", "f6", "g7"];
+        let ids = on.map(|exact| comment(&store, quoting(exact)).unwrap().value.id);
+        let outcome = commit_text(&store, "zzz\n");
+        assert_eq!(outcome.value.anchor_changes.len(), 7);
+        let [notice] = outcome.notices.as_slice() else {
+            panic!("{:?}", outcome.notices);
+        };
+        let lines: Vec<&str> = notice.message.lines().collect();
+        assert!(lines[0].starts_with("7 anchor(s) are ORPHANED"));
+        assert_eq!(lines.len(), 7);
+        for change in &outcome.value.anchor_changes[..5] {
+            assert!(ids.contains(&change.id));
+            let line = format!("  comment {} on \"{}\"", change.id, change.exact);
+            assert!(lines.contains(&line.as_str()), "{line}");
+        }
+        assert_eq!(lines[6], "  and 2 more");
+    }
+
+    /// With and without a commit. Neither the suggestion itself, nor one that it
+    /// rules out, nor what an earlier uncommitted edit does.
+    #[test]
+    fn applying_a_suggestion_lists_what_it_orphans() {
+        use AnchorState::{Attached, Orphaned};
+        for and_commit in [true, false] {
+            let (_dir, store) = doc("We launch in May.\n\nzzz\n\nqqq 123\n");
+            comment(&store, quoting("in May")).unwrap();
+            comment(&store, quoting("qqq 123")).unwrap();
+            let suggest = |exact: &str, new: &str| {
+                let made = create_suggestion(&store, &quote(exact, None), new, None, AGENT);
+                made.unwrap().value.id
+            };
+            let id = suggest("We launch in May.", "The release date is not set.");
+            let ruled_out = suggest("launch in May", "start");
+            if !and_commit {
+                fs::write(store.working_copy_path(), "We launch in May.\n\nzzz\n").unwrap();
+            }
+            let applied = apply_suggestion(&store, &id, and_commit, AGENT).unwrap();
+            assert_eq!(applied.value.not_applicable, [ruled_out]);
+            let listed = changes(&applied.value.anchor_changes);
+            assert_eq!(listed, [("comment", Attached, Orphaned, "in May")]);
+            let warnings = applied.notices.iter();
+            let warnings: Vec<_> = warnings.filter(|n| n.kind == NoticeKind::Anchor).collect();
+            assert_eq!(warnings.len(), 1);
+            let text = &warnings[0].message;
+            assert_eq!(text.contains("once this is committed"), !and_commit);
+        }
+    }
+
+    /// Leaving out the anchors that an edit can't affect gives the same as looking for
+    /// all of them.
+    #[test]
+    fn a_forecast_is_the_same_as_reanchoring_everything() {
+        for text in [
+            "Intro é\n- B\n- next one\n\nWe läunch in May 10.\n\n\
+             > Quoted text\n\n| a | b |\n|---|---|\n| c | d |\n\nWe läunch in May 10.\n",
+            "Intro\n\n1. B\n2. next\n10) last one\n\nText 1. B\n",
+            "Intro\n- [x] B\n- [ ] next\n\n[^a b]: Note\n[c]: d\n",
+            "same x\n\nsame x\n\nsame x\n\nother\n",
+            "Intro\n\n    first\n    second\nB\n\nC\n\nx B y\n",
+        ] {
+            forecast_all(text);
+            forecast_pairs(text, 500);
+        }
+    }
+
+    /// Where the words and what is between them begin in `text`, and comments all over it.
+    fn comments_all_over(text: &str) -> (Vec<usize>, Vec<serde_json::Value>) {
+        let chars: Vec<char> = text.chars().collect();
+        let is_word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
+        let bounds: Vec<usize> = (0..=chars.len())
+            .filter(|&i| i == 0 || is_word(i) != is_word(i - 1))
+            .collect();
+        let mut comments = Vec::new();
+        for (n, &start) in bounds.iter().enumerate() {
+            for &end in bounds[n + 1..].iter().take(4) {
+                comments.push(json!({
+                    "id": format!("{start}-{end}"), "type": "comment", "status": "active",
+                    "anchor": build_anchor(text, "r1", start, end),
+                }));
+            }
+        }
+        (bounds, comments)
+    }
+
+    /// Compare the two after pairs of edits, the first of them not committed either.
+    #[track_caller]
+    fn forecast_pairs(text: &str, pairs: usize) {
+        let (_, comments) = comments_all_over(text);
+        // Always the same numbers.
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut edit = |text: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            let start = below(chars.len() + 1);
+            let end = (start + below(6)).min(chars.len());
+            let new = ["", "", "x", "\n", "\n\n", " ", "B", "Other words"][below(8)];
+            let (before, after) = (&chars[..start], &chars[end..]);
+            let edited: String = before
+                .iter()
+                .copied()
+                .chain(new.chars())
+                .chain(after.iter().copied())
+                .collect();
+            canon::canonicalize(&edited)
+        };
+        for _ in 0..pairs {
+            let before = edit(text);
+            let edited = edit(&before);
+            let texts = [text, &before, &edited];
+            let expected = forecast_anchor_changes(&comments, texts, usize::MAX);
+            let changes = forecast_anchor_changes(&comments, texts, 0);
+            assert_eq!(changes, expected, "{texts:?}");
+        }
+    }
+
+    /// Compare the two for each small edit of `text`.
+    #[track_caller]
+    fn forecast_all(text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        let (bounds, comments) = comments_all_over(text);
+        let mut found = 0;
+        for (n, &start) in bounds.iter().enumerate() {
+            for &end in bounds[n..].iter().take(3) {
+                for new in ["", "x", "\n\n", "Other words"] {
+                    let edit: String = chars[..start].iter().collect();
+                    let edit = edit + new + &chars[end..].iter().collect::<String>();
+                    let edited = canon::canonicalize(&edit);
+                    let expected =
+                        reanchored(comments.clone(), &edited, UNCOMMITTED, &mut Vec::new()).1;
+                    let changes = forecast_anchor_changes(&comments, [text, text, &edited], 0);
+                    assert_eq!(changes, expected, "{edited:?}");
+                    found += changes.len();
+                }
+            }
+        }
+        assert!(found > 0);
+    }
+
+    /// With an earlier edit that isn't committed: its changes don't count, but matter.
+    #[test]
+    fn a_forecast_is_about_the_last_edit() {
+        use AnchorState::{Attached, Orphaned, Stale};
+        let forecast = |exact: &str, texts: [&str; 3]| {
+            let start = texts[0].find(exact).unwrap();
+            let anchor = build_anchor(texts[0], "r1", start, start + exact.len());
+            let comment = json!({
+                "id": "c", "type": "comment", "status": "active", "anchor": anchor,
+            });
+            let changes = forecast_anchor_changes(std::slice::from_ref(&comment), texts, 0);
+            assert_eq!(changes, uncommitted_anchor_changes(&[comment], texts));
+            let states = changes.first().map(|c| (c.old_state, c.new_state));
+            states
+        };
+        const FOX: &str = "The quick brown fox jumps over the lazy dog.";
+        let sleepy = FOX.replace("lazy", "sleepy");
+        assert_eq!(
+            forecast(FOX, [FOX, &sleepy, "None."]),
+            Some((Stale, Orphaned))
+        );
+        assert_eq!(forecast(FOX, [FOX, "None.", "Nothing."]), None);
+        // Each edit takes away one edge of the block, in either order.
+        for (item, next) in [
+            ("- ", "- "),
+            ("1. ", "2. "),
+            ("1) ", "2) "),
+            ("- [x] ", "- "),
+            ("[^a b]: ", "- "),
+        ] {
+            let committed = format!("Intro\n\n{item}B\n{next}next\n");
+            let last = "Intro B\nnext\n";
+            for before in [
+                format!("Intro B\n{next}next\n"),
+                format!("Intro\n\n{item}B\nnext\n"),
+            ] {
+                let texts = [&*committed, &*before, last];
+                assert_eq!(forecast("B", texts), Some((Attached, Stale)), "{texts:?}");
+            }
+        }
+        let text = "Intro.\n\nB\n\nTail.\n";
+        let texts = [text, text, "aaaaaaaaBa\n\nB\n\nTail.\n"];
+        assert_eq!(forecast("B", texts), Some((Attached, Stale)));
+        // Lines further above say whether an indented line is code.
+        let texts = [
+            "Intro\n\n    first\n    second\nB\n\nC\n",
+            "Intro\n\n    first\n    second\nB\nC\n",
+            "Intro\n    first\n    second\nB\nC\n",
+        ];
+        assert_eq!(forecast("B", texts), Some((Attached, Stale)));
+        // The same words are now where the last ones were.
+        let committed = "same x\n\nsame x\n\nsame x\n\nother\n";
+        let edited = "same Other wordssame x\n\nsame x\n\nother\n";
+        let mut comment = json!({ "id": "c", "type": "comment", "status": "active" });
+        comment["anchor"] = json!(build_anchor(committed, "r1", 16, 22));
+        let changes = forecast_anchor_changes(&[comment], [committed, committed, edited], 0);
+        assert_eq!(
+            super::tests::changes(&changes),
+            [("comment", Attached, Stale, "same x")]
+        );
+    }
+
+    #[test]
+    fn a_warning_shows_no_control_characters() {
+        let change = AnchorChange {
+            id: "a\u{1b}b".to_string(),
+            obj_type: "comment".to_string(),
+            old_state: AnchorState::Attached,
+            new_state: AnchorState::Stale,
+            exact: "x\u{1b}[31m\n\u{202e}y".to_string(),
+        };
+        let notices = anchor_notices(&[change], ChangeTime::Now);
+        let (_, named) = notices[0].message.split_once('\n').unwrap();
+        assert!(!named.contains(crate::terminal::is_control), "{named:?}");
     }
 
     #[test]

@@ -187,6 +187,13 @@ impl Manifest {
     }
 }
 
+/// The text of the document at `path`, as [`Manifest::check`] reads it.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    FileStat::read(path)?;
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Whether the document can be read at the moment.
 pub fn is_readable(path: &str) -> bool {
     let read = || {

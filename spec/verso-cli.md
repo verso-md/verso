@@ -59,6 +59,7 @@ The new store is laid out as spec §6.4 requires. If a file argument has an exte
 Create a new revision from the working copy. Canonicalize, compare with HEAD, create revision if different. Asset handling and commit-time warnings are in Section 15.1.
 
 **Output:** `[<rev_id_short>] <message> (as [<agent> for ]<name> <<email>>)`, with the author that the revision is recorded as, or `no changes`. If the message has several lines, the author follows the first one. When a running daemon will push the revision (see "Background sync" under `verso daemon`), also `syncing to <remote>` on stderr; when it would, but the user hasn't allowed uploads, `not syncing to <remote> until you allow it` and the command for that.
+**Anchor warnings:** Open comments and pending suggestions are re-anchored to the new revision (spec §14.9). If this makes some stale or orphaned, a warning on stderr for each of the two states says how many, and names them, each with whether it is a comment or a suggestion, its ID, and the text that it was on. Implementations MAY name only the first few of many. Those that were in that state before are not counted. `--quiet` hides these warnings.
 **Errors:** No `.verso.<stem>/` → exit 1. No message → exit 2.
 
 ## `verso status <stem>.md`
@@ -251,6 +252,8 @@ List suggestions. Default: pending only.
 
 Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Apart from the replaced text, the file SHOULD stay as it is, including its line endings and Unicode form. Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8). A stale or orphaned suggestion is refused (spec §16.2). A suggestion becomes stale when a commit or merge changes the text it replaces, makes that text part of a longer word or number, or changes the text on both sides of it (spec §14.7), or when so much around it in a table has changed that it may be in another cell (spec §14.8). If the anchored text occurs more than once in the HEAD revision, ignoring differences in whitespace and in the text around it, the anchor's position says which one to replace; the suggestion is then refused while the working copy has uncommitted changes, as they may have moved or removed it. If it occurs once, the suggestion is also refused unless it is clear that the match in the working copy is the text it was made for. Changes to other lines are normally fine, and so are changes to one side of the text, unless it is short and nothing else on its line was kept. Changing the text, copying it, or moving it past other text is not. If the working copy is exactly the HEAD revision with other suggestions applied to it, all of them, and this one, made before the first was applied, those are not uncommitted changes in this sense: the anchored text can then be located even if it occurs more than once, unless the text around it is the same too, or there is too much to compare. In a large document in which much was changed or moved, the suggestion is refused as well, because comparing the two takes too long. A line that is the same as before, between lines that are the same, counts as the same line, even if it was typed again.
 
+It warns about the other comments and suggestions that this makes stale or orphaned (see **Anchor warnings** under `verso commit`), without `--commit` too, although they only change with the next commit. Without `--commit`, implementations MAY miss some in a large document with many comments and suggestions, where looking for all of them takes too long; the commit itself MUST still report them as described there. The applied suggestion, and those that it rules out (spec §16.2), are not among them.
+
 ## `verso comment [<stem>.md] add <body> [--line <n> | --anchor <token> | --quote <text> [--occurrence <n>]]`
 
 Add a comment, anchored to the target given (see **Targets** below) or, without one, to the whole document. If the working copy has uncommitted changes, a comment with a target is refused (exit 1). `--reply-to <comment_id>` replies to a comment instead, and can't be combined with a target (spec §15.3). `--author` and `--timestamp` override who wrote it and when.
@@ -295,7 +298,7 @@ The command also fails, changing nothing (exit 1), if:
 - the document's comments can't be read;
 - another program changes the file while the edits are applied. Its change is kept.
 
-With `--dry-run`, the same checks are made, and the diff that would be committed is printed instead.
+With `--dry-run`, the same checks are made, and the diff that would be committed is printed instead. The warnings about comments and suggestions (see **Anchor warnings** under `verso commit`) are given too.
 
 **Output:** as for `verso commit`. With `--json`, an object, also with `--quiet`:
 
@@ -304,6 +307,7 @@ With `--dry-run`, the same checks are made, and the diff that would be committed
 | `committed` | Whether there is a new revision |
 | `rev_id` | The HEAD revision ID afterwards |
 | `edits` | For each edit, in the order given, `start_line` and `end_line` (1-based and inclusive) of its replacement in the new text. For a deletion, both are the line that is now where the text was |
+| `anchor_changes` | The comments and suggestions that this change makes stale or orphaned (spec §14), empty if there are none. The same with `--dry-run`. Each has `id`, `type` (`comment` or `suggestion`), `old_state` and `new_state` (`attached`, `stale` or `orphaned`), and `exact`, the text that it was on when it was last attached. One whose state stays as it was, or gets better, is left out |
 | `diff` | With `--dry-run` only, the diff |
 
 Errors are printed to stderr as text with `--json` too.
@@ -432,6 +436,8 @@ V-01 and V-03 look only at the asset paths a commit of the working copy would tr
 
 Search the working copies of documents, committed or not, and list the documents that match, best first. A document matches if its title, file name, headings, text or path has at least one of the query's words or phrases. Words are runs of letters and digits, compared ignoring case. Text in double quotes is a phrase, whose words must follow each other. Front matter isn't searched.
 
+A query that is the ID or URL of a document finds that document (see **IDs and URLs** below).
+
 By default the search covers the documents in the document index (Section 9) that are on disk and not archived. If there are none, or the index can't be read, a hint on stderr says so and nothing is found.
 
 - `--dir <path>` searches the documents under `<path>` instead: every `.verso.<stem>/` store with its `<stem>.md`, in any subdirectory except hidden ones, `node_modules` and `target`. Symlinks to directories are followed, except to one that contains `<path>`, or that is left out itself or is inside such a directory under `<path>`. The documents are not added to the document index, and later searches without `--dir` don't return them.
@@ -440,6 +446,24 @@ By default the search covers the documents in the document index (Section 9) tha
 - `--mode` selects the kind of search. `lexical` matches words. `semantic` needs an embedding provider, which isn't supported yet, so it is a usage error (exit 2). `hybrid` combines both, and without a provider is the same as `lexical`. The default is `hybrid` with a provider and `lexical` without.
 - `--reindex` builds the search index again first. `<query>` may then be omitted.
 - `--json` prints an array instead of text.
+
+**IDs and URLs.** Before searching the text, the whole query, without white space around it, is compared with the `local_id`, `doc_id` and `remote_url` of the documents in the document index:
+
+- **An ID:** documents whose `local_id` or `doc_id` is exactly the query, including case, come first. The usual text matches follow, without repeating those documents. If there are none, it is a normal search.
+- **A local URL,** `http://<host>/d/<id>[/<slug>]` with a loopback host (`localhost`, `127.0.0.0/8` or `::1`): finds the document with that `local_id`, whatever the port, as the daemon's can change. A sync server can also run on a loopback address, so share links to the same server, including its port, are found too.
+- **A share link,** `<server>/d/<doc_id>[/<slug>]`: finds the documents with that `doc_id` and server, as IDs are only unique per server. All working copies of the document are listed.
+
+The slug and query string of a URL are ignored. With `#<heading_slug>`, the section with that anchor ID is the one shown. An ID that is the same but for Unicode normalization is used only if there is no exact one. The heading can also be one in raw HTML (`<h2 id="custom">`). Its section ends before the next heading of either kind, its excerpt starts with the heading's own text, and `heading` in `--json` has the Markdown headings leading to it. If there is no such heading, or no fragment, the result shows the start of the document.
+
+A URL of this form is not searched as text, with one exception: other sites have such URLs below a path, such as `https://docs.google.com/document/d/<id>/edit`. So if no document is found, and the server's URL has a path and isn't that of any document in the document index, the URL is searched as text.
+
+Otherwise, if no document is found, stdout is empty (`[]` with `--json`), the exit code is 0, and a note on stderr says that no document on this machine is known to have the URL, and for a share link, that `verso pull <url>` gets it. A document that isn't in the document index, such as one in a new clone, isn't known by its share link, even if it is under `--dir <path>`. If it is only outside of `--dir <path>`, the note says where it is. If the document index can't be read, a warning says that instead.
+
+Any other URL is searched as text.
+
+Archived documents are found by ID or URL, though not by text. `--dir` and `--limit` apply as usual.
+
+`verso serve` can use IDs that aren't in the document index because it derives them from the document's path. If no stored ID matches an ID or local URL, it is compared with the derived ID of each document in the index, or of each one under `--dir`. The different ID that `verso serve` picks when two of them collide isn't found.
 
 **Ranking.** A match in the title counts most, then the file name, headings, and text or path. When a word was matched with typos, documents that match more of the query's words come first, and among those with equally many, ones that match more of them exactly. A word that is in more than half of the searched documents, and in more of them than any misspelled word, only decides between documents that are otherwise equal in this. Sections of a document are ordered in the same way, where a word can also be this common among the sections of that document. So `the daemn` lists documents that contain "daemon" before those that only contain "the".
 
@@ -460,16 +484,17 @@ If only the title, file name, path or a heading matched, the line is where the d
 | `path` | Absolute path of the `.md` file |
 | `slug` | Its file name without `.md` |
 | `title` | The first level-1 heading, or else the slug |
+| `local_id` | The document's ID on this machine, as in the daemon's `/d/<local_id>` URLs, or `null` if it isn't in the document index. It means nothing on other machines: `doc_id` is the ID for sharing |
 | `doc_id` | The document's ID on its server according to the document index, or `null` |
-| `score` | A number for comparing results of the same search. The order of the array can differ from it when a word was matched with typos |
-| `match_kind` | `lexical`. `semantic` and `hybrid` are reserved |
-| `sections` | The best matching section, then at most two more |
+| `score` | A number for comparing results of the same search. The order of the array can differ from it when a word was matched with typos. `null` for a document found by its ID or URL |
+| `match_kind` | `address` for a document found by its ID or URL, otherwise `lexical`. `semantic` and `hybrid` are reserved |
+| `sections` | The best matching section, then at most two more. For an `address` match, only the section that the URL links to, or the start of the document |
 
 Each section has `heading` (the headings leading to it, joined with ` > `, without the title; empty for text directly under the title), `heading_slug` (the heading's anchor ID, or `null`), `line_start` and `line_end` (1-based and inclusive, in the file), and `snippet` (the excerpt, on one line).
 
 **The search index.** Each search first updates the index in the state directory's `search/` for files that changed or are gone. It is only a cache: it can be deleted at any time, and a damaged one is built again. On Unix, implementations MUST make the directory accessible only to the user, as it holds the text of the documents. If it is up to date, other searches at the same time make no difference. Otherwise, if another process is updating it and isn't done within a moment, the search uses its last complete state, with a note on stderr, and `--reindex` without a query fails. If that state has none of the searched documents, or there is none yet, the search waits for the other process instead, with a note on stderr if that takes more than a second, but fails if that takes too long (30 seconds).
 
-**Errors:** The search index can't be read or written (the message names the directory to delete), another process takes too long to update it, or `<path>` isn't a directory that can be read → exit 1. Invalid option value, or `--mode semantic` → exit 2. A subdirectory or document that can't be read, or a document that isn't a regular file, such as a named pipe, is a warning, and results for the document, or the documents in the subdirectory that were indexed before, are from when they last could be read.
+**Errors:** The search index can't be read or written (the message names the directory to delete), another process takes too long to update it, or `<path>` isn't a directory that can be read → exit 1. If a document was found by its ID, a problem with the search index is only a warning, unless `--reindex` is given: the document is listed, without text matches. Invalid option value, or `--mode semantic` → exit 2. A subdirectory or document that can't be read, or a document that isn't a regular file, such as a named pipe, is a warning, and results for the document, or the documents in the subdirectory that were indexed before, are from when they last could be read.
 
 ## `verso search --status [--dir <path>]`
 
@@ -541,7 +566,7 @@ The [document API](api/README.md) is a draft, and only its queries are there so 
 - **`syncDocument(docId)`** syncs a document with its remote, as `verso daemon sync` does, and returns the outcome: its `state` (`SYNCED`, `REMOTE_AHEAD` or `CONFLICT`, with a `message` saying why for the last two), what happened to `head` (`headChange`: `UNCHANGED`, `FAST_FORWARD` or `MERGE`), whether it `pushed`, whether something is `unpushed` because of `auto_push = false` or `held` for lack of consent to uploads, how many overlapping edits and asset files a merge settled by last-writer-wins (`lwwCount`, `assetConflictCount`), the revisions that hold the discarded text (`discardedText`: for each merge that discarded any, `revId`, `lwwCount`, and `wholeDocument`, true when the other side's whole document was kept, spec §8.2.1), `assetRestoreError` if the current revision's asset files couldn't all be written (the next sync tries again), and how many of the remote's comments and suggestions were held back (`heldBackReviewCount`) until a sync can bring in its revisions. It fails if the remote can't be reached or may not be contacted, or the document is excluded. Each document's `syncState` in `documents` is the state its last completed sync left it in, `syncing` is whether one is running, `syncError` is why the last try to sync it or check its remote failed (null once one succeeds), and **`documentSync(docId)`** returns that sync's outcome; a sync that fails changes neither `syncState` nor `documentSync`, though it may have merged before failing. Both are null until a document is synced, and the daemon forgets them when it stops.
 - **`syncAll`** starts syncing every Active document, checks the Cold ones, and returns `true` without waiting for them.
 - **`setDocumentSyncExcluded(docId, excluded)`** does what `verso daemon exclude` and `include` do, and returns the document. It fails if the document's store is missing.
-- **`setDocumentPinned(docId, pinned)`** keeps a document with a remote Active however long ago it was used, or stops that. **`setDocumentArchived(docId, archived)`** archives a document, which also leaves it out of `verso search`, or brings it back. Both set a flag in the index, so they last across restarts, and return the document. Neither changes `[daemon] pinned`: a document pinned there stays so, and the home page shows it as pinned by config and doesn't offer to unpin it.
+- **`setDocumentPinned(docId, pinned)`** keeps a document with a remote Active however long ago it was used, or stops that. **`setDocumentArchived(docId, archived)`** archives a document, which also leaves it out of the text matches of `verso search`, or brings it back. Both set a flag in the index, so they last across restarts, and return the document. Neither changes `[daemon] pinned`: a document pinned there stays so, and the home page shows it as pinned by config and doesn't offer to unpin it.
 - **`relocateDocument(docId, path)`** records that the files of a `MISSING` document are now at `path`, as `verso daemon relocate` does. `path` MUST be absolute or start with `~/` (on Windows also `~\`). The document keeps its `id`, so links to it still work, and its flags. It fails, changing nothing, if the document isn't missing, if there is no verso document at `path`, or if the index has `path` as another document. (Forget that one first to replace it.) With only a browser session, not the token, it also fails unless the document at `path` has a remote with the `remote_url` and `doc_id` that the index has for the missing one, which a document that was never shared doesn't have. And the `.md` file and the store there MUST NOT be symlinks, and on Unix they and their directory MUST belong to the owner of the state directory, because anyone could put that `remote_url` and `doc_id` in a config. The error is then the same whatever is at `path`, so that it tells nothing about other files, and names the `verso daemon relocate` command to run instead. This holds with `--no-auth` too.
 - **`forgetDocument(docId)`** removes a document from the index and returns `true`. Its page stops working. When a command records the document again, it gets a new `id`, and none of its former flags: an exclusion that only the index had, as older versions set it, is lost too.
 - None of these four changes the `.md` file or its `.verso.<stem>/` directory.
@@ -593,7 +618,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
 | `list_annotations` | `path`, `include_closed?` | `head`, `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
 | `edit` | `path`, `edits`, `message?`, `base?`, `dry_run?` | As `verso apply --json`: all `edits` are committed as one revision, or none are |
-| `accept` | `path`, `id` | Applies a pending suggestion and commits it. `suggestion`, `committed` and `rev_id` as for `edit`, and `not_applicable`, the IDs of the pending suggestions it ruled out (spec §16.2) |
+| `accept` | `path`, `id` | Applies a pending suggestion and commits it. `suggestion`, `committed` and `rev_id` as for `edit`, `not_applicable`, the IDs of the pending suggestions it ruled out (spec §16.2), and `anchor_changes` as for `edit`, without the accepted suggestion and those it ruled out |
 | `reject` | `path`, `id`, `reason?` | The rejected suggestion, as `verso suggest reject` |
 | `resolve` | `path`, `id` | The resolved comment, as `verso comment resolve`. `id` MUST be that of a thread's first comment: for a reply, the call fails with `invalid_input` and names the first comment |
 | `log` | `path`, `limit?` | `revisions`, in the order of `verso log`, each with `rev_id`, `parents`, `author`, `created_at` and `message` if it has one, or, if it can't be read, `rev_id` and `error`. `remaining_revisions` is how many were left out |
