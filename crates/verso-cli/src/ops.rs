@@ -2897,9 +2897,6 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
         if text.is_some() && md_existed {
             fail!(AlreadyExists, "{} already exists", path.display());
         }
-        // Innermost first, as they have to be removed.
-        let new_dirs: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
-
         let mut made = Made::default();
         let result = init_document(&dir, &stem, text, by, notices, &mut made);
         let (store, rev_id, author, undisturbed) = match result {
@@ -2926,7 +2923,7 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
                     }
                 }
                 // Fails for one that has something in it by now, as it should.
-                for dir in new_dirs {
+                for dir in made.dirs.iter().rev() {
                     let _ = fs::remove_dir(dir);
                 }
                 return Err(e);
@@ -2947,10 +2944,30 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
 /// What [`new_document`] made so far, to be removed if it fails.
 #[derive(Default)]
 struct Made {
+    /// The directories, outermost first. Not those that were there already.
+    dirs: Vec<PathBuf>,
     /// The store. Not one that another command put there.
     store: bool,
     /// The file, with the text that it was last given.
     file: Option<String>,
+}
+
+/// `fs::create_dir_all`, adding each directory that this call made to `made`.
+fn create_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+    for dir in missing.into_iter().rev() {
+        #[cfg(test)]
+        tests::before_new_dir(dir);
+        match fs::create_dir(dir) {
+            Ok(()) => made.push(dir.to_path_buf()),
+            // Another program was first.
+            Err(_) if dir.is_dir() => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create {}", dir.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The directory, as an absolute path, and the stem of the document that
@@ -3013,7 +3030,7 @@ fn init_document(
 ) -> Result<(Store, String, String, bool)> {
     let verso_dir = dir.join(format!(".verso.{stem}"));
     let path = dir.join(format!("{stem}.md"));
-    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    create_dirs(dir, &mut made.dirs)?;
     // `Store::init` would create it too, but could empty one that another program
     // writes just then.
     match fs::File::create_new(&path) {
@@ -3082,9 +3099,13 @@ fn init_document(
         created_at: now_iso8601(),
         session: None,
     })?;
-    let undisturbed = canonicalize_working_copy(&store, &seen, &canonical)?;
-    // Text that was there by now is another program's.
-    if undisturbed && seen.is_empty() && made.file.is_some() {
+    let (undisturbed, wrote) = match replace_working_copy_if_different(&store, &seen, &canonical) {
+        Ok(wrote) => (true, wrote),
+        Err(e) if is_working_copy_changed(&e) => (false, false),
+        Err(e) => return Err(e),
+    };
+    // Text that was there by now is another program's, even if it is the same.
+    if wrote && seen.is_empty() && made.file.is_some() {
         made.file = Some(canonical);
     }
     store.write_head(&rev_id)?;
@@ -5290,6 +5311,41 @@ pub(crate) mod tests {
         assert!(!dir.path().join(".verso.new").exists());
     }
 
+    std::thread_local! {
+        /// A directory that another program makes just before a new document's is.
+        static MAKE_BEFORE_NEW_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_new_dir(dir: &Path) {
+        if MAKE_BEFORE_NEW_DIR.with_borrow(|made| made.as_deref() == Some(dir)) {
+            fs::create_dir(dir).unwrap();
+        }
+    }
+
+    /// Only the directories that it made itself are removed.
+    #[test]
+    fn a_failed_creation_keeps_directories_of_others() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fails once the directories are there.
+        let by = By {
+            author: Some("malformed"),
+            ..By::default()
+        };
+        let archive = dir.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        let file = dir.path().join("scratch/../archive/memo.md");
+        new_document(&file, Some("Hi"), by).unwrap_err();
+        assert!(!dir.path().join("scratch").exists());
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 0);
+
+        MAKE_BEFORE_NEW_DIR.set(Some(dir.path().join("a/theirs")));
+        let file = dir.path().join("a/theirs/ours/memo.md");
+        new_document(&file, Some("Hi"), by).unwrap_err();
+        MAKE_BEFORE_NEW_DIR.set(None);
+        let theirs = dir.path().join("a/theirs");
+        assert_eq!(fs::read_dir(&theirs).unwrap().count(), 0);
+    }
+
     /// Without `text`, that is adopted, but still not deleted if a later step fails.
     #[cfg(unix)]
     #[test]
@@ -5316,7 +5372,8 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_creation_keeps_a_file_written_meanwhile() {
         let dir = tempfile::tempdir().unwrap();
-        for theirs in [true, false] {
+        // Also the same text as is to be written.
+        for theirs in [Some("theirs\n"), Some("ours\n"), None] {
             let file = dir.path().join("sub/new.md");
             let by = By {
                 author: Some("Bot <bot@example.com>"),
@@ -5327,14 +5384,14 @@ pub(crate) mod tests {
                 let head = store.verso_dir().join("HEAD");
                 fs::remove_file(&head).unwrap();
                 fs::create_dir_all(head.join("x")).unwrap();
-                if theirs {
-                    fs::write(store.working_copy_path(), "theirs\n").unwrap();
+                if let Some(theirs) = theirs {
+                    fs::write(store.working_copy_path(), theirs).unwrap();
                 }
             });
             new_document(&file, Some("ours"), by).unwrap_err();
             assert!(!dir.path().join("sub/.verso.new").exists());
-            if theirs {
-                assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
+            if let Some(theirs) = theirs {
+                assert_eq!(fs::read_to_string(&file).unwrap(), theirs);
                 fs::remove_dir_all(dir.path().join("sub")).unwrap();
             } else {
                 assert!(!dir.path().join("sub").exists());
