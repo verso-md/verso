@@ -2867,8 +2867,9 @@ pub(crate) struct NewDocument {
     pub(crate) created: bool,
     /// Who the revision is by, as shown to people.
     pub(crate) author: String,
-    /// As in [`Commit`]. Only for the CLI's text output.
-    #[serde(skip)]
+    /// Another program changed or deleted the file meanwhile, so it isn't as in
+    /// the revision. As in [`Commit`].
+    #[serde(rename = "modified")]
     pub(crate) changed_meanwhile: bool,
 }
 
@@ -2899,10 +2900,8 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
         // Innermost first, as they have to be removed.
         let new_dirs: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
 
-        // Whether the store is one that this call made. Never roll back another,
-        // also if another command created it just now.
-        let mut is_ours = false;
-        let result = init_document(&dir, &stem, text, by, notices, &mut is_ours);
+        let mut made = Made::default();
+        let result = init_document(&dir, &stem, text, by, notices, &mut made);
         let (store, rev_id, author, undisturbed) = match result {
             Ok(done) => done,
             Err(e) => {
@@ -2916,9 +2915,13 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
                         }
                     }
                 };
-                if is_ours {
+                if made.store {
                     remove(&verso_dir, fs::remove_dir_all(&verso_dir));
-                    if !md_existed && holds_only(&path, text.unwrap_or_default()) {
+                }
+                // Not if another command's store has taken it over, or another
+                // program has written to it.
+                if let Some(held) = made.file.filter(|_| !verso_dir.exists()) {
+                    if fs::read(&path).is_ok_and(|now| now == held.as_bytes()) {
                         remove(&path, fs::remove_file(&path));
                     }
                 }
@@ -2933,11 +2936,21 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
         Ok(NewDocument {
             path,
             rev_id,
-            created: !adopting,
+            // A dangling link's target is new too.
+            created: made.file.is_some() || (md_existed && !adopting),
             author,
             changed_meanwhile: !undisturbed,
         })
     })
+}
+
+/// What [`new_document`] made so far, to be removed if it fails.
+#[derive(Default)]
+struct Made {
+    /// The store. Not one that another command put there.
+    store: bool,
+    /// The file, with the text that it was last given.
+    file: Option<String>,
 }
 
 /// The directory, as an absolute path, and the stem of the document that
@@ -2969,17 +2982,30 @@ fn new_document_place(file: &Path) -> Result<(PathBuf, String)> {
 }
 
 /// Make the store of [`new_document`] and its first revision. Returns the store,
-/// the revision's ID and author, and whether the file is as recorded. Sets
-/// `is_ours` while the store is one to remove if this fails.
+/// the revision's ID and author, and whether the file is as recorded.
 fn init_document(
     dir: &Path,
     stem: &str,
     text: Option<&str>,
     by: By,
     notices: &mut Vec<Notice>,
-    is_ours: &mut bool,
+    made: &mut Made,
 ) -> Result<(Store, String, String, bool)> {
     let verso_dir = dir.join(format!(".verso.{stem}"));
+    let path = dir.join(format!("{stem}.md"));
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    // `Store::init` would create it too, but could empty one that another program
+    // writes just then.
+    match fs::File::create_new(&path) {
+        Ok(_) => made.file = Some(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to create {}", path.display()));
+        }
+    }
+    if text.is_some() && made.file.is_none() {
+        fail!(AlreadyExists, "{} already exists", path.display());
+    }
     let store = Store::init(dir, stem).map_err(|e| {
         // Another command was first.
         if verso_dir.exists() {
@@ -2988,13 +3014,13 @@ fn init_document(
             e
         }
     })?;
-    *is_ours = true;
+    made.store = true;
     #[cfg(test)]
     crate::cli::tests::before_new_locks(&store);
     let guard = store.lock()?;
     // Until it was locked, `unpack --force` could replace it.
     if store.read_head()?.is_some() {
-        *is_ours = false;
+        made.store = false;
         fail!(
             AlreadyExists,
             "{} was just changed by another command",
@@ -3005,8 +3031,8 @@ fn init_document(
     if text.is_some() && !seen.is_empty() {
         fail!(
             AlreadyExists,
-            "{} was just created by another program",
-            store.working_copy_path().display()
+            "{} was just written by another program",
+            path.display()
         );
     }
     let canonical = canon::canonicalize(text.unwrap_or(&seen));
@@ -3037,17 +3063,12 @@ fn init_document(
         session: None,
     })?;
     let undisturbed = canonicalize_working_copy(&store, &seen, &canonical)?;
+    if undisturbed && made.file.is_some() {
+        made.file = Some(canonical);
+    }
     store.write_head(&rev_id)?;
     drop(guard);
     Ok((store, rev_id, author, undisturbed))
-}
-
-/// Whether the file is empty or has just `text`, so that nothing of another
-/// program's is lost with it.
-fn holds_only(path: &Path, text: &str) -> bool {
-    fs::read_to_string(path).is_ok_and(|held| {
-        held.is_empty() || canon::canonicalize(&held) == canon::canonicalize(text)
-    })
 }
 
 /// What a commit did.
@@ -5230,6 +5251,22 @@ pub(crate) mod tests {
         let store = open(&file).unwrap();
         let rev = store.read_revision(&new.rev_id).unwrap();
         assert_eq!(store.read_object(&rev.content_hash).unwrap(), b"ours\n");
+    }
+
+    /// Not even if it is the same text, which it may have been told to write too.
+    #[test]
+    fn a_file_written_just_before_the_store_is_locked_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.md");
+        let by = By {
+            author: Some("Bot <bot@example.com>"),
+            ..By::default()
+        };
+        crate::cli::tests::write_before_new_locks("same\n");
+        let error = new_document(&file, Some("same\n"), by).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "same\n");
+        assert!(!dir.path().join(".verso.new").exists());
     }
 
     /// Rolling back doesn't delete what another program wrote.

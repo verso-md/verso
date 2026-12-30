@@ -1148,6 +1148,7 @@ fn create_writes_a_new_document() {
     assert!(path.is_absolute());
     assert!(path.ends_with("memos/2026/memo.md"), "{created}");
     assert_eq!(created["created"], true);
+    assert_eq!(created["modified"], false);
     assert_eq!(created["author"], "claude for Git User <git@example.com>");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Memo\n\nHéllo\n");
 
@@ -1182,9 +1183,9 @@ fn create_tracks_an_existing_file_but_never_overwrites_it() {
     let file = env.tmp.path().join("notes.md");
     std::fs::write(&file, "# Notes\n").unwrap();
     let mut client = env.serve(&[]);
-    for text in ["Other", ""] {
+    for (text, code) in [("Other", "already_exists"), (" ", "invalid_input")] {
         let error = client.err("create", json!({ "path": "notes.md", "text": text }));
-        assert_eq!(error["code"], "already_exists", "{error}");
+        assert_eq!(error["code"], code, "{error}");
         assert_eq!(made_files(&env), ["notes.md"]);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Notes\n");
     }
@@ -1255,10 +1256,13 @@ fn create_refuses_paths_it_cannot_mean() {
         ".md",
         "~/memo.md",
         "https://verso.example/d/abc.md",
+        "file:///tmp/memo.md",
     ] {
         let error = client.err("create", json!({ "path": path, "text": "Hi" }));
         assert_eq!(error["code"], "invalid_input", "{path:?}: {error}");
     }
+    let error = client.err("create", json!({ "path": "empty.md", "text": "\n" }));
+    assert_eq!(error["code"], "invalid_input", "{error}");
     // Most likely a mistake in the path.
     let error = client.err("create", json!({ "path": "missing.md" }));
     assert_eq!(error["code"], "invalid_input", "{error}");

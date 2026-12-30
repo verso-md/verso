@@ -204,7 +204,8 @@ const TOOLS: &[ToolDef] = &[
             is already at `path`, keeping its text. Never overwrites: fails if there is already \
             a document, or with `text`, a file. Makes missing directories. The result has the \
             absolute `path`: tell the user where the document is. It stays on this machine until \
-            someone runs `verso share` or `verso push`, which is for the user to ask for.",
+            someone runs `verso share` or `verso push`, which is for the user to ask for. If \
+            `modified` is true, another program changed the file meanwhile: `read` it.",
         effect: Effect::Adds,
         schema: schema::<CreateArgs>,
         call: |server, args| server.create(parse(args)?),
@@ -628,12 +629,20 @@ impl Server {
 
     fn create(&self, args: CreateArgs) -> ToolResult {
         let path = Path::new(&args.path);
-        if crate::cli::is_verso_url(&args.path) || path.extension().is_none_or(|ext| ext != "md") {
+        // As a path, a URL would become directories.
+        if args.path.contains("://") || path.extension().is_none_or(|ext| ext != "md") {
             return Err(invalid("`path` must be that of a .md file"));
         }
         // It would become a directory of that name.
         if path.starts_with("~") {
             return Err(invalid("`~` isn't expanded: pass an absolute `path`"));
+        }
+        if args
+            .text
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(invalid("`text` is empty"));
         }
         // An empty document is hardly what was meant.
         if args.text.is_none() && !path.exists() {

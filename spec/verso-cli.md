@@ -587,7 +587,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | Tool | Arguments | Result |
 |------|-----------|--------|
 | `guide` | `topic?` | The text of `verso guide <topic>`, or the list of topics |
-| `create` | `path`, `text?` | `path` (absolute), `rev_id`, `created` (false if the file was there already) and `author` of a new document, made as `verso new` does. With `text`, that is the text of a new file. Without, the existing file at `path` is tracked |
+| `create` | `path`, `text?` | `path` (absolute), `rev_id`, `created` (false if the file was there already), `modified` (true if another program changed the file meanwhile, so that it isn't as in the revision) and `author` of a new document, made as `verso new` does. With `text`, that is the text of a new file. Without, the existing file at `path` is tracked |
 | `read` | `path`, `offset?`, `limit?`, `max_block_chars?`, `grep?` | As `verso read --json`, with `remaining_blocks` (how many blocks follow) and, if there are any, `next_offset` (the `offset` that continues) |
 | `status` | `path` | `head`, `modified` (whether the text has uncommitted changes, as in `read`), `open_comments` (unresolved threads) and `pending_suggestions` |
 | `comment` | `path`, `text`, and at most one of `anchor`, `exact` and `reply_to` | The new comment |
@@ -599,7 +599,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `resolve` | `path`, `id` | The resolved comment, as `verso comment resolve`. `id` MUST be that of a thread's first comment: for a reply, the call fails with `invalid_input` and names the first comment |
 | `log` | `path`, `limit?` | `revisions`, in the order of `verso log`, each with `rev_id`, `parents`, `author`, `created_at` and `message` if it has one, or, if it can't be read, `rev_id` and `error`. `remaining_revisions` is how many were left out |
 
-- `create` MUST NOT replace a file or a store: it fails with `already_exists` if the document has a store, or, with `text`, if there is a file. Without `text`, it fails with `invalid_input` if there is no file. If it fails, also for lack of an author, it MUST leave no store, file or directory of its own behind. `path` MUST end in `.md`, can't be a share URL, and MUST NOT start with a `~` directory, which isn't expanded.
+- `create` MUST NOT replace a file or a store: it fails with `already_exists` if the document has a store, or, with `text`, if there is a file. Without `text`, it fails with `invalid_input` if there is no file. If it fails, also for lack of an author, it MUST leave no store, file or directory of its own behind. `path` MUST end in `.md`, can't be a URL, and MUST NOT start with a `~` directory, which isn't expanded.
 - Of the tools for existing documents, only `edit` and `accept` change the `.md` file or create a revision. They MUST fail, changing nothing, if the working copy or an asset it refers to has uncommitted changes, or if another program changes the file meanwhile. `comment`, `suggest`, `reject` and `resolve` write only to the document's store and the document index, and the other tools write nothing.
 - In the tool annotations, `readOnlyHint` is true for the tools that write nothing, and `destructiveHint` for `edit`, `accept`, `reject` and `resolve`, which do more than add something, so that clients can ask for approval.
 - The server doesn't push. A running daemon that syncs the document pushes what the tools write, as for other commands, unless `auto_push = false`.

@@ -12,10 +12,9 @@ use crate::error_code::ErrorCode;
 use crate::heading_links;
 use crate::index;
 use crate::ops::{
-    self, asset_scope, canonicalize_working_copy, collect_commit_assets,
-    format_contributor_display, format_contributor_record, replace_working_copy,
-    resolve_asset_file, write_commit_asset_blobs, AnchorState, AnchorTarget, LogEntry, Notice,
-    NoticeKind,
+    self, asset_scope, collect_commit_assets, format_contributor_display,
+    format_contributor_record, replace_working_copy, resolve_asset_file, write_commit_asset_blobs,
+    AnchorState, AnchorTarget, LogEntry, Notice, NoticeKind,
 };
 use crate::remote_api::{self, Operation};
 use crate::search::{self, command::SearchArgs};
@@ -1914,14 +1913,6 @@ fn open_document(file: &Path) -> Result<Store> {
     ops::open(file).map_err(|e| e.cause)
 }
 
-/// [`ops::ensure_contributor`] for this command's agent, showing any notice.
-fn ensure_contributor_in_config(store: &Store) -> Result<(String, String, String)> {
-    let mut notices = Vec::new();
-    let result = ops::ensure_contributor(store, current_agent(), &mut notices);
-    show_notices(&notices, false);
-    result
-}
-
 fn cmd_new(file: &Path, quiet: bool) -> Result<()> {
     // Reject non-.md extensions per CLI reference §4 (`verso new`).
     if let Some(ext) = file.extension().filter(|ext| *ext != "md") {
@@ -1980,7 +1971,7 @@ pub(crate) fn commit_collected_assets(
 }
 
 /// The note for a file that changed while `doing` recorded a revision of it
-/// (see [`canonicalize_working_copy`]). A deletion counts as a change.
+/// (see [`ops::canonicalize_working_copy`]). A deletion counts as a change.
 fn changed_meanwhile_note(file: &Path, doing: &str) -> String {
     let outcome = if file.exists() {
         "the newer text is kept there, uncommitted"
@@ -11705,6 +11696,10 @@ pub(crate) mod tests {
         assert_eq!(count(), before, "nothing new is left behind");
     }
 
+    fn ensure_contributor_in_config(store: &Store) -> Result<(String, String, String)> {
+        ops::ensure_contributor(store, current_agent(), &mut Vec::new())
+    }
+
     std::thread_local! {
         /// A bundle that is unpacked over the store a `new` on this thread has
         /// just created, before that is locked.
@@ -11712,7 +11707,20 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
+    std::thread_local! {
+        /// Text that another program writes to the file at that moment.
+        static WRITE_BEFORE_NEW_LOCKS: std::cell::RefCell<Option<&'static str>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn write_before_new_locks(text: &'static str) {
+        WRITE_BEFORE_NEW_LOCKS.set(Some(text));
+    }
+
     pub(crate) fn before_new_locks(store: &Store) {
+        if let Some(text) = WRITE_BEFORE_NEW_LOCKS.take() {
+            fs::write(store.working_copy_path(), text).unwrap();
+        }
         if let Some(bundle) = UNPACK_OVER_NEW.take() {
             assert_eq!(bundle.parent().unwrap(), store.root);
             cmd_unpack(bundle, true, true).unwrap();
