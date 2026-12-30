@@ -788,6 +788,11 @@ fn a_document_link_does_not_lead_to_another_file() {
     let output = String::from_utf8(output.unwrap().stdout).unwrap();
     assert!(output.contains("is a symbolic link to"), "{output}");
     assert!(!output.contains("hushed"), "{output}");
+    // By its link, a document is read without the search index.
+    let (found, warnings) = env.ok("alice", &["search", &server.link()]);
+    assert!(found.contains("notes.md"), "{found}");
+    assert!(!found.contains("hushed"), "{found}");
+    assert!(warnings.contains("could not read"), "{warnings}");
 
     env.write("alice/.dotfiles/elsewhere.md", "# Notes\n");
     link("alice/verso/notes.md", "../.dotfiles/elsewhere.md");

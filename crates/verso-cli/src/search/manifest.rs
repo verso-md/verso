@@ -189,6 +189,7 @@ impl Manifest {
 
 /// The text of the document at `path`, as [`Manifest::check`] reads it.
 pub fn read_text(path: &Path) -> std::io::Result<String> {
+    verso_core::store::check_working_copy_link(path).map_err(Error::other)?;
     FileStat::read(path)?;
     let bytes = std::fs::read(path)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
