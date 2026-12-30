@@ -59,6 +59,7 @@ The new store is laid out as spec §6.4 requires. If a file argument has an exte
 Create a new revision from the working copy. Canonicalize, compare with HEAD, create revision if different. Asset handling and commit-time warnings are in Section 15.1.
 
 **Output:** `[<rev_id_short>] <message> (as [<agent> for ]<name> <<email>>)`, with the author that the revision is recorded as, or `no changes`. If the message has several lines, the author follows the first one. When a running daemon will push the revision (see "Background sync" under `verso daemon`), also `syncing to <remote>` on stderr; when it would, but the user hasn't allowed uploads, `not syncing to <remote> until you allow it` and the command for that.
+**Anchor warnings:** Open comments and pending suggestions are re-anchored to the new revision (spec §14.9). If this makes some stale or orphaned, a warning on stderr for each of the two states says how many, and names them, each with whether it is a comment or a suggestion, its ID, and the text that it was on. Implementations MAY name only the first few of many. Those that were in that state before are not counted. `--quiet` hides these warnings.
 **Errors:** No `.verso.<stem>/` → exit 1. No message → exit 2.
 
 ## `verso status <stem>.md`
@@ -251,6 +252,8 @@ List suggestions. Default: pending only.
 
 Apply a suggestion to the working copy. Does NOT auto-commit unless `--commit` is given: otherwise the user MUST run `verso commit` separately (spec §16.2). Apart from the replaced text, the file SHOULD stay as it is, including its line endings and Unicode form. Records the current author as `accepted_by` (spec §16.1), so it fails without changing anything when no author can be resolved (Section 8). A stale or orphaned suggestion is refused (spec §16.2). A suggestion becomes stale when a commit or merge changes the text it replaces, makes that text part of a longer word or number, or changes the text on both sides of it (spec §14.7), or when so much around it in a table has changed that it may be in another cell (spec §14.8). If the anchored text occurs more than once in the HEAD revision, ignoring differences in whitespace and in the text around it, the anchor's position says which one to replace; the suggestion is then refused while the working copy has uncommitted changes, as they may have moved or removed it. If it occurs once, the suggestion is also refused unless it is clear that the match in the working copy is the text it was made for. Changes to other lines are normally fine, and so are changes to one side of the text, unless it is short and nothing else on its line was kept. Changing the text, copying it, or moving it past other text is not. If the working copy is exactly the HEAD revision with other suggestions applied to it, all of them, and this one, made before the first was applied, those are not uncommitted changes in this sense: the anchored text can then be located even if it occurs more than once, unless the text around it is the same too, or there is too much to compare. In a large document in which much was changed or moved, the suggestion is refused as well, because comparing the two takes too long. A line that is the same as before, between lines that are the same, counts as the same line, even if it was typed again.
 
+It warns about the other comments and suggestions that this makes stale or orphaned (see **Anchor warnings** under `verso commit`), without `--commit` too, although they only change with the next commit. The applied suggestion, and those that it rules out (spec §16.2), are not among them.
+
 ## `verso comment [<stem>.md] add <body> [--line <n> | --anchor <token> | --quote <text> [--occurrence <n>]]`
 
 Add a comment, anchored to the target given (see **Targets** below) or, without one, to the whole document. If the working copy has uncommitted changes, a comment with a target is refused (exit 1). `--reply-to <comment_id>` replies to a comment instead, and can't be combined with a target (spec §15.3). `--author` and `--timestamp` override who wrote it and when.
@@ -295,7 +298,7 @@ The command also fails, changing nothing (exit 1), if:
 - the document's comments can't be read;
 - another program changes the file while the edits are applied. Its change is kept.
 
-With `--dry-run`, the same checks are made, and the diff that would be committed is printed instead.
+With `--dry-run`, the same checks are made, and the diff that would be committed is printed instead. The warnings about comments and suggestions (see **Anchor warnings** under `verso commit`) are given too.
 
 **Output:** as for `verso commit`. With `--json`, an object, also with `--quiet`:
 
@@ -304,6 +307,7 @@ With `--dry-run`, the same checks are made, and the diff that would be committed
 | `committed` | Whether there is a new revision |
 | `rev_id` | The HEAD revision ID afterwards |
 | `edits` | For each edit, in the order given, `start_line` and `end_line` (1-based and inclusive) of its replacement in the new text. For a deletion, both are the line that is now where the text was |
+| `anchor_changes` | The comments and suggestions that this change makes stale or orphaned (spec §14), empty if there are none. The same with `--dry-run`. Each has `id`, `type` (`comment` or `suggestion`), `old_state` and `new_state` (`attached`, `stale` or `orphaned`), and `exact`, the text that it was on when it was last attached. One whose state stays as it was, or gets better, is left out |
 | `diff` | With `--dry-run` only, the diff |
 
 Errors are printed to stderr as text with `--json` too.
@@ -593,7 +597,7 @@ Run an MCP (Model Context Protocol) server on stdin and stdout until stdin is cl
 | `suggest` | `path`, `replacement`, and one of `anchor` and `exact` | The new suggestion. An empty `replacement` suggests a deletion |
 | `list_annotations` | `path`, `include_closed?` | `head`, `threads`, each a comment with its `replies`, and `suggestions`. Without `include_closed`, only unresolved threads, active replies and pending suggestions. A reply whose thread is missing is a thread of its own, here and in `open_comments` |
 | `edit` | `path`, `edits`, `message?`, `base?`, `dry_run?` | As `verso apply --json`: all `edits` are committed as one revision, or none are |
-| `accept` | `path`, `id` | Applies a pending suggestion and commits it. `suggestion`, `committed` and `rev_id` as for `edit`, and `not_applicable`, the IDs of the pending suggestions it ruled out (spec §16.2) |
+| `accept` | `path`, `id` | Applies a pending suggestion and commits it. `suggestion`, `committed` and `rev_id` as for `edit`, `not_applicable`, the IDs of the pending suggestions it ruled out (spec §16.2), and `anchor_changes` as for `edit`, without the accepted suggestion and those it ruled out |
 | `reject` | `path`, `id`, `reason?` | The rejected suggestion, as `verso suggest reject` |
 | `resolve` | `path`, `id` | The resolved comment, as `verso comment resolve`. `id` MUST be that of a thread's first comment: for a reply, the call fails with `invalid_input` and names the first comment |
 | `log` | `path`, `limit?` | `revisions`, in the order of `verso log`, each with `rev_id`, `parents`, `author`, `created_at` and `message` if it has one, or, if it can't be read, `rev_id` and `error`. `remaining_revisions` is how many were left out |

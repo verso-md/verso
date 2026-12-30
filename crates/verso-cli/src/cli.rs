@@ -3019,7 +3019,9 @@ pub(crate) fn reanchor_comments_to_rev(
     quiet: bool,
 ) -> Result<()> {
     let mut notices = Vec::new();
-    let result = ops::reanchor(store, content, rev_id, &mut notices);
+    let result = ops::reanchor(store, content, rev_id, &mut notices).map(|changes| {
+        notices.extend(ops::anchor_notices(&changes, ops::ChangeTime::Now));
+    });
     show_notices(&notices, quiet);
     result
 }

@@ -276,7 +276,10 @@ const TOOLS: &[ToolDef] = &[
             it. All are found in the text before any change, and they can't overlap. A block's \
             text has no list marker, task checkbox or code fence; to delete those too, use \
             `exact` with them. If `read` gave a block with `cut: true`, `anchor` still replaces \
-            all of it. With `dry_run`, nothing changes and the result has the `diff`. Refused \
+            all of it. With `dry_run`, nothing changes and the result has the `diff`. \
+            `anchor_changes` lists the comments and suggestions that this makes `stale` or \
+            `orphaned`: replace less of the text, or reply to the comments to say what happened \
+            to it. Refused \
             while the document has uncommitted changes. If the verso daemon is syncing the \
             document, the commit is pushed automatically to everyone who has access to it, unless \
             the document's config has `auto_push = false`; otherwise it stays on this machine \
@@ -290,7 +293,8 @@ const TOOLS: &[ToolDef] = &[
         name: "accept",
         title: "Accept a suggestion",
         description: "Apply a pending suggestion to the document's text and commit it as one \
-            revision. Other pending suggestions on the same text become `not_applicable`. Refused \
+            revision. Other pending suggestions on the same text become `not_applicable`, and \
+            `anchor_changes` lists the others that this makes `stale` or `orphaned`. Refused \
             while the document has uncommitted changes. Records who accepted it. If the verso \
             daemon is syncing the document, the commit is pushed automatically to everyone who \
             has access to it, unless the document's config has `auto_push = false`; otherwise it \
@@ -434,7 +438,7 @@ struct EditArgs {
     message: Option<String>,
     /// The `head` that `read` returned. If given, the edits fail if there is a newer revision.
     base: Option<String>,
-    /// Change nothing, and return the diff. Default: false.
+    /// Change nothing, and return the diff and `anchor_changes`. Default: false.
     dry_run: Option<bool>,
 }
 
@@ -764,6 +768,7 @@ impl Server {
         let mut result = json!({
             "suggestion": SuggestionView::new(accepted.suggestion),
             "not_applicable": accepted.not_applicable,
+            "anchor_changes": accepted.anchor_changes,
         });
         if let Some(commit) = accepted.commit {
             result["committed"] = json!(commit.committed);
