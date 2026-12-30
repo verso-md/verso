@@ -76,10 +76,23 @@ verso apply doc.md - --base 3f9a2c1b --json
   `edits[N]`, counting from 0, and why.
 - All targets are found in HEAD before anything changes, and edits can't
   overlap. Combine two edits of the same text into one.
-- `--dry-run` prints the diff only. `--base REV` fails if HEAD has moved since
-  you read the document. `--json` gives the new revision and the lines of each
-  edit.
+- `--dry-run` prints the diff, and warns as below, but changes nothing.
+  `--base REV` fails if HEAD has moved since you read the document. `--json`
+  gives the new revision, the lines of each edit and `anchor_changes`.
 - It refuses to run while there are uncommitted changes. Commit or undo them.
+
+### When an edit cuts a comment loose
+
+If you rewrite the text that a comment or suggestion is on, it can become stale
+or orphaned (see `verso guide anchors`). `apply`, `commit` and `suggest apply`
+warn about these and name the first few. With `--json`, `apply` lists them in
+`anchor_changes`, also in a dry run: `id`, `type`, `old_state`, `new_state`, and
+the text it was on as `exact`. Try `--dry-run` first, and if there are any:
+
+- Replace a smaller part of the text, so that the words the comment is on stay.
+- If they have to go, reply to say what happened to them:
+  `verso comment doc.md add "Now in the intro" --reply-to 3f9a2c1b`.
+- Reject a suggestion that no longer applies, and make a new one if needed.
 
 ## When it fails
 

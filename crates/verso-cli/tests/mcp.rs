@@ -767,6 +767,39 @@ fn reads_edits_and_lists_the_revision() {
 }
 
 #[test]
+fn edit_and_accept_list_what_they_orphan() {
+    let env = Env::new();
+    let mut client = env.serve(&[]);
+    let mut add = |tool: &str, exact: &str, field: &str| {
+        let args = json!({ "path": "doc.md", "exact": exact, field: "Something else" });
+        client.ok(tool, args)["id"].clone()
+    };
+    let on_sales = add("comment", "grew 40%", "text");
+    let on_first = add("comment", "First", "text");
+    let suggestion = add("suggest", "First", "replacement");
+    let orphaned = |id: &Value, exact: &str| {
+        json!([{
+            "id": id,
+            "type": "comment",
+            "old_state": "attached",
+            "new_state": "orphaned",
+            "exact": exact,
+        }])
+    };
+
+    for dry_run in [true, false] {
+        let edits = json!([{ "exact": "Sales grew 40% last year.", "replacement": "None." }]);
+        let args = json!({ "path": "doc.md", "edits": edits, "dry_run": dry_run });
+        let result = client.ok("edit", args);
+        assert_eq!(result["anchor_changes"], orphaned(&on_sales, "grew 40%"));
+    }
+    // Neither the suggestion itself nor what was orphaned before.
+    let accepted = client.ok("accept", json!({ "path": "doc.md", "id": suggestion }));
+    assert_eq!(accepted["anchor_changes"], orphaned(&on_first, "First"));
+    client.close();
+}
+
+#[test]
 fn a_failed_edit_can_be_corrected_with_a_candidate() {
     let env = Env::new();
     let head = env.read("HEAD");

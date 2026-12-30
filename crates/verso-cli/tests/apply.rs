@@ -82,6 +82,7 @@ fn applies_edits_from_a_file_or_stdin() {
         "committed": true,
         "rev_id": json["rev_id"],
         "edits": [{ "start_line": 5, "end_line": 5 }],
+        "anchor_changes": [],
     });
     assert_eq!(json, expected);
     let shown = env.run(&["show", json["rev_id"].as_str().unwrap()], "");
@@ -106,6 +107,63 @@ fn a_dry_run_prints_the_diff_that_is_committed() {
 
     let stderr = env.fail(&["apply", "-", "--base", old], "[]", 1);
     assert!(stderr.contains("HEAD is no longer"), "{stderr}");
+}
+
+/// The dry run says so before the change is made.
+#[test]
+fn lists_the_comments_that_an_edit_orphans() {
+    let env = Env::new();
+    let added = env.run(&["comment", "add", "Source?", "--quote", "Grew"], "");
+    let id = added.trim().rsplit(' ').next().unwrap();
+    let edits = r#"[{ "exact": "Grew 40%.", "replacement": "The release date is not set." }]"#;
+    let run = |args: &[&str]| {
+        let out = env.output(args, edits);
+        assert!(out.status.success(), "{out:?}");
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (json, String::from_utf8(out.stderr).unwrap())
+    };
+
+    let (dry, warning) = run(&["apply", "-", "--dry-run", "--json"]);
+    let expected = serde_json::json!([{
+        "id": id,
+        "type": "comment",
+        "old_state": "attached",
+        "new_state": "orphaned",
+        "exact": "Grew",
+    }]);
+    assert_eq!(dry["anchor_changes"], expected);
+    let named = format!("  comment {id} on \"Grew\"\n");
+    assert!(
+        warning.contains("1 anchor(s) would be ORPHANED"),
+        "{warning}"
+    );
+    assert!(warning.contains(&named), "{warning}");
+    let listed = env.run(&["comment", "list"], "");
+    assert!(!listed.contains("[ORPHANED]"), "{listed}");
+
+    let (real, warning) = run(&["apply", "-", "--json"]);
+    assert_eq!(real["anchor_changes"], expected);
+    assert!(warning.contains("1 anchor(s) are ORPHANED"), "{warning}");
+    assert!(warning.contains(&named), "{warning}");
+}
+
+#[test]
+fn commit_and_suggest_apply_name_what_they_orphan() {
+    for quiet in [false, true] {
+        let env = Env::new();
+        env.run(&["comment", "add", "Source?", "--quote", "Grew"], "");
+        let suggest = ["suggest", "create", "--quote", "Grew 40%.", "Nothing yet."];
+        env.run(&suggest, "");
+        let listed = env.run(&["suggest", "list"], "");
+        let id = listed.split_whitespace().next().unwrap();
+        for args in [vec!["suggest", "apply", id], vec!["commit", "-m", "Edit"]] {
+            let args = [if quiet { vec!["--quiet"] } else { vec![] }, args].concat();
+            let out = env.output(&args, "");
+            assert!(out.status.success(), "{out:?}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(stderr.contains("on \"Grew\""), !quiet, "{stderr}");
+        }
+    }
 }
 
 #[test]
