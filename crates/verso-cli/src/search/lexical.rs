@@ -248,11 +248,7 @@ impl Writer<'_> {
         record.add_text(f.path_text, nfc(&super::searchable_path(path)));
         record.add_text(f.slug, nfc(&super::file_stem(path)));
         record.add_text(f.title, &doc.title);
-        // A title directly followed by another heading has no text of its own.
-        let first_text = doc.sections.iter().find(|s| !s.body.trim().is_empty());
-        if let Some(section) = first_text {
-            record.add_text(f.preview, snippet::preview(&section.body));
-        }
+        record.add_text(f.preview, doc.preview());
         record.add_u64(f.line_start, 1);
         record.add_u64(f.line_end, doc.line_count as u64);
         self.writer.add_document(record)?;
@@ -671,7 +667,7 @@ impl Snapshot {
             slug: super::file_stem(&candidate.path),
             title: text(&doc, f.title),
             path: candidate.path,
-            score: candidate.score,
+            score: Some(candidate.score),
             sections,
         })
     }
