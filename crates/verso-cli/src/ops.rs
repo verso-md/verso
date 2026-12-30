@@ -3554,9 +3554,9 @@ pub(crate) fn is_verso_file(root: &Path, file: &Path) -> bool {
 /// What a file that verso writes for an asset can end in: the image, video and
 /// audio formats that a document can show.
 const MEDIA_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico", "bmp", "apng", "tif", "tiff",
-    "heic", "mp4", "m4v", "webm", "mov", "ogv", "mp3", "m4a", "wav", "ogg", "oga", "opus", "flac",
-    "aac",
+    "png", "jpg", "jpeg", "jfif", "gif", "webp", "svg", "avif", "ico", "bmp", "apng", "tif",
+    "tiff", "heic", "heif", "jxl", "mp4", "m4v", "webm", "mkv", "mov", "ogv", "mp3", "m4a", "wav",
+    "weba", "ogg", "oga", "opus", "flac", "aac",
 ];
 
 /// Why no file may be written for the asset `path` below the directory `root`, if
@@ -3574,15 +3574,7 @@ pub(crate) fn why_not_written(root: &Path, path: &str) -> Option<&'static str> {
     if is_verso_file(root, &file) {
         return Some("it is one of verso's own files");
     }
-    // Some file systems ignore characters that aren't seen, and Windows has a
-    // second name for `.git`, `GIT~1`.
-    let is_hidden = |name: &str| name.trim_start_matches(is_unseen).starts_with('.');
-    let real_dir = real_path(file.parent().unwrap_or(root));
-    let is_really_hidden = real_dir.strip_prefix(real_path(root)).is_ok_and(|dir| {
-        dir.components()
-            .any(|c| is_hidden(&c.as_os_str().to_string_lossy()))
-    });
-    if path.split('/').any(is_hidden) || is_really_hidden {
+    if is_hidden(root, "", path) {
         return Some("it is hidden, or in a hidden folder");
     }
     let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
@@ -3590,6 +3582,44 @@ pub(crate) fn why_not_written(root: &Path, path: &str) -> Option<&'static str> {
         .iter()
         .any(|media| media.eq_ignore_ascii_case(extension));
     (!is_media).then_some("its name doesn't end like that of an image, video or audio file")
+}
+
+/// Whether the file `path` in the folder `dir` of the directory `root` is hidden,
+/// or in a hidden folder. `dir` itself doesn't count.
+fn is_hidden(root: &Path, dir: &str, path: &str) -> bool {
+    // Some file systems ignore characters that aren't seen, and Windows has a
+    // second name for `.git`, `GIT~1`.
+    let is_hidden = |name: &str| name.trim_start_matches(is_unseen).starts_with('.');
+    let dir = root.join(dir);
+    let file = dir.join(path);
+    let real_folder = real_path(file.parent().unwrap_or(root));
+    let below = real_folder
+        .strip_prefix(real_path(&dir))
+        .or_else(|_| real_folder.strip_prefix(real_path(root)));
+    let is_really_hidden = below.is_ok_and(|folder| {
+        folder
+            .components()
+            .any(|c| is_hidden(&c.as_os_str().to_string_lossy()))
+    });
+    path.split('/').any(is_hidden) || is_really_hidden
+}
+
+/// Whether a commit may record new contents for `path`: it is in one of `dirs`, the
+/// user's own assets directories, and not hidden there. A hidden file is seldom
+/// meant for others, and the reference to it can be someone else's. In a hidden
+/// folder that `dirs` names, it is what the user chose.
+fn is_recorded(root: &Path, dirs: &[String], path: &str) -> bool {
+    fn segments(path: &str) -> Vec<&str> {
+        path.split('/')
+            .filter(|s| !matches!(*s, "" | "."))
+            .collect()
+    }
+    let path = segments(path);
+    dirs.iter().map(|dir| segments(dir)).any(|dir| {
+        !dir.is_empty()
+            && path.starts_with(&dir)
+            && !is_hidden(root, &dir.join("/"), &path[dir.len()..].join("/"))
+    })
 }
 
 /// Whether `c` is a space, or a character that shows nothing.
@@ -3667,7 +3697,8 @@ pub(crate) fn asset_scope(store: &Store, head_assets: &[objects::AssetEntry]) ->
 /// What HEAD records stays in scope when `assets_dirs` no longer lists its
 /// directory (see [`Scope::new`]). But HEAD can come from someone else, who could
 /// name any file of the user in it. So new contents are only recorded for files in
-/// the user's own `assets_dirs`; for others, HEAD's entry stays, with a warning.
+/// the user's own `assets_dirs` ([`is_recorded`]); for others, HEAD's entry stays,
+/// with a warning, also if the file can't be read.
 pub(crate) fn collect_commit_assets(
     store: &Store,
     canonical: &str,
@@ -3675,7 +3706,7 @@ pub(crate) fn collect_commit_assets(
 ) -> Result<(Vec<PendingAsset>, Vec<String>)> {
     let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
-    let configured = asset_scope(store, &[])?;
+    let dirs = assets_dirs_relative(store)?;
 
     let refs = references(canonical);
     let head_by_path: std::collections::HashMap<&str, &objects::AssetEntry> =
@@ -3696,21 +3727,23 @@ pub(crate) fn collect_commit_assets(
         });
         match resolve_asset_file(store, path) {
             Some(full_path) => {
-                let data = fs::read(&full_path)
-                    .with_context(|| format!("failed to read asset: {}", printable(path)))?;
-                let (hash, size) = objects::compute_asset_hash(&data);
-                if !configured.contains(path) {
-                    if head_entry.is_some_and(|head| head.hash != hash) {
-                        warnings.push(kept_asset_warning(path));
+                if !is_recorded(&store.root, &dirs, path) {
+                    if head_entry.is_none_or(|head| is_other_file(&full_path, head)) {
+                        warnings.push(kept_asset_warning(&store.root, path));
                     }
                     assets.extend(kept);
                     continue;
                 }
+                let data = fs::read(&full_path)
+                    .with_context(|| format!("failed to read asset: {}", printable(path)))?;
+                let (hash, size) = objects::compute_asset_hash(&data);
                 if head_entry.is_none_or(|head| head.hash != hash) {
-                    if head_entry.is_some() && is_left_behind(store, path, &hash) {
+                    if head_entry.is_some() && is_left_behind(store, path, &hash)? {
                         warnings.push(format!(
                             "'{}' has the contents of an earlier revision, and verso doesn't \
-                             update this file, so those of the last revision stay recorded",
+                             update this file, so those of the last revision stay recorded\n  to \
+                             record the old contents, save the file under another name and change \
+                             the reference",
                             printable(path)
                         ));
                         assets.extend(kept);
@@ -3763,11 +3796,16 @@ pub(crate) fn collect_commit_assets(
         if resolve_asset_file(store, path).is_none() {
             continue;
         }
-        let (path, dir) = (printable(path), printable(dir));
-        warnings.push(format!(
-            "image '{}' is not in a tracked assets directory\n  add \"{}\" to [document] assets_dirs to track it",
-            path, dir
-        ));
+        let mut warning = format!(
+            "image '{}' is not in a tracked assets directory",
+            printable(path)
+        );
+        // The reference can be someone else's, to a file such as `.ssh/id_rsa`.
+        if !is_hidden(&store.root, "", path) {
+            let dir = printable(dir);
+            warning += &format!("\n  add \"{dir}\" to [document] assets_dirs to track it");
+        }
+        warnings.push(warning);
     }
 
     assets.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
@@ -3776,13 +3814,47 @@ pub(crate) fn collect_commit_assets(
 
 /// Whether the file of an asset, which has contents with this `hash` and not
 /// HEAD's, is one that verso didn't update when HEAD moved. It then has what an
-/// earlier revision has, and committing that would undo someone else's change.
-fn is_left_behind(store: &Store, path: &str, hash: &str) -> bool {
-    why_not_written(&store.root, path).is_some() && store.asset_blob_exists(hash)
+/// earlier revision has at this path, and committing that would undo someone else's
+/// change.
+fn is_left_behind(store: &Store, path: &str, hash: &str) -> Result<bool> {
+    if why_not_written(&store.root, path).is_none() {
+        return Ok(false);
+    }
+    let mut seen = HashSet::new();
+    let mut queue: Vec<String> = store.read_head()?.into_iter().collect();
+    while let Some(id) = queue.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        // A partial bundle doesn't have the oldest ones.
+        if let Ok(rev) = store.read_revision(&id) {
+            let mut entries = without_dot_segments(&rev.assets).into_iter();
+            if entries.any(|entry| entry.path == path && entry.hash == hash) {
+                return Ok(true);
+            }
+            queue.extend(rev.parents);
+        }
+        seen.insert(id);
+    }
+    Ok(false)
 }
 
-/// The warning for a changed file that is an asset only because HEAD has it.
-fn kept_asset_warning(path: &str) -> String {
+/// Whether `file` has other contents than `entry`. False if it can't be read.
+fn is_other_file(file: &Path, entry: &objects::AssetEntry) -> bool {
+    // First by size: HEAD can name any file, and it can be a large one.
+    fs::metadata(file).is_ok_and(|meta| meta.len() != entry.size)
+        || fs::read(file).is_ok_and(|data| objects::compute_asset_hash(&data).0 != entry.hash)
+}
+
+/// The warning for a new or changed file that [`is_recorded`] says no to.
+fn kept_asset_warning(root: &Path, path: &str) -> String {
+    // Without a hint: to add `.ssh` to `assets_dirs` would be a bad idea.
+    if is_hidden(root, "", path) {
+        return format!(
+            "'{}' is hidden, or in a hidden folder, so its contents on disk are not recorded",
+            printable(path)
+        );
+    }
     let hint = match path.rsplit_once('/') {
         Some((dir, _)) => format!("add \"{}\" to [document] assets_dirs", printable(dir)),
         None => "move it to an assets directory".to_string(),
@@ -3813,11 +3885,14 @@ pub(crate) struct AssetStatus {
     pub(crate) modified: Vec<String>,
     pub(crate) dereferenced: Vec<String>,
     pub(crate) missing: Vec<String>,
+    /// New or with other contents than in HEAD, but a commit wouldn't record it.
+    pub(crate) not_recorded: Vec<String>,
 }
 
 impl AssetStatus {
     /// Whether a commit would record an asset list other than `HEAD`'s. A
-    /// missing asset doesn't count: a commit keeps its entry, if it has one.
+    /// missing asset doesn't count: a commit keeps its entry, if it has one. Nor
+    /// does one in `not_recorded`.
     fn has_changes(&self) -> bool {
         !(self.new.is_empty() && self.modified.is_empty() && self.dereferenced.is_empty())
     }
@@ -3836,7 +3911,7 @@ pub(crate) fn asset_status(
     // `assets_dirs`. It is only modified if a commit would record the change.
     let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
-    let configured = asset_scope(store, &[])?;
+    let dirs = assets_dirs_relative(store)?;
     let refs = references(canonical);
     let head_paths: HashSet<&str> = head_assets.iter().map(|a| a.path.as_str()).collect();
 
@@ -3851,14 +3926,23 @@ pub(crate) fn asset_status(
         }
         match resolve_asset_file(store, &entry.path) {
             Some(full_path) => {
-                let data = fs::read(&full_path)
-                    .with_context(|| format!("failed to read asset: {}", printable(&entry.path)))?;
-                let (hash, _) = objects::compute_asset_hash(&data);
-                if hash != entry.hash
-                    && configured.contains(&entry.path)
-                    && !is_left_behind(store, &entry.path, &hash)
-                {
-                    status.modified.push(entry.path.clone());
+                let list = if !is_recorded(&store.root, &dirs, &entry.path) {
+                    is_other_file(&full_path, entry).then_some(&mut status.not_recorded)
+                } else {
+                    let data = fs::read(&full_path).with_context(|| {
+                        format!("failed to read asset: {}", printable(&entry.path))
+                    })?;
+                    let (hash, _) = objects::compute_asset_hash(&data);
+                    if hash == entry.hash {
+                        None
+                    } else if is_left_behind(store, &entry.path, &hash)? {
+                        Some(&mut status.not_recorded)
+                    } else {
+                        Some(&mut status.modified)
+                    }
+                };
+                if let Some(list) = list {
+                    list.push(entry.path.clone());
                 }
             }
             None => {
@@ -3877,17 +3961,21 @@ pub(crate) fn asset_status(
         if head_paths.contains(path) {
             continue;
         }
-        if resolve_asset_file(store, path).is_some() {
-            status.new.push(path.to_string());
+        let list = if resolve_asset_file(store, path).is_none() {
+            &mut status.missing
+        } else if is_recorded(&store.root, &dirs, path) {
+            &mut status.new
         } else {
-            status.missing.push(path.to_string());
-        }
+            &mut status.not_recorded
+        };
+        list.push(path.to_string());
     }
 
     status.new.sort();
     status.modified.sort();
     status.dereferenced.sort();
     status.missing.sort();
+    status.not_recorded.sort();
 
     Ok(status)
 }
@@ -7708,6 +7796,11 @@ pub(crate) mod tests {
             "assets//sub/a.svg",
             "Acme Inc./a.v2.webm",
             "a\u{200d}b/é.opus",
+            "a.jfif",
+            "a.heif",
+            "a.jxl",
+            "a.weba",
+            "a.mkv",
         ] {
             assert_eq!(why_not_written(dir.path(), path), None, "{path:?}");
         }
@@ -7729,6 +7822,7 @@ pub(crate) mod tests {
             ("a\0.png", "control"),
             ("a\\b.png", "backslash"),
             (".Verso.x/a.png", "own files"),
+            (".ver\u{17f}o.x/a.png", "own files"),
         ] {
             let found = why_not_written(dir.path(), path);
             assert!(

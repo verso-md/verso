@@ -432,47 +432,33 @@ pub fn lock_write_and_read(
     }
 }
 
-/// Resolve the write destination for `write_atomic`, following symlinks even
-/// when the final target does not exist yet so a dangling working-copy symlink
-/// is preserved rather than replaced with a regular file.
+/// Resolve the write destination for `write_atomic`, following symlinks. Fails
+/// for a link to a file that doesn't exist.
 fn resolve_write_target(dest: &Path) -> Result<PathBuf> {
-    const MAX_SYMLINK_HOPS: usize = 40;
-    let mut current = dest.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let link = fs::read_link(&current)
-                    .with_context(|| format!("failed to read symlink {}", current.display()))?;
-                current = if link.is_absolute() {
-                    link
-                } else {
-                    current
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(link)
-                };
-            }
-            Ok(_) => {
-                return Ok(fs::canonicalize(&current).unwrap_or(current));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
-                    if !parent.as_os_str().is_empty() {
-                        if let Ok(canon_parent) = fs::canonicalize(parent) {
-                            return Ok(canon_parent.join(name));
-                        }
-                    }
-                }
-                return Ok(current);
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed to inspect write target {}", current.display())
-                });
-            }
+    refuse_dangling_link(dest)?;
+    match fs::canonicalize(dest) {
+        Ok(target) => Ok(target),
+        Err(_) if !dest.is_symlink() => Ok(dest.to_path_buf()),
+        Err(e) => {
+            Err(e).with_context(|| format!("failed to inspect write target {}", dest.display()))
         }
     }
-    anyhow::bail!("too many levels of symbolic links: {}", dest.display())
+}
+
+/// What the name of a Markdown file ends in.
+const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn", "mdwn"];
+
+/// Fail if `path` is a symlink that leads to no file. Writing to it would create
+/// one, at a place that whoever made the link chose, such as `~/.zshenv`.
+pub fn refuse_dangling_link(path: &Path) -> Result<()> {
+    if path.is_symlink() && !path.exists() {
+        bail!(
+            "{} is a symbolic link to a file that doesn't exist, so verso doesn't write to it\n  \
+             hint: delete the link, or restore the file it leads to",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Another program changed the working copy between verso reading it and
@@ -501,8 +487,8 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
 /// it atomically over `dest`. Callers should hold the store lock.
 ///
 /// If `dest` is a symlink (e.g. a symlinked working copy `demo.md -> far.md`),
-/// writes atomically beside the resolved target so the symlink is preserved,
-/// including when the symlink's target does not exist yet.
+/// writes atomically beside the resolved target so the symlink is preserved. Fails
+/// if the target does not exist.
 /// Existing file permissions are applied before writing any bytes.
 fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_if(dest, bytes, || Ok(()))
@@ -901,6 +887,7 @@ impl Store {
         if verso_dir.exists() {
             bail!(".verso.{}/ already exists in {}", stem, dir.display());
         }
+        refuse_dangling_link(&dir.join(format!("{stem}.md")))?;
 
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         let staged = create_staging_dir(dir)?;
@@ -1339,6 +1326,43 @@ impl Store {
         }
     }
 
+    /// Fail if the working copy is a symlink that a new revision's text must not be
+    /// written through. The link can come from someone else, like the document. An
+    /// existing file is fine if it holds this document. Nothing shows that if it is
+    /// empty or there is no HEAD, so then its real name has to be a Markdown file's.
+    ///
+    /// Commands call it before they store anything.
+    /// [`Store::replace_working_copy`] checks again.
+    pub fn check_working_copy_link(&self) -> Result<()> {
+        let _guard = self.read_lock()?;
+        let has_text = self.read_head()?.is_some();
+        self.check_link(has_text)
+    }
+
+    /// `has_text`: whether the file is known to hold this document's text.
+    fn check_link(&self, has_text: bool) -> Result<()> {
+        let path = self.working_copy_path();
+        refuse_dangling_link(&path)?;
+        if !path.is_symlink() {
+            return Ok(());
+        }
+        let context = || format!("failed to inspect {}", path.display());
+        if has_text && fs::metadata(&path).with_context(context)?.len() > 0 {
+            return Ok(());
+        }
+        let target = fs::canonicalize(&path).with_context(context)?;
+        let extension = target.extension().unwrap_or_default();
+        if !(MARKDOWN_EXTENSIONS.iter()).any(|known| extension.eq_ignore_ascii_case(known)) {
+            bail!(
+                "{} is a symbolic link to {}, which isn't a Markdown file and doesn't hold this \
+                 document, so verso doesn't write to it\n  hint: delete the link",
+                path.display(),
+                target.display()
+            );
+        }
+        Ok(())
+    }
+
     /// Replace the working copy with `content`, but only if it still holds
     /// `seen`, the text the caller read and built `content` from (`None`: no
     /// file). Otherwise fails with [`WorkingCopyChanged`] and leaves the file
@@ -1375,6 +1399,7 @@ impl Store {
             return Ok(());
         }
         check(now)?;
+        self.check_link(seen.is_some_and(|text| !text.is_empty()))?;
         write_atomic_if(&path, content.as_bytes(), || {
             before_check();
             check(read_if_exists(&path)?)
@@ -2647,15 +2672,40 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "# Updated\n");
 
-        // Dangling symlink: target does not exist yet; atomic write must create
-        // the target and preserve the symlink rather than replacing the symlink.
+        // Dangling symlink: neither the target is created nor the link replaced.
         fs::remove_file(&target).unwrap();
-        store.overwrite_working_copy("# Recreated\n").unwrap();
-        assert!(
-            fs::symlink_metadata(&wc).unwrap().file_type().is_symlink(),
-            "dangling working copy symlink should be preserved"
-        );
-        assert_eq!(fs::read_to_string(&target).unwrap(), "# Recreated\n");
+        assert!(store.overwrite_working_copy("# Recreated\n").is_err());
+        assert!(store.replace_working_copy(None, "# Recreated\n").is_err());
+        assert!(store.check_working_copy_link().is_err());
+        assert!(fs::symlink_metadata(&wc).unwrap().file_type().is_symlink());
+        assert!(!target.exists());
+        fs::remove_dir_all(store.verso_dir()).unwrap();
+        assert!(Store::init(&dir, "doc").is_err());
+        assert!(!target.exists() && !store.verso_dir().exists());
+        fs::remove_file(&wc).unwrap();
+        let store = Store::init(&dir, "doc").unwrap();
+
+        // An empty file is only written to if it is a Markdown file, and so is
+        // one without a HEAD to compare with.
+        let other = target_dir.join("profile");
+        for (target, text, is_ok) in [
+            (&other, "", false),
+            (&other, "# Known\n", true),
+            (&target, "", true),
+        ] {
+            fs::write(target, text).unwrap();
+            fs::remove_file(&wc).unwrap();
+            std::os::unix::fs::symlink(target, &wc).unwrap();
+            let result = store.replace_working_copy(Some(text), "# New\n");
+            assert_eq!(result.is_ok(), is_ok, "{} {text:?}", target.display());
+            let expected = if is_ok { "# New\n" } else { text };
+            assert_eq!(fs::read_to_string(target).unwrap(), expected);
+        }
+        fs::remove_file(&wc).unwrap();
+        std::os::unix::fs::symlink(&other, &wc).unwrap();
+        assert!(store.check_working_copy_link().is_err(), "no HEAD");
+        store.write_head(&"a".repeat(64)).unwrap();
+        store.check_working_copy_link().unwrap();
 
         // Symlink loop: fails with an error instead of replacing the symlink.
         let loop_a = target_dir.join("loop_a.md");

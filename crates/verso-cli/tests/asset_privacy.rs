@@ -240,22 +240,26 @@ fn a_pulled_revision_does_not_make_a_commit_read_private_files() {
     assert_eq!(committed.parents, [forged.rev_id]);
     assert_eq!(committed.assets, forged.assets);
     assert!(!has_secret(&store));
-    for (path, dir) in [(".ssh/id_test", ".ssh"), ("private/film.mp4", "private")] {
-        let kept = format!("'{path}' differs from the last revision");
-        let hint = format!("add \"{dir}\" to [document] assets_dirs");
-        assert!(
-            warnings.contains(&kept) && warnings.contains(&hint),
-            "{warnings}"
-        );
-    }
+    // Nobody should be told to share a hidden folder.
+    assert!(!warnings.contains("add \".ssh\""), "{warnings}");
     for warning in [
+        "'.ssh/id_test' is hidden, or in a hidden folder, so",
+        "'private/film.mp4' differs from the last revision",
+        "add \"private\" to [document] assets_dirs",
         "one of verso's own files: .verso/daemon.token",
         "image 'private/other.png' is not in a tracked assets directory",
     ] {
         assert!(warnings.contains(warning), "{warnings}");
     }
     let (status, _) = env.ok("alice", &["status", "notes.md"]);
-    assert!(status.contains("Working copy: clean"), "{status}");
+    assert!(
+        status.contains("Working copy: nothing to commit, but"),
+        "{status}"
+    );
+    assert!(
+        status.contains("  not recorded: private/film.mp4\n"),
+        "{status}"
+    );
 
     env.ok("alice", &["push", "notes.md"]);
     assert_eq!(server.doc.lock().unwrap()["head"], *committed.rev_id);
@@ -442,7 +446,7 @@ fn a_pull_writes_only_media_files() {
     assert_eq!(head(&store).to_storage_format(), forged.to_storage_format());
     assert!(store.asset_blob_exists(&forged.assets[0].hash));
     let (status, _) = env.ok("alice", &["status", "notes.md"]);
-    assert!(status.contains("Working copy: clean"), "{status}");
+    assert!(status.contains("  not recorded: .zshenv\n"), "{status}");
     env.write("alice/notes.md", text + "\nMore.\n");
     env.ok("alice", &["commit", "notes.md"]);
     assert_eq!(head(&store).assets, forged.assets);
@@ -505,11 +509,21 @@ fn a_file_that_others_do_not_get_is_recorded() {
     env.ok("alice", &["push", "notes.md"]);
 
     env.ok("bob", &["pull", "verso/notes.md"]);
+    // It is known from the history, and not from the blobs.
+    env.ok("bob", &["gc", "verso/notes.md", "--assets", "-y"]);
     let (status, _) = env.ok("bob", &["status", "verso/notes.md"]);
-    assert!(status.contains("Working copy: clean"), "{status}");
+    assert!(
+        status.contains("Working copy: nothing to commit, but"),
+        "{status}"
+    );
+    assert!(
+        status.contains("  not recorded: assets/a.pdf\n"),
+        "{status}"
+    );
     env.write("bob/verso/notes.md", "![a](assets/a.pdf)\n\nEven more.\n");
     let (_, warnings) = env.ok("bob", &["commit", "verso/notes.md"]);
     assert!(warnings.contains("an earlier revision"), "{warnings}");
+    assert!(warnings.contains("under another name"), "{warnings}");
     let bobs = env.store("bob/verso/notes.md");
     assert_eq!(head(&bobs).assets, latest.assets);
     // A change of their own counts.
@@ -566,4 +580,233 @@ fn images_in_the_assets_directories_go_both_ways() {
         head(&alice).to_storage_format(),
         head(&bob).to_storage_format()
     );
+}
+
+/// Contents that the store has for another reason are a change like any other.
+#[test]
+fn a_change_to_contents_that_are_known_is_recorded() {
+    let env = Env::new();
+    env.write("alice/doc.md", "![a](assets/a.pdf) ![b](assets/b.pdf)\n");
+    env.write("alice/assets/a.pdf", "a");
+    env.write("alice/assets/b.pdf", "b");
+    env.ok("alice", &["new", "doc.md"]);
+    let store = env.store("alice/doc.md");
+
+    // Those of another file, and those of a commit that failed.
+    let hash = compute_asset_hash(b"new").0;
+    store.store_asset_blob(&hash, b"new").unwrap();
+    for data in ["a", "new"] {
+        env.write("alice/assets/b.pdf", data);
+        let (status, _) = env.ok("alice", &["status", "doc.md"]);
+        assert!(status.contains("  modified: assets/b.pdf\n"), "{status}");
+        env.ok("alice", &["commit", "doc.md"]);
+        let recorded = &head(&store).assets[1].hash;
+        assert_eq!(*recorded, compute_asset_hash(data.as_bytes()).0);
+    }
+}
+
+/// A file in the user's own assets directory that is hidden there stays out, unless
+/// `assets_dirs` names the hidden folder.
+#[test]
+fn hidden_files_are_not_recorded() {
+    let env = Env::new();
+    let text = "![a](assets/.a.png) ![b](assets/.b/b.png) ![c](.c/c.png) ![d](.c/.d.png)\n";
+    env.write("alice/doc.md", "# Doc\n");
+    env.ok("alice", &["new", "doc.md"]);
+    env.set_assets_dirs("alice/doc.md", &["assets", "./.c/"]);
+    let hidden = ["assets/.a.png", "assets/.b/b.png", ".c/.d.png"];
+    for path in hidden.iter().chain(&[".c/c.png"]) {
+        env.write(&format!("alice/{path}"), SECRET);
+    }
+    env.write("alice/doc.md", text);
+    let (_, warnings) = env.ok("alice", &["commit", "doc.md"]);
+    let store = env.store("alice/doc.md");
+    assert_eq!(paths(&head(&store)), [".c/c.png"]);
+    let (status, _) = env.ok("alice", &["status", "doc.md"]);
+    assert!(status.contains("0 new, 0 modified"), "{status}");
+    for path in hidden {
+        assert!(
+            warnings.contains(&format!("'{path}' is hidden")),
+            "{warnings}"
+        );
+        let line = format!("  not recorded: {path}\n");
+        assert!(status.contains(&line), "{status}");
+    }
+
+    // What HEAD has stays.
+    let forged = forge(&store, text, &hidden);
+    env.write("alice/doc.md", format!("{text}\nMore.\n"));
+    env.set_assets_dirs("alice/doc.md", &["assets"]);
+    env.ok("alice", &["commit", "doc.md"]);
+    assert_eq!(head(&store).assets, forged.assets);
+}
+
+/// A document of someone else can name files that the user may not read. They don't
+/// get in the way of anything, and a file isn't read if its size shows that it
+/// differs.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_that_only_head_names_blocks_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    env.write("alice/doc.md", "# Doc\n");
+    env.ok("alice", &["new", "doc.md"]);
+    let store = env.store("alice/doc.md");
+    let text = "![a](x/long.png) ![b](x/same.png)\n";
+    let forged = forge(&store, text, &["x/long.png", "x/same.png"]);
+    env.write("alice/x/long.png", SECRET);
+    env.write("alice/x/same.png", "DUMMY");
+    env.write("alice/assets/own.png", "own");
+    let set_mode = |path: &str, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(env.path(path), mode).unwrap();
+    };
+    for path in ["x/long.png", "x/same.png", "assets/own.png"] {
+        set_mode(&format!("alice/{path}"), 0);
+    }
+
+    let (status, _) = env.ok("alice", &["status", "doc.md"]);
+    assert!(status.contains("  not recorded: x/long.png\n"), "{status}");
+    assert!(!status.contains("x/same.png"), "{status}");
+    env.write("alice/doc.md", format!("{text}\nMore.\n"));
+    let (_, warnings) = env.ok("alice", &["commit", "doc.md"]);
+    assert!(warnings.contains("'x/long.png' differs"), "{warnings}");
+    assert_eq!(head(&store).assets, forged.assets);
+
+    // The user's own are not left out in silence.
+    env.write("alice/doc.md", format!("{text}\n![c](assets/own.png)\n"));
+    let output = env.verso("alice", &["commit", "doc.md"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("failed to read asset: assets/own.png"),
+        "{stderr}"
+    );
+}
+
+/// Paths that no file can have. The others are written.
+#[test]
+fn one_impossible_path_does_not_stop_the_others() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.write("alice/notes.md", "# Notes\n");
+    env.ok("alice", &["new", "notes.md"]);
+    env.ok("alice", &["share", "notes.md", "--server", &server.url]);
+    env.ok("bob", &["pull", &server.link()]);
+    let long = format!("{}.png", "x".repeat(300));
+    let bad = ["a.png/b.png", "notes.md/x.png", &long];
+    let all = [&bad[..], &["a.png", "zz/y.png"]].concat();
+    forge(&env.store("bob/verso/notes.md"), "# Notes 2\n", &all);
+    env.ok("bob", &["push", "verso/notes.md"]);
+    let pack = [
+        "pack",
+        "verso/notes.md",
+        "--output",
+        "../alice/new/notes.verso",
+    ];
+    std::fs::create_dir(env.path("alice/new")).unwrap();
+    env.ok("bob", &pack);
+
+    for (args, dir) in [
+        (["pull", "notes.md"], "alice"),
+        (["unpack", "new/notes.verso"], "alice/new"),
+    ] {
+        let (_, warnings) = env.ok("alice", &args);
+        for path in bad {
+            let warning = format!("asset file not restored: {path}: ");
+            assert!(warnings.contains(&warning), "{path}: {warnings}");
+        }
+        assert_eq!(env.read(&format!("{dir}/a.png")), "dummy");
+        assert_eq!(env.read(&format!("{dir}/zz/y.png")), "dummy");
+        assert_eq!(env.read(&format!("{dir}/notes.md")), "# Notes 2\n");
+    }
+}
+
+/// A folder from someone else can have a link in the place of the document. Nothing
+/// is written through it, unless it leads to a file that holds the document.
+#[cfg(unix)]
+#[test]
+fn a_document_link_does_not_lead_to_another_file() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.write("bob/notes.md", "# Notes\n");
+    env.ok("bob", &["new", "notes.md"]);
+    env.ok("bob", &["share", "notes.md", "--server", &server.url]);
+    env.ok("alice", &["pull", &server.link()]);
+    env.write("bob/notes.md", "echo owned\n");
+    env.ok("bob", &["commit", "notes.md"]);
+    env.ok("bob", &["push", "notes.md"]);
+    std::fs::create_dir(env.path("alice/new")).unwrap();
+    for dir in ["verso", "new"] {
+        let bundle = format!("../alice/{dir}/notes.verso");
+        env.ok("bob", &["pack", "notes.md", "--output", &bundle]);
+    }
+    let link = |doc: &str, target: &str| {
+        let _ = std::fs::remove_file(env.path(doc));
+        std::os::unix::fs::symlink(target, env.path(doc)).unwrap();
+    };
+    let objects = || {
+        let dir = env.path("alice/verso/.verso.notes/objects");
+        std::fs::read_dir(dir).unwrap().count()
+    };
+    let assert_refused = |args: &[&str]| {
+        let before = objects();
+        let output = env.verso("alice", args).output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("is a symbolic link to"), "{stderr}");
+        assert_eq!(objects(), before, "{args:?}");
+    };
+
+    let merge = ["merge", "verso/notes.md", "--from", "new/notes.verso"];
+    let pull = ["pull", "verso/notes.md"];
+    link("alice/verso/notes.md", "../.zshenv");
+    link("alice/new/notes.md", "../.zshenv");
+    link("alice/new/other.md", "../.zshenv");
+    assert_refused(&pull);
+    assert_refused(&merge);
+    assert_refused(&["unpack", "verso/notes.verso", "--force"]);
+    assert_refused(&["unpack", "new/notes.verso"]);
+    assert_refused(&["new", "new/other.md"]);
+    assert!(env.path(".zshenv").symlink_metadata().is_err());
+    assert!(env.path("alice/.zshenv").symlink_metadata().is_err());
+    assert!(!env.path("alice/new/.verso.notes").exists());
+    assert!(!env.path("alice/new/.verso.other").exists());
+
+    // There, but it says nothing about the document.
+    let head = env.read("alice/verso/.verso.notes/HEAD");
+    env.write("alice/verso/.verso.notes/HEAD", "null\n");
+    for text in ["", "mine\n"] {
+        env.write("alice/.zshenv", text);
+        assert_refused(&pull);
+        assert_eq!(env.read("alice/.zshenv"), text);
+    }
+
+    env.write("alice/verso/.verso.notes/HEAD", head);
+    env.write("alice/elsewhere.txt", "# Notes\n");
+    link("alice/verso/notes.md", "../elsewhere.txt");
+    env.ok("alice", &pull);
+    assert_eq!(env.read("alice/elsewhere.txt"), "echo owned\n");
+    env.ok("alice", &["unpack", "verso/notes.verso", "--force"]);
+    assert!(env.path("alice/verso/notes.md").is_symlink());
+}
+
+/// Nor is an asset written through a link in the directory given for it.
+#[cfg(unix)]
+#[test]
+fn extracting_assets_does_not_follow_a_link() {
+    let env = Env::new();
+    env.write("alice/doc.md", "![a](assets/a.png) ![b](assets/b.png)\n");
+    env.write("alice/assets/a.png", "a");
+    env.write("alice/assets/b.png", "b");
+    env.ok("alice", &["new", "doc.md"]);
+    let id = head(&env.store("alice/doc.md")).rev_id;
+    env.write("alice/mine", "mine");
+    std::fs::create_dir_all(env.path("alice/out/assets")).unwrap();
+    std::os::unix::fs::symlink("../../mine", env.path("alice/out/assets/a.png")).unwrap();
+    let args = ["show", "doc.md", &id, "--assets", "--out", "out"];
+    let (_, warnings) = env.ok("alice", &args);
+    assert!(warnings.contains("a symbolic link"), "{warnings}");
+    assert_eq!(env.read("alice/mine"), "mine");
+    assert_eq!(env.read("alice/out/assets/b.png"), "b");
 }

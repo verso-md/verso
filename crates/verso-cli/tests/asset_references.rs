@@ -91,7 +91,9 @@ impl Env {
         let line = |state| format!("Working copy: {state}");
         let modified = status.lines().any(|l| l == line("modified"));
         assert!(
-            modified || status.lines().any(|l| l == line("clean")),
+            modified
+                || status.lines().any(|l| l == line("clean"))
+                || status.contains(&line("nothing to commit, but")),
             "{status}"
         );
         modified

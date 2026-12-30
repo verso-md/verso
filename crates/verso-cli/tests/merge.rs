@@ -600,17 +600,19 @@ fn a_bundle_with_another_extension() {
     env.ok(&["merge", "ours/doc.md", "--from", "transfer.md"]);
     assert_eq!(env.head("ours"), head);
 
-    std::fs::copy(env.path("transfer.md"), env.path("manifest.json")).unwrap();
-    for (bundle, store) in [
-        ("transfer.md", ".verso.transfer"),
-        ("manifest.json", ".verso.manifest"),
-    ] {
-        let before = std::fs::read(env.path(bundle)).unwrap();
-        let (_, stderr) = env.fails(&["unpack", bundle]);
-        assert!(stderr.contains("rename the bundle"), "{stderr}");
-        assert_eq!(std::fs::read(env.path(bundle)).unwrap(), before);
-        assert!(!env.path(store).exists());
-    }
+    let before = std::fs::read(env.path("transfer.md")).unwrap();
+    let (_, stderr) = env.fails(&["unpack", "transfer.md"]);
+    assert!(stderr.contains("rename the bundle"), "{stderr}");
+    assert_eq!(std::fs::read(env.path("transfer.md")).unwrap(), before);
+    assert!(!env.path(".verso.transfer").exists());
+
+    // Nothing is written to this one, whoever's it is.
+    std::fs::write(env.path("manifest.json"), "mine").unwrap();
+    std::fs::rename(env.path("transfer.md"), env.path("transfer.verso")).unwrap();
+    env.ok(&["unpack", "transfer.verso"]);
+    assert_eq!(env.read("manifest.json"), "mine");
+    env.ok(&["unpack", "transfer.verso", "--force"]);
+    assert_eq!(env.read("manifest.json"), "mine");
 }
 
 #[test]

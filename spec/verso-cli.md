@@ -896,12 +896,20 @@ warning: skipping invalid asset path: assets/../chart.png
 
 The second is for a path that spec §23.9 doesn't allow. Both show the path after percent-decoding, with `U+FFFD` in place of control characters.
 
-**Files in scope only because of HEAD.** A file that HEAD records stays recorded when `assets_dirs` doesn't list its directory, but only with the contents that HEAD has (spec §23.3). HEAD can come from someone else's bundle or server, and could name any file of the user. If the file on disk differs, a commit keeps HEAD's entry, and the command warns:
+**Files whose contents aren't recorded.** A file that HEAD records stays recorded when `assets_dirs` doesn't list its directory, but only with the contents that HEAD has (spec §23.3). HEAD can come from someone else's bundle or server, and could name any file of the user. If the file on disk differs, a commit keeps HEAD's entry, and the command warns:
 
 ```
 warning: 'notes/plan.png' differs from the last revision, but is not in a tracked assets directory, so its new contents are not recorded
   if everyone with this document may have them, add "notes" to [document] assets_dirs
 ```
+
+A hidden file, or one in a hidden folder, is treated in the same way even in an assets directory, unless `assets_dirs` names the hidden folder itself. If HEAD has no entry for it, it gets none. The warning doesn't suggest a directory to add:
+
+```
+warning: 'assets/.env' is hidden, or in a hidden folder, so its contents on disk are not recorded
+```
+
+A file that can't be read fails a commit only if its new contents would be recorded.
 
 **Verso's own files.** Nothing in a folder whose name starts with `.verso`, or in the state directory (`VERSO_HOME`), is ever read as an asset, even if `assets_dirs` lists it (spec §23.9):
 
@@ -922,7 +930,11 @@ A commit records new contents of such a file as of any other, and warns the auth
 warning: 'assets/plan.pdf' is recorded, but verso won't write the file for others, because its name doesn't end like that of an image, video or audio file
 ```
 
-Someone who has an older version of such a file keeps it when HEAD moves. Their next commit doesn't bring that version back: if the contents are those of an earlier revision, HEAD's entry stays, with a warning. `verso validate` doesn't suggest copying such a file from its blob.
+Someone who has an older version of such a file keeps it when HEAD moves. Their next commit doesn't bring that version back: if the contents are those that an earlier revision has for that path, HEAD's entry stays, with a warning. To record the old contents on purpose, save the file under another name and change the reference. `verso validate` doesn't suggest copying such a file from its blob.
+
+**Files that can't be written.** A file that the file system refuses, for example because its name is too long or a file has the place of its directory, gets a warning, and the others are still written. The daemon and `verso serve` try again only if the reason can go away, such as a full disk or a missing permission. `verso show --assets --out` doesn't write through a symbolic link that is in the place of a file.
+
+**A document that is a symbolic link.** `<stem>.md` can be a link to an existing file. No command writes through a link to a file that doesn't exist, or to an empty file or one without a HEAD to compare it with, unless that file's real name ends in a Markdown extension (spec §23.9). `verso new` can still start from the text of any existing file. `verso new`, `verso pull`, `verso merge`, `verso unpack` and a save in `verso serve` then fail before they store anything, and the daemon's sync holds back the remote's changes, as for a missing file.
 
 **Untracked image references.** An image that is not in scope (spec §23.3), such as one outside every assets directory, gets no asset entry. To surface this, both commands SHOULD also warn about each **image** (Markdown images and `<img>`, not links or other media) that spec §23.3 finds to refer to a file of the document, if its path is allowed by spec §23.9, is not in scope, has at least one directory component, and exists as a file on disk, e.g.:
 
@@ -931,7 +943,7 @@ warning: image 'images/screenshot.png' is not in a tracked assets directory
   add "images" to [document] assets_dirs to track it
 ```
 
-This warning MUST NOT fail the command, consistent with the missing-asset warning in spec §23.3. It MUST NOT be produced for a path that also triggers the missing-asset warning (nonexistent files are that warning's concern, not this one) — the two are mutually exclusive per path. It applies only to images: a plain link (`[...](...)`) to a path outside `assets_dirs` is a deliberate cross-reference in a format built for doc-to-doc links (spec Appendix F.9) and MUST NOT produce this warning. A path with no directory component (an image referenced alongside the document itself, e.g. `![x](screenshot.png)`) MUST NOT produce this warning either — there is no directory to name in the suggested fix, so "not in a tracked assets directory" would misdescribe the situation.
+The second line is left out if the path is hidden or in a hidden folder. This warning MUST NOT fail the command, consistent with the missing-asset warning in spec §23.3. It MUST NOT be produced for a path that also triggers the missing-asset warning (nonexistent files are that warning's concern, not this one) — the two are mutually exclusive per path. It applies only to images: a plain link (`[...](...)`) to a path outside `assets_dirs` is a deliberate cross-reference in a format built for doc-to-doc links (spec Appendix F.9) and MUST NOT produce this warning. A path with no directory component (an image referenced alongside the document itself, e.g. `![x](screenshot.png)`) MUST NOT produce this warning either — there is no directory to name in the suggested fix, so "not in a tracked assets directory" would misdescribe the situation.
 
 **De-referenced assets.** `verso commit` MUST NOT report that a commit de-referenced an asset (spec §23.3); `verso status` reports it instead (Section 15.3).
 
@@ -941,7 +953,7 @@ This warning MUST NOT fail the command, consistent with the missing-asset warnin
 
 ## 15.3 Status
 
-`verso status` MUST report asset state in the categories defined in spec §23.7 (**new**, **modified**, **de-referenced**, **missing**), each defined against the head revision's own asset list, never against a directory listing of `assets_dirs`. A changed file that HEAD records, but that isn't in one of the `assets_dirs`, isn't reported: a commit wouldn't record the change (Section 15.1).
+`verso status` MUST report asset state in the categories defined in spec §23.7 (**new**, **modified**, **de-referenced**, **missing**), each defined against the head revision's own asset list, never against a directory listing of `assets_dirs`. New or changed files whose contents a commit wouldn't record (Section 15.1) are listed after these as `not recorded`. They don't count as changes to commit, and don't hold back a sync, but the working copy isn't called `clean` either: `Working copy: nothing to commit, but asset files differ from HEAD (see below)`.
 
 ## 15.4 Garbage Collection
 

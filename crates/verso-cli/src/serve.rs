@@ -2192,6 +2192,7 @@ async fn post_doc(
         // has no edit to keep: the save recreates it, as a save without
         // `base_content` always has. Recorded as empty, so the no-commit
         // paths below still write it back.
+        store.check_working_copy_link()?;
         let disk_seen = store.read_working_copy_if_exists()?;
         let seen = disk_seen.as_deref();
         if seen.is_none() && req.base_content.is_some() {
@@ -13519,6 +13520,33 @@ mod tests {
         assert_eq!(head, resp["rev_id"].as_str().unwrap());
         assert_eq!(store.read_revision(&head).unwrap().parents, vec![base]);
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A save writes a missing file again, but not through a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_post_doc_does_not_create_a_file_through_a_link() {
+        let root = tmp_dir();
+        let base = init_doc_with_revision(&root, "one\n", "testuser");
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let state = edits_state(store.clone());
+        fs::remove_file(store.working_copy_path()).unwrap();
+        std::os::unix::fs::symlink("profile", store.working_copy_path()).unwrap();
+        let objects = || {
+            fs::read_dir(store.verso_dir().join("objects"))
+                .unwrap()
+                .count()
+        };
+        let before = objects();
+
+        let body = serde_json::json!({"content": "two\n", "base_rev": base});
+        let (status, resp) = post_doc_as(&state, "Alice", body).await;
+        assert!(!status.is_success(), "{resp}");
+        assert!(resp.to_string().contains("symbolic link"), "{resp}");
+        assert!(!root.join("profile").exists());
+        assert_eq!(store.read_head().unwrap(), Some(base));
+        assert_eq!(objects(), before);
         fs::remove_dir_all(&root).unwrap();
     }
 

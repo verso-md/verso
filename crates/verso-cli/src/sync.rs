@@ -703,6 +703,9 @@ fn uncommitted_edits(
     head: Option<&str>,
     seen: Option<&str>,
 ) -> Result<Option<String>> {
+    if let Err(e) = store.check_working_copy_link() {
+        return Ok(e.to_string().lines().next().map(str::to_string));
+    }
     let edited = || Some("the file has uncommitted edits; commit them to merge".to_string());
     let missing = || Some("the file is missing".to_string());
     let Some(head) = head else {

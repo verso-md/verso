@@ -145,17 +145,19 @@ fn help_describes_existing_file_and_store() {
     );
 }
 
-/// A dangling link has no text to adopt: its target is created, so the
-/// message must not claim an existing file was kept.
+/// A dangling link has no text to adopt, and its target may be anything.
 #[cfg(unix)]
 #[test]
-fn dangling_symlink_says_created() {
+fn a_dangling_symlink_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink("target.md", dir.path().join("a.md")).unwrap();
 
-    let stdout = new_document(dir.path(), "a.md");
-    assert!(stdout.starts_with("Created a.md: "), "{stdout}");
-    assert!(dir.path().join("target.md").exists());
+    let output = verso(dir.path(), &["new", "a.md"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && stderr.contains("symbolic link"));
+    assert!(dir.path().join("a.md").is_symlink());
+    assert!(!dir.path().join("target.md").exists());
+    assert!(!dir.path().join(".verso.a").exists());
 }
 
 #[test]

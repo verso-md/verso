@@ -1974,7 +1974,6 @@ fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
     // create, also if another command did so just now.
     let mut is_created = false;
     let md_existed = md_path.symlink_metadata().is_ok();
-    // Follows symlinks, unlike `md_existed`: a dangling link has no text to adopt.
     let adopting = md_path.exists();
 
     let mut notices = Vec::new();
@@ -2222,6 +2221,9 @@ fn cmd_status(file: PathBuf) -> Result<()> {
     let working_copy = match &status.assets_error {
         _ if status.modified => "modified",
         Some(_) => "unknown",
+        None if (status.assets.iter()).any(|assets| !assets.not_recorded.is_empty()) => {
+            "nothing to commit, but asset files differ from HEAD (see below)"
+        }
         None => "clean",
     };
     println!("Working copy: {working_copy}");
@@ -2243,10 +2245,15 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         || !assets.modified.is_empty()
         || !assets.dereferenced.is_empty()
         || !assets.missing.is_empty()
+        || !assets.not_recorded.is_empty()
     {
         println!();
+        let not_recorded = match assets.not_recorded.len() {
+            0 => String::new(),
+            n => format!(", {n} not recorded by a commit"),
+        };
         println!(
-            "Assets: {} new, {} modified, {} de-referenced, {} missing",
+            "Assets: {} new, {} modified, {} de-referenced, {} missing{not_recorded}",
             assets.new.len(),
             assets.modified.len(),
             assets.dereferenced.len(),
@@ -2263,6 +2270,9 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         }
         for f in &assets.missing {
             println!("  missing: {}", printable(f));
+        }
+        for f in &assets.not_recorded {
+            println!("  not recorded: {}", printable(f));
         }
     }
 
@@ -2919,6 +2929,10 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
         }
         if let Some(why) = ops::why_not_written(&canonical_out, &asset.path) {
             not_written.push((why, asset.path.clone()));
+            continue;
+        }
+        if canonical_out.join(&asset.path).is_symlink() {
+            not_written.push(("there is a symbolic link in its place", asset.path.clone()));
             continue;
         }
         let dest = match safe_join(&canonical_out, &asset.path) {
@@ -4478,17 +4492,17 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         );
     }
 
-    // A bundle can have any name, so it could be where a file goes.
-    for name in [format!("{bundle_stem}.md"), "manifest.json".to_string()] {
-        let dest = bundle_dir.join(&name);
-        if dest.exists() && dest.canonicalize()? == bundle.canonicalize()? {
-            bail!(
-                "unpacking {} would write {name} over the bundle itself\n  \
-                 hint: rename the bundle to end in .verso, then unpack it",
-                bundle.display()
-            );
-        }
+    // A bundle can have any name, so it could be where the text goes.
+    let name = format!("{bundle_stem}.md");
+    let dest = bundle_dir.join(&name);
+    if dest.exists() && dest.canonicalize()? == bundle.canonicalize()? {
+        bail!(
+            "unpacking {} would write {name} over the bundle itself\n  \
+             hint: rename the bundle to end in .verso, then unpack it",
+            bundle.display()
+        );
     }
+    verso_core::store::refuse_dangling_link(&dest)?;
 
     let mut entries_data: Vec<(String, Vec<u8>)> = Vec::new();
     let manifest = read_bundle(&bundle, |path, content| {
@@ -4597,7 +4611,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // open file in it, so there it is locked once it is in place.
     #[cfg(not(windows))]
     let staged_lock = verso_core::store::lock_file(&staged_path.join("lock"))?;
-    // A bundle's own `lock` is of no use. The manifest goes beside the store.
+    // A bundle's own `lock` is of no use.
     entries_data.retain(|(path, _)| {
         let path = store_path(path);
         let first = path.components().next();
@@ -4685,21 +4699,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // sync with it.
     let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
 
-    // Remember whether manifest.json already existed, so a failure further
-    // down doesn't delete pre-existing state that wasn't created by this
-    // unpack attempt.
-    let manifest_path = bundle_dir.join("manifest.json");
-    let manifest_existed_before = manifest_path.exists();
-
     // Open the store and verify integrity *before* touching the working
     // copy or restoring any asset (§22.6 step 5 precedes steps 6-7): a
     // corrupt object or asset blob must be caught before this unpack writes
     // anything outside `.verso.<stem>/`, so there is nothing beyond the
     // store directory itself to roll back on failure from this point.
     //
-    // The one exception is what follows verification: the manifest, the
-    // working-copy checkout and asset restoration all write outside
-    // `.verso.<stem>/`, so what they created is removed on error too.
+    // The one exception is what follows verification: the working-copy checkout
+    // and asset restoration write outside `.verso.<stem>/`, so what they created is
+    // removed on error too.
     let md_path = bundle_dir.join(format!("{}.md", bundle_stem));
     let mut written_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
@@ -4724,11 +4732,6 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         // not only ones referenced by HEAD (§22.6 step 5, §23.6).
         verify_asset_blob_hashes(&store)?;
 
-        for (_, data) in entries_data.iter().filter(|(p, _)| p == "manifest.json") {
-            fs::write(&manifest_path, data)
-                .with_context(|| format!("failed to write {}", manifest_path.display()))?;
-        }
-
         // Check out HEAD blob to <stem>.md if working copy doesn't exist or we're forcing
         let head_content = String::from_utf8(store.read_object(&head_rev.content_hash)?)
             .context("HEAD content blob is not valid UTF-8")?;
@@ -4750,10 +4753,18 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
         // Restore asset working copies from HEAD's asset list (§22.6 step 7).
         for entry in &without_dot_segments(&head_rev.assets) {
-            if is_restorable(&store, entry, quiet)
-                && restore_asset_working_copy(&store, entry, quiet, &mut created_dirs)?
-            {
-                written_paths.push(store.root.join(&entry.path));
+            if !is_restorable(&store, entry, quiet) {
+                continue;
+            }
+            match restore_asset_working_copy(&store, entry, quiet, &mut created_dirs) {
+                Ok(true) => written_paths.push(store.root.join(&entry.path)),
+                Ok(false) => {}
+                // The file can't be written. Anything else is wrong with the bundle.
+                Err(e) if io_error(&e).is_some() => {
+                    let path = printable(&entry.path);
+                    warn_once(format!("asset file not restored: {path}: {e:#}"));
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -4778,9 +4789,6 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         created_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for dir in &created_dirs {
             let _ = fs::remove_dir(dir);
-        }
-        if !manifest_existed_before {
-            let _ = fs::remove_file(&manifest_path);
         }
         return Err(e);
     }
@@ -5112,10 +5120,16 @@ fn create_asset_dirs_no_symlink(root: &Path, relative: &Path) -> Result<Vec<Path
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if !meta.is_dir() {
-                    bail!(
+                    let message = format!(
                         "asset path component is not a plain directory (possibly a symlink): {}",
                         printable_path(&current)
                     );
+                    let kind = if meta.is_symlink() {
+                        std::io::ErrorKind::Other
+                    } else {
+                        std::io::ErrorKind::NotADirectory
+                    };
+                    return Err(std::io::Error::new(kind, message).into());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -5151,6 +5165,22 @@ fn is_restorable(store: &Store, entry: &objects::AssetEntry, quiet: bool) -> boo
         ));
     }
     false
+}
+
+/// The error of the file system behind `e`, if that is what it is.
+fn io_error(e: &anyhow::Error) -> Option<&std::io::Error> {
+    e.chain().find_map(|e| e.downcast_ref())
+}
+
+/// Whether the path of a file is why it couldn't be written, so that trying again
+/// doesn't help.
+fn is_impossible_path(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, InvalidInput, NotADirectory};
+    io_error(e).is_some_and(|e| {
+        matches!(e.kind(), InvalidFilename | InvalidInput | NotADirectory)
+            // A name that isn't valid Unicode to the file system (`EILSEQ`).
+            || e.raw_os_error() == Some(if cfg!(target_os = "linux") { 84 } else { 92 })
+    })
 }
 
 /// Validate `entry.path`, create its parent directories without following
@@ -5235,13 +5265,14 @@ fn restore_asset_working_copy(
         return Ok(false);
     }
 
-    let data = store.read_asset_blob(&entry.hash).with_context(|| {
-        format!(
+    if !store.asset_blob_exists(&entry.hash) {
+        bail!(
             "bundle's asset list references blob {} for {} but it is missing from asset-blobs/",
             entry.hash,
             printable(&entry.path)
-        )
-    })?;
+        );
+    }
+    let data = store.read_asset_blob(&entry.hash)?;
     let (actual_hash, _) = objects::compute_asset_hash(&data);
     if actual_hash != entry.hash {
         bail!(
@@ -5262,8 +5293,13 @@ fn restore_asset_working_copy(
         .open(&dest)
     {
         Ok(mut f) => {
-            f.write_all(&data)
-                .with_context(|| format!("failed to write asset: {}", printable_path(&dest)))?;
+            if let Err(e) = f.write_all(&data) {
+                // Part of a file would pass for a change of the user's.
+                drop(f);
+                let _ = fs::remove_file(&dest);
+                return Err(e)
+                    .with_context(|| format!("failed to write asset: {}", printable_path(&dest)));
+            }
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -5391,6 +5427,7 @@ fn read_clean_working_copy(
     doing: &str,
     refusal: &str,
 ) -> Result<Option<String>> {
+    store.check_working_copy_link()?;
     let Some(wc) = store
         .read_working_copy_if_exists()
         .with_context(|| format!("cannot check the working copy before {doing}"))?
@@ -7062,6 +7099,7 @@ async fn pull_from_remote_inner(
     remote_name: &str,
     scope: &AssetsMode,
 ) -> Result<PullOutcome> {
+    run_blocking_sync(|| store.check_working_copy_link())?;
     let result = fetch_pull(store, remote_name, None, scope).await?;
 
     // Acquire the store lock only after network I/O finishes, then re-read
@@ -7178,6 +7216,10 @@ async fn pull_from_remote_inner(
 /// is overwritten only when it still holds the bytes `old_head` recorded for
 /// that path (not locally modified); any other differing file is kept, with
 /// a warning. A blob that wasn't pulled is reported and skipped.
+///
+/// One file that can't be written doesn't keep the others from it. This only fails,
+/// after all of them, for those that another try could write. The others get a
+/// warning.
 pub(crate) fn restore_fast_forward_assets(
     store: &Store,
     old_head: Option<&str>,
@@ -7191,42 +7233,61 @@ pub(crate) fn restore_fast_forward_assets(
             .collect(),
         None => Default::default(),
     };
-    let mut created_dirs = Vec::new();
+    let mut failed = Vec::new();
     for entry in &new_assets {
-        if !is_restorable(store, entry, false) {
-            continue;
-        }
-        if !store.asset_blob_exists(&entry.hash) {
-            warn_once(format!(
-                "asset blob for {} ({}) was not pulled; file not restored",
-                printable(&entry.path),
-                entry.hash
-            ));
-            continue;
-        }
-        // Ancestor and metadata checks come before anything touches the
-        // destination.
-        let dest = prepare_asset_destination(store, entry, &mut created_dirs)?;
-        if let Ok(meta) = dest.symlink_metadata() {
-            let unmodified = meta.is_file()
-                && old_assets.get(&entry.path).is_some_and(|old_hash| {
-                    fs::read(&dest)
-                        .map(|d| objects::compute_asset_hash(&d).0 == *old_hash)
-                        .unwrap_or(false)
-                });
-            let old_hash = old_assets.get(&entry.path);
-            if let Some(old_hash) = old_hash.filter(|h| unmodified && **h != entry.hash) {
-                if !replace_asset_file(store, entry, &dest, old_hash)? {
-                    warn_once(format!(
-                        "{} changed while being updated; keeping the new bytes",
-                        printable(&entry.path)
-                    ));
-                }
-                continue;
+        match restore_fast_forward_asset(store, old_assets.get(&entry.path), entry) {
+            Ok(()) => {}
+            Err(e) if is_impossible_path(&e) => {
+                let path = printable(&entry.path);
+                warn_once(format!("asset file not restored: {path}: {e:#}"));
             }
+            Err(e) => failed.push(format!("{e:#}")),
         }
-        restore_asset_working_copy(store, entry, false, &mut created_dirs)?;
     }
+    if !failed.is_empty() {
+        bail!("{}", failed.join("; "));
+    }
+    Ok(())
+}
+
+/// Write the file of `entry`, if it is missing or has the contents `old_hash`.
+fn restore_fast_forward_asset(
+    store: &Store,
+    old_hash: Option<&String>,
+    entry: &objects::AssetEntry,
+) -> Result<()> {
+    if !is_restorable(store, entry, false) {
+        return Ok(());
+    }
+    if !store.asset_blob_exists(&entry.hash) {
+        warn_once(format!(
+            "asset blob for {} ({}) was not pulled; file not restored",
+            printable(&entry.path),
+            entry.hash
+        ));
+        return Ok(());
+    }
+    // Ancestor and metadata checks come before anything touches the
+    // destination.
+    let mut created_dirs = Vec::new();
+    let dest = prepare_asset_destination(store, entry, &mut created_dirs)?;
+    if let Ok(meta) = dest.symlink_metadata() {
+        let is_unmodified = |old_hash: &String| {
+            meta.is_file()
+                && fs::read(&dest)
+                    .is_ok_and(|data| objects::compute_asset_hash(&data).0 == *old_hash)
+        };
+        if let Some(old_hash) = old_hash.filter(|h| **h != entry.hash && is_unmodified(h)) {
+            if !replace_asset_file(store, entry, &dest, old_hash)? {
+                warn_once(format!(
+                    "{} changed while being updated; keeping the new bytes",
+                    printable(&entry.path)
+                ));
+            }
+            return Ok(());
+        }
+    }
+    restore_asset_working_copy(store, entry, false, &mut created_dirs)?;
     Ok(())
 }
 
@@ -12185,8 +12246,8 @@ mod tests {
             assert!(error.is_none(), "{error:?}");
         }
         assert!(locked.load(Ordering::Relaxed) >= 2);
-        // The bundle, its manifest, the document and its store.
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        // The bundle, the document and its store.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]
