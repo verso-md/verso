@@ -129,7 +129,8 @@ are any, with their tokens.
 - `stale_anchor`, `orphaned_anchor`: the text that the suggestion replaces has
   changed since. Reject it, and suggest again if it still applies.
 - `already_exists`: there is a document, or a file, where `create` was to make
-  one. Use `edit` to change a document. To track a file, leave out `text`.
+  one. Use `edit` to change a document. To track a file, leave out `text`. If the
+  document's `.md` file is gone, the user has to restore it.
 - `no_author`: nobody is configured as the author. The user can set `user.name`
   and `user.email` in git, or add `--author` as below.
 - `not_a_document`: the file isn't tracked by verso. If the user wants it to be,

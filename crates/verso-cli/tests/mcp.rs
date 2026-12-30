@@ -1216,6 +1216,7 @@ fn create_leaves_an_existing_store_alone() {
     std::fs::remove_file(env.tmp.path().join("doc.md")).unwrap();
     let error = client.err("create", json!({ "path": "doc.md", "text": "x" }));
     assert_eq!(error["code"], "already_exists", "{error}");
+    assert!(error["hint"].as_str().unwrap().contains("restore"));
     assert!(!env.tmp.path().join("doc.md").exists());
     client.close();
     assert_eq!((env.read("HEAD"), env.read("config.toml")), (head, config));
@@ -1244,6 +1245,38 @@ fn create_without_an_author_leaves_nothing_behind() {
 }
 
 #[test]
+fn create_resolves_parent_directories_in_the_path() {
+    let env = Env::new();
+    let mut client = env.serve(&[]);
+    let args = json!({ "path": "gone/../memos/new.md", "text": "Hi" });
+    let created = client.ok("create", args);
+    client.close();
+    assert_eq!(made_files(&env), ["memos"]);
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let dir = env.tmp.path().canonicalize().unwrap();
+    assert_eq!(path.canonicalize().unwrap(), dir.join("memos/new.md"));
+    assert!(
+        !created["path"].as_str().unwrap().contains(".."),
+        "{created}"
+    );
+}
+
+/// `..` is the parent of what the link points to, as for the system.
+#[cfg(unix)]
+#[test]
+fn create_follows_a_link_before_its_parent_directory() {
+    let env = Env::new();
+    let dir = env.tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+    std::os::unix::fs::symlink("real/sub", dir.join("link")).unwrap();
+    let mut client = env.serve(&[]);
+    let created = client.ok("create", json!({ "path": "link/../new.md", "text": "Hi" }));
+    client.close();
+    assert_eq!(created["path"], json!(dir.join("real/new.md")));
+    assert_eq!(made_files(&env), ["link", "real"]);
+}
+
+#[test]
 fn create_refuses_paths_it_cannot_mean() {
     let env = Env::new();
     let mut client = env.serve(&[]);
@@ -1255,6 +1288,7 @@ fn create_refuses_paths_it_cannot_mean() {
         "memo.txt",
         ".md",
         "~/memo.md",
+        "~bob/memo.md",
         "https://verso.example/d/abc.md",
         "file:///tmp/memo.md",
     ] {

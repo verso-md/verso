@@ -2978,7 +2978,27 @@ fn new_document_place(file: &Path) -> Result<(PathBuf, String)> {
     let (Some(stem), Some(dir)) = (stem, file.parent()) else {
         fail!(InvalidInput, "invalid document name: {filename}");
     };
-    Ok((dir.to_path_buf(), stem.to_string()))
+    Ok((without_parent_dirs(dir)?, stem.to_string()))
+}
+
+/// The absolute path `dir` without `..`, which would otherwise need the directory
+/// before it to exist, or be made.
+fn without_parent_dirs(dir: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in dir.components() {
+        if component != std::path::Component::ParentDir {
+            resolved.push(component);
+            continue;
+        }
+        // Its parent is that of what it points to.
+        if resolved.is_symlink() {
+            resolved = resolved
+                .canonicalize()
+                .with_context(|| format!("failed to resolve {}", resolved.display()))?;
+        }
+        resolved.pop();
+    }
+    Ok(resolved)
 }
 
 /// Make the store of [`new_document`] and its first revision. Returns the store,

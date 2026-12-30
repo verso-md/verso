@@ -14,6 +14,8 @@ description: >
 
 verso gives Markdown files a built-in revision history with deterministic merges. Think of it like git, but for a single document — no repo needed, just a `.verso.<stem>/` directory co-located with your `.md` file.
 
+**Check `verso guide` first.** The installed binary carries workflow notes that match its own version: `verso guide` lists the topics (`remotes`, `anchors`, `review`, `merge`), and `verso guide <topic>` prints one. This file can lag behind the binary; when they disagree, trust `verso guide` and `verso <cmd> --help`. Errors that a topic explains end with a pointer such as `see: verso guide merge`.
+
 ## Start a document
 
 When the user asks for a document, write the Markdown file, then have verso track it:
@@ -27,8 +29,6 @@ verso new --agent claude memo.md
 Tell the user where the file is. After later changes to it, run `verso commit --agent claude -m "What changed" memo.md`. If there is no `verso` command, keep the Markdown file and say that it isn't versioned.
 
 A new document stays on this computer. Run `verso share` or `verso push` only if the user asks for it.
-
-**Check `verso guide` first.** The installed binary carries workflow notes that match its own version: `verso guide` lists the topics (`remotes`, `anchors`, `review`, `merge`), and `verso guide <topic>` prints one. This file can lag behind the binary; when they disagree, trust `verso guide` and `verso <cmd> --help`. Errors that a topic explains end with a pointer such as `see: verso guide merge`.
 
 ## If you are an agent, say so
 

@@ -633,8 +633,8 @@ impl Server {
         if args.path.contains("://") || path.extension().is_none_or(|ext| ext != "md") {
             return Err(invalid("`path` must be that of a .md file"));
         }
-        // It would become a directory of that name.
-        if path.starts_with("~") {
+        // `~` or `~user` would become a directory of that name.
+        if args.path.starts_with('~') && path.components().count() > 1 {
             return Err(invalid("`~` isn't expanded: pass an absolute `path`"));
         }
         if args
@@ -1050,7 +1050,7 @@ impl ToolError {
             ErrorKind::AlreadyExists => {
                 "Nothing was changed. If it is a document, use `read` and `edit`. If it is a file \
                  that isn't one yet, call `create` without `text` to track it, or pass another \
-                 `path`."
+                 `path`. If a document's .md file is gone, ask the user to restore it."
             }
             ErrorKind::NoAuthor => {
                 "The user can also start the server with `--author \"Name <email>\"`."
