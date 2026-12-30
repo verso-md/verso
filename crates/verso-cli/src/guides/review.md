@@ -85,7 +85,7 @@ verso apply doc.md - --base 3f9a2c1b --json
 
 If you rewrite the text that a comment or suggestion is on, it can become stale
 or orphaned (see `verso guide anchors`). `apply`, `commit` and `suggest apply`
-warn about each one that does. With `--json`, `apply` lists them in
+warn about these and name the first few. With `--json`, `apply` lists them in
 `anchor_changes`, also in a dry run: `id`, `type`, `old_state`, `new_state`, and
 the text it was on as `exact`. Try `--dry-run` first, and if there are any:
 

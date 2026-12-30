@@ -67,9 +67,10 @@ its marker (`- Old item`): `anchor` leaves the marker there.
 
 `anchor_changes` in the result of `edit`, also with `dry_run`, and of `accept`
 lists the comments and suggestions that the change makes stale or orphaned: `id`,
-`type`, `old_state`, `new_state`, and the text it was on as `exact`. If it isn't
-empty, replace a smaller part of the text, so that those words stay. If they have
-to go, `comment` with the ID as `reply_to` to say what happened to them. For a
+`type`, `old_state`, `new_state`, and the text it was on as `exact`. Look at it
+with `dry_run: true` first: if it isn't empty, replace a smaller part of the
+text, so that those words stay. If they have to go, make the edit, and then
+`comment` with the ID as `reply_to` to say what happened to them. For a
 suggestion, `reject` it, and `suggest` again if it still applies.
 
 `edit` and `accept` refuse while there are uncommitted changes, so as not to

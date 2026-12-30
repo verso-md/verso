@@ -3942,13 +3942,18 @@ fn uncommitted_anchor_changes(
     [committed, before, edited]: [&str; 3],
 ) -> Vec<AnchorChange> {
     let untouched = Untouched::new(committed, before, edited);
-    let near = comments.iter().filter(|obj| !untouched.has(obj));
-    let near: Vec<serde_json::Value> = near.cloned().collect();
+    // Nothing is worse than orphaned.
+    let can_change = |obj: &&serde_json::Value| {
+        AnchorState::stored(obj) < AnchorState::Orphaned && !untouched.has(obj)
+    };
+    let near = comments.iter().filter(can_change).cloned().collect();
     // The commit will warn about malformed anchors.
-    let changes_in = |text| reanchored(near.clone(), text, UNCOMMITTED, &mut Vec::new()).1;
-    let mut changes = changes_in(edited);
+    let changes_in = |comments, text| reanchored(comments, text, UNCOMMITTED, &mut Vec::new()).1;
+    let mut changes = changes_in(near, edited);
     if before != committed && !changes.is_empty() {
-        let earlier = changes_in(before);
+        let is_changed = |obj: &&serde_json::Value| changes.iter().any(|c| obj["id"] == c.id);
+        let changed = comments.iter().filter(is_changed).cloned().collect();
+        let earlier = changes_in(changed, before);
         for change in &mut changes {
             if let Some(earlier) = earlier.iter().find(|c| c.id == change.id) {
                 change.old_state = earlier.new_state;
@@ -4008,10 +4013,46 @@ impl Untouched {
             let Some(end) = start.checked_add(stored.len()) else {
                 return false;
             };
+            if self.text.get(start..end) != Some(&stored[..]) {
+                return false;
+            }
+            let exact_end = end - anchor.suffix.chars().count();
+            let read_from = start.min(self.read_before(start + prefix));
+            let read_to = end.max(self.read_after(exact_end));
             // Not right next to the edit either: that could extend a word.
-            (end < self.changed.start || start > self.changed.end)
-                && self.text.get(start..end) == Some(&stored[..])
+            read_to < self.changed.start || read_from > self.changed.end
         })
+    }
+
+    /// From where on the text before `at` counts for an anchor that begins there. If it
+    /// begins its block, or may, that is the line before: it can make them one block.
+    fn read_before(&self, at: usize) -> usize {
+        let is_break = |c: &char| *c == '\n';
+        let line = &self.text[..at];
+        match line
+            .iter()
+            .rposition(|c| is_break(c) || c.is_alphanumeric())
+        {
+            Some(i) if is_break(&line[i]) => {
+                line[..i].iter().rposition(is_break).map_or(0, |i| i + 1)
+            }
+            Some(_) => at,
+            None => 0,
+        }
+    }
+
+    /// The same for the text after `at`, where an anchor ends.
+    fn read_after(&self, at: usize) -> usize {
+        let is_break = |c: &char| *c == '\n';
+        let line = &self.text[at..];
+        match line.iter().position(|c| is_break(c) || c.is_alphanumeric()) {
+            Some(i) if is_break(&line[i]) => {
+                let next = line[i + 1..].iter().position(is_break);
+                next.map_or(self.text.len(), |len| at + i + 1 + len)
+            }
+            Some(_) => at,
+            None => self.text.len(),
+        }
     }
 }
 
@@ -6049,6 +6090,91 @@ pub(crate) mod tests {
             let text = &warnings[0].message;
             assert_eq!(text.contains("once this is committed"), !and_commit);
         }
+    }
+
+    /// Leaving out the anchors that an edit can't affect gives the same as looking for
+    /// all of them.
+    #[test]
+    fn a_forecast_is_the_same_as_reanchoring_everything() {
+        let text = "Intro é\n- B\n- next one\n\nWe läunch in May 10.\n\n\
+                    > Quoted text\n\n| a | b |\n|---|---|\n| c | d |\n\nWe läunch in May 10.\n";
+        let chars: Vec<char> = text.chars().collect();
+        let bounds: Vec<usize> = (0..=chars.len())
+            .filter(|&i| {
+                let is_word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
+                i == 0 || is_word(i) != is_word(i - 1)
+            })
+            .collect();
+        let mut comments = Vec::new();
+        for (n, &start) in bounds.iter().enumerate() {
+            for &end in bounds[n + 1..].iter().take(4) {
+                let anchor = build_anchor(text, "r1", start, end);
+                comments.push(json!({
+                    "id": format!("{start}-{end}"), "type": "comment", "status": "active",
+                    "anchor": anchor,
+                }));
+            }
+        }
+        let mut found = 0;
+        for (n, &start) in bounds.iter().enumerate() {
+            for &end in bounds[n..].iter().take(3) {
+                for new in ["", "x", "\n\n", "Other words"] {
+                    let edit: String = chars[..start].iter().collect();
+                    let edit = edit + new + &chars[end..].iter().collect::<String>();
+                    let edited = canon::canonicalize(&edit);
+                    let expected =
+                        reanchored(comments.clone(), &edited, UNCOMMITTED, &mut Vec::new()).1;
+                    let changes = uncommitted_anchor_changes(&comments, [text, text, &edited]);
+                    assert_eq!(changes, expected, "{edited:?}");
+                    found += changes.len();
+                }
+            }
+        }
+        assert!(found > 0);
+    }
+
+    /// With an earlier edit that isn't committed: its changes don't count, but matter.
+    #[test]
+    fn a_forecast_is_about_the_last_edit() {
+        use AnchorState::{Attached, Orphaned, Stale};
+        let forecast = |exact: &str, texts: [&str; 3]| {
+            let start = texts[0].find(exact).unwrap();
+            let anchor = build_anchor(texts[0], "r1", start, start + exact.len());
+            let comment = json!({
+                "id": "c", "type": "comment", "status": "active", "anchor": anchor,
+            });
+            let changes = uncommitted_anchor_changes(&[comment], texts);
+            let states = changes.first().map(|c| (c.old_state, c.new_state));
+            states
+        };
+        const FOX: &str = "The quick brown fox jumps over the lazy dog.";
+        let sleepy = FOX.replace("lazy", "sleepy");
+        assert_eq!(
+            forecast(FOX, [FOX, &sleepy, "None."]),
+            Some((Stale, Orphaned))
+        );
+        assert_eq!(forecast(FOX, [FOX, "None.", "Nothing."]), None);
+        // Each edit takes away one edge of the block.
+        let texts = [
+            "Intro\n- B\n- next\n",
+            "Intro\nB\n- next\n",
+            "Intro\nB\nnext\n",
+        ];
+        assert_eq!(forecast("B", texts), Some((Attached, Stale)));
+    }
+
+    #[test]
+    fn a_warning_shows_no_control_characters() {
+        let change = AnchorChange {
+            id: "a\u{1b}b".to_string(),
+            obj_type: "comment".to_string(),
+            old_state: AnchorState::Attached,
+            new_state: AnchorState::Stale,
+            exact: "x\u{1b}[31m\n\u{202e}y".to_string(),
+        };
+        let notices = anchor_notices(&[change], ChangeTime::Now);
+        let (_, named) = notices[0].message.split_once('\n').unwrap();
+        assert!(!named.contains(crate::terminal::is_control), "{named:?}");
     }
 
     #[test]

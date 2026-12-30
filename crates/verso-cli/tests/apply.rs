@@ -148,6 +148,25 @@ fn lists_the_comments_that_an_edit_orphans() {
 }
 
 #[test]
+fn commit_and_suggest_apply_name_what_they_orphan() {
+    for quiet in [false, true] {
+        let env = Env::new();
+        env.run(&["comment", "add", "Source?", "--quote", "Grew"], "");
+        let suggest = ["suggest", "create", "--quote", "Grew 40%.", "Nothing yet."];
+        env.run(&suggest, "");
+        let listed = env.run(&["suggest", "list"], "");
+        let id = listed.split_whitespace().next().unwrap();
+        for args in [vec!["suggest", "apply", id], vec!["commit", "-m", "Edit"]] {
+            let args = [if quiet { vec!["--quiet"] } else { vec![] }, args].concat();
+            let out = env.output(&args, "");
+            assert!(out.status.success(), "{out:?}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(stderr.contains("on \"Grew\""), !quiet, "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn bad_input_changes_nothing() {
     let env = Env::new();
     let stderr = env.fail(&["apply", "doc.md"], EDITS, 2);
