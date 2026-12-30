@@ -3579,6 +3579,144 @@
       ]
     },
     {
+      "id": "commits/stale-and-undone-in-place-with-markup-at-the-end",
+      "section": "14.9",
+      "description": "the edit is undone where it was. Step 4 would find a span without the end of the line, but the plain text at the old offsets is the quote, so it is ATTACHED there",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 83,
+        "end": 154,
+        "exact": "The limit is ten requests in every minute of the day for each user.",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nThe limit is ten requests in every minute of the day for each **user**.\n\n# B\n\nOThe limit is ten requests in every minute of the day for each **user**.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 83,
+              "end": 154,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# A\n\nThe limit is ten requests in every minute of the day for each **user**.\n\n# B\n\nThe limit is ten requests in every minute of the day for each **user**.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 83,
+              "end": 154,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "en requests in every minute of the day for each **user**.\n\n# B\n\n",
+              "suffix": "\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-undone-in-place-with-markup-at-the-start",
+      "section": "14.9",
+      "description": "the same with a link at the start of the line",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 104,
+        "end": 196,
+        "exact": "Setup comes before you send any request to a server in a region where it has to work",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to work\n\n# B\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to works\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 104,
+              "end": 196,
+              "exact": "Setup comes before you send any request to a server in a region where it has to work",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# A\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to work\n\n# B\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to work\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 104,
+              "end": 196,
+              "exact": "Setup comes before you send any request to a server in a region where it has to work",
+              "prefix": " any request to a server in a region where it has to work\n\n# B\n\n",
+              "suffix": "\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-undone-in-place-with-plain-copy",
+      "section": "14.9",
+      "description": "the edit is undone where it was, and a copy without markup is added. Step 2 finds only that one, but the quote is also at the old offsets, so it is ATTACHED there",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 5,
+        "end": 76,
+        "exact": "The limit is ten requests in every minute of the day for each user.",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nOThe limit is ten requests in every minute of the day for each **user**.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 5,
+              "end": 76,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# A\n\nThe limit is ten requests in every minute of the day for each **user**.\n\n# B\n\nThe limit is ten requests in every minute of the day for each user.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 5,
+              "end": 76,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "# A\n\n",
+              "suffix": "\n\n# B\n\nThe limit is ten requests in every minute of the day for "
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "commits/stale-until-back-after-non-ascii",
       "section": "14.9",
       "description": "offsets count USVs, so the line is back at its old ones",
