@@ -3935,18 +3935,34 @@ pub(crate) fn reanchor(
 /// In place of a revision ID, to re-anchor to text that isn't committed.
 const UNCOMMITTED: &str = "uncommitted";
 
+/// How much text to search for a forecast, in characters for all anchors together,
+/// before leaving out those that are [`Untouched`].
+const MAX_FORECAST_SEARCH: usize = 50_000_000;
+
 /// What committing `edited` will make stale or orphaned. If `before`, the text
 /// that was edited, isn't `committed`, what its changes do is left out.
 fn uncommitted_anchor_changes(
     comments: &[serde_json::Value],
-    [committed, before, edited]: [&str; 3],
+    texts: [&str; 3],
 ) -> Vec<AnchorChange> {
-    let untouched = Untouched::new(committed, before, edited);
-    // Nothing is worse than orphaned.
-    let can_change = |obj: &&serde_json::Value| {
-        AnchorState::stored(obj) < AnchorState::Orphaned && !untouched.has(obj)
+    forecast_anchor_changes(comments, texts, MAX_FORECAST_SEARCH)
+}
+
+fn forecast_anchor_changes(
+    comments: &[serde_json::Value],
+    [committed, before, edited]: [&str; 3],
+    max_search: usize,
+) -> Vec<AnchorChange> {
+    let is_open = |obj: &&serde_json::Value| {
+        let is_open = obj["status"] == "active" || obj["status"] == "pending";
+        // Nothing is worse than orphaned.
+        is_open && !obj["anchor"].is_null() && AnchorState::stored(obj) < AnchorState::Orphaned
     };
-    let near = comments.iter().filter(can_change).cloned().collect();
+    let mut near: Vec<serde_json::Value> = comments.iter().filter(is_open).cloned().collect();
+    if near.len().saturating_mul(edited.len()) > max_search {
+        let untouched = Untouched::new(committed, before, edited);
+        near.retain(|obj| !untouched.has(obj));
+    }
     // The commit will warn about malformed anchors.
     let changes_in = |comments, text| reanchored(comments, text, UNCOMMITTED, &mut Vec::new()).1;
     let mut changes = changes_in(near, edited);
@@ -3965,29 +3981,29 @@ fn uncommitted_anchor_changes(
 }
 
 /// The parts of a text that an edit left alone. Re-anchoring looks for each anchor in
-/// the whole text, which takes long for many of them, and isn't needed for these.
+/// the whole text, which takes long for many of them in a large document. For these, it
+/// would find the same text again.
 struct Untouched {
+    /// The text of `HEAD`, which the offsets are for.
+    committed: Vec<char>,
+    /// The part of it that was changed before the edit.
+    changed_before: Range<usize>,
     /// The text before the edit.
     text: Vec<char>,
     /// The part of it that the edit changed.
     changed: Range<usize>,
     /// The text after the edit.
     edited: Vec<char>,
-    /// How much longer it is than the text of `HEAD`, which most offsets are for.
-    longer: isize,
 }
 
 impl Untouched {
     fn new(committed: &str, before: &str, edited: &str) -> Self {
-        let text: Vec<char> = before.chars().collect();
-        let edited: Vec<char> = edited.chars().collect();
-        let same = |(a, b): &(&char, &char)| a == b;
-        let start = text.iter().zip(&edited).take_while(same).count();
-        let rest = text[start..].iter().rev().zip(edited[start..].iter().rev());
-        let end = text.len() - rest.take_while(same).count();
+        let [committed, text, edited] =
+            [committed, before, edited].map(|text| text.chars().collect::<Vec<char>>());
         Untouched {
-            changed: start..end,
-            longer: text.len() as isize - committed.chars().count() as isize,
+            changed_before: changed_part(&committed, &text),
+            changed: changed_part(&text, &edited),
+            committed,
             text,
             edited,
         }
@@ -4009,67 +4025,84 @@ impl Untouched {
         let exact = &stored[prefix..stored.len() - anchor.suffix.chars().count()];
         let at_old_offset = self.edited.get(anchor.start..);
         let is_at_old_offset = at_old_offset.is_some_and(|text| text.starts_with(exact));
-        [
-            Some(anchor.start),
-            anchor.start.checked_add_signed(self.longer),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|start| start.checked_sub(prefix))
-        .any(|start| {
-            let Some(end) = start.checked_add(stored.len()) else {
-                return false;
-            };
-            if self.text.get(start..end) != Some(&stored[..]) {
-                return false;
-            }
-            let exact_end = end - anchor.suffix.chars().count();
-            let read_from = start.min(self.read_before(start + prefix));
-            let read_to = end.max(self.read_after(exact_end));
-            // Not right next to the edit either: that could extend a word.
-            let now = if read_to < self.changed.start {
-                start + prefix
-            } else if read_from > self.changed.end {
-                // As far from the end as it was.
-                self.edited.len() - (self.text.len() - (start + prefix))
-            } else {
-                return false;
-            };
-            !is_at_old_offset || now == anchor.start
-        })
-    }
-
-    /// From where on the text before `at` counts for an anchor that begins there. If it
-    /// begins its block, or may, that is the line before: it can make them one block.
-    fn read_before(&self, at: usize) -> usize {
-        let is_break = |c: &char| *c == '\n';
-        // Re-anchoring takes no more than this for markers.
-        let from = at.saturating_sub(65);
-        let begin = match self.text[from..at].iter().rposition(is_break) {
-            Some(i) => from + i + 1,
-            None if from == 0 => 0,
-            None => return at,
+        let Some(start) = anchor.start.checked_sub(prefix) else {
+            return false;
         };
-        if !may_be_markers(&self.text[begin..at]) {
-            return at;
+        let Some(end) = start.checked_add(stored.len()) else {
+            return false;
+        };
+        if self.committed.get(start..end) != Some(&stored[..]) {
+            return false;
         }
-        let above = &self.text[..begin.saturating_sub(1)];
-        above.iter().rposition(is_break).map_or(0, |i| i + 1)
-    }
-
-    /// The same for the text after `at`, where an anchor ends.
-    fn read_after(&self, at: usize) -> usize {
-        let is_break = |c: &char| *c == '\n';
-        let line = &self.text[at..];
-        match line.iter().position(|c| is_break(c) || c.is_alphanumeric()) {
-            Some(i) if is_break(&line[i]) => {
-                let next = line[i + 1..].iter().position(is_break);
-                next.map_or(self.text.len(), |len| at + i + 1 + len)
+        // Where it is after the changes that were made before the edit, and after the edit.
+        let (exact, all) = (prefix..prefix + exact.len(), stored.len());
+        let moved = |start: usize, from: &[char], changed, to: &[char]| {
+            let (exact, all) = (start + exact.start..start + exact.end, start..start + all);
+            let read_from = all.start.min(read_before(from, exact.start));
+            let read_to = all.end.max(read_after(from, exact.end));
+            let changed: &Range<usize> = changed;
+            // Not right next to the change either: that could extend a word.
+            if read_to < changed.start {
+                Some(start)
+            } else if read_from > changed.end {
+                Some(to.len() - (from.len() - start))
+            } else {
+                None
             }
-            Some(_) => at,
-            None => self.text.len(),
-        }
+        };
+        let now = moved(start, &self.committed, &self.changed_before, &self.text)
+            .and_then(|start| moved(start, &self.text, &self.changed, &self.edited));
+        now.is_some_and(|now| !is_at_old_offset || now + prefix == anchor.start)
     }
+}
+
+/// From where on the text before `at` counts for an anchor that begins there. If it
+/// begins its block, or may, that is the line before: it can make them one block. If
+/// one of the two is indented, all lines above say whether that is code.
+fn read_before(text: &[char], at: usize) -> usize {
+    let is_break = |c: &char| *c == '\n';
+    // Re-anchoring takes no more than this for markers.
+    let from = at.saturating_sub(65);
+    let is_indented = |line: &[char]| {
+        let markers = line.iter().take_while(|c| **c == '>' || c.is_whitespace());
+        markers.clone().count() >= 4 || markers.clone().any(|c| *c == '\t')
+    };
+    let begin = match text[from..at].iter().rposition(is_break) {
+        Some(i) => from + i + 1,
+        None if from == 0 => 0,
+        None => return at,
+    };
+    if !may_be_markers(&text[begin..at]) {
+        return at;
+    }
+    let above = &text[..begin.saturating_sub(1)];
+    let above_begin = above.iter().rposition(is_break).map_or(0, |i| i + 1);
+    if is_indented(&above[above_begin..]) || is_indented(&text[begin..]) {
+        return 0;
+    }
+    above_begin
+}
+
+/// The same for the text after `at`, where an anchor ends.
+fn read_after(text: &[char], at: usize) -> usize {
+    let is_break = |c: &char| *c == '\n';
+    let line = &text[at..];
+    match line.iter().position(|c| is_break(c) || c.is_alphanumeric()) {
+        Some(i) if is_break(&line[i]) => {
+            let next = line[i + 1..].iter().position(is_break);
+            next.map_or(text.len(), |len| at + i + 1 + len)
+        }
+        Some(_) => at,
+        None => text.len(),
+    }
+}
+
+/// The part of `old` that isn't the same in `new`, between what both begin and end with.
+fn changed_part(old: &[char], new: &[char]) -> Range<usize> {
+    let same = |(a, b): &(&char, &char)| a == b;
+    let start = old.iter().zip(new).take_while(same).count();
+    let rest = old[start..].iter().rev().zip(new[start..].iter().rev());
+    start..old.len() - rest.take_while(same).count()
 }
 
 /// Whether `line`, from where a line begins, may have only markers: of quotes, headings,
@@ -6142,14 +6175,15 @@ pub(crate) mod tests {
             "Intro\n\n1. B\n2. next\n10) last one\n\nText 1. B\n",
             "Intro\n- [x] B\n- [ ] next\n\n[^a b]: Note\n[c]: d\n",
             "same x\n\nsame x\n\nsame x\n\nother\n",
+            "Intro\n\n    first\n    second\nB\n\nC\n\nx B y\n",
         ] {
             forecast_all(text);
+            forecast_pairs(text, 500);
         }
     }
 
-    /// Compare the two for each small edit of `text`, with comments all over it.
-    #[track_caller]
-    fn forecast_all(text: &str) {
+    /// Where the words and what is between them begin in `text`, and comments all over it.
+    fn comments_all_over(text: &str) -> (Vec<usize>, Vec<serde_json::Value>) {
         let chars: Vec<char> = text.chars().collect();
         let is_word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
         let bounds: Vec<usize> = (0..=chars.len())
@@ -6164,6 +6198,50 @@ pub(crate) mod tests {
                 }));
             }
         }
+        (bounds, comments)
+    }
+
+    /// Compare the two after pairs of edits, the first of them not committed either.
+    #[track_caller]
+    fn forecast_pairs(text: &str, pairs: usize) {
+        let (_, comments) = comments_all_over(text);
+        // Always the same numbers.
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut edit = |text: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            let start = below(chars.len() + 1);
+            let end = (start + below(6)).min(chars.len());
+            let new = ["", "", "x", "\n", "\n\n", " ", "B", "Other words"][below(8)];
+            let (before, after) = (&chars[..start], &chars[end..]);
+            let edited: String = before
+                .iter()
+                .copied()
+                .chain(new.chars())
+                .chain(after.iter().copied())
+                .collect();
+            canon::canonicalize(&edited)
+        };
+        for _ in 0..pairs {
+            let before = edit(text);
+            let edited = edit(&before);
+            let texts = [text, &before, &edited];
+            let expected = forecast_anchor_changes(&comments, texts, usize::MAX);
+            let changes = forecast_anchor_changes(&comments, texts, 0);
+            assert_eq!(changes, expected, "{texts:?}");
+        }
+    }
+
+    /// Compare the two for each small edit of `text`.
+    #[track_caller]
+    fn forecast_all(text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        let (bounds, comments) = comments_all_over(text);
         let mut found = 0;
         for (n, &start) in bounds.iter().enumerate() {
             for &end in bounds[n..].iter().take(3) {
@@ -6173,7 +6251,7 @@ pub(crate) mod tests {
                     let edited = canon::canonicalize(&edit);
                     let expected =
                         reanchored(comments.clone(), &edited, UNCOMMITTED, &mut Vec::new()).1;
-                    let changes = uncommitted_anchor_changes(&comments, [text, text, &edited]);
+                    let changes = forecast_anchor_changes(&comments, [text, text, &edited], 0);
                     assert_eq!(changes, expected, "{edited:?}");
                     found += changes.len();
                 }
@@ -6192,7 +6270,8 @@ pub(crate) mod tests {
             let comment = json!({
                 "id": "c", "type": "comment", "status": "active", "anchor": anchor,
             });
-            let changes = uncommitted_anchor_changes(&[comment], texts);
+            let changes = forecast_anchor_changes(std::slice::from_ref(&comment), texts, 0);
+            assert_eq!(changes, uncommitted_anchor_changes(&[comment], texts));
             let states = changes.first().map(|c| (c.old_state, c.new_state));
             states
         };
@@ -6221,12 +6300,22 @@ pub(crate) mod tests {
                 assert_eq!(forecast("B", texts), Some((Attached, Stale)), "{texts:?}");
             }
         }
+        let text = "Intro.\n\nB\n\nTail.\n";
+        let texts = [text, text, "aaaaaaaaBa\n\nB\n\nTail.\n"];
+        assert_eq!(forecast("B", texts), Some((Attached, Stale)));
+        // Lines further above say whether an indented line is code.
+        let texts = [
+            "Intro\n\n    first\n    second\nB\n\nC\n",
+            "Intro\n\n    first\n    second\nB\nC\n",
+            "Intro\n    first\n    second\nB\nC\n",
+        ];
+        assert_eq!(forecast("B", texts), Some((Attached, Stale)));
         // The same words are now where the last ones were.
         let committed = "same x\n\nsame x\n\nsame x\n\nother\n";
         let edited = "same Other wordssame x\n\nsame x\n\nother\n";
         let mut comment = json!({ "id": "c", "type": "comment", "status": "active" });
         comment["anchor"] = json!(build_anchor(committed, "r1", 16, 22));
-        let changes = uncommitted_anchor_changes(&[comment], [committed, committed, edited]);
+        let changes = forecast_anchor_changes(&[comment], [committed, committed, edited], 0);
         assert_eq!(
             super::tests::changes(&changes),
             [("comment", Attached, Stale, "same x")]
