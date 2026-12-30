@@ -178,7 +178,6 @@ After cloning, run `just setup` to point `core.hooksPath` at `.githooks/`. The p
 ## Not Yet Implemented
 
 - Live editing sessions
-- `verso search` (the index in `src/search/` exists, but no command uses it)
 
 ## Design Context
 

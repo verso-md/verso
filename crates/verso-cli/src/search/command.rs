@@ -86,7 +86,9 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
         }
     };
 
-    let entries = read_index();
+    let index = read_index();
+    let has_index = index.is_some();
+    let entries = index.unwrap_or_default();
     let paths = match &args.dir {
         Some(dir) => documents_under(dir)?,
         None => {
@@ -117,7 +119,8 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
         }
         if let Some(url) = &address.url {
             is_url = true;
-            if results.is_empty() {
+            // Without the document index, there is no telling.
+            if results.is_empty() && has_index {
                 let elsewhere = address.find(&entries, None).into_iter().next();
                 note(&not_found(url, args.dir.as_deref().zip(elsewhere)));
             }
@@ -208,12 +211,12 @@ fn not_found(url: &DocumentUrl, elsewhere: Option<(&Path, String)>) -> String {
 }
 
 /// The documents used on this machine, most recent first, also archived ones.
-/// An index that can't be read is only a warning.
-fn read_index() -> Vec<IndexEntry> {
-    index::read_index().unwrap_or_else(|e| {
-        eprintln!("warning: could not read the document index: {e:#}");
-        Vec::new()
-    })
+/// `None`, with a warning, if the index can't be read.
+fn read_index() -> Option<Vec<IndexEntry>> {
+    let entries = index::read_index();
+    entries
+        .inspect_err(|e| eprintln!("warning: could not read the document index: {e:#}"))
+        .ok()
 }
 
 /// The working copies of all documents under `dir`, which may not exist.

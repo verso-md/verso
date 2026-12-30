@@ -574,6 +574,13 @@ fn an_empty_or_unreadable_document_index_gives_a_hint() {
     assert_eq!(stdout, "");
     assert!(stderr.starts_with("warning: "), "{stderr}");
     assert!(stderr.trim_end().ends_with(NO_DOCUMENTS), "{stderr}");
+    // Whether a document is on this machine isn't known then.
+    for host in ["https://verso.example", "http://localhost"] {
+        let (stdout, stderr) = env.run(&["search", &format!("{host}/d/abc")]);
+        assert_eq!(stdout, "");
+        assert!(stderr.starts_with("warning: "), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
     // It isn't needed to search a directory.
     env.add_unindexed("a.md", "# A\n\nwords\n");
     assert_eq!(env.slugs(&["words", "--dir", "."]), ["a"]);

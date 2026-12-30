@@ -141,7 +141,7 @@ fn paths_on_disk<'a>(entries: impl IntoIterator<Item = &'a IndexEntry>) -> Vec<S
 fn is_loopback(host: &str) -> bool {
     let address = host.trim_start_matches('[').trim_end_matches(']');
     let address = address.parse::<IpAddr>();
-    host == "localhost" || address.is_ok_and(|ip| ip.to_canonical().is_loopback())
+    host == "localhost" || address.is_ok_and(|ip| ip.is_loopback())
 }
 
 fn linked_section(doc: &chunker::ChunkedDoc, heading: &str) -> Option<SectionHit> {

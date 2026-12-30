@@ -455,7 +455,7 @@ By default the search covers the documents in the document index (Section 9) tha
 
 The slug and query string of a URL are ignored. With `#<heading_slug>`, the section with that anchor ID is the one shown. If there is none, or no fragment, the result shows the start of the document.
 
-A URL of this form is never searched as text. If no document is found, stdout is empty (`[]` with `--json`), the exit code is 0, and a note on stderr says that there is no such document, or for a share link, that it isn't on this machine and that `verso pull <url>` gets it. If it is only outside of `--dir <path>`, the note says where it is. Any other URL is searched as text.
+A URL of this form is never searched as text. If no document is found, stdout is empty (`[]` with `--json`), the exit code is 0, and a note on stderr says that there is no such document, or for a share link, that it isn't on this machine and that `verso pull <url>` gets it. If it is only outside of `--dir <path>`, the note says where it is. If the document index can't be read, a warning says that instead. Any other URL is searched as text.
 
 Archived documents are found by ID or URL, though not by text. `--dir` and `--limit` apply as usual.
 
