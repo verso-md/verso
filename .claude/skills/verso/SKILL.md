@@ -60,7 +60,7 @@ verso commit --agent claude -m "Fix typos"   # or per command, if exports don't 
 | `verso remote [file] add\|list\|remove` | Manage remotes. `add <name> <url> [--doc-id ID]` |
 | `verso migrate <file>` | Upgrade a legacy `.verso/` store to `.verso.<stem>/`, and rewrite the deprecated `assets_dir` config key to `assets_dirs` |
 | `verso validate <file> [--strict] [--json]` | Check the store's integrity (structure, config, objects, HEAD, assets, comments) and warn about referenced assets missing from disk and dead `#fragment` links. `--strict` fails on warnings |
-| `verso search <query> [--dir PATH] [--limit N] [--json]` | Search the documents used on this machine (or those under `--dir`), uncommitted edits included. The query is one argument; put phrases in double quotes inside it. `--json` gives paths, sections and line ranges |
+| `verso search <query> [--dir PATH] [--limit N] [--json]` | Search the documents used on this machine (or those under `--dir`), uncommitted edits included. The query is one argument; put phrases in double quotes inside it. A document's ID or URL (`.../d/<id>`, also with `#heading`) finds that document. `--json` gives paths, sections and line ranges |
 | `verso recent` | List recently accessed documents |
 | `verso guide [topic]` | Print version-matched workflow notes (`remotes`, `anchors`, `review`, `merge`); no topic lists them |
 

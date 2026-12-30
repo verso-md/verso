@@ -16,7 +16,7 @@ use crate::time::now_iso8601;
 use verso_core::store::{Config, Store};
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const LOCAL_ID_LEN: usize = 12;
+pub(crate) const LOCAL_ID_LEN: usize = 12;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexEntry {

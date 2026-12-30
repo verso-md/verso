@@ -13,6 +13,7 @@
 //! only if something changed. When another process keeps it, the search uses the
 //! last committed state instead, or waits if that has none of the documents yet.
 
+mod address;
 mod chunker;
 pub mod command;
 mod lexical;
@@ -104,8 +105,9 @@ pub struct SearchResult {
     pub slug: String,
     pub title: String,
     /// Comparable only between results of one search, and in one with a typo
-    /// not what decides the order alone.
-    pub score: f32,
+    /// not what decides the order alone. `None` for a document found by its ID
+    /// or URL.
+    pub score: Option<f32>,
     /// The best matching sections, best first. Never empty.
     pub sections: Vec<SectionHit>,
 }

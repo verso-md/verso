@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use verso_core::slug;
 
+use super::snippet::preview;
+
 /// The longest section body, in bytes. Longer sections are split.
 pub const MAX_BODY_BYTES: usize = 4_000;
 
@@ -45,6 +47,16 @@ pub struct ChunkedDoc {
     pub title: String,
     pub sections: Vec<Section>,
     pub line_count: usize,
+}
+
+impl ChunkedDoc {
+    /// The beginning of the document's text, on one line.
+    pub fn preview(&self) -> String {
+        // A title directly followed by another heading has no text of its own.
+        let mut bodies = self.sections.iter().map(|s| &s.body);
+        let first_text = bodies.find(|body| !body.trim().is_empty());
+        first_text.map_or_else(String::new, |body| preview(body))
+    }
 }
 
 /// Compose to NFC, so text matches however its accents were typed. The

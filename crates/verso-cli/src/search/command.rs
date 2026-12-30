@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
+use super::address::{Address, DocumentUrl};
 use super::{Freshness, IndexStatus, SearchOptions, SearchResult, SectionHit};
 use crate::index::{self, IndexEntry};
 use crate::terminal::{is_control, printable};
@@ -19,8 +20,13 @@ const NO_DOCUMENTS: &str =
 
 #[derive(clap::Args)]
 pub struct SearchArgs {
-    /// Words to search for. Put a phrase in double quotes inside the argument:
-    /// 'the "token refresh"'
+    /// Words to search for, or the ID or URL of a document. Put a phrase in
+    /// double quotes inside the argument: 'the "token refresh"'
+    ///
+    /// A document whose ID is the whole query comes first, before text matches.
+    /// A URL with /d/<id>, a local one or a share link, finds only its document,
+    /// and with #<heading> shows that section. Archived documents are found by
+    /// ID or URL too, but not by text.
     #[arg(required_unless_present_any = ["reindex", "status"])]
     query: Option<String>,
     /// Search the documents under this directory instead of the ones used on
@@ -80,28 +86,59 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
         }
     };
 
-    let entries = read_index(args.dir.is_some());
+    let entries = read_index();
     let paths = match &args.dir {
         Some(dir) => documents_under(dir)?,
-        None => entries.iter().map(|e| PathBuf::from(&e.path)).collect(),
+        None => {
+            let searched = entries.iter().filter(|e| !e.archived);
+            searched.map(|e| PathBuf::from(&e.path)).collect()
+        }
     };
     if args.status {
         return cli::write_stdout(&render_status(&super::status(paths).await?));
     }
 
-    let has_documents = !super::manifest::normalize_paths(&paths).is_empty();
-    if !has_documents {
+    let limit = args.limit as usize;
+    let scope = super::manifest::normalize_paths(&paths);
+    let has_documents = !scope.is_empty();
+    let address = args.query.as_deref().and_then(Address::parse);
+    let mut results = Vec::new();
+    let mut unreadable = HashSet::new();
+    let mut is_url = false;
+    if let Some(address) = &address {
+        let within = args.dir.is_some().then_some(&scope[..]);
+        for path in address.find(&entries, within).into_iter().take(limit) {
+            let (result, error) = address.result(&path);
+            results.push(result);
+            if error.is_some() {
+                eprintln!("warning: could not read {}", printable(&path));
+                unreadable.insert(path);
+            }
+        }
+        if let Some(url) = &address.url {
+            is_url = true;
+            if results.is_empty() {
+                let elsewhere = address.find(&entries, None).into_iter().next();
+                note(&not_found(url, args.dir.as_deref().zip(elsewhere)));
+            }
+        }
+    }
+    let found_by_address = results.len();
+
+    if !has_documents && !is_url && results.is_empty() {
         match &args.dir {
             Some(dir) => note(&format!("No verso documents under {}.", dir.display())),
             None => note(NO_DOCUMENTS),
         }
     }
     // Even with nothing to search, documents that are gone leave the index.
-    let results = if has_documents || home::search_dir().is_some_and(|dir| dir.exists()) {
+    // A URL isn't searched for as text, so it needs no search index.
+    let uses_index = !is_url || args.reindex;
+    if uses_index && (has_documents || home::search_dir().is_some_and(|dir| dir.exists())) {
         let options = SearchOptions {
-            query: args.query.clone(),
+            query: args.query.clone().filter(|_| !is_url),
             paths,
-            limit: args.limit as usize,
+            limit,
             fuzzy: args.fuzzy,
             reindex: args.reindex,
         };
@@ -111,19 +148,22 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
             }
         };
         let outcome = super::search(options, on_wait).await?;
-        for path in &outcome.unreadable {
+        for path in outcome
+            .unreadable
+            .iter()
+            .filter(|p| !unreadable.contains(*p))
+        {
             eprintln!("warning: could not read {}", printable(path));
         }
         if args.query.is_none() && outcome.freshness != Freshness::Synced {
             bail!("another process is updating the search index; retry shortly");
         }
         match outcome.freshness {
-            Freshness::Synced if has_documents && outcome.results.is_empty() => {
-                note(match args.query {
-                    Some(_) => "No matches.",
-                    None => "Search index rebuilt.",
-                });
-            }
+            Freshness::Synced if has_documents => match args.query {
+                None => note("Search index rebuilt."),
+                Some(_) if is_url || !results.is_empty() || !outcome.results.is_empty() => {}
+                Some(_) => note("No matches."),
+            },
             Freshness::Snapshot if has_documents => {
                 let text = Freshness::Snapshot.note().unwrap_or_default();
                 if args.reindex {
@@ -135,10 +175,13 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
             }
             _ => {}
         }
-        outcome.results
-    } else {
-        Vec::new()
-    };
+        for result in outcome.results {
+            let by_address = &results[..found_by_address];
+            if results.len() < limit && !by_address.iter().any(|r| r.path == result.path) {
+                results.push(result);
+            }
+        }
+    }
 
     let output = if args.json {
         render_json(&results, &entries)?
@@ -149,15 +192,25 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
     cli::write_stdout(&output)
 }
 
-/// The documents used on this machine, most recent first, with the archived
-/// ones only if asked for. An index that can't be read is only a warning.
-fn read_index(archived: bool) -> Vec<IndexEntry> {
-    let entries = if archived {
-        index::read_index()
-    } else {
-        index::read_unarchived()
-    };
-    entries.unwrap_or_else(|e| {
+/// Why nothing is found for `url`. `elsewhere` is the searched directory and the
+/// document's path if it isn't in there.
+fn not_found(url: &DocumentUrl, elsewhere: Option<(&Path, String)>) -> String {
+    if let Some((dir, path)) = elsewhere {
+        let dir = dir.to_string_lossy();
+        let (dir, path) = (printable(&dir), printable(&path));
+        return format!("That document isn't under {dir}. It is at {path}.");
+    }
+    if url.is_local {
+        return format!("There is no document with the URL {}.", url.link);
+    }
+    let pull = cli::verso_command(&["pull"], &[&url.link], cfg!(windows));
+    format!("That document isn't on this machine. To get it, run: {pull}")
+}
+
+/// The documents used on this machine, most recent first, also archived ones.
+/// An index that can't be read is only a warning.
+fn read_index() -> Vec<IndexEntry> {
+    index::read_index().unwrap_or_else(|e| {
         eprintln!("warning: could not read the document index: {e:#}");
         Vec::new()
     })
@@ -247,8 +300,9 @@ struct JsonResult<'a> {
     path: &'a str,
     slug: &'a str,
     title: &'a str,
+    local_id: Option<&'a str>,
     doc_id: Option<&'a str>,
-    score: f32,
+    score: Option<f32>,
     match_kind: &'static str,
     sections: Vec<JsonSection<'a>>,
 }
@@ -263,10 +317,12 @@ struct JsonSection<'a> {
 }
 
 fn render_json<'a>(results: &'a [SearchResult], entries: &[IndexEntry]) -> Result<String> {
+    let mut local_ids: HashMap<String, &str> = HashMap::new();
     let mut doc_ids: HashMap<String, &str> = HashMap::new();
     for entry in entries {
+        let path = index::canonical_entry_path(&entry.path);
+        local_ids.entry(path.clone()).or_insert(&entry.local_id);
         if let Some(id) = &entry.doc_id {
-            let path = index::canonical_entry_path(&entry.path);
             doc_ids.entry(path).or_insert(id);
         }
     }
@@ -293,9 +349,13 @@ fn render_json<'a>(results: &'a [SearchResult], entries: &[IndexEntry]) -> Resul
             path: &result.path,
             slug: &result.slug,
             title: &result.title,
+            local_id: local_ids.get(&result.path).copied(),
             doc_id: doc_ids.get(&result.path).copied(),
             score: result.score,
-            match_kind: "lexical",
+            match_kind: match result.score {
+                Some(_) => "lexical",
+                None => "address",
+            },
             sections: result.sections.iter().map(section).collect(),
         })
         .collect();
@@ -434,7 +494,7 @@ mod tests {
             path: path.into(),
             slug: "a".into(),
             title: "Title".into(),
-            score: 1.0,
+            score: Some(1.0),
             sections: vec![hit],
         }
     }
