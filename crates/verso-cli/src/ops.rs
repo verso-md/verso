@@ -3935,8 +3935,9 @@ pub(crate) fn reanchor(
 /// In place of a revision ID, to re-anchor to text that isn't committed.
 const UNCOMMITTED: &str = "uncommitted";
 
-/// How much text to search for a forecast, in characters for all anchors together,
-/// before leaving out those that are [`Untouched`].
+/// The most text to search for a forecast: the number of open annotations times the
+/// bytes of the text. Up to this, all are re-anchored, so the forecast is what the commit
+/// will do. Above it, those that are [`Untouched`] are left out, and it can miss some.
 const MAX_FORECAST_SEARCH: usize = 50_000_000;
 
 /// What committing `edited` will make stale or orphaned. If `before`, the text
@@ -3982,7 +3983,8 @@ fn forecast_anchor_changes(
 
 /// The parts of a text that an edit left alone. Re-anchoring looks for each anchor in
 /// the whole text, which takes long for many of them in a large document. For these, it
-/// would find the same text again.
+/// should find the same text again, but this only predicts that: it doesn't follow all of
+/// the rules of re-anchoring. So it is only for a forecast above [`MAX_FORECAST_SEARCH`].
 struct Untouched {
     /// The text of `HEAD`, which the offsets are for.
     committed: Vec<char>,
