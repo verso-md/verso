@@ -8,7 +8,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use verso_core::store::{RemoteConfig, Store};
 
-use crate::cli::{self, DocumentDeleted, OwnerKeyRefused};
+use crate::cli::{self, DocumentDeleted, LimitReached, OwnerKeyRefused, Redirected};
 use crate::owner_keys::{self, OwnerKey, Saved};
 use crate::terminal::printable;
 use crate::{index, remote_api};
@@ -70,7 +70,7 @@ impl Shared {
         let known = owner_keys::find(&self.url, &self.doc_id)?;
         let unmatched = match known {
             Some(_) => Vec::new(),
-            None => owner_keys::unmatched(&self.url)?,
+            None => owner_keys::unmatched_or_deleted(&self.url)?,
         };
         if known.is_none() && unmatched.is_empty() {
             return Ok(None);
@@ -115,7 +115,9 @@ impl Shared {
         });
         match answer {
             Err(e) if e.is::<DocumentDeleted>() => Ok(false),
-            Err(e) if e.is::<OwnerKeyRefused>() => Err(e),
+            // Nothing was deleted.
+            Err(e) if e.is::<OwnerKeyRefused>() || e.is::<LimitReached>() => Err(e),
+            Err(e) if e.is::<Redirected>() => Err(e),
             // Also after a lost reply.
             Err(e) => bail!(
                 "{e:#}\n  hint: the document may have been deleted all the same; run the command \
@@ -168,7 +170,7 @@ impl Shared {
 pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bool) -> Result<()> {
     let shared = Shared::find(target, remote)?;
     let name = shared.display();
-    let Some(saved) = shared.key().await? else {
+    let Some(saved) = shared.key().await.map_err(redirected_hint)? else {
         bail!(
             "the owner key of {name} isn't in {}. Only whoever shared a document has its key, and \
              verso can't delete it without. Documents that were shared with an older verso, or \
@@ -178,25 +180,61 @@ pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bo
         );
     };
     let key = &saved.key;
+    let shared_as = shared_as(&saved);
+    // A link says itself which document it means. The config of a file can name
+    // any, also if it came from somebody else.
+    let other_file = match &shared.copy {
+        Some((store, file)) if !cli::is_verso_url(target) => {
+            let local_id = index::local_id_of(store).ok().flatten();
+            let is_it = local_id.is_some() && local_id == saved.local_id;
+            (!is_it).then_some(file)
+        }
+        _ => None,
+    };
+    if let Some(file) = other_file {
+        let file = shown_path(file);
+        let why = format!(
+            "{file} isn't known as the file that {name} was shared from, or was moved since. \
+             {shared_as}"
+        );
+        if yes {
+            bail!("{why}\n  hint: if that is the document to delete, run `verso unshare {name} --yes`");
+        }
+        eprintln!("warning: {why}");
+    }
     if !yes {
         let stdin = std::io::stdin();
         let is_tty = stdin.is_terminal() && std::io::stderr().is_terminal();
         let file = shared.copy.as_ref().map(|(_, file)| file.as_path());
-        confirm(&name, &shared_as(&saved), file, is_tty, &mut stdin.lock())?;
+        confirm(&name, &shared_as, file, is_tty, &mut stdin.lock())?;
     }
-    let was_there = shared.delete(key).await?;
+    let was_there = shared.delete(key).await.map_err(redirected_hint)?;
     shared.clean_up(key)?;
     if !quiet {
         match was_there {
             true => println!("Deleted {name}"),
             false => println!("{name} had already been deleted"),
         }
+        println!("{shared_as}");
         println!("{COPIES_REMAIN}.");
         if let Some((_, file)) = &shared.copy {
             println!("{} and its history are still here.", shown_path(file));
         }
     }
     Ok(())
+}
+
+/// How to go on after [`Redirected`]. Other errors stay as they are.
+fn redirected_hint(e: anyhow::Error) -> anyhow::Error {
+    if !e.is::<Redirected>() {
+        return e;
+    }
+    anyhow::anyhow!(
+        "{e:#}. Nothing was deleted\n  hint: if you know that the server has moved there, change \
+         `url` in the document's line of {}, and run `verso unshare` with the document's link \
+         at the new address",
+        owner_keys::display_path()
+    )
 }
 
 /// Without what a terminal acts on, which could hide what is being deleted.
@@ -247,13 +285,9 @@ mod tests {
 
     #[test]
     fn test_the_question_says_what_was_shared() {
-        let key = owner_keys::create("https://x", "head", "plan.md", None).unwrap();
-        let saved = |name: Option<&str>, at: Option<&str>| Saved {
-            key: key.clone(),
-            initial_head: None,
-            name: name.map(String::from),
-            created_at: at.map(String::from),
-            local_id: None,
+        let saved = |name: Option<&str>, at: Option<&str>| {
+            let key = format!("verso_owner_{}", "0".repeat(64));
+            Saved::of(&json!({ "key": key, "name": name, "created_at": at })).unwrap()
         };
         let text = shared_as(&saved(Some("plan.md"), Some("2026-12-29T10:00:00Z")));
         assert_eq!(text, "You shared it as plan.md on 2026-12-29.");

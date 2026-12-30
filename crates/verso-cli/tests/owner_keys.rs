@@ -58,6 +58,10 @@ struct State {
     is_unwell: bool,
     /// Whether the next answer to `deleteDocument` is lost.
     is_deletion_lost: bool,
+    /// Whether it refuses to delete anything for now.
+    is_limited: bool,
+    /// Where every request is redirected to.
+    moved_to: Option<String>,
     /// The body of every request.
     requests: Vec<Value>,
 }
@@ -152,6 +156,9 @@ impl Server {
 /// worst GraphQL library would, and else run it.
 fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
     state.requests.push(req.clone());
+    if let Some(to) = state.moved_to.clone() {
+        return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response();
+    }
     let refuse = |message: String| {
         let message = format!("{message}; request: {req}");
         axum::Json(json!({ "errors": [{ "message": message }] })).into_response()
@@ -241,6 +248,9 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
             json!({ "push": { "head": doc.head, "revisionCount": 1 } })
         } else {
             assert!(is("deleteDocument"), "{query}");
+            if state.is_limited {
+                return axum::Json(error("Too many requests", "RATE_LIMITED")).into_response();
+            }
             if doc.key_hash.as_ref() != Some(&hash(&vars["ownerKey"])) {
                 return axum::Json(error("Wrong key", "OWNER_KEY_REJECTED")).into_response();
             }
@@ -456,10 +466,21 @@ fn whoever_shared_a_document_can_delete_it() {
     // Moving the document doesn't matter.
     std::fs::rename(user.path("work"), user.path("moved")).unwrap();
     std::fs::create_dir(user.path("work")).unwrap();
-    user.ok(&["unshare", "../moved/doc.md", "--yes"]);
+    let link = format!("{}/d/{}", server.url, server.only_doc());
+    // The index doesn't know that it is the same, so it takes the link.
+    let out = user.fails(&["unshare", "../moved/doc.md", "--yes"]);
+    assert!(
+        out.contains(&format!("verso unshare {link} --yes")),
+        "{out}"
+    );
+    user.ok(&["unshare", &link, "--yes"]);
     assert!(server.state().docs.is_empty());
 
-    // Also by its link, without the file.
+    // Also by its link, without the file. The link alone didn't say where the
+    // moved copy is, so that still has its remote.
+    let out = user.fails(&["share", "../moved/doc.md", "--server", &server.url]);
+    assert!(out.contains("remove origin"), "{out}");
+    user.ok(&["remote", "../moved/doc.md", "remove", "origin"]);
     user.ok(&["share", "../moved/doc.md", "--server", &server.url]);
     std::fs::remove_dir_all(user.path("moved")).unwrap();
     let link = format!("{}/d/{}/doc", server.url, server.only_doc());
@@ -721,6 +742,139 @@ fn a_lost_reply_is_not_used_for_another_copy() {
     assert_eq!(server.state().created, 2);
 }
 
+/// Not even if it is where the other was.
+#[test]
+fn a_lost_reply_is_not_used_for_a_copy_moved_to_the_same_path() {
+    let (server, user) = (Server::new(), User::with_doc());
+    // One copy from before the share, and one from after.
+    copy_dir(&user.path("work"), &user.path("before"));
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&["share", "doc.md", "--server", &server.url]);
+    copy_dir(&user.path("work"), &user.path("after"));
+    let first = server.only_doc();
+    let head = server.state().docs[&first].head.clone();
+    std::fs::rename(user.path("work"), user.path("original")).unwrap();
+
+    for (created, fork) in [(2, "before"), (3, "after")] {
+        std::fs::rename(user.path(fork), user.path("work")).unwrap();
+        user.commit("Private.");
+        let out = user.share(&server);
+        assert!(
+            out.contains("another copy of this document"),
+            "{fork}: {out}"
+        );
+        assert_eq!(server.state().created, created, "{fork}");
+        assert_eq!(server.state().docs[&first].head, head, "{fork}");
+        std::fs::remove_dir_all(user.path("work")).unwrap();
+    }
+
+    // Back at its place, the original still finds its own.
+    std::fs::rename(user.path("original"), user.path("work")).unwrap();
+    let out = user.share(&server);
+    assert!(out.contains(&first), "{out}");
+    assert_eq!(server.state().created, 3);
+}
+
+/// `--yes` skips the question that shows what is deleted.
+#[test]
+fn a_file_cannot_have_another_document_deleted() {
+    let (server, user) = (Server::new(), User::with_doc());
+    user.share(&server);
+    let id = server.only_doc();
+    let link = format!("{}/d/{id}", server.url);
+    user.ok(&["new", "report.md"]);
+    user.ok(&["remote", "report.md", "add", "origin", &link]);
+    let out = user.fails(&["unshare", "report.md", "--yes"]);
+    assert!(out.contains("You shared it as doc.md"), "{out}");
+    assert!(
+        out.contains(&format!("verso unshare {link} --yes")),
+        "{out}"
+    );
+    assert_eq!(server.only_doc(), id);
+
+    let out = user.ok(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains("You shared it as doc.md"), "{out}");
+    assert!(server.state().docs.is_empty());
+}
+
+/// Otherwise the key would be of no more use, though the document is there.
+#[test]
+fn a_server_that_was_wrong_about_a_deletion_can_still_delete() {
+    let (server, user) = (Server::new(), User::with_doc());
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&["share", "doc.md", "--server", &server.url]);
+    let first = server.only_doc();
+    let key = hash(&user.keys()[0]["key"]);
+    server.state().spent.insert(key.clone());
+    user.share(&server);
+    assert!(user.keys()[0]["deleted_at"].is_string());
+    assert!(user.keys()[0]["doc_id"].is_null());
+
+    server.state().spent.remove(&key);
+    let link = format!("{}/d/{first}", server.url);
+    user.ok(&["unshare", &link, "--yes"]);
+    assert!(!server.state().docs.contains_key(&first));
+    assert_eq!(server.state().docs.len(), 1);
+}
+
+#[test]
+fn a_redirect_or_limit_deletes_nothing_and_says_so() {
+    let (server, user) = (Server::new(), User::with_doc());
+    user.share(&server);
+    let id = server.only_doc();
+    let unshare = ["unshare", "doc.md", "--yes"];
+    server.state().is_limited = true;
+    let out = user.fails(&unshare);
+    assert!(out.contains("Too many requests"), "{out}");
+    assert!(!out.contains("may have been deleted"), "{out}");
+    server.state().is_limited = false;
+
+    // The server moves: its old address redirects to the new one.
+    let old = Server::new();
+    old.state().moved_to = Some(format!("{}/graphql", server.url));
+    let file = user.key_file().replace(&server.url, &old.url);
+    std::fs::write(user.path(KEY_FILE), &file).unwrap();
+    let config = user.config().replace(&server.url, &old.url);
+    std::fs::write(user.path("work/.verso.doc/config.toml"), config).unwrap();
+    let out = user.fails(&unshare);
+    assert!(out.contains("redirects"), "{out}");
+    assert!(out.contains("Nothing was deleted"), "{out}");
+    assert!(out.contains("change `url`"), "{out}");
+    assert_eq!(server.only_doc(), id);
+
+    // What the message says to do.
+    std::fs::write(user.path(KEY_FILE), file.replace(&old.url, &server.url)).unwrap();
+    user.ok(&["unshare", &format!("{}/d/{id}", server.url), "--yes"]);
+    assert!(server.state().docs.is_empty());
+}
+
+/// Also with `--quiet`. The host doesn't exist, and nothing leaves this machine.
+#[test]
+fn an_unencrypted_connection_is_warned_about() {
+    let (server, user) = (Server::new(), User::with_doc());
+    let out = user.share(&server);
+    assert!(!out.contains("isn't encrypted"), "{out}");
+
+    let other = "http://me:secret@server.invalid";
+    let file = user
+        .key_file()
+        .replace(&server.url, "http://server.invalid");
+    std::fs::write(user.path(KEY_FILE), file).unwrap();
+    let link = format!("{other}/d/{}", server.only_doc());
+    user.ok(&["new", "other.md"]);
+    std::fs::write(user.path("work/other.md"), "# Other\n").unwrap();
+    user.ok(&["commit", "other.md", "-m", "other"]);
+    for args in [
+        &["unshare", &link, "--yes"][..],
+        &["--quiet", "share", "other.md", "--server", other],
+    ] {
+        let out = user.fails(args);
+        assert_eq!(out.matches("isn't encrypted").count(), 1, "{out}");
+        let warning = out.lines().find(|l| l.contains("isn't encrypted"));
+        assert!(!warning.unwrap().contains("secret"), "{out}");
+    }
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -954,6 +1108,53 @@ fn a_url_that_looks_like_the_server_gets_no_key() {
         }
         assert_eq!(user.key_file(), file);
         assert_eq!(server.only_doc(), id);
+    }
+}
+
+/// URLs that aren't refused, and get as far as looking for a key: with the
+/// server's address as the user name and password, or as the path.
+#[test]
+fn a_url_with_the_servers_address_gets_only_its_own_keys() {
+    for is_matched in [true, false] {
+        let (server, other, user) = (Server::new(), Server::new(), User::with_doc());
+        // Its documents have other IDs.
+        other.state().created = 10;
+        if is_matched {
+            user.share(&server);
+        } else {
+            server.state().trouble = Trouble::LostReply;
+            user.fails(&["share", "doc.md", "--server", &server.url]);
+        }
+        let id = server.only_doc();
+        let key = user.keys()[0]["key"].as_str().unwrap().to_string();
+        let address = |server: &Server| server.url["http://".len()..].to_string();
+        let urls = [
+            format!("http://{}@{}", address(&server), address(&other)),
+            format!("{}/@{}", other.url, address(&server)),
+        ];
+        for url in &urls {
+            let out = user.fails(&["unshare", &format!("{url}/d/{id}"), "--yes"]);
+            assert!(out.contains("isn't in"), "{out}");
+            // It has a key of its own there from now on, so it asks further.
+            user.ok(&["new", "other.md"]);
+            std::fs::write(user.path("work/other.md"), "# Other\n").unwrap();
+            user.ok(&["commit", "other.md", "-m", "other"]);
+            user.ok(&["share", "other.md", "--server", url]);
+            let out = user.fails(&["unshare", &format!("{url}/d/{id}"), "--yes"]);
+            assert!(out.contains("isn't in"), "{out}");
+            std::fs::remove_dir_all(user.path("work/.verso.other")).unwrap();
+            std::fs::remove_file(user.path("work/other.md")).unwrap();
+        }
+        let sent = json!(other.state().requests).to_string();
+        assert!(sent.contains("verso_owner_"), "{sent}");
+        assert!(!sent.contains(&key), "is_matched: {is_matched}");
+        assert_eq!(server.only_doc(), id);
+
+        // The server itself gets it, however its address is written.
+        let link = format!("http://me:secret@{}/d/{id}", address(&server));
+        let out = user.ok(&["unshare", &link, "--yes"]);
+        assert!(!out.contains("secret"), "{out}");
+        assert!(server.state().docs.is_empty());
     }
 }
 

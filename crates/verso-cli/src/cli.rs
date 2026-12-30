@@ -5589,6 +5589,45 @@ impl std::fmt::Display for OwnerKeyRefused {
 
 impl std::error::Error for OwnerKeyRefused {}
 
+/// The server is full, the document is, or there were too many requests. Nothing
+/// was done (protocol §3.4). Has the server's message.
+#[derive(Debug)]
+pub(crate) struct LimitReached(String);
+
+impl std::fmt::Display for LimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LimitReached {}
+
+/// The server redirected a request that isn't sent anywhere else, as it has an
+/// owner key or decides whether to send one.
+#[derive(Debug)]
+pub(crate) struct Redirected(reqwest::StatusCode);
+
+impl std::fmt::Display for Redirected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.0;
+        write!(
+            f,
+            "the server redirects to another address ({status}), but an owner key is only sent \
+             to the address it was made for"
+        )
+    }
+}
+
+impl std::error::Error for Redirected {}
+
+/// Say how to share after [`Redirected`]. Other errors stay as they are.
+fn redirected_share_hint(e: anyhow::Error) -> anyhow::Error {
+    if !e.is::<Redirected>() {
+        return e;
+    }
+    anyhow::anyhow!("{e:#}. Share the document on the address it redirects to")
+}
+
 /// Any other error in a server's answer.
 #[derive(Debug)]
 pub(crate) struct ServerError {
@@ -5682,6 +5721,14 @@ pub(crate) async fn graphql_post(
     // may another server say whether that one has owner keys.
     let secret = owner_keys::in_variables(&variables);
     let is_for_keys = secret.is_some() || operation == remote_api::GET_FEATURES;
+    if is_for_keys && is_exposed(url) {
+        warn_once(format!(
+            "the connection to {} isn't encrypted. Anyone on the way there can read the \
+             document's owner key and delete the document with it, or have it shared without a \
+             key; use https if the server has it",
+            url_without_userinfo(url).unwrap_or_default()
+        ));
+    }
     let client = http_client(!is_for_keys)?;
     let body = serde_json::json!({
         "query": operation.text(),
@@ -5697,10 +5744,7 @@ pub(crate) async fn graphql_post(
     let status = resp.status();
     let text = resp.text().await.context("failed to read response")?;
     if is_for_keys && status.is_redirection() {
-        bail!(
-            "the server redirects to another address ({status}), but a document's owner key is \
-             only sent to the server you gave; use the address it redirects to"
-        );
+        return Err(Redirected(status).into());
     }
     let mut json = serde_json::from_str::<serde_json::Value>(&text);
     if let Some(key) = secret {
@@ -5742,7 +5786,7 @@ pub(crate) async fn graphql_post(
                     )
                 }) {
                     let msg = full.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                    bail!("{}", msg);
+                    return Err(LimitReached(msg.to_string()).into());
                 }
                 if let Some(e) = arr
                     .iter()
@@ -5955,6 +5999,20 @@ pub(crate) fn url_without_userinfo(url: &str) -> Option<String> {
     url.set_username("").ok()?;
     url.set_password(None).ok()?;
     Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Whether others on the network can read what is sent to `url`: it isn't https,
+/// and not on this machine.
+fn is_exposed(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_local = host == "localhost"
+        || host.ends_with(".localhost")
+        || (host.parse::<std::net::IpAddr>()).is_ok_and(|ip| ip.to_canonical().is_loopback());
+    url.scheme() == "http" && !is_local
 }
 
 /// Reject a URL whose server isn't the one it seems to be. For URL parsers, `\`
@@ -6457,7 +6515,7 @@ async fn cmd_share_inner(
                 "an earlier `verso share` of this document has just arrived at the server; \
                  run it again to use that document"
             ),
-            _ => e,
+            _ => redirected_share_hint(e),
         })?;
     let result = data
         .get("createDocument")
@@ -6540,8 +6598,12 @@ async fn prepare_owner_key(
     // Also adds a document that isn't in the index yet.
     let copy = index::register(&[(store.working_copy_path(), store.stem.clone())]);
     let local_id = copy.ok().and_then(|mut e| e.pop()).map(|e| e.local_id);
-    let local_id = local_id.as_deref();
-    let earlier = find_earlier_share(store, url, head, local_id, is_wanted).await;
+    let copy = owner_keys::Copy {
+        store,
+        name,
+        local_id: local_id.as_deref(),
+    };
+    let earlier = find_earlier_share(&copy, url, head, is_wanted).await;
     if !is_wanted {
         return Ok(match earlier {
             Ok(Some(ShareKey::Used(key, doc_id))) => ShareKey::Used(key, doc_id),
@@ -6557,10 +6619,11 @@ async fn prepare_owner_key(
     }
     let hint = "nothing was shared\n  hint: to share all the same, with no way to delete the \
                 document from the server later, pass --no-owner-key";
+    let earlier = earlier.map_err(redirected_share_hint);
     match earlier.map_err(|e| anyhow::anyhow!("{e:#}; {hint}"))? {
         None => Ok(ShareKey::None),
         Some(ShareKey::None) => {
-            let key = owner_keys::create(url, head, name, local_id).map_err(|e| {
+            let key = owner_keys::create(url, head, &copy).map_err(|e| {
                 anyhow::anyhow!("could not save the document's owner key: {e:#}; {hint}")
             })?;
             Ok(ShareKey::New(key))
@@ -6570,28 +6633,28 @@ async fn prepare_owner_key(
 }
 
 /// Look for a key that was sent before without an answer, so that the document
-/// isn't created twice (protocol §3.6). Only one for the same local copy,
-/// `local_id`: another with the same history must not be linked to its document,
-/// and pushed there. `ShareKey::New` is one that no document
-/// has. `None` if the server doesn't have owner keys, which it is asked if there
-/// is a key to send, or if `is_wanted` says that there will be.
+/// isn't created twice (protocol §3.6). Only one for this very `copy`: another
+/// with the same history must not be linked to its document, and pushed there.
+/// `ShareKey::New` is one that no document has. `None` if the server doesn't have
+/// owner keys, which it is asked if there is a key to send, or if `is_wanted` says
+/// that there will be.
 async fn find_earlier_share(
-    store: &Store,
+    copy: &owner_keys::Copy<'_>,
     url: &str,
     head: &str,
-    local_id: Option<&str>,
     is_wanted: bool,
 ) -> Result<Option<ShareKey>> {
     let mut earlier = Vec::new();
     for sent in owner_keys::unmatched(url)? {
         let initial_head = sent.initial_head.as_deref();
-        if initial_head.map_or(Ok(false), |initial| is_ancestor(store, initial, head))? {
-            if local_id.is_some() && sent.local_id.as_deref() == local_id {
+        if initial_head.map_or(Ok(false), |initial| is_ancestor(copy.store, initial, head))? {
+            if copy.is_of(&sent) {
                 earlier.push(sent.key);
             } else {
                 eprintln!(
-                    "note: another copy of this document, or this one before it was moved, was \
-                     shared without an answer from the server. This makes a new document there"
+                    "note: another copy of this document, or this one before it was moved or \
+                     restored, was shared without an answer from the server. This makes a new \
+                     document there"
                 );
             }
         }
@@ -16350,6 +16413,32 @@ mod tests {
         }
         for url in ["", "vso.pub", "https://", "mailto:me@host"] {
             assert_eq!(url_without_userinfo(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn test_only_unencrypted_requests_to_other_machines_are_exposed() {
+        for url in [
+            "http://host/graphql",
+            "http://192.168.1.2:3000",
+            "http://localhost.example",
+            "http://localhost@host",
+            "http://[2001:db8::1]",
+            "http://0.0.0.0.example",
+        ] {
+            assert!(is_exposed(url), "{url}");
+        }
+        for url in [
+            "https://host",
+            "http://localhost:3000",
+            "http://a.localhost",
+            "http://127.0.0.1:1/graphql",
+            "http://127.1.2.3",
+            "http://[::1]:1",
+            "http://[::ffff:127.0.0.1]",
+            "not a url",
+        ] {
+            assert!(!is_exposed(url), "{url}");
         }
     }
 

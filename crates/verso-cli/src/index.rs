@@ -530,6 +530,16 @@ pub(crate) fn is_excluded(store: &Store, config: Option<&Config>) -> Result<bool
     Ok(entry.is_some_and(|e| e.excluded))
 }
 
+/// The `local_id` of the document in `store`, if it is in the index.
+pub(crate) fn local_id_of(store: &Store) -> Result<Option<String>> {
+    let Some(home_dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
+        return Ok(None);
+    };
+    let path = canonicalize_index_path(&store.working_copy_path())?;
+    let entry = find(&state::open_to_read(&home_dir)?, "path", &path)?;
+    Ok(entry.map(|e| e.local_id))
+}
+
 /// The entry of the document `local_id`, as it is now.
 pub(crate) fn by_id(local_id: &str) -> Result<Option<IndexEntry>> {
     let conn = state::open_to_read(&require_home()?)?;

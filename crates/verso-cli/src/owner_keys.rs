@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::Path;
+use verso_core::store::Store;
 
 use crate::cli::{
     graphql_post, same_server_url, url_without_userinfo, validate_doc_id, warn_once, ServerError,
@@ -146,10 +147,60 @@ pub(crate) struct Saved {
     pub(crate) created_at: Option<String>,
     /// The ID that this machine's index gives the local copy that was shared.
     pub(crate) local_id: Option<String>,
+    /// The [`copy_id`] of its files.
+    copy: Option<String>,
+}
+
+/// The local copy of a document that is shared.
+pub(crate) struct Copy<'a> {
+    pub(crate) store: &'a Store,
+    /// Its file name, for the user to recognize it by.
+    pub(crate) name: &'a str,
+    /// Its ID in the index, which belongs to its path. `None` if the index can't
+    /// be used.
+    pub(crate) local_id: Option<&'a str>,
+}
+
+impl Copy<'_> {
+    /// Whether `saved` was made for this copy, at the same path and with the same
+    /// files. False if that can't be told.
+    pub(crate) fn is_of(&self, saved: &Saved) -> bool {
+        let Some(initial_head) = saved.initial_head.as_deref() else {
+            return false;
+        };
+        let files = copy_id(self.store, initial_head);
+        self.local_id.is_some()
+            && self.local_id == saved.local_id.as_deref()
+            && files.is_some()
+            && files == saved.copy
+    }
+}
+
+/// What tells the files of `store` from those of a copy, also of one that is
+/// moved to the same path later. That is where the file system has the store and
+/// the revision `rev`, which is never written again, and when it last changed
+/// that revision's entry. A program that copies files can't choose any of these.
+fn copy_id(store: &Store, rev: &str) -> Option<String> {
+    let dir = std::fs::metadata(store.verso_dir()).ok()?;
+    let file = std::fs::metadata(store.verso_dir().join("objects").join(rev)).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, ino, at, ns) = (dir.ino(), file.ino(), file.ctime(), file.ctime_nsec());
+        Some(format!("{dir}-{ino}-{at}.{ns:09}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let created = |meta: &std::fs::Metadata| {
+            let since = meta.created().ok()?.duration_since(std::time::UNIX_EPOCH);
+            Some(since.ok()?.as_nanos())
+        };
+        Some(format!("{}-{}", created(&dir)?, created(&file)?))
+    }
 }
 
 impl Saved {
-    fn of(entry: &Value) -> Option<Self> {
+    pub(crate) fn of(entry: &Value) -> Option<Self> {
         let text = |field: &str| entry[field].as_str().map(String::from);
         Some(Saved {
             key: key_of(entry)?,
@@ -157,6 +208,7 @@ impl Saved {
             name: text("name"),
             created_at: text("created_at"),
             local_id: text("local_id"),
+            copy: text("copy"),
         })
     }
 }
@@ -167,15 +219,9 @@ pub(crate) fn display_path() -> String {
 }
 
 /// Make a key for a document about to be created on the server `url` with the
-/// revision `initial_head`, and save it. `name` is the document's file name, for
-/// the user to recognize it by, and `local_id` its ID in the index: until the
-/// document's ID is known, that says which local copy the key is for.
-pub(crate) fn create(
-    url: &str,
-    initial_head: &str,
-    name: &str,
-    local_id: Option<&str>,
-) -> Result<OwnerKey> {
+/// revision `initial_head`, and save it. Until the document's ID is known, what is
+/// saved about `copy` says which local copy the key is for.
+pub(crate) fn create(url: &str, initial_head: &str, copy: &Copy) -> Result<OwnerKey> {
     // A password in the URL has no use here.
     let url = url_without_userinfo(url).context("the server's URL is not valid")?;
     let key = OwnerKey::generate()?;
@@ -184,8 +230,9 @@ pub(crate) fn create(
         "url": url,
         "doc_id": null,
         "initial_head": initial_head,
-        "name": name,
-        "local_id": local_id,
+        "name": copy.name,
+        "local_id": copy.local_id,
+        "copy": copy_id(copy.store, initial_head),
         "created_at": crate::time::now_iso8601(),
     });
     edit(|lines| lines.push(line.to_string()))?;
@@ -225,14 +272,24 @@ pub(crate) fn find(url: &str, doc_id: &str) -> Result<Option<Saved>> {
 }
 
 /// The keys for the server `url` whose documents aren't known: the reply is
-/// still to come, or was lost.
+/// still to come, or was lost. Not those whose document was deleted.
 pub(crate) fn unmatched(url: &str) -> Result<Vec<Saved>> {
+    without(url, &["doc_id", "deleted_at"])
+}
+
+/// [`unmatched`], and those whose document the server said was deleted. It can be
+/// wrong about that, and the key is still the only way to delete the document.
+pub(crate) fn unmatched_or_deleted(url: &str) -> Result<Vec<Saved>> {
+    without(url, &["doc_id"])
+}
+
+/// The keys for the server `url` that have none of `fields`.
+fn without(url: &str, fields: &[&str]) -> Result<Vec<Saved>> {
     let entries = read()?;
     // Another line can have the same key, if two files were joined.
-    let settled = entries.iter().filter(|(_, entry)| {
-        let is_set = |field: &str| entry[field].is_string();
-        is_set("doc_id") || is_set("deleted_at")
-    });
+    let settled = entries
+        .iter()
+        .filter(|(_, entry)| fields.iter().any(|field| entry[*field].is_string()));
     let settled: HashSet<&str> = settled.filter_map(|(_, e)| e["key"].as_str()).collect();
     let of_server = entries
         .iter()
@@ -404,6 +461,10 @@ pub(crate) async fn is_supported(graphql_url: &str) -> Result<bool> {
         Err(e) if e.downcast_ref().is_some_and(is_unknown_field) => return Ok(false),
         answer => answer.context("could not ask the server whether it has owner keys")?,
     };
+    anyhow::ensure!(
+        data.is_object(),
+        "could not ask the server whether it has owner keys: its answer has no data"
+    );
     let Some(capabilities) = data.get("capabilities") else {
         return Ok(false);
     };
@@ -452,7 +513,13 @@ mod tests {
     }
 
     fn create(url: &str, initial_head: &str, name: &str) -> Result<OwnerKey> {
-        super::create(url, initial_head, name, Some("Ab3xYz09QrSt"))
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = Copy {
+            store: &Store::init(tmp.path(), "doc").unwrap(),
+            name,
+            local_id: Some("Ab3xYz09QrSt"),
+        };
+        super::create(url, initial_head, &copy)
     }
 
     /// One test, as unit tests can share the state directory.
@@ -492,6 +559,8 @@ mod tests {
         // Kept, but not used for another document.
         note_deleted(&other).unwrap();
         assert!(unmatched(URL).unwrap().is_empty());
+        let still = unmatched_or_deleted(URL).unwrap();
+        assert!(still.len() == 1 && still[0].key == other);
         note_deleted(&key).unwrap();
         assert!(find(URL, "doc1").unwrap().unwrap().key == key);
         let text = std::fs::read_to_string(path()).unwrap();
@@ -604,6 +673,9 @@ mod tests {
                 Some(false),
             ),
             // One that is broken.
+            (json!({ "data": null }), None),
+            (json!({ "data": [] }), None),
+            (json!({}), None),
             (json!({ "data": { "capabilities": null } }), None),
             (
                 json!({ "data": { "capabilities": { "features": null } } }),
