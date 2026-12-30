@@ -240,7 +240,8 @@ fn follow_lines(name: &str, own_line: OwnLine) -> Course {
 ///
 /// What ends on other text is mostly a comment on a whole line. That often happens in a
 /// single commit, where the line moves and another copy of it is closer to where it was.
-/// One that is stale is also attached to such a copy, once the text moves.
+/// One that is stale is only attached to such a copy if that gets to its old offsets, if it is
+/// the only one left, or after the comment was orphaned in between.
 const OVER_COMMITS: &str = "\
 | Short paragraphs, any words edited | 1000 | 2 | 0 | 998 | 1 | 1 | 0 | 3482 | 836 |
 | Short paragraphs, words nearby edited | 1000 | 6 | 0 | 994 | 1 | 5 | 0 | 5923 | 288 |
@@ -251,15 +252,15 @@ const OVER_COMMITS: &str = "\
 | Long paragraphs, words nearby edited, anchored text removed | 1000 | 0 | 0 | 0 | 148 | 838 | 14 | 4004 | 0 |
 | Long paragraphs, words nearby edited, its paragraph removed | 1000 | 0 | 0 | 0 | 152 | 848 | 0 | 3953 | 0 |
 | Short paragraphs and moved, any words edited | 1000 | 2 | 0 | 998 | 0 | 2 | 0 | 4961 | 887 |
-| Short paragraphs and moved, words nearby edited | 1000 | 17 | 2 | 984 | 0 | 16 | 0 | 5899 | 240 |
+| Short paragraphs and moved, words nearby edited | 1000 | 17 | 2 | 983 | 1 | 16 | 0 | 5896 | 240 |
 | Short paragraphs and moved, words nearby edited, anchored text removed | 1000 | 16 | 2 | 0 | 197 | 789 | 14 | 3999 | 0 |
 | Short paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 160 | 839 | 1 | 4004 | 0 |
 | Long paragraphs and moved, any words edited | 1000 | 1 | 0 | 999 | 0 | 1 | 0 | 4742 | 962 |
 | Long paragraphs and moved, words nearby edited | 1000 | 3 | 0 | 997 | 0 | 3 | 0 | 5957 | 77 |
-| Long paragraphs and moved, words nearby edited, anchored text removed | 1000 | 2 | 0 | 0 | 162 | 828 | 10 | 4062 | 0 |
+| Long paragraphs and moved, words nearby edited, anchored text removed | 1000 | 2 | 0 | 0 | 161 | 829 | 10 | 4059 | 0 |
 | Long paragraphs and moved, words nearby edited, its paragraph removed | 1000 | 5 | 0 | 0 | 130 | 870 | 0 | 4042 | 0 |
 | Repeated lines, others edited and moved | 1000 | 75 | 70 | 733 | 0 | 65 | 202 | 3772 | 387 |
-| … and the anchored one extended | 1000 | 28 | 26 | 0 | 456 | 244 | 300 | 3284 | 0 |
+| … and the anchored one extended | 1000 | 28 | 26 | 0 | 538 | 245 | 217 | 3148 | 0 |
 | … and the anchored one removed | 1000 | 25 | 19 | 0 | 12 | 403 | 585 | 3238 | 0 |
 ";
 

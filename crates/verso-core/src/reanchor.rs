@@ -515,6 +515,8 @@ struct NewText<'a> {
     chars: Vec<char>,
     /// [`markdown_plaintext_ws_map`] of the text, for Step 2c.
     plaintext: OnceCell<(String, Vec<PlainTextMapEntry>)>,
+    /// [`normalize_ws`] of the text, to count the copies of a stale anchor's text.
+    normalized: OnceCell<String>,
     tables: OnceCell<Tables>,
     code: CodeLines,
 }
@@ -528,6 +530,7 @@ impl<'a> NewText<'a> {
             text,
             chars: text.chars().collect(),
             plaintext: OnceCell::new(),
+            normalized: OnceCell::new(),
             tables: OnceCell::new(),
             code: CodeLines::new(true),
         }
@@ -535,6 +538,42 @@ impl<'a> NewText<'a> {
 
     fn tables(&self) -> &Tables {
         self.tables.get_or_init(|| Tables::new(&self.chars))
+    }
+
+    fn plaintext(&self) -> &(String, Vec<PlainTextMapEntry>) {
+        self.plaintext
+            .get_or_init(|| markdown_plaintext_ws_map(self.text))
+    }
+
+    /// Whether `exact` is more than once in the text, or in what it renders to, any run of
+    /// whitespace matching any other.
+    fn has_copies_of(&self, exact: &str) -> bool {
+        let exact = normalize_ws(exact);
+        let is_repeated_in = |text| find_all_overlapping(text, &exact, 2).len() > 1;
+        is_repeated_in(self.normalized.get_or_init(|| normalize_ws(self.text)))
+            || is_repeated_in(&self.plaintext().0)
+    }
+
+    /// Whether what the USV span `start..end` of the text renders to, apart from whitespace
+    /// at its ends, is `exact`, any run of whitespace matching any other.
+    fn renders_to(&self, start: usize, end: usize, exact: &str) -> bool {
+        if start >= end || end > self.chars.len() {
+            return false;
+        }
+        let len = |chars: &[char]| chars.iter().map(|c| c.len_utf8()).sum::<usize>();
+        let from = len(&self.chars[..start]);
+        let to = from + len(&self.chars[start..end]);
+        let (plain, map) = self.plaintext();
+        // The last entry is for the end of the text.
+        let mut own = (map[..map.len() - 1].iter())
+            .filter(|&&(_, src_start, src_end)| from <= src_start && src_end <= to)
+            .map(|&(at, ..)| at);
+        let Some(first) = own.next() else {
+            return false;
+        };
+        let last = own.next_back().unwrap_or(first);
+        let last_len = plain[last..].chars().next().map_or(0, char::len_utf8);
+        plain[first..last + last_len].trim() == normalize_ws(exact).trim()
     }
 }
 
@@ -1018,9 +1057,7 @@ fn search_text(
             // and retry the whitespace-normalized search against that.
             let normalized_exact = normalize_ws(&anchor.exact);
             if !normalized_exact.trim().is_empty() {
-                let (plain, map) = new
-                    .plaintext
-                    .get_or_init(|| markdown_plaintext_ws_map(new_content));
+                let (plain, map) = new.plaintext();
                 // Overlapping occurrences count: with block separators,
                 // `"a a"` occurs twice in the render `"a a a"`.
                 let md_matches = find_all_overlapping(plain, &normalized_exact, 2);
@@ -1949,6 +1986,34 @@ fn is_context_outdated(stored: &Anchor, now: &Anchor, new: &NewText) -> bool {
             .is_unchanged()
 }
 
+/// Whether `now`, where the STALE anchor `stored` would be ATTACHED again, may be another
+/// copy of its text: it is elsewhere, and the text is in `new` several times
+/// (Section 14.9). Copies within words count too: the edit that made the anchor STALE may
+/// have made its text a part of one.
+fn is_maybe_other_copy(stored: &Anchor, now: &ReanchorResult, new: &NewText) -> bool {
+    now.state == AnchorState::Attached
+        && (now.anchor.start, now.anchor.end) != (stored.start, stored.end)
+        && new.has_copies_of(&stored.exact)
+}
+
+/// Re-anchor the STALE anchor `stored`, whose text is in `new` several times, to its old
+/// offsets only (Section 14.9). Steps 1 to 4 can miss that its text is still there: if it
+/// has markup that isn't in the quote, Step 4 takes the most similar span, which can be a
+/// little shorter, and Step 2 takes a copy without markup.
+fn reanchor_in_place(stored: &Anchor, new: &NewText, new_rev: &str) -> ReanchorResult {
+    let (start, end) = (stored.start, stored.end);
+    if !new.renders_to(start, end, &stored.exact) {
+        return ReanchorResult {
+            state: AnchorState::Stale,
+            anchor: stored.clone(),
+        };
+    }
+    let fit = StoredContext::new(stored).fit(new, start, end);
+    let is_doubtful = fit.is_doubtful() && !fit.is_unchanged();
+    let exact = stored.exact.clone();
+    placed(&new.chars, new_rev, (start, end), exact, is_doubtful)
+}
+
 /// Re-anchor all comments and suggestions in the store against new content.
 /// Returns the records to append to comments.jsonl for those whose stored anchor or
 /// state changes (Section 14.9). Nothing else in a record does, `last_modified` included:
@@ -2011,7 +2076,14 @@ pub fn reanchor_all_comments(
             continue;
         }
 
+        let prev_state = obj
+            .get("anchor_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("attached");
         let mut result = reanchor_to(&anchor, &new, new_rev);
+        if prev_state == "stale" && is_maybe_other_copy(&anchor, &result, &new) {
+            result = reanchor_in_place(&anchor, &new, new_rev);
+        }
 
         // A suggestion's replacement was written for the text it anchors, so it
         // can only follow that text, not an edited version of it: a fuzzy match
@@ -2026,7 +2098,8 @@ pub fn reanchor_all_comments(
             && !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact);
         // What is STALE keeps its original anchor, as if ORPHANED (spec §14.9). The match
         // may be other text: with the context there, it would be ATTACHED to that on
-        // the next commit. With its own, it is only when its text is found again.
+        // the next commit. With its own, it is only when its text is found again, and if
+        // that is there several times, only where it was.
         if is_on_changed_text || result.state == AnchorState::Stale {
             result = ReanchorResult {
                 state: AnchorState::Stale,
@@ -2046,10 +2119,6 @@ pub fn reanchor_all_comments(
         // an untouched suggestion unappliable. The `anchor.rev == new_rev` check
         // above keeps this idempotent: each suggestion is rewritten at most once
         // per revision.
-        let prev_state = obj
-            .get("anchor_state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("attached");
         let position_unchanged = result.anchor.start == anchor.start
             && result.anchor.end == anchor.end
             && result.anchor.exact == anchor.exact;

@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 4,
+  "fixtureSetVersion": 5,
   "cases": [
     {
       "id": "empty-both/nearest-occurrence",
@@ -3292,7 +3292,7 @@
     {
       "id": "commits/stale-then-another-copy",
       "section": "14.9",
-      "description": "one of two equal lines is edited: STALE. Then it moves, and as nothing tells the two apart, the anchor is attached to the other",
+      "description": "one of two equal lines is edited: STALE. Then it moves. The text is there twice, also as a part of the edited line, so the anchor isn't attached to the other line. It isn't either when the edit is undone, as the line isn't at its old offsets. It is once it is back there",
       "type": "comment",
       "anchor": {
         "rev": "rev1",
@@ -3337,6 +3337,540 @@
           "rev": "rev4",
           "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
           "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev6",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "# Login\n\nLimit: 10\n\n# Search\n\n",
+              "suffix": "\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/suggestion-stale-then-another-copy",
+      "section": "14.9",
+      "description": "the same for a suggestion",
+      "type": "suggestion",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 39,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev5",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev6",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev6",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "# Login\n\nLimit: 10\n\n# Search\n\n",
+              "suffix": "\n\nMore.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-there-twice",
+      "section": "14.9",
+      "description": "the edit is undone after the text has moved, and the same text is also there with a line break in it: STALE, although the context fits only one. When the other is gone, it is ATTACHED",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 4,
+        "end": 14,
+        "exact": "10 dollars",
+        "prefix": "Pay ",
+        "suffix": " now."
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "Pay 100 dollars now.\n\nThe fee is 10\ndollars too.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 14,
+              "exact": "10 dollars",
+              "prefix": "Pay ",
+              "suffix": " now."
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New.\n\nPay 10 dollars now.\n\nThe fee is 10\ndollars too.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 4,
+              "end": 14,
+              "exact": "10 dollars",
+              "prefix": "Pay ",
+              "suffix": " now."
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New.\n\nPay 10 dollars now.\n\nThe fee is gone.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 10,
+              "end": 20,
+              "exact": "10 dollars",
+              "prefix": "New.\n\nPay ",
+              "suffix": " now.\n\nThe fee is gone.\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-there-twice-with-markup",
+      "section": "14.9",
+      "description": "the anchored text is without the `*` of the source, so only the plain text of Step 2c has it twice. Once the text moves, Step 4 finds the other line: STALE",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 80,
+        "end": 148,
+        "exact": "The limit is ten requests for each user in every minute of the day",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nThe limit is ten requests for each *user* in every minute of the day\n\n# B\n\nThe limit is ten requests for each *user* in every minute of the daytime\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 80,
+              "end": 148,
+              "exact": "The limit is ten requests for each user in every minute of the day",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New intro. New intro. New intro. New intro. New intro. New intro. \n\n# A\n\nThe limit is ten requests for each *user* in every minute of the day\n\n# B\n\nThe limit is ten requests for each *user* in every minute of the daytime\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 80,
+              "end": 148,
+              "exact": "The limit is ten requests for each user in every minute of the day",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-undone-in-place-with-markup-at-the-end",
+      "section": "14.9",
+      "description": "the edit is undone where it was. Step 4 would find a span without the end of the line, but the plain text at the old offsets is the quote, so it is ATTACHED there",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 83,
+        "end": 154,
+        "exact": "The limit is ten requests in every minute of the day for each user.",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nThe limit is ten requests in every minute of the day for each **user**.\n\n# B\n\nOThe limit is ten requests in every minute of the day for each **user**.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 83,
+              "end": 154,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# A\n\nThe limit is ten requests in every minute of the day for each **user**.\n\n# B\n\nThe limit is ten requests in every minute of the day for each **user**.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 83,
+              "end": 154,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "en requests in every minute of the day for each **user**.\n\n# B\n\n",
+              "suffix": "\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-undone-in-place-with-markup-at-the-start",
+      "section": "14.9",
+      "description": "the same with a link at the start of the line",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 104,
+        "end": 196,
+        "exact": "Setup comes before you send any request to a server in a region where it has to work",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to work\n\n# B\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to works\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 104,
+              "end": 196,
+              "exact": "Setup comes before you send any request to a server in a region where it has to work",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# A\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to work\n\n# B\n\n[Setup](a.md) comes before you send any request to a server in a region where it has to work\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 104,
+              "end": 196,
+              "exact": "Setup comes before you send any request to a server in a region where it has to work",
+              "prefix": " any request to a server in a region where it has to work\n\n# B\n\n",
+              "suffix": "\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-undone-in-place-with-plain-copy",
+      "section": "14.9",
+      "description": "the edit is undone where it was, and a copy without markup is added. Step 2 finds only that one, but the quote is also at the old offsets, so it is ATTACHED there",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 5,
+        "end": 76,
+        "exact": "The limit is ten requests in every minute of the day for each user.",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nOThe limit is ten requests in every minute of the day for each **user**.\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 5,
+              "end": 76,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "# A\n\nThe limit is ten requests in every minute of the day for each **user**.\n\n# B\n\nThe limit is ten requests in every minute of the day for each user.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 5,
+              "end": 76,
+              "exact": "The limit is ten requests in every minute of the day for each user.",
+              "prefix": "# A\n\n",
+              "suffix": "\n\n# B\n\nThe limit is ten requests in every minute of the day for "
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-until-back-after-non-ascii",
+      "section": "14.9",
+      "description": "offsets count USVs, so the line is back at its old ones",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 23,
+        "end": 32,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 23,
+              "end": 32,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "\u00e9\n\n# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 23,
+              "end": 32,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\nLimit: 10\n\n\ud83d\ude00\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 23,
+              "end": 32,
+              "exact": "Limit: 10",
+              "prefix": "# \ud83d\ude00 \u00e9\n\nLimit: 10\n\n# B\n\n",
+              "suffix": "\n\n\ud83d\ude00\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-and-other-copy-at-old-offsets",
+      "section": "14.9",
+      "description": "the other line moves to the old offsets of the edited one. Nothing shows that it isn't the same, so it is ATTACHED",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 21,
+        "end": 30,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# A\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 21,
+              "end": 30,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New first line\n\n# A\n\nLimit: 10\n\n# B\n\nLimit: 100\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev3",
+              "start": 21,
+              "end": 30,
+              "exact": "Limit: 10",
+              "prefix": "New first line\n\n# A\n\n",
+              "suffix": "\n\n# B\n\nLimit: 100\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/comment-stale-then-orphaned-then-another-copy",
+      "section": "14.9",
+      "description": "the rule for repeated text only applies to an anchor that was STALE directly before. This one is ORPHANED in between, so when its text is there again, twice and not at the old offsets, it is ATTACHED to the closest one",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 39,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New intro.\n\n# Login\n\nOwner: Ann\n\n# Search\n\nOwner: Bob\n",
+          "expected": {
+            "state": "ORPHANED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n",
+          "expected": {
             "state": "ATTACHED",
             "anchor": {
               "rev": "rev4",
@@ -3344,7 +3878,129 @@
               "end": 30,
               "exact": "Limit: 10",
               "prefix": "New intro.\n\n# Login\n\n",
-              "suffix": "\n\n# Search\n\nLimit: 100\n\nMore.\n"
+              "suffix": "\n\n# Search\n\nLimit: 10\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/suggestion-stale-then-orphaned-then-another-copy",
+      "section": "14.9",
+      "description": "the same for a suggestion",
+      "type": "suggestion",
+      "anchor": {
+        "rev": "rev1",
+        "start": 30,
+        "end": 39,
+        "exact": "Limit: 10",
+        "prefix": "",
+        "suffix": ""
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "# Login\n\nLimit: 10\n\n# Search\n\nLimit: 100\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New intro.\n\n# Login\n\nOwner: Ann\n\n# Search\n\nOwner: Bob\n",
+          "expected": {
+            "state": "ORPHANED",
+            "anchor": {
+              "rev": "rev1",
+              "start": 30,
+              "end": 39,
+              "exact": "Limit: 10",
+              "prefix": "",
+              "suffix": ""
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "New intro.\n\n# Login\n\nLimit: 10\n\n# Search\n\nLimit: 10\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 21,
+              "end": 30,
+              "exact": "Limit: 10",
+              "prefix": "New intro.\n\n# Login\n\n",
+              "suffix": "\n\n# Search\n\nLimit: 10\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "commits/stale-table-cell",
+      "section": "14.9",
+      "description": "the cell is edited, and that is undone after the table has moved. Its row would tell it from the other `No`, but it is only ATTACHED at its old offsets",
+      "type": "comment",
+      "anchor": {
+        "rev": "rev1",
+        "start": 59,
+        "end": 61,
+        "exact": "No",
+        "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+        "suffix": " |"
+      },
+      "commits": [
+        {
+          "rev": "rev2",
+          "content": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | Now |\n| export | Yes |\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 59,
+              "end": 61,
+              "exact": "No",
+              "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+              "suffix": " |"
+            }
+          }
+        },
+        {
+          "rev": "rev3",
+          "content": "New.\n\n| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | No |\n| export | Yes |\n",
+          "expected": {
+            "state": "STALE",
+            "anchor": {
+              "rev": "rev1",
+              "start": 59,
+              "end": 61,
+              "exact": "No",
+              "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+              "suffix": " |"
+            }
+          }
+        },
+        {
+          "rev": "rev4",
+          "content": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | No |\n| export | Yes |\n\nMore.\n",
+          "expected": {
+            "state": "ATTACHED",
+            "anchor": {
+              "rev": "rev4",
+              "start": 59,
+              "end": 61,
+              "exact": "No",
+              "prefix": "| Service | Ready |\n| --- | --- |\n| auth | No |\n| search | ",
+              "suffix": " |\n| export | Yes |\n\nMore.\n"
             }
           }
         }

@@ -2504,7 +2504,7 @@ fn follow_comments(name: &str, is_near: bool, remove: Option<Remove>) -> Course 
 const OVER_COMMITS: &str = "\
 | Any other cells edited | 1000 | 10 | 0 | 990 | 10 | 0 | 0 | 3315 | 425 |
 | Cells nearby edited | 1000 | 22 | 1 | 979 | 21 | 0 | 0 | 5496 | 73 |
-| … and the anchored row removed | 1000 | 15 | 0 | 0 | 358 | 639 | 3 | 3781 | 0 |
+| … and the anchored row removed | 1000 | 15 | 0 | 0 | 361 | 639 | 0 | 3776 | 0 |
 | … and the anchored cell edited | 1000 | 14 | 0 | 0 | 277 | 723 | 0 | 3773 | 0 |
 ";
 
