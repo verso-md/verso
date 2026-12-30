@@ -3971,6 +3971,8 @@ struct Untouched {
     text: Vec<char>,
     /// The part of it that the edit changed.
     changed: Range<usize>,
+    /// The text after the edit.
+    edited: Vec<char>,
     /// How much longer it is than the text of `HEAD`, which most offsets are for.
     longer: isize,
 }
@@ -3987,11 +3989,13 @@ impl Untouched {
             changed: start..end,
             longer: text.len() as isize - committed.chars().count() as isize,
             text,
+            edited,
         }
     }
 
     /// Whether the text that `obj` is on is there, with all of the stored text around it.
-    /// False if in doubt, such as in a table, where other rows and cells count too.
+    /// False if in doubt, such as in a table, where other rows and cells count too, or if
+    /// the edit moved the same words to where `obj` was: re-anchoring looks there first.
     fn has(&self, obj: &serde_json::Value) -> bool {
         let Ok(anchor) = Anchor::deserialize(&obj["anchor"]) else {
             return false;
@@ -4002,6 +4006,9 @@ impl Untouched {
         }
         let stored: Vec<char> = stored.chars().collect();
         let prefix = anchor.prefix.chars().count();
+        let exact = &stored[prefix..stored.len() - anchor.suffix.chars().count()];
+        let at_old_offset = self.edited.get(anchor.start..);
+        let is_at_old_offset = at_old_offset.is_some_and(|text| text.starts_with(exact));
         [
             Some(anchor.start),
             anchor.start.checked_add_signed(self.longer),
@@ -4020,7 +4027,15 @@ impl Untouched {
             let read_from = start.min(self.read_before(start + prefix));
             let read_to = end.max(self.read_after(exact_end));
             // Not right next to the edit either: that could extend a word.
-            read_to < self.changed.start || read_from > self.changed.end
+            let now = if read_to < self.changed.start {
+                start + prefix
+            } else if read_from > self.changed.end {
+                // As far from the end as it was.
+                self.edited.len() - (self.text.len() - (start + prefix))
+            } else {
+                return false;
+            };
+            !is_at_old_offset || now == anchor.start
         })
     }
 
@@ -4028,17 +4043,18 @@ impl Untouched {
     /// begins its block, or may, that is the line before: it can make them one block.
     fn read_before(&self, at: usize) -> usize {
         let is_break = |c: &char| *c == '\n';
-        let line = &self.text[..at];
-        match line
-            .iter()
-            .rposition(|c| is_break(c) || c.is_alphanumeric())
-        {
-            Some(i) if is_break(&line[i]) => {
-                line[..i].iter().rposition(is_break).map_or(0, |i| i + 1)
-            }
-            Some(_) => at,
-            None => 0,
+        // Re-anchoring takes no more than this for markers.
+        let from = at.saturating_sub(65);
+        let begin = match self.text[from..at].iter().rposition(is_break) {
+            Some(i) => from + i + 1,
+            None if from == 0 => 0,
+            None => return at,
+        };
+        if !may_be_markers(&self.text[begin..at]) {
+            return at;
         }
+        let above = &self.text[..begin.saturating_sub(1)];
+        above.iter().rposition(is_break).map_or(0, |i| i + 1)
     }
 
     /// The same for the text after `at`, where an anchor ends.
@@ -4054,6 +4070,30 @@ impl Untouched {
             None => self.text.len(),
         }
     }
+}
+
+/// Whether `line`, from where a line begins, may have only markers: of quotes, headings,
+/// list items with their number and checkbox, and `[label]:`. True if in doubt.
+fn may_be_markers(line: &[char]) -> bool {
+    let mut rest = line;
+    while let Some(c) = rest.first() {
+        let len = if *c == '[' {
+            let close = rest.iter().position(|&c| c == ']');
+            close.map_or(rest.len(), |i| i + 1)
+        } else if c.is_ascii_digit() {
+            let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+            if !matches!(rest.get(digits), None | Some('.' | ')')) {
+                return false;
+            }
+            digits
+        } else if c.is_alphanumeric() {
+            return false;
+        } else {
+            1
+        };
+        rest = &rest[len..];
+    }
+    true
 }
 
 /// `comments` re-anchored to `content`: the records to append, and what became
@@ -6096,22 +6136,31 @@ pub(crate) mod tests {
     /// all of them.
     #[test]
     fn a_forecast_is_the_same_as_reanchoring_everything() {
-        let text = "Intro é\n- B\n- next one\n\nWe läunch in May 10.\n\n\
-                    > Quoted text\n\n| a | b |\n|---|---|\n| c | d |\n\nWe läunch in May 10.\n";
+        for text in [
+            "Intro é\n- B\n- next one\n\nWe läunch in May 10.\n\n\
+             > Quoted text\n\n| a | b |\n|---|---|\n| c | d |\n\nWe läunch in May 10.\n",
+            "Intro\n\n1. B\n2. next\n10) last one\n\nText 1. B\n",
+            "Intro\n- [x] B\n- [ ] next\n\n[^a b]: Note\n[c]: d\n",
+            "same x\n\nsame x\n\nsame x\n\nother\n",
+        ] {
+            forecast_all(text);
+        }
+    }
+
+    /// Compare the two for each small edit of `text`, with comments all over it.
+    #[track_caller]
+    fn forecast_all(text: &str) {
         let chars: Vec<char> = text.chars().collect();
+        let is_word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
         let bounds: Vec<usize> = (0..=chars.len())
-            .filter(|&i| {
-                let is_word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
-                i == 0 || is_word(i) != is_word(i - 1)
-            })
+            .filter(|&i| i == 0 || is_word(i) != is_word(i - 1))
             .collect();
         let mut comments = Vec::new();
         for (n, &start) in bounds.iter().enumerate() {
             for &end in bounds[n + 1..].iter().take(4) {
-                let anchor = build_anchor(text, "r1", start, end);
                 comments.push(json!({
                     "id": format!("{start}-{end}"), "type": "comment", "status": "active",
-                    "anchor": anchor,
+                    "anchor": build_anchor(text, "r1", start, end),
                 }));
             }
         }
@@ -6154,13 +6203,34 @@ pub(crate) mod tests {
             Some((Stale, Orphaned))
         );
         assert_eq!(forecast(FOX, [FOX, "None.", "Nothing."]), None);
-        // Each edit takes away one edge of the block.
-        let texts = [
-            "Intro\n- B\n- next\n",
-            "Intro\nB\n- next\n",
-            "Intro\nB\nnext\n",
-        ];
-        assert_eq!(forecast("B", texts), Some((Attached, Stale)));
+        // Each edit takes away one edge of the block, in either order.
+        for (item, next) in [
+            ("- ", "- "),
+            ("1. ", "2. "),
+            ("1) ", "2) "),
+            ("- [x] ", "- "),
+            ("[^a b]: ", "- "),
+        ] {
+            let committed = format!("Intro\n\n{item}B\n{next}next\n");
+            let last = "Intro B\nnext\n";
+            for before in [
+                format!("Intro B\n{next}next\n"),
+                format!("Intro\n\n{item}B\nnext\n"),
+            ] {
+                let texts = [&*committed, &*before, last];
+                assert_eq!(forecast("B", texts), Some((Attached, Stale)), "{texts:?}");
+            }
+        }
+        // The same words are now where the last ones were.
+        let committed = "same x\n\nsame x\n\nsame x\n\nother\n";
+        let edited = "same Other wordssame x\n\nsame x\n\nother\n";
+        let mut comment = json!({ "id": "c", "type": "comment", "status": "active" });
+        comment["anchor"] = json!(build_anchor(committed, "r1", 16, 22));
+        let changes = uncommitted_anchor_changes(&[comment], [committed, committed, edited]);
+        assert_eq!(
+            super::tests::changes(&changes),
+            [("comment", Attached, Stale, "same x")]
+        );
     }
 
     #[test]
