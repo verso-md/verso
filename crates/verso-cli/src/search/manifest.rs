@@ -122,6 +122,7 @@ impl Manifest {
     /// as changed.
     pub fn check(&self, path: &str, force: bool) -> std::io::Result<Change> {
         let file = Path::new(path);
+        verso_core::store::check_working_copy_link(file).map_err(Error::other)?;
         // Before reading: if the file changes in between, the stat is out of
         // date and the next check reads the file again.
         let stat = FileStat::read(file)?;

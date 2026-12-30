@@ -758,6 +758,7 @@ fn a_document_link_does_not_lead_to_another_file() {
         assert_eq!(objects(), before, "{args:?}");
     };
 
+    let commit = ["commit", "verso/notes.md"];
     let merge = ["merge", "verso/notes.md", "--from", "new/notes.verso"];
     let pull = ["pull", "verso/notes.md"];
     link("alice/verso/notes.md", "../.zshenv");
@@ -773,20 +774,27 @@ fn a_document_link_does_not_lead_to_another_file() {
     assert!(!env.path("alice/new/.verso.notes").exists());
     assert!(!env.path("alice/new/.verso.other").exists());
 
-    // There, but it says nothing about the document.
-    let head = env.read("alice/verso/.verso.notes/HEAD");
-    env.write("alice/verso/.verso.notes/HEAD", "null\n");
-    for text in ["", "mine\n"] {
+    // There, and it may even have the document's text.
+    for text in ["", "mine\n", "# Notes\n", "\n# Notes\n"] {
         env.write("alice/.zshenv", text);
-        assert_refused(&pull);
+        for args in [&pull[..], &commit, &merge, &["new", "new/other.md"]] {
+            assert_refused(args);
+        }
         assert_eq!(env.read("alice/.zshenv"), text);
     }
+    assert!(!env.path("alice/new/.verso.other").exists());
+    env.write("alice/.zshenv", "[x](#hushed)\n");
+    let output = env.verso("alice", &["validate", "verso/notes.md"]).output();
+    let output = String::from_utf8(output.unwrap().stdout).unwrap();
+    assert!(output.contains("is a symbolic link to"), "{output}");
+    assert!(!output.contains("hushed"), "{output}");
 
-    env.write("alice/verso/.verso.notes/HEAD", head);
-    env.write("alice/elsewhere.txt", "# Notes\n");
-    link("alice/verso/notes.md", "../elsewhere.txt");
+    env.write("alice/.dotfiles/elsewhere.md", "# Notes\n");
+    link("alice/verso/notes.md", "../.dotfiles/elsewhere.md");
     env.ok("alice", &pull);
-    assert_eq!(env.read("alice/elsewhere.txt"), "echo owned\n");
+    assert_eq!(env.read("alice/.dotfiles/elsewhere.md"), "echo owned\n");
+    env.write("alice/.dotfiles/elsewhere.md", "mine\n");
+    env.ok("alice", &commit);
     env.ok("alice", &["unpack", "verso/notes.verso", "--force"]);
     assert!(env.path("alice/verso/notes.md").is_symlink());
 }
@@ -809,4 +817,195 @@ fn extracting_assets_does_not_follow_a_link() {
     assert!(warnings.contains("a symbolic link"), "{warnings}");
     assert_eq!(env.read("alice/mine"), "mine");
     assert_eq!(env.read("alice/out/assets/b.png"), "b");
+}
+
+/// Nor can a file or folder of the store be a link: nothing is written or read
+/// through it, whatever the command.
+#[cfg(unix)]
+#[test]
+fn a_store_with_links_is_refused() {
+    let env = Env::new();
+    let server = MockServer::start();
+    env.write("bob/notes.md", "# Notes\n");
+    env.ok("bob", &["new", "notes.md"]);
+    env.ok("bob", &["share", "notes.md", "--server", &server.url]);
+    env.ok("alice", &["pull", &server.link()]);
+    env.ok(
+        "bob",
+        &["comment", "notes.md", "add", "$(owned)", "--line", "1"],
+    );
+    env.write("bob/notes.md", "# Notes\n\nMore.\n");
+    env.ok("bob", &["commit", "notes.md"]);
+    env.ok("bob", &["push", "notes.md"]);
+    let bundle = "../alice/verso/notes.verso";
+    env.ok("bob", &["pack", "notes.md", "--output", bundle]);
+    env.write("alice/verso/other.md", "# Notes too\n");
+    env.ok("alice", &["new", "verso/other.md"]);
+    let doc = "verso/notes.md";
+
+    let names = [
+        "",
+        "HEAD",
+        "Revisions",
+        "asset-blobs",
+        "comments.jsonl",
+        "config.toml",
+        "contributors.jsonl",
+        "lock",
+        "objects",
+    ];
+    for name in names {
+        for dangles in [false, true] {
+            let path = env.path("alice/verso/.verso.notes").join(name);
+            // Without the slash at the end, which would follow the link.
+            let path: PathBuf = path.components().collect();
+            let (kept, target) = (env.path("alice/kept"), env.path("alice/.zshenv"));
+            let existed = path.exists();
+            if existed {
+                std::fs::rename(&path, &kept).unwrap();
+            }
+            if existed && !dangles {
+                let copy = Command::new("cp").arg("-R").args([&kept, &target]).status();
+                assert!(copy.unwrap().success());
+            }
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+
+            // Without its folder, there is no document.
+            let is_found = !(name.is_empty() && dangles);
+            let existed_before = target.exists();
+            for args in [
+                &["pull", doc][..],
+                &["status", doc],
+                &["commit", doc],
+                &["comment", doc, "add", "x", "--line", "1"],
+                &["log", doc],
+                &["migrate", doc],
+                &["pack", doc],
+                &["unpack", "verso/notes.verso", "--force"],
+            ] {
+                let output = env.verso("alice", args).output().unwrap();
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(!output.status.success(), "{name} {args:?}: {stderr}");
+                let file = [".verso.notes", name].join("/");
+                let expected = format!("{:?} is a symbolic link", file.trim_end_matches('/'));
+                let is_said = stderr.contains(&expected);
+                assert!(is_said || !is_found, "{name} {args:?}: {stderr}");
+            }
+            // The other documents are still found.
+            for args in [
+                &["search", "notes", "--dir", "verso"][..],
+                &["search", "notes"],
+            ] {
+                let (found, _) = env.ok("alice", args);
+                assert!(found.contains("other.md"), "{name}: {found}");
+            }
+            assert_eq!(target.exists(), existed_before, "{name}");
+            if target.is_file() {
+                assert_eq!(
+                    std::fs::read(&target).unwrap(),
+                    std::fs::read(&kept).unwrap()
+                );
+            }
+
+            std::fs::remove_file(&path).unwrap();
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target).unwrap();
+            } else if target.exists() {
+                std::fs::remove_file(&target).unwrap();
+            }
+            if existed {
+                std::fs::rename(&kept, &path).unwrap();
+            }
+        }
+    }
+
+    // A folder above it can be one.
+    std::os::unix::fs::symlink("verso", env.path("alice/link")).unwrap();
+    env.ok("alice", &["pull", "link/notes.md"]);
+    assert_eq!(env.read("alice/verso/notes.md"), "# Notes\n\nMore.\n");
+}
+
+/// The files that a store has by hash are only read if they are what the hash says,
+/// and none is outside the store.
+#[cfg(unix)]
+#[test]
+fn a_store_does_not_lead_to_other_files_by_hash() {
+    let env = Env::new();
+    env.write("alice/secret", SECRET);
+    for (is_blob, target) in [(false, "secret"), (true, "secret"), (false, "same")] {
+        env.write("alice/doc/notes.md", "![a](assets/a.png)\n");
+        env.write("alice/doc/assets/a.png", "image");
+        env.ok("alice", &["new", "doc/notes.md"]);
+        let store = env.store("alice/doc/notes.md");
+        let rev = head(&store);
+        let (dir, hash) = match is_blob {
+            true => ("asset-blobs", &rev.assets[0].hash),
+            false => ("objects", &rev.content_hash),
+        };
+        let file = store.verso_dir().join(dir).join(hash);
+        std::fs::copy(&file, env.path("alice/same")).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(env.path("alice").join(target), &file).unwrap();
+        let pack = env.verso("alice", &["pack", "doc/notes.md"]).output();
+        assert!(!pack.unwrap().status.success(), "{dir} {target}");
+        assert!(!env.path("alice/doc/notes.verso").exists());
+        std::fs::remove_dir_all(env.path("alice/doc")).unwrap();
+    }
+
+    // A revision's content by a path.
+    env.write("alice/doc/notes.md", "# Notes\n");
+    env.ok("alice", &["new", "doc/notes.md"]);
+    let store = env.store("alice/doc/notes.md");
+    let mut rev = head(&store);
+    rev.parents = vec![rev.rev_id.clone()];
+    rev.content_hash = env.path("alice/secret").to_str().unwrap().to_string();
+    rev.rev_id = Revision::compute_id(
+        &rev.parents,
+        &rev.contributor,
+        rev.message.as_deref(),
+        &rev.content_hash,
+        &rev.assets,
+    );
+    store.store_revision(&rev).unwrap();
+    let show = env.verso("alice", &["show", "doc/notes.md", &rev.rev_id]);
+    let output = { show }.output().unwrap();
+    assert!(!output.status.success());
+    let shown = [output.stdout, output.stderr].concat();
+    assert!(!String::from_utf8(shown).unwrap().contains(SECRET));
+}
+
+/// Without all of the history, an older version can't be told from a change. The
+/// user hears of that, once.
+#[test]
+fn a_missing_revision_is_reported_once() {
+    let env = Env::new();
+    let text = "![a](assets/a.pdf) ![b](assets/b.pdf)\n";
+    env.write("alice/doc.md", text);
+    let write = |data: &str| {
+        for name in ["a", "b"] {
+            env.write(&format!("alice/assets/{name}.pdf"), data);
+        }
+    };
+    write("v1");
+    env.ok("alice", &["new", "doc.md"]);
+    let store = env.store("alice/doc.md");
+    let first = head(&store).rev_id;
+    for data in ["v2", "v3"] {
+        write(data);
+        env.ok("alice", &["commit", "doc.md"]);
+    }
+    std::fs::remove_file(store.verso_dir().join("objects").join(first)).unwrap();
+    let warning = "part of the document's history is missing";
+
+    // Known all the same.
+    write("v2");
+    let (status, warnings) = env.ok("alice", &["status", "doc.md"]);
+    assert!(status.contains("0 modified"), "{status}");
+    assert!(!warnings.contains(warning), "{warnings}");
+    write("v1");
+    let (status, warnings) = env.ok("alice", &["status", "doc.md"]);
+    assert!(status.contains("2 modified"), "{status}");
+    assert_eq!(warnings.matches(warning).count(), 1, "{warnings}");
+    let (_, warnings) = env.ok("alice", &["commit", "doc.md"]);
+    assert_eq!(warnings.matches(warning).count(), 1, "{warnings}");
 }

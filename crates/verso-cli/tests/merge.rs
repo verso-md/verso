@@ -313,7 +313,9 @@ fn a_corrupt_asset_blob_is_refused() {
     let blob = format!("theirs/.verso.doc/asset-blobs/{}", "a".repeat(64));
     std::fs::create_dir_all(env.path("theirs/.verso.doc/asset-blobs")).unwrap();
     env.write(&blob, "not what the name says");
-    env.ok(&["pack", "theirs/doc.md", "--output", "theirs.verso"]);
+    let (_, stderr) = env.fails(&["pack", "theirs/doc.md", "--output", "theirs.verso"]);
+    assert!(stderr.contains("is corrupted"), "{stderr}");
+    bundle_by_hand(&env);
     let before = files(&env.path("ours"));
     for from in ["theirs", "theirs.verso"] {
         let (_, stderr) = env.fails(&["merge", "ours/doc.md", "--from", from]);
@@ -539,6 +541,7 @@ fn symlinks_in_a_copy_are_not_followed() {
         "objects",
         "asset-blobs",
         "HEAD",
+        "config.toml",
         "contributors.jsonl",
         "comments.jsonl",
         "lock",
@@ -556,7 +559,7 @@ fn symlinks_in_a_copy_are_not_followed() {
         let existed = env.path("elsewhere").exists();
         let before = files(&env.path("ours"));
         let (_, stderr) = env.fails(&["merge", "ours/doc.md", "--from", "theirs"]);
-        assert!(stderr.contains("not a regular"), "{name}: {stderr}");
+        assert!(stderr.contains("is a symbolic link"), "{name}: {stderr}");
         assert_eq!(files(&env.path("ours")), before);
         assert_eq!(env.path("elsewhere").exists(), existed);
     }

@@ -11,7 +11,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -3718,6 +3718,7 @@ pub(crate) fn collect_commit_assets(
         .map(|path| format!("skipping invalid asset path: {}", printable(path)))
         .collect();
     let mut tracked = HashSet::new();
+    let mut history = History::new(store)?;
     for (path, _) in refs.within(&scope) {
         tracked.insert(path);
         let head_entry = head_by_path.get(path).copied();
@@ -3738,7 +3739,7 @@ pub(crate) fn collect_commit_assets(
                     .with_context(|| format!("failed to read asset: {}", printable(path)))?;
                 let (hash, size) = objects::compute_asset_hash(&data);
                 if head_entry.is_none_or(|head| head.hash != hash) {
-                    if head_entry.is_some() && is_left_behind(store, path, &hash)? {
+                    if head_entry.is_some() && history.is_left_behind(path, &hash) {
                         warnings.push(format!(
                             "'{}' has the contents of an earlier revision, and verso doesn't \
                              update this file, so those of the last revision stay recorded\n  to \
@@ -3812,31 +3813,64 @@ pub(crate) fn collect_commit_assets(
     Ok((assets, warnings))
 }
 
-/// Whether the file of an asset, which has contents with this `hash` and not
-/// HEAD's, is one that verso didn't update when HEAD moved. It then has what an
-/// earlier revision has at this path, and committing that would undo someone else's
-/// change.
-fn is_left_behind(store: &Store, path: &str, hash: &str) -> Result<bool> {
-    if why_not_written(&store.root, path).is_none() {
-        return Ok(false);
+/// What `HEAD` and its ancestors record for each path, read as far as needed.
+struct History<'a> {
+    store: &'a Store,
+    /// Revisions still to read, the nearest to `HEAD` first.
+    queue: VecDeque<String>,
+    known: HashSet<String>,
+    /// Paths and hashes of the assets in those read so far.
+    recorded: HashSet<(String, String)>,
+    /// Whether one couldn't be read.
+    is_incomplete: bool,
+}
+
+impl<'a> History<'a> {
+    fn new(store: &'a Store) -> Result<Self> {
+        let queue: VecDeque<String> = store.read_head()?.into_iter().collect();
+        Ok(History {
+            store,
+            known: queue.iter().cloned().collect(),
+            queue,
+            recorded: HashSet::new(),
+            is_incomplete: false,
+        })
     }
-    let mut seen = HashSet::new();
-    let mut queue: Vec<String> = store.read_head()?.into_iter().collect();
-    while let Some(id) = queue.pop() {
-        if seen.contains(&id) {
-            continue;
+
+    /// Whether the file of an asset, which has contents with this `hash` and not
+    /// HEAD's, is one that verso didn't update when HEAD moved. It then has what an
+    /// earlier revision has at this path, and committing that would undo someone
+    /// else's change.
+    fn is_left_behind(&mut self, path: &str, hash: &str) -> bool {
+        if why_not_written(&self.store.root, path).is_none() {
+            return false;
         }
-        // A partial bundle doesn't have the oldest ones.
-        if let Ok(rev) = store.read_revision(&id) {
-            let mut entries = without_dot_segments(&rev.assets).into_iter();
-            if entries.any(|entry| entry.path == path && entry.hash == hash) {
-                return Ok(true);
+        let asset = (path.to_string(), hash.to_string());
+        while !self.recorded.contains(&asset) {
+            let Some(id) = self.queue.pop_front() else {
+                if self.is_incomplete {
+                    crate::cli::warn_once(
+                        "part of the document's history is missing, so an older version of an \
+                         asset file can pass for a change"
+                            .to_string(),
+                    );
+                }
+                return false;
+            };
+            let Ok(rev) = self.store.read_revision(&id) else {
+                self.is_incomplete = true;
+                continue;
+            };
+            let entries = without_dot_segments(&rev.assets).into_iter();
+            self.recorded.extend(entries.map(|e| (e.path, e.hash)));
+            for parent in rev.parents {
+                if self.known.insert(parent.clone()) {
+                    self.queue.push_back(parent);
+                }
             }
-            queue.extend(rev.parents);
         }
-        seen.insert(id);
+        true
     }
-    Ok(false)
 }
 
 /// Whether `file` has other contents than `entry`. False if it can't be read.
@@ -3916,6 +3950,7 @@ pub(crate) fn asset_status(
     let head_paths: HashSet<&str> = head_assets.iter().map(|a| a.path.as_str()).collect();
 
     let mut status = AssetStatus::default();
+    let mut history = History::new(store)?;
 
     // HEAD's own entries: de-referenced and modified are independent checks,
     // so a path that is both no longer referenced *and* changed on disk is
@@ -3935,7 +3970,7 @@ pub(crate) fn asset_status(
                     let (hash, _) = objects::compute_asset_hash(&data);
                     if hash == entry.hash {
                         None
-                    } else if is_left_behind(store, &entry.path, &hash)? {
+                    } else if history.is_left_behind(&entry.path, &hash) {
                         Some(&mut status.not_recorded)
                     } else {
                         Some(&mut status.modified)
@@ -7830,5 +7865,47 @@ pub(crate) mod tests {
                 "{path:?}: {found:?}"
             );
         }
+    }
+
+    /// Each revision is read once, however many files are looked up.
+    #[test]
+    fn history_is_walked_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path(), "doc").unwrap();
+        let mut head: Option<String> = None;
+        for i in 0..3 {
+            let entry = |name: &str| objects::AssetEntry {
+                path: format!("assets/{name}.pdf"),
+                hash: objects::compute_asset_hash(format!("{name}{i}").as_bytes()).0,
+                size: 2,
+            };
+            let mut rev = Revision {
+                rev_id: String::new(),
+                parents: head.into_iter().collect(),
+                contributor: "someone".to_string(),
+                message: None,
+                content_hash: canon::content_hash(""),
+                assets: vec![entry("a"), entry("b")],
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+                session: None,
+            };
+            rev.rev_id = Revision::compute_id(
+                &rev.parents,
+                &rev.contributor,
+                None,
+                &rev.content_hash,
+                &rev.assets,
+            );
+            store.store_revision(&rev).unwrap();
+            head = Some(rev.rev_id);
+        }
+        store.write_head(&head.unwrap()).unwrap();
+        let mut history = History::new(&store).unwrap();
+        let hash = |data: &str| objects::compute_asset_hash(data.as_bytes()).0;
+        assert!(!history.is_left_behind("assets/a.pdf", &hash("mine")));
+        fs::remove_dir_all(store.verso_dir().join("objects")).unwrap();
+        assert!(history.is_left_behind("assets/a.pdf", &hash("a0")));
+        assert!(history.is_left_behind("assets/b.pdf", &hash("b1")));
+        assert!(!history.is_left_behind("assets/b.pdf", &hash("a1")));
     }
 }

@@ -930,11 +930,18 @@ A commit records new contents of such a file as of any other, and warns the auth
 warning: 'assets/plan.pdf' is recorded, but verso won't write the file for others, because its name doesn't end like that of an image, video or audio file
 ```
 
-Someone who has an older version of such a file keeps it when HEAD moves. Their next commit doesn't bring that version back: if the contents are those that an earlier revision has for that path, HEAD's entry stays, with a warning. To record the old contents on purpose, save the file under another name and change the reference. `verso validate` doesn't suggest copying such a file from its blob.
+Someone who has an older version of such a file keeps it when HEAD moves. Their next commit doesn't bring that version back: if the contents are those that an earlier revision has for that path, HEAD's entry stays, with a warning. If a revision is missing from the history, an older version can pass for a change, and `verso commit` and `verso status` say so once. To record the old contents on purpose, save the file under another name and change the reference. `verso validate` doesn't suggest copying such a file from its blob.
 
 **Files that can't be written.** A file that the file system refuses, for example because its name is too long or a file has the place of its directory, gets a warning, and the others are still written. The daemon and `verso serve` try again only if the reason can go away, such as a full disk or a missing permission. `verso show --assets --out` doesn't write through a symbolic link that is in the place of a file.
 
-**A document that is a symbolic link.** `<stem>.md` can be a link to an existing file. No command writes through a link to a file that doesn't exist, or to an empty file or one without a HEAD to compare it with, unless that file's real name ends in a Markdown extension (spec §23.9). `verso new` can still start from the text of any existing file. `verso new`, `verso pull`, `verso merge`, `verso unpack` and a save in `verso serve` then fail before they store anything, and the daemon's sync holds back the remote's changes, as for a missing file.
+**Symbolic links.** `<stem>.md` can be a link to an existing Markdown file that isn't hidden, which can be in a hidden folder (spec §6.5). With any other link, commands that read or write the text fail before they store anything, also `verso new`, `verso serve` and the MCP server. The daemon's sync holds back the remote's changes, as for a missing file. A store that is a link, or has one directly in it, is refused by every command (spec §6.2):
+
+```
+".verso.notes/comments.jsonl" is a symbolic link, so verso doesn't use this document: the link could lead to any file
+  hint: put the file or directory itself there, or delete the link and get the document again
+```
+
+The messages have no full path, and don't say where a link to a document leads, because `verso serve` shows them to its clients. `verso search`, the daemon and a `verso serve` of several documents leave out a document whose store is refused, and go on with the others.
 
 **Untracked image references.** An image that is not in scope (spec §23.3), such as one outside every assets directory, gets no asset entry. To surface this, both commands SHOULD also warn about each **image** (Markdown images and `<img>`, not links or other media) that spec §23.3 finds to refer to a file of the document, if its path is allowed by spec §23.9, is not in scope, has at least one directory component, and exists as a file on disk, e.g.:
 

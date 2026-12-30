@@ -4483,6 +4483,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
     let verso_dir_name = format!(".verso.{}", bundle_stem);
     let verso_dir_path = bundle_dir.join(&verso_dir_name);
+    verso_core::store::refuse_store_links(&verso_dir_path)?;
 
     // If .verso.<stem>/ already exists, bail unless --force.
     if verso_dir_path.exists() && !force {
@@ -4502,7 +4503,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
             bundle.display()
         );
     }
-    verso_core::store::refuse_dangling_link(&dest)?;
+    verso_core::store::check_working_copy_link(&dest)?;
 
     let mut entries_data: Vec<(String, Vec<u8>)> = Vec::new();
     let manifest = read_bundle(&bundle, |path, content| {
@@ -7870,6 +7871,8 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
 
     let legacy_dir = dir.join(".verso");
     let new_dir = dir.join(format!(".verso.{}", stem));
+    verso_core::store::refuse_store_links(&legacy_dir)?;
+    verso_core::store::refuse_store_links(&new_dir)?;
     let has_legacy = legacy_dir.is_dir();
     let has_current = new_dir.is_dir();
 
@@ -7915,7 +7918,7 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
             .flatten()
         {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") || path.is_symlink() {
                 continue;
             }
             let name = path.file_stem().and_then(|s| s.to_str());
@@ -8380,7 +8383,8 @@ fn cmd_validate(file: PathBuf, strict: bool, json: bool) -> Result<usize> {
     }
 
     // --- Content (working copy) ---
-    match fs::read_to_string(store.working_copy_path()) {
+    let text = store.check_working_copy_link();
+    match text.and_then(|()| Ok(fs::read_to_string(store.working_copy_path())?)) {
         Ok(markdown) => {
             let report = heading_links::check(&markdown);
             if report.dead.is_empty() {

@@ -168,6 +168,9 @@ impl DocRuntime {
     fn links_to(&self, path: &str) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
+        if self.store.check_working_copy_link().is_err() {
+            return false;
+        }
         let Ok(markdown) = std::fs::read_to_string(self.store.working_copy_path()) else {
             return false;
         };
@@ -6706,13 +6709,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_watched_doc_matches_symlinked_store_dir() {
+    fn test_watched_doc_matches_store_below_symlinked_dir() {
         let root = tmp_dir();
         let elsewhere = tmp_dir();
         init_named_doc(&elsewhere, "spec", "# Spec\n");
-        fs::write(root.join("spec.md"), "# Spec\n").unwrap();
-        std::os::unix::fs::symlink(elsewhere.join(".verso.spec"), root.join(".verso.spec"))
-            .unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("docs")).unwrap();
+        let root = root.join("docs");
 
         let store = Arc::new(Store::open_for_file(&root.join("spec.md")).unwrap());
         let doc = WatchedDoc::new(DocRegistry::single(store).default_doc().unwrap().clone());
@@ -6724,7 +6726,7 @@ mod tests {
         assert!(doc.is_head(&resolved.join("HEAD")));
         assert!(doc.is_head(&root.join(".verso.spec/HEAD")));
 
-        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
         fs::remove_dir_all(&elsewhere).unwrap();
     }
 

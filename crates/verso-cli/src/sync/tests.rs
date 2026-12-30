@@ -1538,6 +1538,8 @@ async fn a_document_link_to_another_file_holds_the_sync() {
         assert_eq!(report.state, SyncState::RemoteAhead);
         let message = report.message.unwrap();
         assert!(message.contains("is a symbolic link to"), "{message}");
+        // `verso serve` shows this to anyone who can reach it.
+        assert!(!message.contains('/') && !message.contains("profile"));
         assert_eq!(std::fs::read_to_string(&other).ok().as_deref(), text);
     }
 }
