@@ -4503,7 +4503,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         bail!("invalid bundle: it has no config.toml");
     }
 
-    // The user's own `auto_push = false`, their `[author]`, and whether they
+    // The user's own `auto_push = false`, `assets_dirs` and `[author]`, and whether they
     // excluded the document from background sync, outlive the store they were set in.
     let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
     // Locked until it is moved away, so that nothing changes this meanwhile.
@@ -4518,8 +4518,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         .as_ref()
         .and_then(|text| toml::from_str::<verso_core::store::Config>(text).ok());
     // If the config can't be read, there is no author to keep.
-    let author_from = old_text.as_deref().filter(|_| old_config.is_some());
-    let author_from = ConfigEdit::parse(author_from.unwrap_or(""))?;
+    let own = old_text.as_deref().filter(|_| old_config.is_some());
+    let own = ConfigEdit::parse(own.unwrap_or(""))?;
     // One that is there, or could be, in a config that can't be read.
     let is_author_lost = old_store.is_some()
         && old_config.is_none()
@@ -4546,7 +4546,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     });
     for (path, data) in &mut entries_data {
         if is_store_file(path, "config.toml") {
-            if let Some(changed) = own_settings(data, &author_from, was_excluded)? {
+            let ignored = ignored_assets_dirs(data, old_text.as_deref());
+            if let Some(ignored) = ignored.filter(|_| !quiet) {
+                eprintln!(
+                    "note: the bundle's assets_dirs isn't used, because it says which of your files \
+                     a commit may record\n  to record new or changed files from {ignored}, \
+                     add it to [document] assets_dirs"
+                );
+            }
+            if let Some(changed) = own_settings(data, &own, was_excluded)? {
                 *data = changed;
             }
         }
@@ -4835,20 +4843,43 @@ fn edited_config(
     Ok((new != old).then_some(new))
 }
 
-/// `config`, the text of a bundle's config, with the `[author]` in `author_from`
-/// and `[sync] excluded` as the user had them. Bundles from older versions have
-/// the sender's `[author]`, which is never used. So a config that isn't TOML is
-/// an error: it would be the sender's once someone repairs it. If the user had no
-/// `excluded`, a bundle may exclude the document, but its `false` is left out: it
-/// would override an exclusion in the index. `None` if it can stay as it is.
+/// The assets directories in the text of a config, or the default ones. `None` if
+/// it can't be read.
+fn assets_dirs_in(config: &str) -> Option<Vec<String>> {
+    let config: verso_core::store::Config = toml::from_str(config).ok()?;
+    config.document.resolve_assets_dirs().ok()
+}
+
+/// The assets directories in a bundle's `config`, for people to read, that the user
+/// doesn't have in `own`, the text of the config of the store that is replaced.
+fn ignored_assets_dirs(config: &[u8], own: Option<&str>) -> Option<String> {
+    let own = own.and_then(assets_dirs_in);
+    let own = own.unwrap_or_else(|| vec!["assets".to_string()]);
+    let bundled = assets_dirs_in(std::str::from_utf8(config).ok()?)?;
+    let ignored = bundled.iter().filter(|dir| !own.contains(dir));
+    let ignored: Vec<_> = ignored
+        .map(|dir| format!("\"{}\"", printable(dir)))
+        .collect();
+    (!ignored.is_empty()).then(|| ignored.join(", "))
+}
+
+/// `config`, the text of a bundle's config, with the `[author]` and `assets_dirs` in
+/// `own` and `[sync] excluded` as the user had them. The sender's `assets_dirs` would
+/// decide which files of the user a commit reads, and it could be any. Bundles from
+/// older versions have the sender's `[author]`, which is never used. So a config
+/// that isn't TOML is an error: it would be the sender's once someone repairs it.
+/// If the user had no `excluded`, a bundle may exclude the document, but its
+/// `false` is left out: it would override an exclusion in the index. `None` if it
+/// can stay as it is.
 fn own_settings(
     config: &[u8],
-    author_from: &ConfigEdit,
+    own: &ConfigEdit,
     was_excluded: Option<bool>,
 ) -> Result<Option<Vec<u8>>> {
     let text = std::str::from_utf8(config).context("the bundle's config.toml can't be used")?;
     let changed = edited_config(text, |config| {
-        config.copy_author(author_from)?;
+        config.copy_author(own)?;
+        config.copy_assets_dirs(own)?;
         let bundled = config.excluded()?;
         let wanted = was_excluded.or(bundled.filter(|excluded| *excluded));
         if wanted != bundled {
@@ -5091,15 +5122,11 @@ fn create_asset_dirs_no_symlink(root: &Path, relative: &Path) -> Result<Vec<Path
     Ok(created)
 }
 
-/// Reject asset paths that point into a verso metadata store. A component
-/// that starts with `.verso` (compared case-insensitively, since the document
-/// may sit on a case-insensitive filesystem) would let a remote-supplied
+/// Reject asset paths that point into a verso metadata store or the state
+/// directory, by the rule for reading them. One would let a remote-supplied
 /// asset list overwrite `.verso.<stem>/objects/` and similar immutable data.
-fn reject_metadata_asset_path(path: &str) -> Result<()> {
-    if path
-        .split('/')
-        .any(|c| c.to_ascii_lowercase().starts_with(".verso"))
-    {
+fn reject_metadata_asset_path(store: &Store, path: &str) -> Result<()> {
+    if ops::is_verso_file(&store.root, &store.root.join(path)) {
         bail!("asset path points into verso metadata: {}", printable(path));
     }
     Ok(())
@@ -5129,7 +5156,7 @@ fn prepare_asset_destination(
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
     objects::validate_asset_path(&entry.path).context("asset list contains an unsafe path")?;
-    reject_metadata_asset_path(&entry.path)?;
+    reject_metadata_asset_path(store, &entry.path)?;
     let dest = store.root.join(&entry.path);
     if let Some(parent_relative) = Path::new(&entry.path).parent() {
         if !parent_relative.as_os_str().is_empty() {
@@ -8411,6 +8438,10 @@ fn check_asset_references(
     assets.sort_by_key(|(_, reference)| reference.offset);
     let (mut line, mut counted) = (1, 0);
     for (path, reference) in assets {
+        // Nothing is ever restored there.
+        if ops::is_verso_file(&store.root, &store.root.join(path)) {
+            continue;
+        }
         line += text[counted..reference.offset].matches('\n').count();
         counted = reference.offset;
         checked += 1;

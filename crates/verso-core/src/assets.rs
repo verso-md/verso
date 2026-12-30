@@ -251,20 +251,18 @@ pub struct Scope {
 
 impl Scope {
     /// `assets_dirs` are the configured ones. What the HEAD revision records
-    /// stays an asset without them, and so does its directory: otherwise a
-    /// changed configuration would drop files that the document still shows.
+    /// stays an asset without them: otherwise a changed configuration would drop
+    /// files that the document still shows. Its directory doesn't count, as HEAD
+    /// can come from someone else.
     pub fn new(assets_dirs: &[String], head_assets: &[AssetEntry]) -> Self {
-        let paths = head_assets.iter().map(|asset| asset.path.as_str());
-        let head_dirs = paths.clone().filter_map(|path| path.rsplit_once('/'));
         let mut dirs: Vec<String> = assets_dirs
             .iter()
-            .map(String::as_str)
-            .chain(head_dirs.map(|(dir, _)| dir))
-            .map(with_slashes)
+            .map(|dir| with_slashes(dir))
             .filter(|dir| !dir.is_empty())
             .collect();
         dirs.sort_unstable();
         dirs.dedup_by(|dir, before| dir.starts_with(before.as_str()));
+        let paths = head_assets.iter().map(|asset| asset.path.as_str());
         let head = paths.map(drop_dot_segments).collect();
         Self { dirs, head }
     }
@@ -447,7 +445,9 @@ mod tests {
             .map(|i| entry(format!("{i}/{}", &long[..200])))
             .chain([entry(format!("{long}y"))])
             .collect();
-        let scope = Scope::new(&["b".to_string()], &head);
-        assert_eq!(refs.within(&scope).count(), 1);
+        assert_eq!(refs.within(&Scope::new(&[], &head)).count(), 0);
+        let dirs: Vec<_> = head.iter().map(|entry| entry.path.clone()).collect();
+        let dirs = [dirs, vec![long.clone()]].concat();
+        assert_eq!(refs.within(&Scope::new(&dirs, &head)).count(), 1);
     }
 }

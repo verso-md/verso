@@ -3508,7 +3508,7 @@ pub(crate) fn register_contributor(
 /// canonicalized containing directory. Returns `None` if the path doesn't
 /// exist, isn't a file, or fails either check. Also if it isn't one that a commit
 /// may record, before anything looks for it: on Windows, `\\host\x.png` is on
-/// another computer.
+/// another computer. Also if it is one of verso's own files ([`is_verso_file`]).
 pub(crate) fn resolve_asset_file(store: &Store, path: &str) -> Option<PathBuf> {
     objects::validate_asset_path(path).ok()?;
     let full_path = store.root.join(path);
@@ -3522,10 +3522,53 @@ pub(crate) fn resolve_asset_file(store: &Store, path: &str) -> Option<PathBuf> {
         return None;
     }
     let canonical_file = full_path.canonicalize().ok()?;
-    if !canonical_file.starts_with(&canonical_dir) {
+    if !canonical_file.starts_with(&canonical_dir) || is_verso_file(&store.root, &full_path) {
         return None;
     }
     Some(canonical_file)
+}
+
+/// Whether `file`, which is below the directory `root` and may not exist, is one
+/// of verso's own: in a folder whose name starts with `.verso`, such as a
+/// document's store, or in the state directory, which has the daemon's token.
+/// Neither the path as given nor the one after symlinks may be there. No asset is
+/// read from such a place or written to it, whatever `assets_dirs` or a revision says.
+pub(crate) fn is_verso_file(root: &Path, file: &Path) -> bool {
+    let has_verso_name = |file: &Path, root: &Path| {
+        file.strip_prefix(root).is_ok_and(|path| {
+            path.components()
+                .any(|c| ignoring_case(c.as_os_str()).starts_with(".VERSO"))
+        })
+    };
+    let real_file = real_path(file);
+    if has_verso_name(file, root) || has_verso_name(&real_file, &real_path(root)) {
+        return true;
+    }
+    let state_dir = crate::home::verso_home_dir().and_then(|dir| std::path::absolute(dir).ok());
+    state_dir.is_some_and(|dir| {
+        let dir = ignoring_case(real_path(&dir).as_os_str());
+        Path::new(&ignoring_case(real_file.as_os_str())).starts_with(dir)
+    })
+}
+
+/// In uppercase, because some file systems also take `ſ` for an `s`.
+fn ignoring_case(path: &std::ffi::OsStr) -> String {
+    path.to_string_lossy().to_uppercase()
+}
+
+/// `path` with symlinks resolved, as far as it exists.
+fn real_path(path: &Path) -> PathBuf {
+    // What is left of a relative path without its last name.
+    if path.as_os_str().is_empty() {
+        return real_path(Path::new("."));
+    }
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real_path(parent).join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Resolve configured `assets_dirs` as paths relative to `store.root`, as
@@ -3552,9 +3595,9 @@ pub(crate) fn assets_dirs_relative(store: &Store) -> Result<Vec<String>> {
 
 /// An asset entry paired with newly-read file bytes when it was freshly
 /// scanned from disk (`None` for an entry carried forward from HEAD because
-/// its file is currently missing). Blob writes are deferred until after the
-/// caller confirms the commit isn't a no-op, so a `verso commit` that
-/// changes nothing does no disk writes.
+/// its file is currently missing, or not in the configured `assets_dirs`). Blob
+/// writes are deferred until after the caller confirms the commit isn't a
+/// no-op, so a `verso commit` that changes nothing does no disk writes.
 pub(crate) struct PendingAsset {
     pub(crate) entry: objects::AssetEntry,
     data: Option<Vec<u8>>,
@@ -3573,9 +3616,9 @@ pub(crate) fn asset_scope(store: &Store, head_assets: &[objects::AssetEntry]) ->
 /// over from `head_assets` for still-missing paths are kept.
 ///
 /// What HEAD records stays in scope when `assets_dirs` no longer lists its
-/// directory (see [`Scope::new`]). HEAD can come from someone else, so recording
-/// new contents of such a file gives a warning: the user may not know that the
-/// document has it.
+/// directory (see [`Scope::new`]). But HEAD can come from someone else, who could
+/// name any file of the user in it. So new contents are only recorded for files in
+/// the user's own `assets_dirs`; for others, HEAD's entry stays, with a warning.
 pub(crate) fn collect_commit_assets(
     store: &Store,
     canonical: &str,
@@ -3597,19 +3640,22 @@ pub(crate) fn collect_commit_assets(
     let mut tracked = HashSet::new();
     for (path, _) in refs.within(&scope) {
         tracked.insert(path);
+        let head_entry = head_by_path.get(path).copied();
+        let kept = head_entry.map(|entry| PendingAsset {
+            entry: entry.clone(),
+            data: None,
+        });
         match resolve_asset_file(store, path) {
             Some(full_path) => {
                 let data = fs::read(&full_path)
                     .with_context(|| format!("failed to read asset: {}", printable(path)))?;
                 let (hash, size) = objects::compute_asset_hash(&data);
-                let is_new = head_by_path.get(path).is_none_or(|head| head.hash != hash);
-                if is_new && !configured.contains(path) {
-                    warnings.push(format!(
-                        "'{}' is not in a tracked assets directory, but the new contents of \
-                         this file are recorded, because the last revision has it or a file in \
-                         its directory\n  verso push, share and pack will send them",
-                        printable(path)
-                    ));
+                if !configured.contains(path) {
+                    if head_entry.is_some_and(|head| head.hash != hash) {
+                        warnings.push(kept_asset_warning(path));
+                    }
+                    assets.extend(kept);
+                    continue;
                 }
                 assets.push(PendingAsset {
                     entry: objects::AssetEntry {
@@ -3621,16 +3667,13 @@ pub(crate) fn collect_commit_assets(
                 });
             }
             None => {
-                warnings.push(format!(
-                    "referenced asset not found on disk: {}",
-                    printable(path)
-                ));
-                if let Some(entry) = head_by_path.get(path) {
-                    assets.push(PendingAsset {
-                        entry: (*entry).clone(),
-                        data: None,
-                    });
-                }
+                let problem = if is_verso_file(&store.root, &store.root.join(path)) {
+                    "asset not read, because it is one of verso's own files"
+                } else {
+                    "referenced asset not found on disk"
+                };
+                warnings.push(format!("{problem}: {}", printable(path)));
+                assets.extend(kept);
             }
         }
     }
@@ -3662,6 +3705,19 @@ pub(crate) fn collect_commit_assets(
 
     assets.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
     Ok((assets, warnings))
+}
+
+/// The warning for a changed file that is an asset only because HEAD has it.
+fn kept_asset_warning(path: &str) -> String {
+    let hint = match path.rsplit_once('/') {
+        Some((dir, _)) => format!("add \"{}\" to [document] assets_dirs", printable(dir)),
+        None => "move it to an assets directory".to_string(),
+    };
+    format!(
+        "'{}' differs from the last revision, but is not in a tracked assets directory, so its \
+         new contents are not recorded\n  if everyone with this document may have them, {hint}",
+        printable(path)
+    )
 }
 
 /// Write blobs for any freshly-read asset bytes. Called only once a commit
@@ -3702,11 +3758,11 @@ pub(crate) fn asset_status(
     canonical: &str,
     head_assets: &[objects::AssetEntry],
 ) -> Result<AssetStatus> {
-    // Those a commit scans for references that HEAD's list doesn't have yet.
-    // Whether an entry in the list is de-referenced or modified doesn't depend
-    // on them, so none is reported just because `assets_dirs` changed.
+    // Whether an entry in HEAD's list is de-referenced doesn't depend on
+    // `assets_dirs`. It is only modified if a commit would record the change.
     let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
+    let configured = asset_scope(store, &[])?;
     let refs = references(canonical);
     let head_paths: HashSet<&str> = head_assets.iter().map(|a| a.path.as_str()).collect();
 
@@ -3724,7 +3780,7 @@ pub(crate) fn asset_status(
                 let data = fs::read(&full_path)
                     .with_context(|| format!("failed to read asset: {}", printable(&entry.path)))?;
                 let (hash, _) = objects::compute_asset_hash(&data);
-                if hash != entry.hash {
+                if hash != entry.hash && configured.contains(&entry.path) {
                     status.modified.push(entry.path.clone());
                 }
             }

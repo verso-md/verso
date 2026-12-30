@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 1,
+  "fixtureSetVersion": 2,
   "cases": [
     {
       "id": "image/inline",
@@ -844,7 +844,7 @@
     {
       "id": "directories/head",
       "section": "23.3",
-      "description": "the paths and the directories of the HEAD revision's entries",
+      "description": "the paths of the HEAD revision's entries, but not others in their directories",
       "content": "![a](assets/a.png) ![b](assets/b.png) ![c](c.png) ![d](d.png) ![e](img//sub/e.png) ![f](img/sub/f.png) ![g](img/g.png)\n",
       "assetsDirs": [
         "media"
@@ -857,10 +857,8 @@
       "expected": {
         "paths": [
           "assets/a.png",
-          "assets/b.png",
           "c.png",
-          "img//sub/e.png",
-          "img/sub/f.png"
+          "img//sub/e.png"
         ]
       }
     },
@@ -880,9 +878,7 @@
       "expected": {
         "paths": [
           "a.png",
-          "b.png",
-          "old/c.png",
-          "old/sub/d.png"
+          "b.png"
         ]
       }
     }

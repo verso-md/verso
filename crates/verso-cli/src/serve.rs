@@ -4906,6 +4906,9 @@ async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
     if !canonical_file.starts_with(&canonical_base) {
         return Some(StatusCode::BAD_REQUEST.into_response());
     }
+    if run_blocking_store(|| crate::ops::is_verso_file(&store.root, &assets_dir.join(path))) {
+        return Some(StatusCode::NOT_FOUND.into_response());
+    }
 
     let bytes = tokio::fs::read(&canonical_file).await.ok()?;
     Some(document_file_response(guess_mime(path), bytes))
@@ -5356,7 +5359,9 @@ async fn try_serve_linked_file(store: &Store, rest: &str) -> Option<Response> {
     }
 
     // What HEAD records stays an asset if `assets_dirs` doesn't have its directory
-    // (spec §23.3). That is for these very files, and not for others beside them.
+    // (spec §23.3). That is for these very files, and not for others beside them,
+    // and only with the contents that HEAD records: it can come from someone else,
+    // and name any file of the user.
     let recorded_file = || {
         let head = store.read_revision(&store.read_head().ok()??).ok()?;
         let mut recorded = head.assets.iter();
@@ -5364,11 +5369,17 @@ async fn try_serve_linked_file(store: &Store, rest: &str) -> Option<Response> {
             let recorded = segments(recorded).filter(|segment| *segment != ".");
             recorded.eq(segments(rest))
         };
-        recorded.find(|asset| is_requested(&asset.path))?;
-        crate::ops::resolve_asset_file(store, &path)
+        let asset = recorded.find(|asset| is_requested(&asset.path))?;
+        let is_recorded = |bytes: &Vec<u8>| objects::compute_asset_hash(bytes).0 == asset.hash;
+        let file = crate::ops::resolve_asset_file(store, &path)?;
+        let on_disk = std::fs::read(file).ok().filter(is_recorded);
+        on_disk.or_else(|| {
+            let blob = store.read_asset_blob(&asset.hash).ok();
+            blob.filter(is_recorded)
+        })
     };
-    let file = run_blocking_store(recorded_file)?;
-    serve_file_within(&store.root, &file, &file).await
+    let bytes = run_blocking_store(recorded_file)?;
+    Some(document_file_response(guess_mime(&path), bytes))
 }
 
 /// Serve `file` if it exists and resolves (after symlinks) inside `base`,
@@ -5403,7 +5414,7 @@ async fn serve_file_within(root: &Path, base: &Path, file: &Path) -> Option<Resp
         .ok()?
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
-    if hidden {
+    if hidden || run_blocking_store(|| crate::ops::is_verso_file(root, file)) {
         return None;
     }
     let bytes = tokio::fs::read(&canonical_file).await.ok()?;
@@ -7643,6 +7654,8 @@ mod tests {
             "old/beside.png",
             "d.png",
             "beside.png",
+            "old/changed.png",
+            "old/lost.png",
         ] {
             fs::write(root.join(file), file).unwrap();
         }
@@ -7650,13 +7663,15 @@ mod tests {
             "assets//sub/b.png",
             "old/./c.png",
             "d.png",
-            ".verso.readme/HEAD",
+            "old/changed.png",
+            "old/lost.png",
+            ".verso.readme/config.toml",
             "link.png",
             "outside.png",
         ];
         #[cfg(unix)]
         for (link, target) in [
-            ("link.png", root.join(".verso.readme/HEAD")),
+            ("link.png", root.join(".verso.readme/config.toml")),
             ("outside.png", PathBuf::from("/etc/hosts")),
         ] {
             std::os::unix::fs::symlink(target, root.join(link)).unwrap();
@@ -7664,10 +7679,21 @@ mod tests {
         let content_hash = canon::content_hash("# Readme\n");
         store.store_object(&content_hash, b"# Readme\n").unwrap();
         let mut assets = recorded
-            .map(|path| objects::AssetEntry {
-                path: path.to_string(),
-                hash: "a".repeat(64),
-                size: 1,
+            .map(|path| {
+                // The last commit had other contents. Only one still has the blob.
+                let bytes = match path {
+                    "old/changed.png" | "old/lost.png" => path.replace("old/", "was ").into_bytes(),
+                    _ => fs::read(root.join(path)).unwrap_or_default(),
+                };
+                let (hash, size) = objects::compute_asset_hash(&bytes);
+                if path == "old/changed.png" {
+                    store.store_asset_blob(&hash, &bytes).unwrap();
+                }
+                objects::AssetEntry {
+                    path: path.to_string(),
+                    hash,
+                    size,
+                }
             })
             .to_vec();
         assets.sort_by(|a, b| a.path.cmp(&b.path));
@@ -7705,7 +7731,10 @@ mod tests {
             ("%2Fd.png", Some("d.png")),
             ("beside.png", None),
             ("old/beside.png", None),
-            (".verso.readme/HEAD", None),
+            // What HEAD records, and not what the user has there now.
+            ("old/changed.png", Some("was changed.png")),
+            ("old/lost.png", None),
+            (".verso.readme/config.toml", None),
             ("link.png", None),
             ("outside.png", None),
             ("%2Fetc/hosts", None),
@@ -7723,6 +7752,11 @@ mod tests {
             let (status, body) = get(&single, uri.to_string()).await;
             assert_eq!((status, &body[..]), (StatusCode::OK, &b"assets/a.png"[..]));
         }
+        // Not even from an assets directory.
+        fs::create_dir(root.join("assets/.Verso.old")).unwrap();
+        fs::write(root.join("assets/.Verso.old/HEAD"), "x").unwrap();
+        let (status, _) = get(&single, "/assets/.Verso.old/HEAD".to_string()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         fs::remove_dir_all(&root).unwrap();
     }
 
