@@ -455,7 +455,11 @@ By default the search covers the documents in the document index (Section 9) tha
 
 The slug and query string of a URL are ignored. With `#<heading_slug>`, the section with that anchor ID is the one shown. If there is none, or no fragment, the result shows the start of the document.
 
-A URL of this form is never searched as text. If no document is found, stdout is empty (`[]` with `--json`), the exit code is 0, and a note on stderr says that there is no such document, or for a share link, that it isn't on this machine and that `verso pull <url>` gets it. If it is only outside of `--dir <path>`, the note says where it is. If the document index can't be read, a warning says that instead. Any other URL is searched as text.
+A URL of this form is not searched as text, with one exception: other sites have such URLs below a path, such as `https://docs.google.com/document/d/<id>/edit`. So if no document is found, and the server's URL has a path and isn't that of any document in the document index, the URL is searched as text.
+
+Otherwise, if no document is found, stdout is empty (`[]` with `--json`), the exit code is 0, and a note on stderr says that no document on this machine is known to have the URL, and for a share link, that `verso pull <url>` gets it. A document that isn't in the document index, such as one in a new clone, isn't known by its share link, even if it is under `--dir <path>`. If it is only outside of `--dir <path>`, the note says where it is. If the document index can't be read, a warning says that instead.
+
+Any other URL is searched as text.
 
 Archived documents are found by ID or URL, though not by text. `--dir` and `--limit` apply as usual.
 
@@ -490,7 +494,7 @@ Each section has `heading` (the headings leading to it, joined with ` > `, witho
 
 **The search index.** Each search first updates the index in the state directory's `search/` for files that changed or are gone. It is only a cache: it can be deleted at any time, and a damaged one is built again. On Unix, implementations MUST make the directory accessible only to the user, as it holds the text of the documents. If it is up to date, other searches at the same time make no difference. Otherwise, if another process is updating it and isn't done within a moment, the search uses its last complete state, with a note on stderr, and `--reindex` without a query fails. If that state has none of the searched documents, or there is none yet, the search waits for the other process instead, with a note on stderr if that takes more than a second, but fails if that takes too long (30 seconds).
 
-**Errors:** The search index can't be read or written (the message names the directory to delete), another process takes too long to update it, or `<path>` isn't a directory that can be read → exit 1. Invalid option value, or `--mode semantic` → exit 2. A subdirectory or document that can't be read, or a document that isn't a regular file, such as a named pipe, is a warning, and results for the document, or the documents in the subdirectory that were indexed before, are from when they last could be read.
+**Errors:** The search index can't be read or written (the message names the directory to delete), another process takes too long to update it, or `<path>` isn't a directory that can be read → exit 1. If a document was found by its ID, a problem with the search index is only a warning, unless `--reindex` is given: the document is listed, without text matches. Invalid option value, or `--mode semantic` → exit 2. A subdirectory or document that can't be read, or a document that isn't a regular file, such as a named pipe, is a warning, and results for the document, or the documents in the subdirectory that were indexed before, are from when they last could be read.
 
 ## `verso search --status [--dir <path>]`
 

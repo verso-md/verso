@@ -117,7 +117,9 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
                 unreadable.insert(path);
             }
         }
-        if let Some(url) = &address.url {
+        // One that isn't found and may be of another site is only text.
+        let is_text = results.is_empty() && address.may_be_of_another_site(&entries);
+        if let Some(url) = address.url.as_ref().filter(|_| !is_text) {
             is_url = true;
             // Without the document index, there is no telling.
             if results.is_empty() && has_index {
@@ -150,38 +152,47 @@ pub async fn run(args: SearchArgs, quiet: bool) -> Result<()> {
                 eprintln!("note: waiting for another process to update the search index");
             }
         };
-        let outcome = super::search(options, on_wait).await?;
-        for path in outcome
-            .unreadable
-            .iter()
-            .filter(|p| !unreadable.contains(*p))
-        {
-            eprintln!("warning: could not read {}", printable(path));
-        }
-        if args.query.is_none() && outcome.freshness != Freshness::Synced {
-            bail!("another process is updating the search index; retry shortly");
-        }
-        match outcome.freshness {
-            Freshness::Synced if has_documents => match args.query {
-                None => note("Search index rebuilt."),
-                Some(_) if is_url || !results.is_empty() || !outcome.results.is_empty() => {}
-                Some(_) => note("No matches."),
-            },
-            Freshness::Snapshot if has_documents => {
-                let text = Freshness::Snapshot.note().unwrap_or_default();
-                if args.reindex {
-                    // What was asked for didn't happen.
-                    eprintln!("{text}");
-                } else {
-                    note(text);
-                }
+        let outcome = match super::search(options, on_wait).await {
+            // The document that was asked for is found without the search index.
+            Err(e) if !results.is_empty() && !args.reindex => {
+                eprintln!("warning: could not search the text of documents: {e:#}");
+                None
             }
-            _ => {}
-        }
-        for result in outcome.results {
-            let by_address = &results[..found_by_address];
-            if results.len() < limit && !by_address.iter().any(|r| r.path == result.path) {
-                results.push(result);
+            outcome => Some(outcome?),
+        };
+        if let Some(outcome) = outcome {
+            for path in outcome
+                .unreadable
+                .iter()
+                .filter(|p| !unreadable.contains(*p))
+            {
+                eprintln!("warning: could not read {}", printable(path));
+            }
+            if args.query.is_none() && outcome.freshness != Freshness::Synced {
+                bail!("another process is updating the search index; retry shortly");
+            }
+            match outcome.freshness {
+                Freshness::Synced if has_documents => match args.query {
+                    None => note("Search index rebuilt."),
+                    Some(_) if is_url || !results.is_empty() || !outcome.results.is_empty() => {}
+                    Some(_) => note("No matches."),
+                },
+                Freshness::Snapshot if has_documents => {
+                    let text = Freshness::Snapshot.note().unwrap_or_default();
+                    if args.reindex {
+                        // What was asked for didn't happen.
+                        eprintln!("{text}");
+                    } else {
+                        note(text);
+                    }
+                }
+                _ => {}
+            }
+            for result in outcome.results {
+                let by_address = &results[..found_by_address];
+                if results.len() < limit && !by_address.iter().any(|r| r.path == result.path) {
+                    results.push(result);
+                }
             }
         }
     }
@@ -204,10 +215,13 @@ fn not_found(url: &DocumentUrl, elsewhere: Option<(&Path, String)>) -> String {
         return format!("That document isn't under {dir}. It is at {path}.");
     }
     if url.is_local {
-        return format!("There is no document with the URL {}.", url.link);
+        return format!(
+            "No document on this machine is known to have the URL {}.",
+            url.link
+        );
     }
     let pull = cli::verso_command(&["pull"], &[&url.link], cfg!(windows));
-    format!("That document isn't on this machine. To get it, run: {pull}")
+    format!("No document on this machine is known to have that link. To get it, run: {pull}")
 }
 
 /// The documents used on this machine, most recent first, also archived ones.

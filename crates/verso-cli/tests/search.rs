@@ -767,19 +767,19 @@ fn a_url_of_no_document_is_not_searched_as_text() {
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        format!("That document isn't on this machine. To get it, run: verso pull '{share_link}'\n")
+        format!("No document on this machine is known to have that link. To get it, run: verso pull '{share_link}'\n")
     );
     let local = "http://localhost:3773/d/missing";
     let (stdout, stderr) = env.run(&["search", local]);
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        format!("There is no document with the URL {local}.\n")
+        format!("No document on this machine is known to have the URL {local}.\n")
     );
     assert_eq!(env.run(&["search", "--json", local]).0, "[]\n");
     assert_eq!(env.run(&["--quiet", "search", local]).1, "");
 
-    // One whose file is gone isn't on this machine either.
+    // One whose file is gone isn't found either.
     env.set_remote("a.md", SERVER, "missing");
     assert_eq!(env.slugs(&[&share_link]), ["a"]);
     fs::remove_file(env.file("a.md")).unwrap();
@@ -795,6 +795,55 @@ fn other_urls_are_searched_as_text() {
     let results = env.json(&["https://verso.example/docs/guide"]);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["match_kind"], "lexical");
+}
+
+#[test]
+fn links_to_other_sites_that_look_like_share_links_are_searched_as_text() {
+    let env = Env::new();
+    let link = "https://docs.google.com/document/d/1AbC_xyz-99/edit";
+    env.add("a.md", &format!("# A\n\nsee {link}\n"));
+    let results = env.json(&[link]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["match_kind"], "lexical");
+    let (_, stderr) = env.run(&["search", link]);
+    assert_eq!(stderr, "");
+
+    // A verso server can have a path too, and is known by its documents.
+    env.add("b.md", "# B\n\nwords\n");
+    env.set_remote("b.md", "https://verso.example/base", "doc1");
+    assert_eq!(env.slugs(&["https://verso.example/base/d/doc1/b"]), ["b"]);
+    let (stdout, stderr) = env.run(&["search", "https://verso.example/base/d/doc2"]);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("verso pull"), "{stderr}");
+}
+
+#[test]
+fn a_document_found_by_its_id_is_shown_without_a_search_index() {
+    let env = Env::new();
+    env.add("a.md", "# A\n\nwords\n");
+    let id = env.local_id("a");
+    // Not a directory, so there can be no index in it.
+    fs::write(env.home().join("search"), "").unwrap();
+    let (stdout, stderr) = env.run(&["search", &id]);
+    assert_eq!(stdout, "1. A (a.md)\n   (line 1)\n   words\n");
+    assert!(
+        stderr.starts_with("warning: could not search the text"),
+        "{stderr}"
+    );
+    for args in [&["words"][..], &[&id, "--reindex"]] {
+        let out = env.output(&[&["search"], args].concat());
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+    }
+}
+
+#[test]
+fn a_clone_that_is_not_indexed_is_not_said_to_be_missing() {
+    let env = Env::new();
+    env.add_unindexed("c/a.md", "# A\n\nwords\n");
+    let link = format!("{SERVER}/d/cloned1");
+    let (stdout, stderr) = env.run(&["search", &link, "--dir", "c"]);
+    assert_eq!(stdout, "");
+    assert!(stderr.starts_with("No document on this machine is known to have that link."));
 }
 
 #[test]

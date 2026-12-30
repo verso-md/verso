@@ -86,6 +86,18 @@ impl Address {
         documents
     }
 
+    /// Whether this is a URL that may well not lead to a verso server. Other
+    /// sites have `/d/<id>` too, below a path: `docs.google.com/document/d/<id>`.
+    /// A server with a base path is one if a document in `entries` is from it.
+    pub fn may_be_of_another_site(&self, entries: &[IndexEntry]) -> bool {
+        self.url.as_ref().is_some_and(|url| {
+            let has_base_path =
+                reqwest::Url::parse(&url.server).is_ok_and(|server| server.path() != "/");
+            let mut remotes = entries.iter().filter_map(|e| e.remote_url.as_deref());
+            has_base_path && !remotes.any(|remote| same_server_url(remote, &url.server))
+        })
+    }
+
     fn is_of(&self, entry: &IndexEntry) -> bool {
         let has_doc_id = entry.doc_id.as_ref() == Some(&self.id);
         let has_local_id = entry.local_id == self.id;
