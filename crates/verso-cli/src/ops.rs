@@ -3063,7 +3063,8 @@ fn init_document(
         session: None,
     })?;
     let undisturbed = canonicalize_working_copy(&store, &seen, &canonical)?;
-    if undisturbed && made.file.is_some() {
+    // Text that was there by now is another program's.
+    if undisturbed && seen.is_empty() && made.file.is_some() {
         made.file = Some(canonical);
     }
     store.write_head(&rev_id)?;
@@ -5266,6 +5267,27 @@ pub(crate) mod tests {
         let error = new_document(&file, Some("same\n"), by).unwrap_err();
         assert_eq!(error.kind, ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&file).unwrap(), "same\n");
+        assert!(!dir.path().join(".verso.new").exists());
+    }
+
+    /// Without `text`, that is adopted, but still not deleted if a later step fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_creation_keeps_text_it_adopted_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.md");
+        let by = By {
+            author: Some("Bot <bot@example.com>"),
+            ..By::default()
+        };
+        crate::cli::tests::write_before_new_locks("theirs\n");
+        let _guard = outside_edit::before_each_write(|store| {
+            let head = store.verso_dir().join("HEAD");
+            fs::remove_file(&head).unwrap();
+            fs::create_dir_all(head.join("x")).unwrap();
+        });
+        new_document(&file, None, by).unwrap_err();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
         assert!(!dir.path().join(".verso.new").exists());
     }
 
