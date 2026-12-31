@@ -660,7 +660,7 @@ fn a_lost_reply_loses_neither_the_key_nor_the_document() {
 
 /// Whoever changes their mind then doesn't have to share it first.
 #[test]
-fn a_file_with_a_lost_reply_can_be_deleted() {
+fn a_file_with_a_lost_reply_is_told_its_link() {
     let (server, user) = (Server::new(), User::with_doc());
     let share = ["share", "doc.md", "--server", &server.url];
     let unshare = ["unshare", "doc.md", "--yes"];
@@ -673,22 +673,24 @@ fn a_file_with_a_lost_reply_can_be_deleted() {
     let id = server.only_doc();
     let link = format!("{}/d/{id}", server.url);
 
-    // Not without a yes, nor for a remote that isn't there.
-    let out = user.fails(&["unshare", "doc.md"]);
-    assert!(out.contains(&link) && out.contains("--yes"), "{out}");
-    let out = user.fails(&["unshare", "doc.md", "--remote", "orign", "--yes"]);
-    assert!(out.contains("'orign' not found"), "{out}");
+    // The file alone never deletes it, also if the name is mistyped.
+    let command = format!("verso unshare '{link}'");
+    for args in [&unshare[..], &["unshare", "doc.md", "--remote", "orign"]] {
+        let out = user.fails(args);
+        assert!(out.contains(&command), "{out}");
+    }
+    let by_link = ["unshare", &link, "--yes"];
     server.state().is_limited = true;
-    user.fails(&unshare);
+    user.fails(&by_link);
     server.state().is_limited = false;
     // `verso share` would still find it.
     assert!(user.keys()[0]["doc_id"].is_null());
     assert_eq!(server.only_doc(), id);
 
     server.state().is_deletion_lost = true;
-    let out = user.fails(&unshare);
+    let out = user.fails(&by_link);
     assert!(out.contains("again to find out"), "{out}");
-    let out = user.ok(&unshare);
+    let out = user.ok(&by_link);
     assert!(out.contains(&format!("{link} had already been")), "{out}");
     assert!(server.state().docs.is_empty());
     assert!(user.keys()[0]["deleted_at"].is_string());
@@ -710,9 +712,7 @@ fn a_share_that_never_arrived_does_not_delete_an_older_document() {
         }
         let link = format!("{}/d/{}", one.url, one.only_doc());
         two.state().trouble = Trouble::LostRequest;
-        let out = user.fails(&["share", "doc.md", "--server", &two.url]);
-        // It would only list the first one.
-        assert_eq!(out.contains("verso unshare"), !is_first_lost, "{out}");
+        user.fails(&["share", "doc.md", "--server", &two.url]);
         for _ in 0..2 {
             let out = user.fails(&["unshare", "doc.md", "--yes"]);
             assert!(out.contains(&link), "{out}");
@@ -720,6 +720,50 @@ fn a_share_that_never_arrived_does_not_delete_an_older_document() {
         one.only_doc();
         user.ok(&["unshare", &link, "--yes"]);
         assert!(one.state().docs.is_empty());
+    }
+}
+
+/// The document of the lost reply isn't the one that was deleted first.
+#[test]
+fn unshare_twice_does_not_delete_the_document_of_another_remote() {
+    let (one, two, user) = (Server::new(), Server::new(), User::with_doc());
+    user.share(&two);
+    one.state().trouble = Trouble::LostReply;
+    let out = user.fails(&share_as_work(&one));
+    // It must not name the command that deletes the other one.
+    assert!(
+        out.contains("`verso unshare --remote=work doc.md`"),
+        "{out}"
+    );
+    let link = format!("{}/d/{}", one.url, one.only_doc());
+    let out = user.fails(&["unshare", "--remote=work", "doc.md", "--yes"]);
+    assert!(out.contains(&link), "{out}");
+    two.only_doc();
+    user.ok(&["unshare", "doc.md", "--yes"]);
+    assert!(two.state().docs.is_empty());
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains(&link), "{out}");
+    one.only_doc();
+}
+
+/// No key says that there was a later share.
+#[test]
+fn a_share_without_a_key_does_not_delete_an_older_document() {
+    for is_old in [false, true] {
+        let two = if is_old { Server::old() } else { Server::new() };
+        let (one, user) = (Server::new(), User::with_doc());
+        one.state().trouble = Trouble::LostReply;
+        user.fails(&["share", "doc.md", "--server", &one.url]);
+        two.state().trouble = Trouble::LostReply;
+        let share = ["share", "doc.md", "--server", &two.url, "--no-owner-key"];
+        let out = user.fails(&share[..if is_old { 4 } else { 5 }]);
+        // Nothing can find it.
+        assert!(out.contains("may be on the server all the same"), "{out}");
+        assert!(out.contains("no owner key"), "{out}");
+        assert!(!out.contains("verso unshare"), "{out}");
+        let out = user.fails(&["unshare", "doc.md", "--yes"]);
+        assert!(out.contains(&one.only_doc()), "{out}");
+        two.only_doc();
     }
 }
 
@@ -800,7 +844,8 @@ fn share_finds_a_document_whose_deletion_failed() {
     user.fails(&["share", "doc.md", "--server", &server.url]);
     let id = server.only_doc();
     server.state().is_deletion_failing = true;
-    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    let link = format!("{}/d/{id}", server.url);
+    let out = user.fails(&["unshare", &link, "--yes"]);
     assert!(out.contains("again to find out"), "{out}");
     // As after a crash at that moment.
     assert_eq!(user.keys()[0]["deleting"], id.as_str());
@@ -848,32 +893,24 @@ fn a_hint_has_no_control_characters() {
     );
 }
 
-/// It can't tell which one is meant.
 #[test]
-fn a_file_with_two_lost_replies_needs_a_link() {
+fn a_file_with_two_lost_replies_is_told_both_links() {
     let (one, two, user) = (Server::new(), Server::new(), User::with_doc());
     for server in [&one, &two] {
         server.state().trouble = Trouble::LostReply;
         user.fails(&["share", "doc.md", "--server", &server.url]);
     }
+    let link = |server: &Server| format!("{}/d/{}", server.url, server.only_doc());
     let out = user.fails(&["unshare", "doc.md", "--yes"]);
-    for server in [&one, &two] {
-        let link = format!("{}/d/{}", server.url, server.only_doc());
-        assert!(out.contains(&link), "{out}");
-    }
-    // Nor if one of them can't say whether it has one.
+    assert!(
+        out.contains(&link(&one)) && out.contains(&link(&two)),
+        "{out}"
+    );
+    // If one of them can't say, it still shows the other.
     two.state().is_unwell = true;
     let out = user.fails(&["unshare", "doc.md", "--yes"]);
-    assert!(out.contains("it isn't clear which"), "{out}");
-    two.state().is_unwell = false;
-    one.only_doc();
-    user.ok(&[
-        "unshare",
-        &format!("{}/d/{}", one.url, one.only_doc()),
-        "--yes",
-    ]);
-    user.ok(&["unshare", "doc.md", "--yes"]);
-    assert!(two.state().docs.is_empty());
+    assert!(out.contains("could not find out"), "{out}");
+    assert!(out.contains(&link(&one)), "{out}");
 }
 
 /// It isn't known as the same copy, but nothing else can tell the link.

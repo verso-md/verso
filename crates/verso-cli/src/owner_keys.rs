@@ -143,8 +143,6 @@ pub(crate) struct Saved {
     pub(crate) url: String,
     /// The document's ID, once it is known.
     pub(crate) doc_id: Option<String>,
-    /// See [`note_deleting`].
-    pub(crate) deleting: Option<String>,
     /// The revision that was shared.
     pub(crate) initial_head: Option<String>,
     /// The name of the file that was shared.
@@ -212,7 +210,6 @@ impl Saved {
             key: key_of(entry)?,
             url: text("url").unwrap_or_default(),
             doc_id: text("doc_id"),
-            deleting: text("deleting"),
             initial_head: text("initial_head"),
             name: text("name"),
             created_at: text("created_at"),
@@ -304,11 +301,6 @@ pub(crate) fn unmatched_or_deleted(url: &str) -> Result<Vec<Saved>> {
 /// The keys for any server, except those whose document was deleted.
 pub(crate) fn not_deleted() -> Result<Vec<Saved>> {
     without(None, &["deleted_at"])
-}
-
-/// Every key, in the order they were made.
-pub(crate) fn all() -> Result<Vec<Saved>> {
-    without(None, &[])
 }
 
 /// The keys for the server `url`, or for any, that have none of `fields`.

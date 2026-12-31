@@ -61,9 +61,7 @@ impl Shared {
         };
         let remote = match found {
             Ok(found) => found,
-            // Not for a name that could be mistyped.
-            Err(e) if remote.is_some() => return Err(e),
-            Err(e) => return Self::find_by_key(store, file, e).await,
+            Err(e) => return Err(nothing_deleted(&store, name, e).await?),
         };
         Ok(Shared {
             url: remote.url,
@@ -72,89 +70,10 @@ impl Shared {
         })
     }
 
-    /// The document of this very copy's last `verso share`, whose reply was lost,
-    /// from its owner key. `no_remote` says why there is no remote to go by. The
-    /// user can't mean any other document without naming it, so if there could be
-    /// one, this fails and lists the links.
-    async fn find_by_key(store: Store, file: PathBuf, no_remote: anyhow::Error) -> Result<Self> {
-        let OwnKeys {
-            pending,
-            known,
-            is_last,
-        } = OwnKeys::of(&store)?;
-        let remotes = shared_remotes(&store)?;
-        let is_clear = is_last && remotes.is_empty();
-        let (mut found, mut notes) = (Vec::new(), Vec::new());
-        for saved in &pending {
-            match document_with(saved).await {
-                Ok(Some(doc_id)) => found.push((saved.url.clone(), doc_id)),
-                Ok(None) => {}
-                Err(e) => {
-                    let e = e.context("could not find out what this file was shared as");
-                    notes.push(format!("{:#}", redirected_hint(e)));
-                }
-            }
-        }
-        if let ([_], [(url, doc_id)], true) = (&pending[..], &found[..], is_clear) {
-            return Ok(Shared {
-                url: url.clone(),
-                doc_id: doc_id.clone(),
-                copy: Some((store, file)),
-            });
-        }
-        let head = store.read_head()?.unwrap_or_default();
-        for saved in owner_keys::not_deleted()? {
-            let is_own = pending.iter().any(|own| own.key == saved.key);
-            if !is_own
-                && saved.doc_id.is_none()
-                && cli::has_shared_revision(&store, &saved, &head).unwrap_or(false)
-                && owner_keys::is_supported(&cli::graphql_url(&saved.url))
-                    .await
-                    .unwrap_or(false)
-            {
-                notes.extend(cli::share_of_another_copy(&saved.url, &saved.key).await);
-            }
-        }
-        for note in &notes {
-            eprintln!("note: {note}");
-        }
-        found.extend(known.into_iter().filter_map(|k| Some((k.url, k.doc_id?))));
-        found.extend(remotes.into_iter().map(|r| (r.url, r.doc_id)));
-        let link = |(url, doc_id)| {
-            let shared = Shared {
-                url,
-                doc_id,
-                copy: None,
-            };
-            shared.display()
-        };
-        let mut links: Vec<String> = found.into_iter().map(link).collect();
-        links.sort();
-        links.dedup();
-        if !links.is_empty() {
-            bail!(
-                "nothing was deleted, as it isn't clear which document you mean. This file was \
-                 shared as:\n  {}\n  hint: run `verso unshare` with the link of the one to delete",
-                links.join("\n  ")
-            );
-        }
-        if !notes.is_empty() {
-            bail!("nothing was deleted; see above");
-        }
-        if !pending.is_empty() {
-            bail!(
-                "nothing to delete: the server has no document from the earlier `verso share` of \
-                 this file"
-            );
-        }
-        Err(no_remote)
-    }
-
     /// The share URL, for people to read. Its server is the one that requests go
     /// to; no request can go to a URL that can't be parsed.
     fn display(&self) -> String {
-        let url = cli::url_without_userinfo(&self.url).unwrap_or_default();
-        printable(&format!("{url}/d/{}", self.doc_id)).to_string()
+        share_link(&self.url, &self.doc_id)
     }
 
     /// The document's owner key, if it is on this machine.
@@ -254,72 +173,94 @@ impl Shared {
     }
 }
 
-/// The keys that were saved for one very copy and whose document wasn't deleted.
-struct OwnKeys {
-    /// Those whose reply was lost.
-    pending: Vec<Saved>,
-    /// Those whose document is known.
-    known: Vec<Saved>,
-    /// Whether the last of `pending` is the last key of the copy, also counting
-    /// those of deleted documents. If not, `verso unshare` may just have deleted
-    /// the last one, and be run once more.
-    is_last: bool,
+fn share_link(url: &str, doc_id: &str) -> String {
+    let url = cli::url_without_userinfo(url).unwrap_or_default();
+    printable(&format!("{url}/d/{doc_id}"))
 }
 
-impl OwnKeys {
-    fn of(store: &Store) -> Result<Self> {
-        let local_id = index::local_id_of(store).ok().flatten();
-        let copy = owner_keys::Copy {
-            store,
-            name: "",
-            local_id: local_id.as_deref(),
-        };
-        let last = owner_keys::all()?
-            .into_iter()
-            .rfind(|saved| copy.is_of(saved));
-        let mut own = owner_keys::not_deleted()?;
-        own.retain(|saved| copy.is_of(saved));
-        let (mut pending, known): (Vec<_>, Vec<_>) =
-            own.into_iter().partition(|saved| saved.doc_id.is_none());
-        // Two lines can have the same key, if two files were joined.
-        pending.retain(|saved| !known.iter().any(|other| other.key == saved.key));
-        pending.dedup_by(|a, b| a.key == b.key);
-        let is_last = matches!((pending.last(), &last), (Some(a), Some(b)) if a.key == b.key);
-        Ok(OwnKeys {
-            pending,
-            known,
-            is_last,
-        })
-    }
-}
-
-/// The remotes of `store` that have a document.
-fn shared_remotes(store: &Store) -> Result<Vec<RemoteConfig>> {
-    let remotes = store.read_config()?.remotes.into_values();
-    Ok(remotes.filter(|r| !r.doc_id.is_empty()).collect())
-}
-
-/// Whether `verso unshare <file>` would delete the document of `key`, once the
-/// server has it, and couldn't mean another.
-pub(crate) fn finds_only(store: &Store, key: &OwnerKey) -> bool {
-    let is_only = || -> Result<bool> {
-        let own = OwnKeys::of(store)?;
-        let is_it = matches!(&own.pending[..], [saved] if saved.key == *key);
-        Ok(is_it && own.is_last && shared_remotes(store)?.is_empty())
+/// The error if the remote `name` of `store` has no document, as `no_remote` says.
+/// The reply to `verso share` may have been lost, or the remote removed. So it has
+/// a command for each document that this very copy is known to be shared as. Which
+/// one the user means can't be told, also if there is only one: the last share may
+/// have left no trace.
+async fn nothing_deleted(
+    store: &Store,
+    name: &str,
+    no_remote: anyhow::Error,
+) -> Result<anyhow::Error> {
+    let local_id = index::local_id_of(store).ok().flatten();
+    let copy = owner_keys::Copy {
+        store,
+        name: "",
+        local_id: local_id.as_deref(),
     };
-    is_only().unwrap_or(false)
+    let head = store.read_head()?.unwrap_or_default();
+    let (mut links, mut notes, mut is_pending) = (Vec::new(), Vec::new(), false);
+    for saved in owner_keys::not_deleted()? {
+        if copy.is_of(&saved) {
+            is_pending |= saved.doc_id.is_none();
+            match document_with(&saved).await {
+                Ok(Some(doc_id)) => links.push(share_link(&saved.url, &doc_id)),
+                Ok(None) => {}
+                Err(e) => {
+                    let e = e.context("could not find out what this file was shared as");
+                    notes.push(format!("{:#}", redirected_hint(e)));
+                }
+            }
+        } else if saved.doc_id.is_none()
+            && cli::has_shared_revision(store, &saved, &head).unwrap_or(false)
+            && owner_keys::is_supported(&cli::graphql_url(&saved.url))
+                .await
+                .unwrap_or(false)
+        {
+            notes.extend(cli::share_of_another_copy(&saved.url, &saved.key).await);
+        }
+    }
+    for remote in store.read_config()?.remotes.into_values() {
+        // Not a misleading URL, which can come from somebody else.
+        let is_valid = cli::validate_server_url(&remote.url, "remote").is_ok();
+        if is_valid && !remote.doc_id.is_empty() {
+            links.push(share_link(&remote.url, &remote.doc_id));
+        }
+    }
+    links.sort();
+    links.dedup();
+    for note in &notes {
+        eprintln!("note: {note}");
+    }
+    let command = |link: &String| cli::verso_command(&["unshare"], &[link], cfg!(windows));
+    let commands: Vec<_> = links.iter().map(command).collect();
+    Ok(if !commands.is_empty() {
+        anyhow::anyhow!(
+            "nothing was deleted: the file has no remote '{}' with a document. It was shared \
+             before, though. To delete what it was shared as, run:\n  {}",
+            printable(name),
+            commands.join("\n  ")
+        )
+    } else if !notes.is_empty() {
+        anyhow::anyhow!("nothing was deleted; see above")
+    } else if is_pending {
+        anyhow::anyhow!(
+            "nothing to delete: the server has no document from the earlier `verso share` of this \
+             file"
+        )
+    } else {
+        no_remote
+    })
 }
 
-/// The ID of the document of `saved`, whose reply was lost. `None` if there is
-/// none.
+/// The ID of the document of `saved`, which the server is asked for if it isn't
+/// saved. `None` if there is none.
 async fn document_with(saved: &Saved) -> Result<Option<String>> {
+    if saved.doc_id.is_some() {
+        return Ok(saved.doc_id.clone());
+    }
     let url = cli::graphql_url(&saved.url);
     if !owner_keys::is_supported(&url).await? {
         bail!("the server doesn't have owner keys any more");
     }
     match owner_keys::document_of(&url, &saved.key).await {
-        // `verso unshare` may have done that without getting the reply.
-        Err(e) if e.is::<DocumentDeleted>() => Ok(saved.deleting.clone()),
+        Err(e) if e.is::<DocumentDeleted>() => Ok(None),
         answer => answer,
     }
 }

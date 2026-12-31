@@ -6529,11 +6529,9 @@ async fn cmd_share_inner(
         Ok((result.clone(), id))
     });
     let (result, doc_id) = created
-        .map_err(|e| match key {
-            Some(ref key) if !is_surely_not_created(&e) => {
-                maybe_created_hint(e, &store, &file, remote_name, key)
-            }
-            _ => e,
+        .map_err(|e| match is_surely_not_created(&e) {
+            true => e,
+            false => maybe_created_hint(e, &file, remote_name, key.is_some()),
         })
         .map_err(|e| match e.downcast_ref::<OwnerKeyRefused>() {
             Some(refused) if refused.code == ErrorCode::OwnerKeyInUse => anyhow::anyhow!(
@@ -6578,12 +6576,8 @@ async fn cmd_share_inner(
     if !quiet {
         print!("{}", format_first_share_result(&url, &file, remote_name));
         if key.is_some() {
-            let unshare = file_command(&["unshare"], &file);
-            let mut unshare = unshare.unwrap_or_else(|| "verso unshare".to_string());
-            if remote_name != "origin" {
-                let remote = quote_for_shell(remote_name, cfg!(windows));
-                unshare = unshare.replacen("unshare", &format!("unshare --remote={remote}"), 1);
-            }
+            let unshare = unshare_command(&file, remote_name);
+            let unshare = unshare.unwrap_or_else(|| "verso unshare".to_string());
             eprintln!(
                 "note: you can delete it from the server with `{unshare}`. The key for that is in \
                  {}; nobody can recover it if you lose it",
@@ -6606,33 +6600,46 @@ fn is_surely_not_created(e: &anyhow::Error) -> bool {
 }
 
 /// Say that `file` may have been shared although the reply was lost. The user
-/// doesn't know its link, but its owner key finds it.
+/// doesn't know its link, but the owner key finds it. Without one, nothing does.
 fn maybe_created_hint(
     e: anyhow::Error,
-    store: &Store,
     file: &Path,
     remote_name: &str,
-    key: &OwnerKey,
+    has_key: bool,
 ) -> anyhow::Error {
-    let command = file_command(&["unshare"], file);
-    // With another name, there can be a remote `origin`, which it would delete.
-    let is_it = remote_name == "origin" && crate::unshare::finds_only(store, key);
-    let unshare = command.filter(|_| is_it);
-    let unshare = unshare.map(|command| format!(", or `{command}` to delete it"));
+    let what = "the document may be on the server all the same, where whoever has its link can \
+                read it";
+    if !has_key {
+        return anyhow::anyhow!(
+            "{e:#}\n  hint: {what}. It has no owner key, so verso can neither find its link nor \
+             delete it, and sharing again makes another document"
+        );
+    }
+    // The remote has no document, so this only shows the link.
+    let unshare = unshare_command(file, remote_name);
+    let unshare = unshare.map(|command| format!(", or `{command}` to see how to delete it"));
     let unshare = unshare.unwrap_or_default();
     anyhow::anyhow!(
-        "{e:#}\n  hint: the document may be on the server all the same, where whoever has its \
-         link can read it. Run the same `verso share` again to find it and get its link{unshare}. \
-         Do that before you move the file"
+        "{e:#}\n  hint: {what}. Run the same `verso share` again to find it and get its \
+         link{unshare}. Do that before you move the file"
     )
 }
 
-/// A [`verso_command`] for `file`. `None` if its path has characters that a
-/// terminal acts on: it can neither be shown as it is, nor changed.
-fn file_command(subcommand: &[&str], file: &Path) -> Option<String> {
+/// The command that deletes what `file` is shared as with the remote `remote_name`.
+/// `None` if they have characters that a terminal acts on: these can neither be
+/// shown as they are, nor changed.
+fn unshare_command(file: &Path, remote_name: &str) -> Option<String> {
     let file = file.to_string_lossy();
-    let is_shown = !file.contains(crate::terminal::is_control);
-    is_shown.then(|| verso_command(subcommand, &[&file], cfg!(windows)))
+    if [&file, remote_name]
+        .iter()
+        .any(|text| text.contains(crate::terminal::is_control))
+    {
+        return None;
+    }
+    let remote = format!("--remote={}", quote_for_shell(remote_name, cfg!(windows)));
+    let words = ["unshare", &remote];
+    let count = if remote_name == "origin" { 1 } else { 2 };
+    Some(verso_command(&words[..count], &[&file], cfg!(windows)))
 }
 
 /// The owner key for a document that is about to be created on a server.
@@ -9261,10 +9268,14 @@ mod tests {
     #[test]
     fn test_no_command_is_shown_for_a_path_with_control_characters() {
         for path in ["a\x1b[2J/doc.md", "a\nb/doc.md", "a\u{202e}/doc.md"] {
-            assert_eq!(file_command(&["unshare"], Path::new(path)), None);
+            assert_eq!(unshare_command(Path::new(path), "origin"), None);
         }
-        let shown = file_command(&["unshare"], Path::new("doc.md"));
-        assert_eq!(shown.as_deref(), Some("verso unshare doc.md"));
+        let shown = |remote| unshare_command(Path::new("doc.md"), remote);
+        assert_eq!(shown("origin").as_deref(), Some("verso unshare doc.md"));
+        assert_eq!(
+            shown("work").as_deref(),
+            Some("verso unshare --remote=work doc.md")
+        );
     }
 
     #[test]
