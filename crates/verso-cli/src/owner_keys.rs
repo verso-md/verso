@@ -139,6 +139,10 @@ pub(crate) fn in_variables(variables: &Value) -> Option<&str> {
 /// A key and what is saved with it.
 pub(crate) struct Saved {
     pub(crate) key: OwnerKey,
+    /// The server it is for.
+    pub(crate) url: String,
+    /// The document's ID, once it is known.
+    pub(crate) doc_id: Option<String>,
     /// The revision that was shared.
     pub(crate) initial_head: Option<String>,
     /// The name of the file that was shared.
@@ -204,6 +208,8 @@ impl Saved {
         let text = |field: &str| entry[field].as_str().map(String::from);
         Some(Saved {
             key: key_of(entry)?,
+            url: text("url").unwrap_or_default(),
+            doc_id: text("doc_id"),
             initial_head: text("initial_head"),
             name: text("name"),
             created_at: text("created_at"),
@@ -241,21 +247,26 @@ pub(crate) fn create(url: &str, initial_head: &str, copy: &Copy) -> Result<Owner
 
 /// Save that `key` is for the document `doc_id`.
 pub(crate) fn set_document(key: &OwnerKey, doc_id: &str) -> Result<()> {
-    set(key, "doc_id", doc_id)
+    set(key, "doc_id", doc_id.into())
+}
+
+/// Undo [`set_document`], so that sharing again finds the document.
+pub(crate) fn forget_document(key: &OwnerKey) -> Result<()> {
+    set(key, "doc_id", Value::Null)
 }
 
 /// Save that the server says the document of `key` was deleted. The key stays:
 /// a server that is wrong about that, or restored from a backup, must not cost
 /// the user their only way to delete the document.
 pub(crate) fn note_deleted(key: &OwnerKey) -> Result<()> {
-    set(key, "deleted_at", &crate::time::now_iso8601())
+    set(key, "deleted_at", crate::time::now_iso8601().into())
 }
 
-fn set(key: &OwnerKey, field: &str, text: &str) -> Result<()> {
+fn set(key: &OwnerKey, field: &str, to: Value) -> Result<()> {
     edit(|lines| {
         for line in lines {
             if let Some(mut value) = value_with(line, key) {
-                value[field] = text.into();
+                value[field] = to.clone();
                 *line = value.to_string();
             }
         }
@@ -274,17 +285,22 @@ pub(crate) fn find(url: &str, doc_id: &str) -> Result<Option<Saved>> {
 /// The keys for the server `url` whose documents aren't known: the reply is
 /// still to come, or was lost. Not those whose document was deleted.
 pub(crate) fn unmatched(url: &str) -> Result<Vec<Saved>> {
-    without(url, &["doc_id", "deleted_at"])
+    without(Some(url), &["doc_id", "deleted_at"])
 }
 
 /// [`unmatched`], and those whose document the server said was deleted. It can be
 /// wrong about that, and the key is still the only way to delete the document.
 pub(crate) fn unmatched_or_deleted(url: &str) -> Result<Vec<Saved>> {
-    without(url, &["doc_id"])
+    without(Some(url), &["doc_id"])
 }
 
-/// The keys for the server `url` that have none of `fields`.
-fn without(url: &str, fields: &[&str]) -> Result<Vec<Saved>> {
+/// The keys for any server, except those whose document was deleted.
+pub(crate) fn not_deleted() -> Result<Vec<Saved>> {
+    without(None, &["deleted_at"])
+}
+
+/// The keys for the server `url`, or for any, that have none of `fields`.
+fn without(url: Option<&str>, fields: &[&str]) -> Result<Vec<Saved>> {
     let entries = read()?;
     // Another line can have the same key, if two files were joined.
     let settled = entries
@@ -293,7 +309,7 @@ fn without(url: &str, fields: &[&str]) -> Result<Vec<Saved>> {
     let settled: HashSet<&str> = settled.filter_map(|(_, e)| e["key"].as_str()).collect();
     let of_server = entries
         .iter()
-        .filter(|(key_url, _)| same_server_url(key_url, url));
+        .filter(|(key_url, _)| url.is_none_or(|url| same_server_url(key_url, url)));
     let saved = of_server.filter_map(|(_, entry)| Saved::of(entry));
     Ok(saved
         .filter(|saved| !settled.contains(saved.key.expose()))

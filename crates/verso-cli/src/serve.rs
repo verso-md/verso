@@ -4237,14 +4237,15 @@ async fn sync_once(
             SyncStatus::after(&report, interval_millis, last_sync_at, Some(last_event))
         }
         Err(e) if e.is::<crate::cli::DocumentDeleted>() => {
-            eprintln!("sync: stopped: {}", crate::cli::DocumentDeleted);
+            eprintln!("sync: stopped: {}. {RESTART}", crate::cli::DocumentDeleted);
             progress.is_stopped = true;
             SyncStatus::Stopped {
-                reason: DELETED_REASON.to_string(),
+                reason: format!("{DELETED_REASON}. {RESTART}"),
             }
         }
         Err(_) if is_remote_gone(&doc.store, remote_name) => {
-            let reason = format!("the remote '{remote_name}' was removed from the document");
+            let reason =
+                format!("the remote '{remote_name}' was removed from the document. {RESTART}");
             eprintln!("sync: stopped: {reason}");
             progress.is_stopped = true;
             SyncStatus::Stopped { reason }
@@ -4271,6 +4272,9 @@ async fn sync_once(
 }
 
 /// Why a deleted document isn't synced, for its page.
+/// The sync loop has ended, so it doesn't notice a new remote.
+const RESTART: &str = "If you share it again, restart `verso serve` to sync it";
+
 const DELETED_REASON: &str =
     "the document was deleted from its server. This copy and its history stay here";
 

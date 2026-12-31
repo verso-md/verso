@@ -60,6 +60,8 @@ struct State {
     is_deletion_lost: bool,
     /// Whether it refuses to delete anything for now.
     is_limited: bool,
+    /// The HTTP status of errors with a code.
+    coded_status: StatusCode,
     /// Where every request is redirected to.
     moved_to: Option<String>,
     /// The body of every request.
@@ -159,6 +161,8 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
     if let Some(to) = state.moved_to.clone() {
         return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response();
     }
+    let status = state.coded_status;
+    let coded = |error: Value| (status, axum::Json(error)).into_response();
     let refuse = |message: String| {
         let message = format!("{message}; request: {req}");
         axum::Json(json!({ "errors": [{ "message": message }] })).into_response()
@@ -204,12 +208,15 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
         if trouble == Trouble::LostReply {
             return StatusCode::BAD_GATEWAY.into_response();
         }
+        if answer.get("errors").is_some() {
+            return coded(answer);
+        }
         return axum::Json(answer).into_response();
     }
     if is("documentByOwnerKey") {
         let key = hash(&vars["ownerKey"]);
         if state.spent.contains(&key) {
-            return axum::Json(error("It was deleted", "DOCUMENT_DELETED")).into_response();
+            return coded(error("It was deleted", "DOCUMENT_DELETED"));
         }
         let mut docs = state.docs.iter();
         let found = docs.find(|(_, d)| d.key_hash.as_ref() == Some(&key));
@@ -227,7 +234,7 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
 
     let id = vars["id"].as_str().unwrap().to_string();
     if state.deleted.contains(&id) {
-        return axum::Json(error("It was deleted", "DOCUMENT_DELETED")).into_response();
+        return coded(error("It was deleted", "DOCUMENT_DELETED"));
     }
     let data = if is("document") {
         let head = state.docs.get(&id).map(|d| json!({ "head": d.head }));
@@ -249,10 +256,10 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
         } else {
             assert!(is("deleteDocument"), "{query}");
             if state.is_limited {
-                return axum::Json(error("Too many requests", "RATE_LIMITED")).into_response();
+                return coded(error("Too many requests", "RATE_LIMITED"));
             }
             if doc.key_hash.as_ref() != Some(&hash(&vars["ownerKey"])) {
-                return axum::Json(error("Wrong key", "OWNER_KEY_REJECTED")).into_response();
+                return coded(error("Wrong key", "OWNER_KEY_REJECTED"));
             }
             let doc = state.docs.remove(&id).unwrap();
             state.deleted.insert(id.clone());
@@ -470,7 +477,7 @@ fn whoever_shared_a_document_can_delete_it() {
     // The index doesn't know that it is the same, so it takes the link.
     let out = user.fails(&["unshare", "../moved/doc.md", "--yes"]);
     assert!(
-        out.contains(&format!("verso unshare {link} --yes")),
+        out.contains(&format!("verso unshare --yes '{link}'")),
         "{out}"
     );
     user.ok(&["unshare", &link, "--yes"]);
@@ -624,7 +631,9 @@ fn a_lost_reply_loses_neither_the_key_nor_the_document() {
         let (server, user) = (Server::new(), User::with_doc());
         server.state().trouble = trouble;
         let share = ["share", "doc.md", "--server", &server.url];
-        user.fails(&share);
+        let out = user.fails(&share);
+        assert!(out.contains("may be on the server all the same"), "{out}");
+        assert!(out.contains("`verso unshare doc.md`"), "{out}");
         let key = user.keys()[0]["key"].clone();
         assert!(user.keys()[0]["doc_id"].is_null());
 
@@ -642,6 +651,118 @@ fn a_lost_reply_loses_neither_the_key_nor_the_document() {
         user.ok(&["unshare", "doc.md", "--yes"]);
         assert!(server.state().docs.is_empty());
     }
+}
+
+/// Whoever changes their mind then doesn't have to share it first.
+#[test]
+fn a_file_with_a_lost_reply_can_be_deleted() {
+    let (server, user) = (Server::new(), User::with_doc());
+    let share = ["share", "doc.md", "--server", &server.url];
+    let unshare = ["unshare", "doc.md", "--yes"];
+    server.state().trouble = Trouble::LostRequest;
+    user.fails(&share);
+    let out = user.fails(&unshare);
+    assert!(out.contains("the server has no document"), "{out}");
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&share);
+    let id = server.only_doc();
+    let link = format!("{}/d/{id}", server.url);
+
+    // Not without a yes, nor for a remote that isn't there.
+    let out = user.fails(&["unshare", "doc.md"]);
+    assert!(out.contains(&link) && out.contains("--yes"), "{out}");
+    let out = user.fails(&["unshare", "doc.md", "--remote", "orign", "--yes"]);
+    assert!(out.contains("'orign' not found"), "{out}");
+    server.state().is_limited = true;
+    user.fails(&unshare);
+    server.state().is_limited = false;
+    // `verso share` would still find it.
+    assert!(user.keys()[0]["doc_id"].is_null());
+    assert_eq!(server.only_doc(), id);
+
+    server.state().is_deletion_lost = true;
+    let out = user.fails(&unshare);
+    assert!(out.contains("again to find out"), "{out}");
+    let out = user.ok(&unshare);
+    assert!(out.contains(&format!("{link} had already been")), "{out}");
+    assert!(server.state().docs.is_empty());
+    assert!(user.keys()[0]["deleted_at"].is_string());
+    let out = user.fails(&unshare);
+    assert!(out.contains("remote 'origin' not found"), "{out}");
+}
+
+/// It can't tell which one is meant.
+#[test]
+fn a_file_with_two_lost_replies_needs_a_link() {
+    let (one, two, user) = (Server::new(), Server::new(), User::with_doc());
+    for server in [&one, &two] {
+        server.state().trouble = Trouble::LostReply;
+        user.fails(&["share", "doc.md", "--server", &server.url]);
+    }
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    for server in [&one, &two] {
+        let link = format!("{}/d/{}", server.url, server.only_doc());
+        assert!(out.contains(&link), "{out}");
+    }
+    // Nor if one of them can't say whether it has one.
+    two.state().is_unwell = true;
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains("more than one"), "{out}");
+    two.state().is_unwell = false;
+    one.only_doc();
+    user.ok(&[
+        "unshare",
+        &format!("{}/d/{}", one.url, one.only_doc()),
+        "--yes",
+    ]);
+    user.ok(&["unshare", "doc.md", "--yes"]);
+    assert!(two.state().docs.is_empty());
+}
+
+/// It isn't known as the same copy, but nothing else can tell the link.
+#[test]
+fn a_moved_file_with_a_lost_reply_is_told_its_link() {
+    let (server, user) = (Server::new(), User::with_doc());
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&["share", "doc.md", "--server", &server.url]);
+    let link = format!("{}/d/{}", server.url, server.only_doc());
+    let unshare = format!("verso unshare '{link}'");
+    std::fs::rename(user.path("work"), user.path("moved")).unwrap();
+    std::fs::create_dir(user.path("work")).unwrap();
+    let out = user.fails(&["unshare", "../moved/doc.md", "--yes"]);
+    assert!(out.contains(&unshare), "{out}");
+    let out = user.ok(&["share", "../moved/doc.md", "--server", &server.url]);
+    assert!(out.contains(&unshare), "{out}");
+    assert_eq!(server.state().docs.len(), 2);
+    user.ok(&["unshare", &link, "--yes"]);
+    user.ok(&["unshare", "../moved/doc.md", "--yes"]);
+    assert!(server.state().docs.is_empty());
+}
+
+/// Protocol §3.4 allows both.
+#[test]
+fn codes_also_count_with_status_400() {
+    let (server, user) = (Server::new(), User::with_doc());
+    server.state().coded_status = StatusCode::BAD_REQUEST;
+    user.share(&server);
+    let id = server.only_doc();
+    let good = user.key_file();
+    let bad = format!("verso_owner_{}", "0".repeat(64));
+    let key = user.keys()[0]["key"].as_str().unwrap().to_string();
+    std::fs::write(user.path(KEY_FILE), good.replace(&key, &bad)).unwrap();
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains("Wrong key"), "{out}");
+    assert!(!out.contains("may have been deleted"), "{out}");
+
+    server.delete(&id, &key);
+    user.commit("Too late.");
+    let out = user.fails(&["push", "doc.md"]);
+    assert!(out.contains("was deleted from its server"), "{out}");
+    let out = user.ok(&["status", "doc.md"]);
+    assert!(out.contains("The document was deleted"), "{out}");
+    std::fs::write(user.path(KEY_FILE), good).unwrap();
+    let out = user.ok(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains("already been deleted"), "{out}");
 }
 
 /// The key of a lost reply also deletes the document by its link.
@@ -734,6 +855,8 @@ fn a_lost_reply_is_not_used_for_another_copy() {
 
     let out = user.ok(&["share", "fork/doc.md", "--server", &server.url]);
     assert!(out.contains("another copy of this document"), "{out}");
+    let unshare = format!("verso unshare '{}/d/{first}'", server.url);
+    assert!(out.contains(&unshare), "{out}");
     assert_eq!(server.state().docs.len(), 2);
     assert_eq!(server.state().docs[&first].head, head);
     // The first copy still finds its own.
@@ -763,6 +886,8 @@ fn a_lost_reply_is_not_used_for_a_copy_moved_to_the_same_path() {
             out.contains("another copy of this document"),
             "{fork}: {out}"
         );
+        let unshare = format!("verso unshare '{}/d/{first}'", server.url);
+        assert!(out.contains(&unshare), "{fork}: {out}");
         assert_eq!(server.state().created, created, "{fork}");
         assert_eq!(server.state().docs[&first].head, head, "{fork}");
         std::fs::remove_dir_all(user.path("work")).unwrap();
@@ -773,6 +898,9 @@ fn a_lost_reply_is_not_used_for_a_copy_moved_to_the_same_path() {
     let out = user.share(&server);
     assert!(out.contains(&first), "{out}");
     assert_eq!(server.state().created, 3);
+    let link = format!("{}/d/{first}", server.url);
+    user.ok(&["unshare", &link, "--yes"]);
+    assert!(!server.state().docs.contains_key(&first));
 }
 
 /// `--yes` skips the question that shows what is deleted.
@@ -787,7 +915,7 @@ fn a_file_cannot_have_another_document_deleted() {
     let out = user.fails(&["unshare", "report.md", "--yes"]);
     assert!(out.contains("You shared it as doc.md"), "{out}");
     assert!(
-        out.contains(&format!("verso unshare {link} --yes")),
+        out.contains(&format!("verso unshare --yes '{link}'")),
         "{out}"
     );
     assert_eq!(server.only_doc(), id);
@@ -1021,6 +1149,7 @@ fn serve_stops_syncing(is_deleted_here: bool) {
         assert!(child.0.try_wait().unwrap().is_none(), "{}", log());
         log().contains(why)
     });
+    assert!(log().contains("restart `verso serve`"), "{}", log());
     let count = server.state().requests.len();
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(server.state().requests.len(), count, "{}", log());
@@ -1179,6 +1308,8 @@ fn the_key_is_only_in_its_file() {
     server.state().trouble = Trouble::Echo;
     let out = user.fails(&share);
     assert!(out.contains("<owner key>"), "{out}");
+    // A clear refusal.
+    assert!(!out.contains("may be on the server"), "{out}");
     server.state().trouble = Trouble::EscapedEcho;
     let out = user.fails(&share);
     assert!(out.contains("isn't shown"), "{out}");

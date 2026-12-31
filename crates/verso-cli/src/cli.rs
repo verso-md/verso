@@ -17,7 +17,7 @@ use crate::ops::{
     resolve_asset_file, write_commit_asset_blobs, AnchorState, AnchorTarget, LogEntry, Notice,
     NoticeKind,
 };
-use crate::owner_keys::{self, OwnerKey};
+use crate::owner_keys::{self, OwnerKey, Saved};
 use crate::remote_api::{self, Operation};
 use crate::search::{self, command::SearchArgs};
 use crate::serve;
@@ -5756,6 +5756,9 @@ pub(crate) async fn graphql_post(
     if !status.is_success() {
         let errors = json.ok().filter(|_| status.as_u16() == 400);
         let errors = errors.as_ref().and_then(|j| j["errors"].as_array());
+        if let Some(e) = errors.and_then(|errors| owner_key_error(errors)) {
+            return Err(e);
+        }
         // The text could have the key in some other encoding.
         let text = match secret {
             Some(_) => format!(
@@ -5798,22 +5801,12 @@ pub(crate) async fn graphql_post(
                     }
                     .into());
                 }
-                let has_code = |code| arr.iter().any(|e| ErrorCode::of(e) == Some(code));
-                if has_code(ErrorCode::DocumentDeleted) {
-                    return Err(DocumentDeleted.into());
+                if let Some(e) = owner_key_error(arr) {
+                    return Err(e);
                 }
-                let msgs: Vec<&str> = arr
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                    .collect();
-                let message = format!("server error: {}", msgs.join("; "));
+                let message = server_error_text(arr);
                 if arr.iter().any(NotFastForward::matches) {
                     return Err(NotFastForward { message }.into());
-                }
-                for code in [ErrorCode::OwnerKeyRejected, ErrorCode::OwnerKeyInUse] {
-                    if has_code(code) {
-                        return Err(OwnerKeyRefused { code, message }.into());
-                    }
                 }
                 return Err(ServerError::new(message, arr).into());
             }
@@ -5821,6 +5814,24 @@ pub(crate) async fn graphql_post(
     }
 
     json.get("data").cloned().context("no 'data' in response")
+}
+
+fn server_error_text(errors: &[serde_json::Value]) -> String {
+    let messages = errors.iter().filter_map(|e| e.get("message")?.as_str());
+    format!("server error: {}", messages.collect::<Vec<_>>().join("; "))
+}
+
+/// The error for a code of protocol §3.6, if one of `errors` has one. A server
+/// can send these with HTTP status 200 or 400.
+fn owner_key_error(errors: &[serde_json::Value]) -> Option<anyhow::Error> {
+    let has_code = |code| errors.iter().any(|e| ErrorCode::of(e) == Some(code));
+    if has_code(ErrorCode::DocumentDeleted) {
+        return Some(DocumentDeleted.into());
+    }
+    let codes = [ErrorCode::OwnerKeyRejected, ErrorCode::OwnerKeyInUse];
+    let code = codes.into_iter().find(|code| has_code(*code))?;
+    let message = server_error_text(errors);
+    Some(OwnerKeyRefused { code, message }.into())
 }
 
 /// Build the HTTP client for talking to a verso server.
@@ -6508,8 +6519,20 @@ async fn cmd_share_inner(
     }
     let variables = serde_json::json!({ "input": input });
 
-    let data = graphql_post(&graphql_url, remote_api::CREATE_DOCUMENT, variables)
-        .await
+    let answer = graphql_post(&graphql_url, remote_api::CREATE_DOCUMENT, variables).await;
+    let created = answer.and_then(|data| {
+        let result = data
+            .get("createDocument")
+            .context("missing createDocument in response")?;
+        let id = result.get("id").and_then(|v| v.as_str());
+        let id = id.context("missing id in response")?.to_string();
+        Ok((result.clone(), id))
+    });
+    let (result, doc_id) = created
+        .map_err(|e| match key {
+            Some(_) if !is_surely_not_created(&e) => maybe_created_hint(e, &file, remote_name),
+            _ => e,
+        })
         .map_err(|e| match e.downcast_ref::<OwnerKeyRefused>() {
             Some(refused) if refused.code == ErrorCode::OwnerKeyInUse => anyhow::anyhow!(
                 "an earlier `verso share` of this document has just arrived at the server; \
@@ -6517,13 +6540,7 @@ async fn cmd_share_inner(
             ),
             _ => redirected_share_hint(e),
         })?;
-    let result = data
-        .get("createDocument")
-        .context("missing createDocument in response")?;
-    let doc_id = result
-        .get("id")
-        .and_then(|v| v.as_str())
-        .context("missing id in response")?;
+    let (result, doc_id) = (&result, doc_id.as_str());
     validate_doc_id(doc_id).with_context(|| {
         format!(
             "{server_url} created the document, but with an ID that can't be used; {}",
@@ -6573,6 +6590,37 @@ async fn cmd_share_inner(
         }
     }
     Ok(())
+}
+
+/// Whether `createDocument` failed with `e` before the server can have stored
+/// the document: it couldn't be reached, or clearly refused the request.
+fn is_surely_not_created(e: &anyhow::Error) -> bool {
+    let is_refused = |e: &ServerError| !e.messages.is_empty() && !e.is_at_a_path;
+    e.is::<OwnerKeyRefused>()
+        || e.is::<LimitReached>()
+        || e.is::<Redirected>()
+        || e.downcast_ref().is_some_and(is_refused)
+        || (e.downcast_ref::<reqwest::Error>()).is_some_and(|e| e.is_connect() || e.is_builder())
+}
+
+/// Say that `file` may have been shared although the reply was lost. The user
+/// doesn't know its link, but its owner key finds it.
+fn maybe_created_hint(e: anyhow::Error, file: &Path, remote_name: &str) -> anyhow::Error {
+    let file = file.to_string_lossy();
+    // Without a remote, that is the document of the lost reply. With another
+    // name, there can be a remote `origin`, which it would delete.
+    let unshare = match remote_name {
+        "origin" => format!(
+            ", or `{}` to delete it",
+            verso_command(&["unshare"], &[&file], cfg!(windows))
+        ),
+        _ => String::new(),
+    };
+    anyhow::anyhow!(
+        "{e:#}\n  hint: the document may be on the server all the same, where whoever has its \
+         link can read it. Run the same `verso share` again to find it and get its link{unshare}. \
+         Do that before you move the file"
+    )
 }
 
 /// The owner key for a document that is about to be created on a server.
@@ -6644,22 +6692,16 @@ async fn find_earlier_share(
     head: &str,
     is_wanted: bool,
 ) -> Result<Option<ShareKey>> {
-    let mut earlier = Vec::new();
+    let (mut earlier, mut of_others) = (Vec::new(), Vec::new());
     for sent in owner_keys::unmatched(url)? {
-        let initial_head = sent.initial_head.as_deref();
-        if initial_head.map_or(Ok(false), |initial| is_ancestor(copy.store, initial, head))? {
-            if copy.is_of(&sent) {
-                earlier.push(sent.key);
-            } else {
-                eprintln!(
-                    "note: another copy of this document, or this one before it was moved or \
-                     restored, was shared without an answer from the server. This makes a new \
-                     document there"
-                );
+        if has_shared_revision(copy.store, &sent, head)? {
+            match copy.is_of(&sent) {
+                true => earlier.push(sent.key),
+                false => of_others.push(sent.key),
             }
         }
     }
-    if earlier.is_empty() && !is_wanted {
+    if earlier.is_empty() && of_others.is_empty() && !is_wanted {
         return Ok(Some(ShareKey::None));
     }
     let graphql_url = graphql_url(url);
@@ -6681,7 +6723,42 @@ async fn find_earlier_share(
             Err(e) => return Err(e.context("could not ask the server about an earlier share")),
         }
     }
+    for key in of_others {
+        if let Some(note) = share_of_another_copy(url, &key).await {
+            eprintln!("note: {note}\n  This makes a new document there");
+        }
+    }
     Ok(Some(found))
+}
+
+/// Whether the history of `head` has the revision that was shared with `sent`.
+pub(crate) fn has_shared_revision(store: &Store, sent: &Saved, head: &str) -> Result<bool> {
+    let initial_head = sent.initial_head.as_deref();
+    initial_head.map_or(Ok(false), |initial| is_ancestor(store, initial, head))
+}
+
+/// Where the document is that another copy was shared as with `key`, whose reply
+/// was lost, and how to delete it: only the key can still tell. `None` if there is
+/// none. The key's entry stays without the ID, or that copy, if it still exists,
+/// wouldn't find its document. Only for a server with owner keys.
+pub(crate) async fn share_of_another_copy(url: &str, key: &OwnerKey) -> Option<String> {
+    let what = "another copy of this document, or this one before it was moved or restored, was \
+                shared without an answer from the server";
+    match owner_keys::document_of(&graphql_url(url), key).await {
+        Ok(Some(doc_id)) => {
+            let link = share_url(
+                &url_without_userinfo(url).unwrap_or_default(),
+                &doc_id,
+                None,
+            );
+            let unshare = verso_command(&["unshare"], &[&link], cfg!(windows));
+            let text = format!("{what}. It is at {link}\n  To delete that one, run `{unshare}`");
+            Some(text)
+        }
+        Ok(None) => None,
+        Err(e) if e.is::<DocumentDeleted>() => None,
+        Err(e) => Some(format!("{what}. Could not find out where it is: {e:#}")),
+    }
 }
 
 /// Record that `store` is now shared as the document `doc_id` on the server

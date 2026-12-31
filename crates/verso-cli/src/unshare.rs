@@ -25,7 +25,7 @@ struct Shared {
 
 impl Shared {
     /// From the command's `target`, a file or a share URL.
-    fn find(target: &str, remote: Option<&str>) -> Result<Self> {
+    async fn find(target: &str, remote: Option<&str>) -> Result<Self> {
         if cli::is_verso_url(target) {
             if remote.is_some() {
                 bail!("cannot specify both a URL and a remote name");
@@ -46,16 +46,110 @@ impl Shared {
         let file = PathBuf::from(target);
         let store = Store::open_for_file(&file)?;
         let name = remote.unwrap_or("origin");
-        let remote = cli::read_remote(&store, name)?;
-        cli::validate_server_url(&remote.url, &format!("remote '{name}'"))?;
-        if remote.doc_id.is_empty() {
-            bail!("remote '{name}' has no document, so there is nothing to delete");
-        }
+        let found = match cli::read_remote(&store, name) {
+            Ok(remote) => {
+                // First, so that a misleading URL is always refused.
+                cli::validate_server_url(&remote.url, &format!("remote '{name}'"))?;
+                match remote.doc_id.is_empty() {
+                    true => Err(anyhow::anyhow!(
+                        "remote '{name}' has no document, so there is nothing to delete"
+                    )),
+                    false => Ok(remote),
+                }
+            }
+            missing => missing,
+        };
+        let remote = match found {
+            Ok(found) => found,
+            // Not for a name that could be mistyped.
+            Err(e) if remote.is_some() => return Err(e),
+            Err(e) => return Self::find_by_key(store, file, e).await,
+        };
         Ok(Shared {
             url: remote.url,
             doc_id: remote.doc_id,
             copy: Some((store, file)),
         })
+    }
+
+    /// The document that this very copy, which has no remote for it, was shared as,
+    /// from its owner key: the reply to `verso share` or `verso unshare` was lost.
+    /// Fails with `no_remote` if there is no such key.
+    async fn find_by_key(store: Store, file: PathBuf, no_remote: anyhow::Error) -> Result<Self> {
+        let local_id = index::local_id_of(&store).ok().flatten();
+        let copy = owner_keys::Copy {
+            store: &store,
+            name: "",
+            local_id: local_id.as_deref(),
+        };
+        let remotes = store.read_config()?.remotes;
+        // The user can still name those with `--remote`.
+        let has_remote = |saved: &Saved| {
+            remotes.values().any(|remote| {
+                Some(&remote.doc_id) == saved.doc_id.as_ref()
+                    && cli::same_server_url(&remote.url, &saved.url)
+            })
+        };
+        let head = store.read_head()?.unwrap_or_default();
+        let (mut found, mut was_asked, mut notes) = (Vec::new(), false, Vec::new());
+        let mut is_unsure = false;
+        for saved in owner_keys::not_deleted()? {
+            let is_this = copy.is_of(&saved);
+            if is_this && !has_remote(&saved) {
+                was_asked = true;
+                match document_with(&saved).await {
+                    Ok(Some(doc_id)) => found.push((saved.url, doc_id)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        is_unsure = true;
+                        let e = e.context("could not find out what this file was shared as");
+                        notes.push(format!("{:#}", redirected_hint(e)));
+                    }
+                }
+            } else if !is_this
+                && saved.doc_id.is_none()
+                && cli::has_shared_revision(&store, &saved, &head).unwrap_or(false)
+                && owner_keys::is_supported(&cli::graphql_url(&saved.url))
+                    .await
+                    .unwrap_or(false)
+            {
+                notes.extend(cli::share_of_another_copy(&saved.url, &saved.key).await);
+            }
+        }
+        // Another line can have the same key, if two files were joined.
+        found.sort();
+        found.dedup();
+        for note in &notes {
+            eprintln!("note: {note}");
+        }
+        let mut found: Vec<_> = found
+            .into_iter()
+            .map(|(url, doc_id)| Shared {
+                url,
+                doc_id,
+                copy: None,
+            })
+            .collect();
+        if found.len() > 1 || (is_unsure && !found.is_empty()) {
+            let links: Vec<_> = found.iter().map(|s| s.display()).collect();
+            bail!(
+                "this file may have been shared as more than one document:\n  {}\n  hint: run `verso \
+                 unshare` with the link of the one to delete",
+                links.join("\n  ")
+            );
+        }
+        match found.pop() {
+            Some(shared) => Ok(Shared {
+                copy: Some((store, file)),
+                ..shared
+            }),
+            None if !notes.is_empty() => bail!("nothing was deleted; see above"),
+            None if was_asked => bail!(
+                "nothing to delete: the server has no document from the earlier `verso share` of \
+                 this file"
+            ),
+            None => Err(no_remote),
+        }
     }
 
     /// The share URL, for people to read. Its server is the one that requests go
@@ -86,12 +180,7 @@ impl Shared {
         // One whose reply was lost: the server knows its document.
         for sent in unmatched {
             match owner_keys::document_of(&url, &sent.key).await {
-                Ok(Some(id)) if id == self.doc_id => {
-                    // Before the deletion, whose reply can be lost too. The
-                    // server then no longer says which document it was.
-                    owner_keys::set_document(&sent.key, &id)?;
-                    return Ok(Some(sent));
-                }
+                Ok(Some(id)) if id == self.doc_id => return Ok(Some(sent)),
                 Ok(_) => {}
                 Err(e) if e.is::<DocumentDeleted>() => {}
                 Err(e) => return Err(e),
@@ -115,9 +204,7 @@ impl Shared {
         });
         match answer {
             Err(e) if e.is::<DocumentDeleted>() => Ok(false),
-            // Nothing was deleted.
-            Err(e) if e.is::<OwnerKeyRefused>() || e.is::<LimitReached>() => Err(e),
-            Err(e) if e.is::<Redirected>() => Err(e),
+            Err(e) if is_nothing_deleted(&e) => Err(e),
             // Also after a lost reply.
             Err(e) => bail!(
                 "{e:#}\n  hint: the document may have been deleted all the same; run the command \
@@ -167,8 +254,29 @@ impl Shared {
     }
 }
 
+/// Whether the server clearly refused to delete the document.
+fn is_nothing_deleted(e: &anyhow::Error) -> bool {
+    e.is::<OwnerKeyRefused>() || e.is::<LimitReached>() || e.is::<Redirected>()
+}
+
+/// The ID of the document of `saved`, which the server is asked for if it isn't
+/// saved. `None` if there is none.
+async fn document_with(saved: &Saved) -> Result<Option<String>> {
+    if saved.doc_id.is_some() {
+        return Ok(saved.doc_id.clone());
+    }
+    let url = cli::graphql_url(&saved.url);
+    if !owner_keys::is_supported(&url).await? {
+        bail!("the server doesn't have owner keys any more");
+    }
+    match owner_keys::document_of(&url, &saved.key).await {
+        Err(e) if e.is::<DocumentDeleted>() => Ok(None),
+        answer => answer,
+    }
+}
+
 pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bool) -> Result<()> {
-    let shared = Shared::find(target, remote)?;
+    let shared = Shared::find(target, remote).await?;
     let name = shared.display();
     let Some(saved) = shared.key().await.map_err(redirected_hint)? else {
         bail!(
@@ -198,7 +306,9 @@ pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bo
              {shared_as}"
         );
         if yes {
-            bail!("{why}\n  hint: if that is the document to delete, run `verso unshare {name} --yes`");
+            // Quoted, as the URL can come from somebody else's config.
+            let command = cli::verso_command(&["unshare", "--yes"], &[&name], cfg!(windows));
+            bail!("{why}\n  hint: if that is the document to delete, run `{command}`");
         }
         eprintln!("warning: {why}");
     }
@@ -208,7 +318,20 @@ pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bo
         let file = shared.copy.as_ref().map(|(_, file)| file.as_path());
         confirm(&name, &shared_as, file, is_tty, &mut stdin.lock())?;
     }
-    let was_there = shared.delete(key).await.map_err(redirected_hint)?;
+    let is_new = saved.doc_id.is_none();
+    if is_new {
+        // Before the deletion, whose reply can be lost too. The server then no
+        // longer says which document it was.
+        owner_keys::set_document(key, &shared.doc_id)?;
+    }
+    let deleted = shared.delete(key).await;
+    if is_new && deleted.as_ref().is_err_and(is_nothing_deleted) {
+        // `verso share` has to find it, which it doesn't once the ID is known.
+        if let Err(e) = owner_keys::forget_document(key) {
+            eprintln!("warning: {e:#}");
+        }
+    }
+    let was_there = deleted.map_err(redirected_hint)?;
     shared.clean_up(key)?;
     if !quiet {
         match was_there {
