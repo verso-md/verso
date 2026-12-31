@@ -5668,7 +5668,7 @@ fn deleted_hint(e: anyhow::Error, file: &Path, remote: &str) -> anyhow::Error {
     if !e.is::<DocumentDeleted>() {
         return e;
     }
-    let file = file.display().to_string();
+    let file = printable(&file.to_string_lossy());
     let remove = verso_command(&["remote"], &[&file, "remove", remote], cfg!(windows));
     anyhow::anyhow!(
         "{DocumentDeleted}\n  hint: to share it again as a new document, run `{remove}`, then `{}`",
@@ -6530,7 +6530,9 @@ async fn cmd_share_inner(
     });
     let (result, doc_id) = created
         .map_err(|e| match key {
-            Some(_) if !is_surely_not_created(&e) => maybe_created_hint(e, &file, remote_name),
+            Some(ref key) if !is_surely_not_created(&e) => {
+                maybe_created_hint(e, &store, &file, remote_name, key)
+            }
             _ => e,
         })
         .map_err(|e| match e.downcast_ref::<OwnerKeyRefused>() {
@@ -6576,8 +6578,8 @@ async fn cmd_share_inner(
     if !quiet {
         print!("{}", format_first_share_result(&url, &file, remote_name));
         if key.is_some() {
-            let mut unshare =
-                verso_command(&["unshare"], &[&file.to_string_lossy()], cfg!(windows));
+            let unshare = file_command(&["unshare"], &file);
+            let mut unshare = unshare.unwrap_or_else(|| "verso unshare".to_string());
             if remote_name != "origin" {
                 let remote = quote_for_shell(remote_name, cfg!(windows));
                 unshare = unshare.replacen("unshare", &format!("unshare --remote={remote}"), 1);
@@ -6605,22 +6607,32 @@ fn is_surely_not_created(e: &anyhow::Error) -> bool {
 
 /// Say that `file` may have been shared although the reply was lost. The user
 /// doesn't know its link, but its owner key finds it.
-fn maybe_created_hint(e: anyhow::Error, file: &Path, remote_name: &str) -> anyhow::Error {
-    let file = file.to_string_lossy();
-    // Without a remote, that is the document of the lost reply. With another
-    // name, there can be a remote `origin`, which it would delete.
-    let unshare = match remote_name {
-        "origin" => format!(
-            ", or `{}` to delete it",
-            verso_command(&["unshare"], &[&file], cfg!(windows))
-        ),
-        _ => String::new(),
-    };
+fn maybe_created_hint(
+    e: anyhow::Error,
+    store: &Store,
+    file: &Path,
+    remote_name: &str,
+    key: &OwnerKey,
+) -> anyhow::Error {
+    let command = file_command(&["unshare"], file);
+    // With another name, there can be a remote `origin`, which it would delete.
+    let is_it = remote_name == "origin" && crate::unshare::finds_only(store, key);
+    let unshare = command.filter(|_| is_it);
+    let unshare = unshare.map(|command| format!(", or `{command}` to delete it"));
+    let unshare = unshare.unwrap_or_default();
     anyhow::anyhow!(
         "{e:#}\n  hint: the document may be on the server all the same, where whoever has its \
          link can read it. Run the same `verso share` again to find it and get its link{unshare}. \
          Do that before you move the file"
     )
+}
+
+/// A [`verso_command`] for `file`. `None` if its path has characters that a
+/// terminal acts on: it can neither be shown as it is, nor changed.
+fn file_command(subcommand: &[&str], file: &Path) -> Option<String> {
+    let file = file.to_string_lossy();
+    let is_shown = !file.contains(crate::terminal::is_control);
+    is_shown.then(|| verso_command(subcommand, &[&file], cfg!(windows)))
 }
 
 /// The owner key for a document that is about to be created on a server.
@@ -6900,12 +6912,20 @@ pub(crate) fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str
 
 /// Quote `arg` as one word for POSIX `sh` (via `shell_quote`) or, with
 /// `windows`, PowerShell. PowerShell also takes a single-quoted string
-/// literally, but writes an embedded `'` as `''`, and reads a bare leading
-/// `@` as splatting, so those arguments are quoted too.
+/// literally, but writes an embedded `'` as `''`, where curly single quotes count
+/// as `'` too. It reads a bare leading `@` as splatting, so those arguments are
+/// quoted too.
 pub(crate) fn quote_for_shell(arg: &str, windows: bool) -> String {
     let quoted = shell_quote(arg);
     if windows && (quoted.starts_with('\'') || arg.starts_with('@')) {
-        format!("'{}'", arg.replace('\'', "''"))
+        let mut text = String::new();
+        for c in arg.chars() {
+            text.push(c);
+            if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                text.push(c);
+            }
+        }
+        format!("'{text}'")
     } else {
         quoted
     }
@@ -9226,6 +9246,25 @@ mod tests {
         assert_eq!(shell_quote("a&b.md"), "'a&b.md'");
         assert_eq!(shell_quote("$(rm -rf /).md"), "'$(rm -rf /).md'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn test_curly_quotes_cannot_end_a_powershell_string() {
+        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
+            let quoted = quote_for_shell(&format!("a{quote}; b.md"), true);
+            assert_eq!(quoted, format!("'a{quote}{quote}; b.md'"));
+        }
+        assert_eq!(quote_for_shell("a\u{2019}b", false), "'a\u{2019}b'");
+        assert_eq!(quote_for_shell("a\u{201d}b", true), "'a\u{201d}b'");
+    }
+
+    #[test]
+    fn test_no_command_is_shown_for_a_path_with_control_characters() {
+        for path in ["a\x1b[2J/doc.md", "a\nb/doc.md", "a\u{202e}/doc.md"] {
+            assert_eq!(file_command(&["unshare"], Path::new(path)), None);
+        }
+        let shown = file_command(&["unshare"], Path::new("doc.md"));
+        assert_eq!(shown.as_deref(), Some("verso unshare doc.md"));
     }
 
     #[test]

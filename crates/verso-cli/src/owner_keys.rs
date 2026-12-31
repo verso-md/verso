@@ -143,6 +143,8 @@ pub(crate) struct Saved {
     pub(crate) url: String,
     /// The document's ID, once it is known.
     pub(crate) doc_id: Option<String>,
+    /// See [`note_deleting`].
+    pub(crate) deleting: Option<String>,
     /// The revision that was shared.
     pub(crate) initial_head: Option<String>,
     /// The name of the file that was shared.
@@ -210,6 +212,7 @@ impl Saved {
             key: key_of(entry)?,
             url: text("url").unwrap_or_default(),
             doc_id: text("doc_id"),
+            deleting: text("deleting"),
             initial_head: text("initial_head"),
             name: text("name"),
             created_at: text("created_at"),
@@ -250,9 +253,12 @@ pub(crate) fn set_document(key: &OwnerKey, doc_id: &str) -> Result<()> {
     set(key, "doc_id", doc_id.into())
 }
 
-/// Undo [`set_document`], so that sharing again finds the document.
-pub(crate) fn forget_document(key: &OwnerKey) -> Result<()> {
-    set(key, "doc_id", Value::Null)
+/// Save that the document `doc_id` of `key`, whose reply was lost, is about to be
+/// deleted. If that reply is lost too, the server no longer says which document it
+/// was. Not as its `doc_id`: `verso share` still has to ask for the document, which
+/// is there if the deletion failed.
+pub(crate) fn note_deleting(key: &OwnerKey, doc_id: &str) -> Result<()> {
+    set(key, "deleting", doc_id.into())
 }
 
 /// Save that the server says the document of `key` was deleted. The key stays:
@@ -276,9 +282,10 @@ fn set(key: &OwnerKey, field: &str, to: Value) -> Result<()> {
 /// The key of the document `doc_id` on the server `url`, if it is here.
 pub(crate) fn find(url: &str, doc_id: &str) -> Result<Option<Saved>> {
     let entries = read()?;
-    let mut of_document = entries
-        .iter()
-        .filter(|(key_url, entry)| entry["doc_id"] == doc_id && same_server_url(key_url, url));
+    let mut of_document = entries.iter().filter(|(key_url, entry)| {
+        let is_it = entry["doc_id"] == doc_id || entry["deleting"] == doc_id;
+        is_it && same_server_url(key_url, url)
+    });
     Ok(of_document.find_map(|(_, entry)| Saved::of(entry)))
 }
 
@@ -297,6 +304,11 @@ pub(crate) fn unmatched_or_deleted(url: &str) -> Result<Vec<Saved>> {
 /// The keys for any server, except those whose document was deleted.
 pub(crate) fn not_deleted() -> Result<Vec<Saved>> {
     without(None, &["deleted_at"])
+}
+
+/// Every key, in the order they were made.
+pub(crate) fn all() -> Result<Vec<Saved>> {
+    without(None, &[])
 }
 
 /// The keys for the server `url`, or for any, that have none of `fields`.

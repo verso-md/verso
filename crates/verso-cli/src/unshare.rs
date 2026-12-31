@@ -72,41 +72,40 @@ impl Shared {
         })
     }
 
-    /// The document that this very copy, which has no remote for it, was shared as,
-    /// from its owner key: the reply to `verso share` or `verso unshare` was lost.
-    /// Fails with `no_remote` if there is no such key.
+    /// The document of this very copy's last `verso share`, whose reply was lost,
+    /// from its owner key. `no_remote` says why there is no remote to go by. The
+    /// user can't mean any other document without naming it, so if there could be
+    /// one, this fails and lists the links.
     async fn find_by_key(store: Store, file: PathBuf, no_remote: anyhow::Error) -> Result<Self> {
-        let local_id = index::local_id_of(&store).ok().flatten();
-        let copy = owner_keys::Copy {
-            store: &store,
-            name: "",
-            local_id: local_id.as_deref(),
-        };
-        let remotes = store.read_config()?.remotes;
-        // The user can still name those with `--remote`.
-        let has_remote = |saved: &Saved| {
-            remotes.values().any(|remote| {
-                Some(&remote.doc_id) == saved.doc_id.as_ref()
-                    && cli::same_server_url(&remote.url, &saved.url)
-            })
-        };
-        let head = store.read_head()?.unwrap_or_default();
-        let (mut found, mut was_asked, mut notes) = (Vec::new(), false, Vec::new());
-        let mut is_unsure = false;
-        for saved in owner_keys::not_deleted()? {
-            let is_this = copy.is_of(&saved);
-            if is_this && !has_remote(&saved) {
-                was_asked = true;
-                match document_with(&saved).await {
-                    Ok(Some(doc_id)) => found.push((saved.url, doc_id)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        is_unsure = true;
-                        let e = e.context("could not find out what this file was shared as");
-                        notes.push(format!("{:#}", redirected_hint(e)));
-                    }
+        let OwnKeys {
+            pending,
+            known,
+            is_last,
+        } = OwnKeys::of(&store)?;
+        let remotes = shared_remotes(&store)?;
+        let is_clear = is_last && remotes.is_empty();
+        let (mut found, mut notes) = (Vec::new(), Vec::new());
+        for saved in &pending {
+            match document_with(saved).await {
+                Ok(Some(doc_id)) => found.push((saved.url.clone(), doc_id)),
+                Ok(None) => {}
+                Err(e) => {
+                    let e = e.context("could not find out what this file was shared as");
+                    notes.push(format!("{:#}", redirected_hint(e)));
                 }
-            } else if !is_this
+            }
+        }
+        if let ([_], [(url, doc_id)], true) = (&pending[..], &found[..], is_clear) {
+            return Ok(Shared {
+                url: url.clone(),
+                doc_id: doc_id.clone(),
+                copy: Some((store, file)),
+            });
+        }
+        let head = store.read_head()?.unwrap_or_default();
+        for saved in owner_keys::not_deleted()? {
+            let is_own = pending.iter().any(|own| own.key == saved.key);
+            if !is_own
                 && saved.doc_id.is_none()
                 && cli::has_shared_revision(&store, &saved, &head).unwrap_or(false)
                 && owner_keys::is_supported(&cli::graphql_url(&saved.url))
@@ -116,40 +115,39 @@ impl Shared {
                 notes.extend(cli::share_of_another_copy(&saved.url, &saved.key).await);
             }
         }
-        // Another line can have the same key, if two files were joined.
-        found.sort();
-        found.dedup();
         for note in &notes {
             eprintln!("note: {note}");
         }
-        let mut found: Vec<_> = found
-            .into_iter()
-            .map(|(url, doc_id)| Shared {
+        found.extend(known.into_iter().filter_map(|k| Some((k.url, k.doc_id?))));
+        found.extend(remotes.into_iter().map(|r| (r.url, r.doc_id)));
+        let link = |(url, doc_id)| {
+            let shared = Shared {
                 url,
                 doc_id,
                 copy: None,
-            })
-            .collect();
-        if found.len() > 1 || (is_unsure && !found.is_empty()) {
-            let links: Vec<_> = found.iter().map(|s| s.display()).collect();
+            };
+            shared.display()
+        };
+        let mut links: Vec<String> = found.into_iter().map(link).collect();
+        links.sort();
+        links.dedup();
+        if !links.is_empty() {
             bail!(
-                "this file may have been shared as more than one document:\n  {}\n  hint: run `verso \
-                 unshare` with the link of the one to delete",
+                "nothing was deleted, as it isn't clear which document you mean. This file was \
+                 shared as:\n  {}\n  hint: run `verso unshare` with the link of the one to delete",
                 links.join("\n  ")
             );
         }
-        match found.pop() {
-            Some(shared) => Ok(Shared {
-                copy: Some((store, file)),
-                ..shared
-            }),
-            None if !notes.is_empty() => bail!("nothing was deleted; see above"),
-            None if was_asked => bail!(
+        if !notes.is_empty() {
+            bail!("nothing was deleted; see above");
+        }
+        if !pending.is_empty() {
+            bail!(
                 "nothing to delete: the server has no document from the earlier `verso share` of \
                  this file"
-            ),
-            None => Err(no_remote),
+            );
         }
+        Err(no_remote)
     }
 
     /// The share URL, for people to read. Its server is the one that requests go
@@ -204,7 +202,9 @@ impl Shared {
         });
         match answer {
             Err(e) if e.is::<DocumentDeleted>() => Ok(false),
-            Err(e) if is_nothing_deleted(&e) => Err(e),
+            // Nothing was deleted.
+            Err(e) if e.is::<OwnerKeyRefused>() || e.is::<LimitReached>() => Err(e),
+            Err(e) if e.is::<Redirected>() => Err(e),
             // Also after a lost reply.
             Err(e) => bail!(
                 "{e:#}\n  hint: the document may have been deleted all the same; run the command \
@@ -254,23 +254,72 @@ impl Shared {
     }
 }
 
-/// Whether the server clearly refused to delete the document.
-fn is_nothing_deleted(e: &anyhow::Error) -> bool {
-    e.is::<OwnerKeyRefused>() || e.is::<LimitReached>() || e.is::<Redirected>()
+/// The keys that were saved for one very copy and whose document wasn't deleted.
+struct OwnKeys {
+    /// Those whose reply was lost.
+    pending: Vec<Saved>,
+    /// Those whose document is known.
+    known: Vec<Saved>,
+    /// Whether the last of `pending` is the last key of the copy, also counting
+    /// those of deleted documents. If not, `verso unshare` may just have deleted
+    /// the last one, and be run once more.
+    is_last: bool,
 }
 
-/// The ID of the document of `saved`, which the server is asked for if it isn't
-/// saved. `None` if there is none.
-async fn document_with(saved: &Saved) -> Result<Option<String>> {
-    if saved.doc_id.is_some() {
-        return Ok(saved.doc_id.clone());
+impl OwnKeys {
+    fn of(store: &Store) -> Result<Self> {
+        let local_id = index::local_id_of(store).ok().flatten();
+        let copy = owner_keys::Copy {
+            store,
+            name: "",
+            local_id: local_id.as_deref(),
+        };
+        let last = owner_keys::all()?
+            .into_iter()
+            .rfind(|saved| copy.is_of(saved));
+        let mut own = owner_keys::not_deleted()?;
+        own.retain(|saved| copy.is_of(saved));
+        let (mut pending, known): (Vec<_>, Vec<_>) =
+            own.into_iter().partition(|saved| saved.doc_id.is_none());
+        // Two lines can have the same key, if two files were joined.
+        pending.retain(|saved| !known.iter().any(|other| other.key == saved.key));
+        pending.dedup_by(|a, b| a.key == b.key);
+        let is_last = matches!((pending.last(), &last), (Some(a), Some(b)) if a.key == b.key);
+        Ok(OwnKeys {
+            pending,
+            known,
+            is_last,
+        })
     }
+}
+
+/// The remotes of `store` that have a document.
+fn shared_remotes(store: &Store) -> Result<Vec<RemoteConfig>> {
+    let remotes = store.read_config()?.remotes.into_values();
+    Ok(remotes.filter(|r| !r.doc_id.is_empty()).collect())
+}
+
+/// Whether `verso unshare <file>` would delete the document of `key`, once the
+/// server has it, and couldn't mean another.
+pub(crate) fn finds_only(store: &Store, key: &OwnerKey) -> bool {
+    let is_only = || -> Result<bool> {
+        let own = OwnKeys::of(store)?;
+        let is_it = matches!(&own.pending[..], [saved] if saved.key == *key);
+        Ok(is_it && own.is_last && shared_remotes(store)?.is_empty())
+    };
+    is_only().unwrap_or(false)
+}
+
+/// The ID of the document of `saved`, whose reply was lost. `None` if there is
+/// none.
+async fn document_with(saved: &Saved) -> Result<Option<String>> {
     let url = cli::graphql_url(&saved.url);
     if !owner_keys::is_supported(&url).await? {
         bail!("the server doesn't have owner keys any more");
     }
     match owner_keys::document_of(&url, &saved.key).await {
-        Err(e) if e.is::<DocumentDeleted>() => Ok(None),
+        // `verso unshare` may have done that without getting the reply.
+        Err(e) if e.is::<DocumentDeleted>() => Ok(saved.deleting.clone()),
         answer => answer,
     }
 }
@@ -294,16 +343,20 @@ pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bo
     let other_file = match &shared.copy {
         Some((store, file)) if !cli::is_verso_url(target) => {
             let local_id = index::local_id_of(store).ok().flatten();
-            let is_it = local_id.is_some() && local_id == saved.local_id;
-            (!is_it).then_some(file)
+            let copy = owner_keys::Copy {
+                store,
+                name: "",
+                local_id: local_id.as_deref(),
+            };
+            (!copy.is_of(&saved)).then_some(file)
         }
         _ => None,
     };
     if let Some(file) = other_file {
         let file = shown_path(file);
         let why = format!(
-            "{file} isn't known as the file that {name} was shared from, or was moved since. \
-             {shared_as}"
+            "{file} isn't known as the file that {name} was shared from, or was moved or \
+             restored since. {shared_as}"
         );
         if yes {
             // Quoted, as the URL can come from somebody else's config.
@@ -318,20 +371,10 @@ pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bo
         let file = shared.copy.as_ref().map(|(_, file)| file.as_path());
         confirm(&name, &shared_as, file, is_tty, &mut stdin.lock())?;
     }
-    let is_new = saved.doc_id.is_none();
-    if is_new {
-        // Before the deletion, whose reply can be lost too. The server then no
-        // longer says which document it was.
-        owner_keys::set_document(key, &shared.doc_id)?;
+    if saved.doc_id.is_none() {
+        owner_keys::note_deleting(key, &shared.doc_id)?;
     }
-    let deleted = shared.delete(key).await;
-    if is_new && deleted.as_ref().is_err_and(is_nothing_deleted) {
-        // `verso share` has to find it, which it doesn't once the ID is known.
-        if let Err(e) = owner_keys::forget_document(key) {
-            eprintln!("warning: {e:#}");
-        }
-    }
-    let was_there = deleted.map_err(redirected_hint)?;
+    let was_there = shared.delete(key).await.map_err(redirected_hint)?;
     shared.clean_up(key)?;
     if !quiet {
         match was_there {

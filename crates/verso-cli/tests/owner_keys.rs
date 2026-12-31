@@ -58,6 +58,8 @@ struct State {
     is_unwell: bool,
     /// Whether the next answer to `deleteDocument` is lost.
     is_deletion_lost: bool,
+    /// Whether `deleteDocument` fails without deleting anything, or saying so.
+    is_deletion_failing: bool,
     /// Whether it refuses to delete anything for now.
     is_limited: bool,
     /// The HTTP status of errors with a code.
@@ -255,6 +257,9 @@ fn respond(schema: &Valid<Schema>, state: &mut State, req: Value) -> Response {
             json!({ "push": { "head": doc.head, "revisionCount": 1 } })
         } else {
             assert!(is("deleteDocument"), "{query}");
+            if state.is_deletion_failing {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
             if state.is_limited {
                 return coded(error("Too many requests", "RATE_LIMITED"));
             }
@@ -691,6 +696,158 @@ fn a_file_with_a_lost_reply_can_be_deleted() {
     assert!(out.contains("remote 'origin' not found"), "{out}");
 }
 
+/// The hint of a failed `verso share` must not have an older document deleted.
+#[test]
+fn a_share_that_never_arrived_does_not_delete_an_older_document() {
+    for is_first_lost in [false, true] {
+        let (one, two, user) = (Server::new(), Server::new(), User::with_doc());
+        if is_first_lost {
+            one.state().trouble = Trouble::LostReply;
+            user.fails(&["share", "doc.md", "--server", &one.url]);
+        } else {
+            user.share(&one);
+            user.ok(&["remote", "doc.md", "remove", "origin"]);
+        }
+        let link = format!("{}/d/{}", one.url, one.only_doc());
+        two.state().trouble = Trouble::LostRequest;
+        let out = user.fails(&["share", "doc.md", "--server", &two.url]);
+        // It would only list the first one.
+        assert_eq!(out.contains("verso unshare"), !is_first_lost, "{out}");
+        for _ in 0..2 {
+            let out = user.fails(&["unshare", "doc.md", "--yes"]);
+            assert!(out.contains(&link), "{out}");
+        }
+        one.only_doc();
+        user.ok(&["unshare", &link, "--yes"]);
+        assert!(one.state().docs.is_empty());
+    }
+}
+
+/// Running it once more is what it says to do after a lost reply.
+#[test]
+fn unshare_twice_does_not_delete_an_older_document_with_a_lost_reply() {
+    let (one, two, user) = (Server::new(), Server::new(), User::with_doc());
+    one.state().trouble = Trouble::LostReply;
+    user.fails(&["share", "doc.md", "--server", &one.url]);
+    user.share(&two);
+    user.ok(&["unshare", "doc.md", "--yes"]);
+    assert!(two.state().docs.is_empty());
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    assert!(
+        out.contains(&format!("{}/d/{}", one.url, one.only_doc())),
+        "{out}"
+    );
+}
+
+#[test]
+fn unshare_twice_does_not_delete_an_older_document() {
+    let (server, user) = (Server::new(), User::with_doc());
+    user.share(&server);
+    let first = server.only_doc();
+    user.ok(&["remote", "doc.md", "remove", "origin"]);
+    user.share(&server);
+    user.ok(&["unshare", "doc.md", "--yes"]);
+    assert_eq!(server.only_doc(), first);
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains(&format!("{}/d/{first}", server.url)), "{out}");
+    assert_eq!(server.only_doc(), first);
+}
+
+#[test]
+fn a_document_of_another_remote_is_not_passed_over() {
+    for is_first_lost in [false, true] {
+        let (server, user) = (Server::new(), User::with_doc());
+        if is_first_lost {
+            let elsewhere = Server::new();
+            elsewhere.state().trouble = Trouble::LostReply;
+            user.fails(&["share", "doc.md", "--server", &elsewhere.url]);
+            user.ok(&share_as_work(&server));
+            let out = user.fails(&["unshare", "doc.md", "--yes"]);
+            let link = format!("{}/d/{}", elsewhere.url, elsewhere.only_doc());
+            assert!(out.contains(&link), "{out}");
+        } else {
+            user.share(&server);
+            user.ok(&["remote", "doc.md", "remove", "origin"]);
+            user.ok(&share_as_work(&server));
+        }
+        let ids: Vec<String> = server.state().docs.keys().cloned().collect();
+        let out = user.fails(&["unshare", "doc.md", "--yes"]);
+        for id in &ids {
+            assert!(out.contains(&format!("{}/d/{id}", server.url)), "{out}");
+        }
+        assert_eq!(server.state().docs.len(), ids.len());
+        user.ok(&["unshare", "doc.md", "--remote", "work", "--yes"]);
+        assert_eq!(server.state().docs.len(), ids.len() - 1);
+    }
+}
+
+fn share_as_work(server: &Server) -> [&str; 6] {
+    [
+        "share",
+        "doc.md",
+        "--server",
+        &server.url,
+        "--remote",
+        "work",
+    ]
+}
+
+/// Else it would stay public without anyone knowing.
+#[test]
+fn share_finds_a_document_whose_deletion_failed() {
+    let (server, user) = (Server::new(), User::with_doc());
+    server.state().trouble = Trouble::LostReply;
+    user.fails(&["share", "doc.md", "--server", &server.url]);
+    let id = server.only_doc();
+    server.state().is_deletion_failing = true;
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains("again to find out"), "{out}");
+    // As after a crash at that moment.
+    assert_eq!(user.keys()[0]["deleting"], id.as_str());
+    assert!(user.keys()[0]["doc_id"].is_null());
+    server.state().is_deletion_failing = false;
+    let out = user.share(&server);
+    assert!(out.contains(&id), "{out}");
+    assert_eq!(server.only_doc(), id);
+    user.ok(&["unshare", "doc.md", "--yes"]);
+    assert!(server.state().docs.is_empty());
+}
+
+/// Its config can come from somebody else.
+#[test]
+fn a_folder_at_the_same_path_is_another_file() {
+    let (server, user) = (Server::new(), User::with_doc());
+    user.share(&server);
+    let id = server.only_doc();
+    copy_dir(&user.path("work"), &user.path("other"));
+    std::fs::rename(user.path("work"), user.path("original")).unwrap();
+    std::fs::rename(user.path("other"), user.path("work")).unwrap();
+    let out = user.fails(&["unshare", "doc.md", "--yes"]);
+    assert!(out.contains("isn't known as the file"), "{out}");
+    assert_eq!(server.only_doc(), id);
+    std::fs::remove_dir_all(user.path("work")).unwrap();
+    std::fs::rename(user.path("original"), user.path("work")).unwrap();
+    user.ok(&["unshare", "doc.md", "--yes"]);
+    assert!(server.state().docs.is_empty());
+}
+
+/// A path can have anything in it.
+#[cfg(unix)]
+#[test]
+fn a_hint_has_no_control_characters() {
+    let (server, user) = (Server::new(), User::with_doc());
+    let dir = "a\x1b[2J\nb";
+    copy_dir(&user.path("work"), &user.path(&format!("work/../{dir}")));
+    let file = format!("../{dir}/doc.md");
+    server.state().trouble = Trouble::LostReply;
+    let out = user.fails(&["share", &file, "--server", &server.url]);
+    let hint = &out[out.find("hint: the document may be").unwrap()..];
+    assert!(
+        !hint.contains('\x1b') && !hint.contains("unshare"),
+        "{hint:?}"
+    );
+}
+
 /// It can't tell which one is meant.
 #[test]
 fn a_file_with_two_lost_replies_needs_a_link() {
@@ -707,7 +864,7 @@ fn a_file_with_two_lost_replies_needs_a_link() {
     // Nor if one of them can't say whether it has one.
     two.state().is_unwell = true;
     let out = user.fails(&["unshare", "doc.md", "--yes"]);
-    assert!(out.contains("more than one"), "{out}");
+    assert!(out.contains("it isn't clear which"), "{out}");
     two.state().is_unwell = false;
     one.only_doc();
     user.ok(&[
