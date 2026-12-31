@@ -322,7 +322,7 @@ Shows the current revision, whether the working copy has uncommitted changes, co
 
 ### Use verso from an AI app
 
-`verso mcp` lets an app that supports the [Model Context Protocol](https://modelcontextprotocol.io) read, review and edit documents. Add it to the app's MCP configuration:
+`verso mcp` lets an app that supports the [Model Context Protocol](https://modelcontextprotocol.io) create, read, review and edit documents. Add it to the app's MCP configuration:
 
 ```json
 {
@@ -332,7 +332,7 @@ Shows the current revision, whether the working copy has uncommitted changes, co
 }
 ```
 
-If the app doesn't find `verso`, use its full path as `command`. The tools read documents and their history, add comments and suggestions, resolve comments, accept or reject suggestions, and edit the text. Each edit or accepted suggestion is committed as a revision, and refused while you have uncommitted changes. Everything stays on your machine until you run `verso push`, unless the daemon is syncing the document. Then it is pushed automatically, unless you set `auto_push = false`.
+If the app doesn't find `verso`, use its full path as `command`. The tools create documents, or start tracking a Markdown file you have, read documents and their history, add comments and suggestions, resolve comments, accept or reject suggestions, and edit the text. Each edit or accepted suggestion is committed as a revision, and refused while you have uncommitted changes. Everything stays on your machine until you run `verso push`, unless the daemon is syncing the document. Then it is pushed automatically, unless you set `auto_push = false`.
 
 The changes are recorded as yours. Use `"args": ["mcp", "--agent", "claude"]` to record which agent made them for you, or `["mcp", "--author", "Review Bot <bot@example.com>"]` for an identity of its own.
 

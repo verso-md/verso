@@ -12,10 +12,9 @@ use crate::error_code::ErrorCode;
 use crate::heading_links;
 use crate::index;
 use crate::ops::{
-    self, asset_scope, canonicalize_working_copy, collect_commit_assets,
-    format_contributor_display, format_contributor_record, replace_working_copy,
-    resolve_asset_file, write_commit_asset_blobs, AnchorState, AnchorTarget, LogEntry, Notice,
-    NoticeKind,
+    self, asset_scope, collect_commit_assets, format_contributor_display,
+    format_contributor_record, replace_working_copy, resolve_asset_file, write_commit_asset_blobs,
+    AnchorState, AnchorTarget, LogEntry, Notice, NoticeKind,
 };
 use crate::remote_api::{self, Operation};
 use crate::search::{self, command::SearchArgs};
@@ -777,10 +776,10 @@ enum Command {
     /// title, headings, text or path. Uncommitted edits are searched too. The
     /// index is kept in ~/.verso/search/ and updated by each search.
     Search(SearchArgs),
-    /// Run an MCP server, for AI apps to read, review and edit documents
+    /// Run an MCP server, for AI apps to create, read, review and edit documents
     ///
     /// Speaks the Model Context Protocol on stdin and stdout; the app starts it.
-    /// Its tools read documents, comment, suggest changes, accept or reject
+    /// Its tools create and read documents, comment, suggest changes, accept or reject
     /// them, and commit edits. See `verso guide mcp`.
     Mcp {
         /// Who changes, comments and decisions are by, if not the configured author
@@ -1205,10 +1204,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Command::New { file } => {
-            record_write(&cmd_new(file, cli.quiet)?);
-            Ok(())
-        }
+        Command::New { file } => cmd_new(&file, cli.quiet),
         Command::Commit { file, message } => cmd_commit(
             resolve_document(file, DocUsage::new("commit"))?,
             message.as_deref(),
@@ -1917,157 +1913,26 @@ fn open_document(file: &Path) -> Result<Store> {
     ops::open(file).map_err(|e| e.cause)
 }
 
-/// [`ops::ensure_contributor`] for this command's agent, showing any notice.
-fn ensure_contributor_in_config(store: &Store) -> Result<(String, String, String)> {
-    let mut notices = Vec::new();
-    let result = ops::ensure_contributor(store, current_agent(), &mut notices);
-    show_notices(&notices, false);
-    result
-}
-
-/// Returns the path of the new document's `.md` file, as `file` may leave the
-/// extension out.
-fn cmd_new(file: PathBuf, quiet: bool) -> Result<PathBuf> {
-    // Resolve to absolute path
-    let file = if file.is_absolute() {
-        file
-    } else {
-        std::env::current_dir()
-            .context("failed to get current directory")?
-            .join(&file)
-    };
-
-    let filename = file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid filename: {}", file.display()))?;
-
+fn cmd_new(file: &Path, quiet: bool) -> Result<()> {
     // Reject non-.md extensions per CLI reference §4 (`verso new`).
-    if let Some(ext) = Path::new(filename).extension() {
-        if ext != "md" {
-            eprintln!("error: unsupported file type: .{}", ext.to_string_lossy());
-            process::exit(2);
-        }
+    if let Some(ext) = file.extension().filter(|ext| *ext != "md") {
+        eprintln!("error: unsupported file type: .{}", ext.to_string_lossy());
+        process::exit(2);
     }
-
-    // Accept stem with or without .md extension per CLI reference §4:
-    // `verso new notes` and `verso new notes.md` are equivalent.
-    let stem = verso_core::store::stem_from_md_filename(filename)
-        .or_else(|| {
-            // No .md suffix — treat the whole filename as the stem (bare stem).
-            let s = filename;
-            if s.is_empty() || s.contains('/') || s.contains('\\') || s == "." || s == ".." {
-                None
-            } else {
-                Some(s)
-            }
-        })
-        .ok_or_else(|| anyhow::anyhow!("invalid document name: {}", filename))?;
-
-    let dir = file
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("file has no parent directory: {}", file.display()))?;
-
-    let md_path = dir.join(format!("{stem}.md"));
-    let verso_dir = dir.join(format!(".verso.{stem}"));
-    // `Store::init` refuses an existing store; never roll back one we didn't
-    // create, also if another command did so just now.
-    let mut is_created = false;
-    let md_existed = md_path.symlink_metadata().is_ok();
-    // Follows symlinks, unlike `md_existed`: a dangling link has no text to adopt.
-    let adopting = md_path.exists();
-
-    let mut notices = Vec::new();
-
-    // Roll back the half-initialized store (and the empty working copy we
-    // created) if any later step fails, so a retry doesn't hit "already exists".
-    let result = (|| -> Result<(String, bool)> {
-        let store = Store::init(dir, stem)?;
-        is_created = true;
-        #[cfg(test)]
-        tests::before_new_locks(&store);
-        let _guard = store.lock()?;
-        // Until it was locked, `unpack --force` could replace it.
-        if store.read_head()?.is_some() {
-            is_created = false;
-            bail!(
-                "{} was just changed by another command",
-                verso_dir.display()
-            );
-        }
-        let content = store.read_working_copy()?;
-        let canonical = canon::canonicalize(&content);
-        let content_hash = canon::content_hash(&canonical);
-        // By the rules a commit follows (spec §23.3).
-        let (pending_assets, warnings) = collect_commit_assets(&store, &canonical, &[])?;
-        let warnings = warnings.into_iter();
-        notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
-        let (contributor_id, _, _) = ensure_contributor_in_config(&store)?;
-
-        write_commit_asset_blobs(&store, &pending_assets)?;
-        store.store_object(&content_hash, canonical.as_bytes())?;
-
-        let assets: Vec<_> = pending_assets.into_iter().map(|p| p.entry).collect();
-        let rev_id = Revision::compute_id(
-            &[],
-            &contributor_id,
-            Some("Initial revision"),
-            &content_hash,
-            &assets,
-        );
-        let rev = Revision {
-            rev_id: rev_id.clone(),
-            parents: vec![],
-            contributor: contributor_id,
-            message: Some("Initial revision".to_string()),
-            content_hash,
-            assets,
-            created_at: now_iso8601(),
-            session: None,
-        };
-
-        store.store_revision(&rev)?;
-        let undisturbed = canonicalize_working_copy(&store, &content, &canonical)?;
-        store.write_head(&rev_id)?;
-        Ok((rev_id, undisturbed))
-    })();
-    show_notices(&notices, quiet);
-    let (rev_id, undisturbed) = match result {
-        Ok(created) => created,
-        Err(e) => {
-            if is_created {
-                if let Err(ce) = std::fs::remove_dir_all(&verso_dir) {
-                    if ce.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!(
-                            "warning: could not remove {}: {ce}; delete it before retrying",
-                            verso_dir.display()
-                        );
-                    }
-                }
-                if !md_existed {
-                    if let Err(ce) = std::fs::remove_file(&md_path) {
-                        if ce.kind() != std::io::ErrorKind::NotFound {
-                            eprintln!("warning: could not remove {}: {ce}", md_path.display());
-                        }
-                    }
-                }
-            }
-            return Err(e);
-        }
-    };
-
+    let new = finish(ops::new_document(file, None, current_agent().into()), quiet)?;
     if !quiet {
-        let action = if adopting {
-            "Now tracking existing file"
-        } else {
+        let action = if new.created {
             "Created"
+        } else {
+            "Now tracking existing file"
         };
-        println!("{action} {stem}.md: {}", abbreviate(&rev_id));
-        if !undisturbed {
-            eprintln!("{}", changed_meanwhile_note(&md_path, "`verso new`"));
+        let name = new.path.file_name().unwrap_or_default().to_string_lossy();
+        println!("{action} {name}: {}", abbreviate(&new.rev_id));
+        if new.changed_meanwhile {
+            eprintln!("{}", changed_meanwhile_note(&new.path, "`verso new`"));
         }
     }
-    Ok(md_path)
+    Ok(())
 }
 
 /// Asset list for a new single-parent revision of `canonical` on a HEAD
@@ -2106,7 +1971,7 @@ pub(crate) fn commit_collected_assets(
 }
 
 /// The note for a file that changed while `doing` recorded a revision of it
-/// (see [`canonicalize_working_copy`]). A deletion counts as a change.
+/// (see [`ops::canonicalize_working_copy`]). A deletion counts as a change.
 fn changed_meanwhile_note(file: &Path, doing: &str) -> String {
     let outcome = if file.exists() {
         "the newer text is kept there, uncommitted"
@@ -8635,7 +8500,7 @@ fn cmd_recent() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ops::{
         asset_status, canonicalize_quote, comment_anchor, fence_delimiter_lines,
@@ -8768,7 +8633,7 @@ mod tests {
     fn init_in_dir(dir: &Path) {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
-        cmd_new(dir.join("document.md"), true).unwrap();
+        cmd_new(&dir.join("document.md"), true).unwrap();
     }
 
     /// Copy objects and HEAD from src to dst to create a fork.
@@ -8794,7 +8659,7 @@ mod tests {
         let dir = tmp_dir();
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
-        cmd_new(dir.join("document.md"), true).unwrap();
+        cmd_new(&dir.join("document.md"), true).unwrap();
         assert!(dir.join(".verso.document").exists());
         assert!(dir.join("document.md").exists());
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
@@ -8807,7 +8672,7 @@ mod tests {
         let dir = tmp_dir();
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
-        cmd_new(dir.join("notes.md"), true).unwrap();
+        cmd_new(&dir.join("notes.md"), true).unwrap();
         assert!(dir.join(".verso.notes").exists());
         assert!(dir.join("notes.md").exists());
         fs::remove_dir_all(&dir).unwrap();
@@ -8819,7 +8684,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
         // `verso new notes` (no extension) must be accepted and create notes.md
-        cmd_new(dir.join("notes"), true).unwrap();
+        cmd_new(&dir.join("notes"), true).unwrap();
         assert!(dir.join(".verso.notes").exists());
         assert!(dir.join("notes.md").exists());
         fs::remove_dir_all(&dir).unwrap();
@@ -8887,11 +8752,11 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
-        cmd_new(alice.join("doc"), true).unwrap();
+        cmd_new(&alice.join("doc"), true).unwrap();
         fs::write(alice.join("doc.md"), "Alpha line\n").unwrap();
         cmd_commit(alice.join("doc.md"), Some("alpha"), true).unwrap();
 
-        cmd_new(bob.join("doc"), true).unwrap();
+        cmd_new(&bob.join("doc"), true).unwrap();
         fs::write(bob.join("doc.md"), "Bravo line\n").unwrap();
         cmd_commit(bob.join("doc.md"), Some("bravo"), true).unwrap();
 
@@ -11833,6 +11698,10 @@ mod tests {
         assert_eq!(count(), before, "nothing new is left behind");
     }
 
+    fn ensure_contributor_in_config(store: &Store) -> Result<(String, String, String)> {
+        ops::ensure_contributor(store, current_agent(), &mut Vec::new())
+    }
+
     std::thread_local! {
         /// A bundle that is unpacked over the store a `new` on this thread has
         /// just created, before that is locked.
@@ -11840,7 +11709,20 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn before_new_locks(store: &Store) {
+    std::thread_local! {
+        /// Text that another program writes to the file at that moment.
+        static WRITE_BEFORE_NEW_LOCKS: std::cell::RefCell<Option<&'static str>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn write_before_new_locks(text: &'static str) {
+        WRITE_BEFORE_NEW_LOCKS.set(Some(text));
+    }
+
+    pub(crate) fn before_new_locks(store: &Store) {
+        if let Some(text) = WRITE_BEFORE_NEW_LOCKS.take() {
+            fs::write(store.working_copy_path(), text).unwrap();
+        }
         if let Some(bundle) = UNPACK_OVER_NEW.take() {
             assert_eq!(bundle.parent().unwrap(), store.root);
             cmd_unpack(bundle, true, true).unwrap();
@@ -11860,7 +11742,7 @@ mod tests {
         fs::remove_dir_all(store.verso_dir()).unwrap();
 
         UNPACK_OVER_NEW.set(Some(dir.path().join("document.verso")));
-        let error = cmd_new(file.clone(), true).unwrap_err().to_string();
+        let error = cmd_new(&file, true).unwrap_err().to_string();
         assert!(error.contains("changed by another command"), "{error}");
         assert_eq!(store.read_head().unwrap(), head);
         assert!(file.exists());
@@ -11967,7 +11849,7 @@ mod tests {
             let (new, unpacked) = std::thread::scope(|s| {
                 let new = s.spawn(|| {
                     barrier.wait();
-                    cmd_new(file.clone(), true).map(drop)
+                    cmd_new(&file, true).map(drop)
                 });
                 barrier.wait();
                 let unpacked = cmd_unpack(bundle, false, true);
@@ -14214,7 +14096,7 @@ mod tests {
         let doc = dir.join("document.md");
         fs::write(&doc, "one\r\n").unwrap();
         let _edit = outside_edit::before_next_write("one\n\noutside\n");
-        cmd_new(doc.clone(), true).unwrap();
+        cmd_new(&doc, true).unwrap();
         assert_eq!(fs::read_to_string(&doc).unwrap(), "one\n\noutside\n");
         let store = Store::open_for_file(&doc).unwrap();
         assert!(store.read_head().unwrap().is_some());
@@ -17704,7 +17586,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
-        cmd_new(dir.join("document.md"), true).unwrap();
+        cmd_new(&dir.join("document.md"), true).unwrap();
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         store.overwrite_working_copy("# Hello\n").unwrap();
         cmd_commit(dir.join("document.md"), Some("initial"), true).unwrap();
@@ -17721,7 +17603,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
-        cmd_new(dir.join("document.md"), true).unwrap();
+        cmd_new(&dir.join("document.md"), true).unwrap();
 
         // Write a config with an empty assets_dirs entry
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
@@ -17746,7 +17628,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
-        cmd_new(dir.join("document.md"), true).unwrap();
+        cmd_new(&dir.join("document.md"), true).unwrap();
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         store.overwrite_working_copy("# Hello\n").unwrap();
         cmd_commit(dir.join("document.md"), Some("initial"), true).unwrap();
@@ -17766,7 +17648,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
-        cmd_new(dir.join("document.md"), true).unwrap();
+        cmd_new(&dir.join("document.md"), true).unwrap();
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         store.overwrite_working_copy("# Hello\n").unwrap();
         cmd_commit(dir.join("document.md"), Some("initial"), true).unwrap();
@@ -17788,7 +17670,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
         let file = dir.join("document.md");
-        cmd_new(file.clone(), true).unwrap();
+        cmd_new(&file, true).unwrap();
         let store = Store::open_for_file(&file).unwrap();
         // Validate scans the working copy, committed or not.
         store
@@ -17930,7 +17812,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
         let file = dir.join("document.md");
-        cmd_new(file.clone(), true).unwrap();
+        cmd_new(&file, true).unwrap();
         fs::write(&file, "![a](assets/a.png)\n").unwrap();
         assert_eq!(cmd_validate(file, false, false).unwrap(), 1);
         fs::remove_dir_all(&dir).unwrap();
@@ -18083,7 +17965,7 @@ mod tests {
         commit_with_asset(&dir, "one.png", 1, "add one");
 
         let other = dir.join("other.md");
-        cmd_new(other.clone(), true).unwrap();
+        cmd_new(&other, true).unwrap();
         fs::write(dir.join("assets/two.png"), b"two").unwrap();
         fs::write(&other, "![b](assets/two.png)\n").unwrap();
         cmd_commit(other.clone(), Some("add two"), true).unwrap();
@@ -18181,7 +18063,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
         let file = dir.join("document.md");
-        cmd_new(file.clone(), true).unwrap();
+        cmd_new(&file, true).unwrap();
         let store = Store::open_for_file(&file).unwrap();
         store
             .overwrite_working_copy("# Setup\n\n## Setup\n\n[a](#setup) [b](#setup-1)\n")
@@ -18201,7 +18083,7 @@ mod tests {
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
 
         let file = dir.join("document.md");
-        cmd_new(file.clone(), true).unwrap();
+        cmd_new(&file, true).unwrap();
         fs::remove_file(&file).unwrap();
 
         assert_eq!(cmd_validate(file, false, false).unwrap(), 1);
@@ -19568,8 +19450,8 @@ mod tests {
         let dir = tmp_dir();
         std::env::set_var("VERSO_AUTHOR_NAME", "Test");
         std::env::set_var("VERSO_AUTHOR_EMAIL", "test@test.com");
-        cmd_new(dir.join("notes.md"), true).unwrap();
-        cmd_new(dir.join("draft.md"), true).unwrap();
+        cmd_new(&dir.join("notes.md"), true).unwrap();
+        cmd_new(&dir.join("draft.md"), true).unwrap();
 
         let err = resolve_document_in_dir(&dir, DocUsage::new("commit"))
             .unwrap_err()

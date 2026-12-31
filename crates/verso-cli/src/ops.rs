@@ -1,4 +1,4 @@
-//! What the read, comment, suggest, apply, commit, status and log commands do, as
+//! What the new, read, comment, suggest, apply, commit, status and log commands do, as
 //! functions that return data. Nothing here prints or exits: results, and anything the
 //! user should be told along the way ([`Notice`]), go back to the caller. That
 //! lets callers without a terminal use them, such as an MCP server, whose
@@ -78,6 +78,8 @@ pub(crate) enum NoticeKind {
     MalformedAnchor,
     /// The text read has uncommitted changes.
     Uncommitted,
+    /// An operation failed, and something it made could not be removed.
+    Leftover,
 }
 
 /// Shows a [`NoticeKind::Author`] at once, before the write it is about: what
@@ -144,6 +146,8 @@ impl Candidate {
 pub(crate) enum ErrorKind {
     /// The path isn't a verso document.
     NotADocument,
+    /// The document or the file to create is already there.
+    AlreadyExists,
     /// The working copy has uncommitted changes, so text can't be anchored.
     DirtyWorkingCopy,
     /// Another program changed the working copy meanwhile. Trying again may work.
@@ -2881,6 +2885,263 @@ pub(crate) fn unified_diff(old: &str, new: &str, old_label: &str, new_label: &st
         .to_string()
 }
 
+/// What [`new_document`] did.
+#[derive(Debug, Serialize)]
+pub(crate) struct NewDocument {
+    /// The `.md` file, as an absolute path.
+    pub(crate) path: PathBuf,
+    /// The first revision.
+    pub(crate) rev_id: String,
+    /// Whether the file is new too. False if it was there and is now tracked.
+    pub(crate) created: bool,
+    /// Who the revision is by, as shown to people.
+    pub(crate) author: String,
+    /// Another program changed or deleted the file meanwhile, so it isn't as in
+    /// the revision. As in [`Commit`].
+    #[serde(rename = "modified")]
+    pub(crate) changed_meanwhile: bool,
+}
+
+/// Create a document. With `text`, `file` must not exist, and gets that text.
+/// Without, an existing file keeps its text and is tracked from now on, and a
+/// missing one is created empty. `file` may leave out the extension `.md`.
+///
+/// Never replaces a file or a store. If it fails, it leaves neither behind, nor
+/// any directory it made for them.
+pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<NewDocument> {
+    run(|notices| {
+        let (dir, stem) = new_document_place(file)?;
+        let path = dir.join(format!("{stem}.md"));
+        let verso_dir = dir.join(format!(".verso.{stem}"));
+        let md_existed = path.symlink_metadata().is_ok();
+        // Follows symlinks, unlike `md_existed`: a dangling link has no text to adopt.
+        let adopting = path.exists();
+        if verso_dir.exists() {
+            fail!(
+                AlreadyExists,
+                ".verso.{stem}/ already exists in {}",
+                dir.display()
+            );
+        }
+        if text.is_some() && md_existed {
+            fail!(AlreadyExists, "{} already exists", path.display());
+        }
+        let mut made = Made::default();
+        let result = init_document(&dir, &stem, text, by, notices, &mut made);
+        let (store, rev_id, author, undisturbed) = match result {
+            Ok(done) => done,
+            Err(e) => {
+                let mut remove = |path: &Path, result: std::io::Result<()>| {
+                    if let Err(e) = result {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            let path = path.display();
+                            let message =
+                                format!("could not remove {path}: {e}; delete it before retrying");
+                            notices.push(Notice::new(NoticeKind::Leftover, message));
+                        }
+                    }
+                };
+                if made.store {
+                    remove(&verso_dir, fs::remove_dir_all(&verso_dir));
+                }
+                // Not if another command's store has taken it over, or another
+                // program has written to it.
+                if let Some(held) = made.file.filter(|_| !verso_dir.exists()) {
+                    if fs::read(&path).is_ok_and(|now| now == held.as_bytes()) {
+                        remove(&path, fs::remove_file(&path));
+                    }
+                }
+                // Fails for one that has something in it by now, as it should.
+                for dir in made.dirs.iter().rev() {
+                    let _ = fs::remove_dir(dir);
+                }
+                return Err(e);
+            }
+        };
+        record_in_index(&store, notices);
+        Ok(NewDocument {
+            path,
+            rev_id,
+            // A dangling link's target is new too.
+            created: made.file.is_some() || (md_existed && !adopting),
+            author,
+            changed_meanwhile: !undisturbed,
+        })
+    })
+}
+
+/// What [`new_document`] made so far, to be removed if it fails.
+#[derive(Default)]
+struct Made {
+    /// The directories, outermost first. Not those that were there already.
+    dirs: Vec<PathBuf>,
+    /// The store. Not one that another command put there.
+    store: bool,
+    /// The file, with the text that it was last given.
+    file: Option<String>,
+}
+
+/// `fs::create_dir_all`, adding each directory that this call made to `made`.
+fn create_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+    for dir in missing.into_iter().rev() {
+        #[cfg(test)]
+        tests::before_new_dir(dir);
+        match fs::create_dir(dir) {
+            Ok(()) => made.push(dir.to_path_buf()),
+            // Another program was first.
+            Err(_) if dir.is_dir() => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create {}", dir.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The directory, as an absolute path, and the stem of the document that
+/// [`new_document`] is to create at `file`.
+fn new_document_place(file: &Path) -> Result<(PathBuf, String)> {
+    // It would be the name of the current directory.
+    if file.as_os_str().is_empty() {
+        fail!(InvalidInput, "the path is empty");
+    }
+    let file = std::env::current_dir()
+        .context("failed to get current directory")?
+        .join(file);
+    let Some(filename) = file.file_name().and_then(|name| name.to_str()) else {
+        fail!(InvalidInput, "invalid filename: {}", file.display());
+    };
+    if let Some(ext) = Path::new(filename).extension().filter(|ext| *ext != "md") {
+        let ext = ext.to_string_lossy();
+        fail!(InvalidInput, "unsupported file type: .{ext}");
+    }
+    // Without `.md`, it is all stem.
+    let stem = match filename.strip_suffix(".md") {
+        Some(_) => verso_core::store::stem_from_md_filename(filename),
+        None => Some(filename).filter(|name| !name.contains('\\')),
+    };
+    let (Some(stem), Some(dir)) = (stem, file.parent()) else {
+        fail!(InvalidInput, "invalid document name: {filename}");
+    };
+    Ok((without_parent_dirs(dir)?, stem.to_string()))
+}
+
+/// The absolute path `dir` without `..`, which would otherwise need the directory
+/// before it to exist, or be made.
+fn without_parent_dirs(dir: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in dir.components() {
+        if component != std::path::Component::ParentDir {
+            resolved.push(component);
+            continue;
+        }
+        // Its parent is that of what it points to.
+        if resolved.is_symlink() {
+            resolved = resolved
+                .canonicalize()
+                .with_context(|| format!("failed to resolve {}", resolved.display()))?;
+        }
+        resolved.pop();
+    }
+    Ok(resolved)
+}
+
+/// Make the store of [`new_document`] and its first revision. Returns the store,
+/// the revision's ID and author, and whether the file is as recorded.
+fn init_document(
+    dir: &Path,
+    stem: &str,
+    text: Option<&str>,
+    by: By,
+    notices: &mut Vec<Notice>,
+    made: &mut Made,
+) -> Result<(Store, String, String, bool)> {
+    let verso_dir = dir.join(format!(".verso.{stem}"));
+    let path = dir.join(format!("{stem}.md"));
+    create_dirs(dir, &mut made.dirs)?;
+    // `Store::init` would create it too, but could empty one that another program
+    // writes just then.
+    match fs::File::create_new(&path) {
+        Ok(_) => made.file = Some(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to create {}", path.display()));
+        }
+    }
+    if text.is_some() && made.file.is_none() {
+        fail!(AlreadyExists, "{} already exists", path.display());
+    }
+    let store = Store::init(dir, stem).map_err(|e| {
+        // Another command was first.
+        if verso_dir.exists() {
+            Failure::new(ErrorKind::AlreadyExists, format!("{e:#}")).into()
+        } else {
+            e
+        }
+    })?;
+    made.store = true;
+    #[cfg(test)]
+    crate::cli::tests::before_new_locks(&store);
+    let guard = store.lock()?;
+    // Until it was locked, `unpack --force` could replace it.
+    if store.read_head()?.is_some() {
+        made.store = false;
+        fail!(
+            AlreadyExists,
+            "{} was just changed by another command",
+            verso_dir.display()
+        );
+    }
+    let seen = store.read_working_copy()?;
+    if text.is_some() && !seen.is_empty() {
+        fail!(
+            AlreadyExists,
+            "{} was just written by another program",
+            path.display()
+        );
+    }
+    let canonical = canon::canonicalize(text.unwrap_or(&seen));
+    let content_hash = canon::content_hash(&canonical);
+    // By the rules a commit follows (spec §23.3).
+    let (pending_assets, warnings) = collect_commit_assets(&store, &canonical, &[])?;
+    let warnings = warnings.into_iter();
+    notices.extend(warnings.map(|w| Notice::new(NoticeKind::Asset, w)));
+    let (contributor, _, email) = by.register(&store, notices)?;
+    let contributors = store.read_contributors()?;
+    let record = contributors.iter().find(|c| c.id == contributor);
+    let author = record.and_then(format_contributor_record).unwrap_or(email);
+
+    write_commit_asset_blobs(&store, &pending_assets)?;
+    store.store_object(&content_hash, canonical.as_bytes())?;
+
+    let assets: Vec<_> = pending_assets.into_iter().map(|p| p.entry).collect();
+    let message = "Initial revision";
+    let rev_id = Revision::compute_id(&[], &contributor, Some(message), &content_hash, &assets);
+    store.store_revision(&Revision {
+        rev_id: rev_id.clone(),
+        parents: vec![],
+        contributor,
+        message: Some(message.to_string()),
+        content_hash,
+        assets,
+        created_at: now_iso8601(),
+        session: None,
+    })?;
+    let (undisturbed, wrote) = match replace_working_copy_if_different(&store, &seen, &canonical) {
+        Ok(wrote) => (true, wrote),
+        Err(e) if is_working_copy_changed(&e) => (false, false),
+        Err(e) => return Err(e),
+    };
+    // Text that was there by now is another program's, even if it is the same.
+    if wrote && seen.is_empty() && made.file.is_some() {
+        made.file = Some(canonical);
+    }
+    store.write_head(&rev_id)?;
+    drop(guard);
+    Ok((store, rev_id, author, undisturbed))
+}
+
 /// What a commit did.
 #[derive(Debug, Serialize)]
 pub(crate) struct Commit {
@@ -5338,6 +5599,128 @@ pub(crate) mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.kind, kind, "{:#}", error.cause);
         format!("{:#}", error.cause)
+    }
+
+    /// It is kept, and the revision has the text that was asked for.
+    #[test]
+    fn a_file_written_while_its_document_is_created_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.md");
+        let by = By {
+            author: Some("Bot <bot@example.com>"),
+            ..By::default()
+        };
+        let _guard = outside_edit::before_next_write("theirs\n");
+        let new = new_document(&file, Some("ours"), by).unwrap().value;
+        assert!(new.changed_meanwhile);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
+        let store = open(&file).unwrap();
+        let rev = store.read_revision(&new.rev_id).unwrap();
+        assert_eq!(store.read_object(&rev.content_hash).unwrap(), b"ours\n");
+    }
+
+    /// Not even if it is the same text, which it may have been told to write too.
+    #[test]
+    fn a_file_written_just_before_the_store_is_locked_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.md");
+        let by = By {
+            author: Some("Bot <bot@example.com>"),
+            ..By::default()
+        };
+        crate::cli::tests::write_before_new_locks("same\n");
+        let error = new_document(&file, Some("same\n"), by).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "same\n");
+        assert!(!dir.path().join(".verso.new").exists());
+    }
+
+    std::thread_local! {
+        /// A directory that another program makes just before a new document's is.
+        static MAKE_BEFORE_NEW_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_new_dir(dir: &Path) {
+        if MAKE_BEFORE_NEW_DIR.with_borrow(|made| made.as_deref() == Some(dir)) {
+            fs::create_dir(dir).unwrap();
+        }
+    }
+
+    /// Only the directories that it made itself are removed.
+    #[test]
+    fn a_failed_creation_keeps_directories_of_others() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fails once the directories are there.
+        let by = By {
+            author: Some("malformed"),
+            ..By::default()
+        };
+        let archive = dir.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        let file = dir.path().join("scratch/../archive/memo.md");
+        new_document(&file, Some("Hi"), by).unwrap_err();
+        assert!(!dir.path().join("scratch").exists());
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 0);
+
+        MAKE_BEFORE_NEW_DIR.set(Some(dir.path().join("a/theirs")));
+        let file = dir.path().join("a/theirs/ours/memo.md");
+        new_document(&file, Some("Hi"), by).unwrap_err();
+        MAKE_BEFORE_NEW_DIR.set(None);
+        let theirs = dir.path().join("a/theirs");
+        assert_eq!(fs::read_dir(&theirs).unwrap().count(), 0);
+    }
+
+    /// Without `text`, that is adopted, but still not deleted if a later step fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_creation_keeps_text_it_adopted_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new.md");
+        let by = By {
+            author: Some("Bot <bot@example.com>"),
+            ..By::default()
+        };
+        crate::cli::tests::write_before_new_locks("theirs\n");
+        let _guard = outside_edit::before_each_write(|store| {
+            let head = store.verso_dir().join("HEAD");
+            fs::remove_file(&head).unwrap();
+            fs::create_dir_all(head.join("x")).unwrap();
+        });
+        new_document(&file, None, by).unwrap_err();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
+        assert!(!dir.path().join(".verso.new").exists());
+    }
+
+    /// Rolling back doesn't delete what another program wrote.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_creation_keeps_a_file_written_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        // Also the same text as is to be written.
+        for theirs in [Some("theirs\n"), Some("ours\n"), None] {
+            let file = dir.path().join("sub/new.md");
+            let by = By {
+                author: Some("Bot <bot@example.com>"),
+                ..By::default()
+            };
+            // HEAD can't be written over a directory.
+            let _guard = outside_edit::before_each_write(move |store| {
+                let head = store.verso_dir().join("HEAD");
+                fs::remove_file(&head).unwrap();
+                fs::create_dir_all(head.join("x")).unwrap();
+                if let Some(theirs) = theirs {
+                    fs::write(store.working_copy_path(), theirs).unwrap();
+                }
+            });
+            new_document(&file, Some("ours"), by).unwrap_err();
+            assert!(!dir.path().join("sub/.verso.new").exists());
+            if let Some(theirs) = theirs {
+                assert_eq!(fs::read_to_string(&file).unwrap(), theirs);
+                fs::remove_dir_all(dir.path().join("sub")).unwrap();
+            } else {
+                assert!(!dir.path().join("sub").exists());
+            }
+        }
     }
 
     #[test]
