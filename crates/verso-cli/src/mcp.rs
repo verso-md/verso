@@ -1,5 +1,5 @@
-//! `verso mcp`: an MCP server on stdin and stdout, with tools to read, review
-//! and edit documents. It works on files directly, through [`ops`], and doesn't need the
+//! `verso mcp`: an MCP server on stdin and stdout, with tools to create, read,
+//! review and edit documents. It works on files directly, through [`ops`], and doesn't need the
 //! daemon.
 //!
 //! stdout carries only the protocol. What the CLI would tell the user
@@ -48,8 +48,12 @@ const MAX_WAITING_NOTICES: usize = 100;
 /// How long to wait, at the end, for notices to be written.
 const LAST_NOTICES: Duration = Duration::from_secs(5);
 
-const INSTRUCTIONS: &str = "Read, review and edit verso documents: Markdown files with a revision \
-history, comments and suggestions. Call `read` to get a document's blocks, each with a token. Pass \
+const INSTRUCTIONS: &str = "Create, read, review and edit verso documents: Markdown files with a \
+revision history, comments and suggestions. When the user asks for a document to keep or share, \
+such as a memo, plan, spec, proposal or report, write it with `create`, even if they don't mention \
+verso, unless they name another tool or format. Not for answers that belong in the chat, or for a \
+code repo's own files, such as a README. A new document stays on this computer: share or push it \
+only if the user asks. Call `read` to get a document's blocks, each with a token. Pass \
 a block's token as `anchor`, or some of its text as `exact`, to `comment`, `suggest` or `edit`. \
 `suggest` proposes a change for a person to decide on; `edit` changes the document and commits it, \
 and so does `accept`. If a result has `author_warning`, tell the user. Call `guide` with topic `mcp` for more.";
@@ -183,7 +187,7 @@ struct ToolDef {
 enum Effect {
     /// Nothing.
     Reads,
-    /// It adds a comment or suggestion.
+    /// It adds a document, comment or suggestion.
     Adds,
     /// The state of a comment or suggestion, which no tool can change back.
     Decides,
@@ -192,6 +196,20 @@ enum Effect {
 }
 
 const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "create",
+        title: "Create a document",
+        description: "Create a verso document: a Markdown file with a revision history. With \
+            `text`, writes that to a new file. Without, starts tracking the Markdown file that \
+            is already at `path`, keeping its text. Never overwrites: fails if there is already \
+            a document, or with `text`, a file. Makes missing directories. The result has the \
+            absolute `path`: tell the user where the document is. It stays on this machine until \
+            someone runs `verso share` or `verso push`, which is for the user to ask for. If \
+            `modified` is true, another program changed the file meanwhile: `read` it.",
+        effect: Effect::Adds,
+        schema: schema::<CreateArgs>,
+        call: |server, args| server.create(parse(args)?),
+    },
     ToolDef {
         name: "guide",
         title: "Read the verso guide",
@@ -352,6 +370,15 @@ impl ToolDef {
 // ---------------------------------------------------------------------------
 // Arguments
 // ---------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateArgs {
+    /// Path of the .md file: absolute, or relative to the server's working directory. `~` isn't expanded.
+    path: String,
+    /// The whole text of the new document, in Markdown. Leave out to start tracking a file that exists.
+    text: Option<String>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -602,6 +629,32 @@ impl Server {
             let _ = self.notices.try_send(notices);
         }
         result
+    }
+
+    fn create(&self, args: CreateArgs) -> ToolResult {
+        let path = Path::new(&args.path);
+        // As a path, a URL would become directories.
+        if args.path.contains("://") || path.extension().is_none_or(|ext| ext != "md") {
+            return Err(invalid("`path` must be that of a .md file"));
+        }
+        // `~` or `~user` would become a directory of that name.
+        if args.path.starts_with('~') && path.components().count() > 1 {
+            return Err(invalid("`~` isn't expanded: pass an absolute `path`"));
+        }
+        if args
+            .text
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(invalid("`text` is empty"));
+        }
+        // An empty document is hardly what was meant.
+        if args.text.is_none() && !path.exists() {
+            let message = format!("there is no file at {}: pass its `text`", path.display());
+            return Err(invalid(message));
+        }
+        let by = self.identity.by();
+        reply(&self.finish(ops::new_document(path, args.text.as_deref(), by))?)
     }
 
     fn read(&self, args: ReadArgs) -> ToolResult {
@@ -999,6 +1052,11 @@ impl ToolError {
                      suggestion and `suggest` again."
                 }
             },
+            ErrorKind::AlreadyExists => {
+                "Nothing was changed. If it is a document, use `read` and `edit`. If it is a file \
+                 that isn't one yet, call `create` without `text` to track it, or pass another \
+                 `path`. If a document's .md file is gone, ask the user to restore it."
+            }
             ErrorKind::NoAuthor => {
                 "The user can also start the server with `--author \"Name <email>\"`."
             }

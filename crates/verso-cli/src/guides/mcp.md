@@ -1,4 +1,4 @@
-# mcp: read, review and edit from an AI app
+# mcp: create, read, review and edit from an AI app
 
 `verso mcp` is an MCP server on stdin and stdout, for AI apps that can't run
 commands. The app starts it; add it to the app's MCP config:
@@ -15,6 +15,7 @@ An app that can run commands can use the `verso` command line instead.
 
 ## Tools
 
+- `create`: create a document with its text, or start tracking a Markdown file
 - `read`: the document's blocks, each with a token
 - `comment`: comment on a block, some text or the whole document, or reply
 - `suggest`: suggest a replacement or a deletion
@@ -33,10 +34,30 @@ revision (`?rev=<id>`, with at least the first 8 characters of the ID), that has
 to be HEAD. `read` returns the file's current text even then: `modified: true`
 means that it has uncommitted changes, which aren't in that revision.
 
-Only `edit` and `accept` change the document's text. These two, `reject` and
+For `create`, `path` can't be a URL.
+
+Only `edit` and `accept` change the text of a document. These two, `reject` and
 `resolve` are marked as destructive, as they do more than add something, and the
 tools that change nothing as read-only, so that the app can ask before it runs
 them.
+
+## Creating a document
+
+When the user asks for something to keep or share, such as a memo, plan, spec or
+report, make it a document, unless they name another tool or format. An answer
+that belongs in the chat isn't one, and nor are a code repo's own files.
+
+- New: `create` with the whole `text`, and a `path` that ends in `.md`. Missing
+  directories are made. If the user didn't say where, choose a sensible place,
+  and tell them the `path` in the result.
+- From a Markdown file that is there already: `create` with its `path` only. It
+  keeps its text; only details such as trailing spaces are normalized.
+
+`create` never overwrites a file or a document. The first revision is by the same
+author as other changes. If it fails, nothing is left behind.
+
+A new document stays on this computer. Sharing it is for the user to decide:
+suggest `verso share doc.md` only if they want others to see it.
 
 ## Reviewing a document
 
@@ -115,8 +136,13 @@ are any, with their tokens.
   comment already resolved.
 - `stale_anchor`, `orphaned_anchor`: the text that the suggestion replaces has
   changed since. Reject it, and suggest again if it still applies.
-- `not_a_document`: the file isn't tracked by verso. The user can run
-  `verso new doc.md` on it. For a share URL: there is no copy on this machine.
+- `already_exists`: there is a document, or a file, where `create` was to make
+  one. Use `edit` to change a document. To track a file, leave out `text`. If the
+  document's `.md` file is gone, the user has to restore it.
+- `no_author`: nobody is configured as the author. The user can set `user.name`
+  and `user.email` in git, or add `--author` as below.
+- `not_a_document`: the file isn't tracked by verso. If the user wants it to be,
+  call `create` with its `path` only. For a share URL: there is no copy on this machine.
   The user can run `verso pull <url>`.
 - `busy`, `working_copy_changed`: another program was using the document. Try
   again.

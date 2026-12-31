@@ -61,7 +61,7 @@ Has only the queries so far. It must not depend on `verso-cli`: servers in other
 - `src/sync.rs` — Syncs one document with its remote, safely enough to run unattended
 - `src/sync_line.rs` — The `Sync:` line of `verso status`: why background sync is held back, in the words of the home page
 - `src/watch.rs` — One file watcher shared by all documents and browser tabs
-- `src/ops.rs` — What the read, comment, suggest, apply, commit, status and log commands do, as functions that return data and typed errors; `cli.rs` prints the result
+- `src/ops.rs` — What the new, read, comment, suggest, apply, commit, status and log commands do, as functions that return data and typed errors; `cli.rs` prints the result
 - `src/mcp.rs` — `verso mcp`: the MCP server on stdin and stdout, with tools that call `ops.rs`
 - `src/catalog.rs` — What the daemon knows about each indexed document (state, counts, recent activity) and the events when it changes
 - `src/search/` — Full-text search index over local working copies (Markdown chunker, manifest, Tantivy index), a disposable cache in `~/.verso/search/`; `address.rs` finds a document by its ID or URL; `command.rs` is the `verso search` command
