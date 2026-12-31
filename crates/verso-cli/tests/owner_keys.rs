@@ -690,6 +690,8 @@ fn a_file_with_a_lost_reply_is_told_its_link() {
     server.state().is_deletion_lost = true;
     let out = user.fails(&by_link);
     assert!(out.contains("again to find out"), "{out}");
+    let out = user.fails(&unshare);
+    assert!(out.contains("already deleted from the server"), "{out}");
     let out = user.ok(&by_link);
     assert!(out.contains(&format!("{link} had already been")), "{out}");
     assert!(server.state().docs.is_empty());
@@ -816,9 +818,12 @@ fn a_document_of_another_remote_is_not_passed_over() {
         }
         let ids: Vec<String> = server.state().docs.keys().cloned().collect();
         let out = user.fails(&["unshare", "doc.md", "--yes"]);
+        // It was shared as each of them, and has the keys.
         for id in &ids {
-            assert!(out.contains(&format!("{}/d/{id}", server.url)), "{out}");
+            let command = format!("verso unshare '{}/d/{id}'", server.url);
+            assert!(out.contains(&command), "{out}");
         }
+        assert!(!out.contains("settings also name"), "{out}");
         assert_eq!(server.state().docs.len(), ids.len());
         user.ok(&["unshare", "doc.md", "--remote", "work", "--yes"]);
         assert_eq!(server.state().docs.len(), ids.len() - 1);
@@ -856,6 +861,23 @@ fn share_finds_a_document_whose_deletion_failed() {
     assert_eq!(server.only_doc(), id);
     user.ok(&["unshare", "doc.md", "--yes"]);
     assert!(server.state().docs.is_empty());
+}
+
+/// A folder from somebody else can name any document.
+#[test]
+fn a_document_that_only_a_remote_names_is_listed_apart() {
+    let (server, user) = (Server::new(), User::with_doc());
+    user.share(&server);
+    let link = format!("{}/d/{}", server.url, server.only_doc());
+    user.ok(&["new", "report.md"]);
+    user.ok(&["remote", "report.md", "add", "work", &link]);
+    let out = user.fails(&["unshare", "report.md", "--yes"]);
+    assert!(
+        out.contains("settings also name") && out.contains(&link),
+        "{out}"
+    );
+    assert!(!out.contains("was shared before"), "{out}");
+    server.only_doc();
 }
 
 /// Its config can come from somebody else.

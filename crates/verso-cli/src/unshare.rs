@@ -180,9 +180,9 @@ fn share_link(url: &str, doc_id: &str) -> String {
 
 /// The error if the remote `name` of `store` has no document, as `no_remote` says.
 /// The reply to `verso share` may have been lost, or the remote removed. So it has
-/// a command for each document that this very copy is known to be shared as. Which
-/// one the user means can't be told, also if there is only one: the last share may
-/// have left no trace.
+/// a command for each document that this very copy is known to be shared as, and
+/// the links that only its remotes name. Which one the user means can't be told,
+/// also if there is only one: the last share may have left no trace.
 async fn nothing_deleted(
     store: &Store,
     name: &str,
@@ -195,13 +195,15 @@ async fn nothing_deleted(
         local_id: local_id.as_deref(),
     };
     let head = store.read_head()?.unwrap_or_default();
-    let (mut links, mut notes, mut is_pending) = (Vec::new(), Vec::new(), false);
+    let (mut links, mut notes) = (Vec::new(), Vec::new());
+    let (mut is_pending, mut is_deleted) = (false, false);
     for saved in owner_keys::not_deleted()? {
         if copy.is_of(&saved) {
             is_pending |= saved.doc_id.is_none();
             match document_with(&saved).await {
                 Ok(Some(doc_id)) => links.push(share_link(&saved.url, &doc_id)),
                 Ok(None) => {}
+                Err(e) if e.is::<DocumentDeleted>() => is_deleted = true,
                 Err(e) => {
                     let e = e.context("could not find out what this file was shared as");
                     notes.push(format!("{:#}", redirected_hint(e)));
@@ -216,29 +218,52 @@ async fn nothing_deleted(
             notes.extend(cli::share_of_another_copy(&saved.url, &saved.key).await);
         }
     }
+    links.sort();
+    links.dedup();
+    // The config can come from somebody else, and name a document that was shared
+    // from another file.
+    let mut only_named = Vec::new();
     for remote in store.read_config()?.remotes.into_values() {
         // Not a misleading URL, which can come from somebody else.
         let is_valid = cli::validate_server_url(&remote.url, "remote").is_ok();
         if is_valid && !remote.doc_id.is_empty() {
-            links.push(share_link(&remote.url, &remote.doc_id));
+            only_named.push(share_link(&remote.url, &remote.doc_id));
         }
     }
-    links.sort();
-    links.dedup();
+    only_named.retain(|link| !links.contains(link));
+    only_named.sort();
+    only_named.dedup();
     for note in &notes {
         eprintln!("note: {note}");
     }
-    let command = |link: &String| cli::verso_command(&["unshare"], &[link], cfg!(windows));
-    let commands: Vec<_> = links.iter().map(command).collect();
-    Ok(if !commands.is_empty() {
+    let mut listed = String::new();
+    if !links.is_empty() {
+        listed += "\n  It was shared before, though. To delete what it was shared as, run:";
+        for link in &links {
+            listed += "\n    ";
+            listed += &cli::verso_command(&["unshare"], &[link], cfg!(windows));
+        }
+    }
+    if !only_named.is_empty() {
+        listed += "\n  This file's settings also name the following, which may have been \
+                   shared from another file. To delete one, run `verso unshare` with its link:";
+        for link in &only_named {
+            listed += "\n    ";
+            listed += link;
+        }
+    }
+    Ok(if !listed.is_empty() {
+        let name = printable(name);
         anyhow::anyhow!(
-            "nothing was deleted: the file has no remote '{}' with a document. It was shared \
-             before, though. To delete what it was shared as, run:\n  {}",
-            printable(name),
-            commands.join("\n  ")
+            "nothing was deleted: the file has no remote '{name}' with a document.{listed}"
         )
     } else if !notes.is_empty() {
         anyhow::anyhow!("nothing was deleted; see above")
+    } else if is_deleted {
+        anyhow::anyhow!(
+            "nothing to delete: the document from the earlier `verso share` of this file was \
+             already deleted from the server"
+        )
     } else if is_pending {
         anyhow::anyhow!(
             "nothing to delete: the server has no document from the earlier `verso share` of this \
@@ -250,7 +275,7 @@ async fn nothing_deleted(
 }
 
 /// The ID of the document of `saved`, which the server is asked for if it isn't
-/// saved. `None` if there is none.
+/// saved. `None` if there is none, and [`DocumentDeleted`] if there was one.
 async fn document_with(saved: &Saved) -> Result<Option<String>> {
     if saved.doc_id.is_some() {
         return Ok(saved.doc_id.clone());
@@ -259,10 +284,7 @@ async fn document_with(saved: &Saved) -> Result<Option<String>> {
     if !owner_keys::is_supported(&url).await? {
         bail!("the server doesn't have owner keys any more");
     }
-    match owner_keys::document_of(&url, &saved.key).await {
-        Err(e) if e.is::<DocumentDeleted>() => Ok(None),
-        answer => answer,
-    }
+    owner_keys::document_of(&url, &saved.key).await
 }
 
 pub(crate) async fn run(target: &str, remote: Option<&str>, yes: bool, quiet: bool) -> Result<()> {
