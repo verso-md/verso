@@ -5431,8 +5431,9 @@ async fn serve_spa(
 
     // The UI's own files, such as the icon, aren't the document, whatever
     // `Accept` says. `index.html` is the document's page, so it negotiates.
-    let file = uri.path().trim_start_matches('/');
-    if file != "index.html" && UI_DIST.get_file(file).is_some() {
+    // Not `get_file`, which also finds `index.html` as `index.html/`.
+    let name = uri.path().trim_start_matches('/');
+    if name != "index.html" && UI_DIST.files().any(|f| f.path().as_os_str() == name) {
         return serve_spa_files(uri).await;
     }
 
@@ -6503,8 +6504,10 @@ mod tests {
         init_doc(&root);
 
         let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
-        let router = build_router(DocRegistry::single(store));
-        let get = |path: &str, accept: Option<&str>| {
+        let single = build_router(DocRegistry::single(store));
+        let folder = DocRegistry::new(discover_folder(&root).unwrap(), ServeScope::Folder);
+        let folder = build_router(folder);
+        let get = |router: &Router, path: &str, accept: Option<&str>| {
             let mut request = Request::get(path);
             if let Some(accept) = accept {
                 request = request.header("Accept", accept);
@@ -6521,29 +6524,32 @@ mod tests {
         };
 
         let icon = UI_DIST.get_file("favicon.svg").unwrap().contents();
-        for accept in [
-            Some("image/svg+xml,image/*,*/*;q=0.8"),
-            None,
-            Some("text/html"),
-            Some("application/json"),
-            Some("text/markdown"),
-        ] {
-            let (content_type, body) = get("/favicon.svg", accept).await;
-            assert_eq!(content_type, "image/svg+xml", "Accept: {accept:?}");
-            assert_eq!(body, icon, "Accept: {accept:?}");
-        }
+        for router in [&single, &folder] {
+            for accept in [
+                Some("image/svg+xml,image/*,*/*;q=0.8"),
+                None,
+                Some("text/html"),
+                Some("application/json"),
+                Some("text/markdown"),
+            ] {
+                let (content_type, body) = get(router, "/favicon.svg", accept).await;
+                assert_eq!(content_type, "image/svg+xml", "Accept: {accept:?}");
+                assert_eq!(body, icon, "Accept: {accept:?}");
+            }
 
-        // The page itself still depends on `Accept`.
-        for (accept, expected) in [
-            (None, "text/markdown"),
-            (Some("application/json"), "application/json"),
-            (Some("text/html"), "text/html"),
-        ] {
-            let (content_type, _) = get("/index.html", accept).await;
-            assert!(
-                content_type.starts_with(expected),
-                "Accept: {accept:?}, got: {content_type}"
-            );
+            // The page itself still depends on `Accept`.
+            for (path, accept, expected) in [
+                ("/index.html", None, "text/markdown"),
+                ("/index.html", Some("application/json"), "application/json"),
+                ("/index.html", Some("text/html"), "text/html"),
+                ("/index.html/", None, "text/markdown"),
+            ] {
+                let (content_type, _) = get(router, path, accept).await;
+                assert!(
+                    content_type.starts_with(expected),
+                    "{path}, Accept: {accept:?}, got: {content_type}"
+                );
+            }
         }
 
         fs::remove_dir_all(&root).unwrap();
