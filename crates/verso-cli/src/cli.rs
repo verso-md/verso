@@ -7463,6 +7463,34 @@ pub(crate) fn accept_pulled_records(
     Ok([remote_comments_arr, remote_suggestions_arr].concat())
 }
 
+/// Store the new ones of `incoming` with the state they have in the revision that their
+/// anchor is for: attached (spec §14.10). If the pull can't move HEAD, they are only
+/// re-anchored later, and nothing tells then that the remote's state was for other revisions.
+/// Those for the remote's HEAD, or whose text isn't in their revision, keep their state.
+fn forget_later_states(
+    store: &Store,
+    incoming: &mut [serde_json::Value],
+    remote_head: &str,
+) -> Result<()> {
+    let known = store.read_comments()?;
+    let known: HashSet<&str> = known.iter().filter_map(|r| r["id"].as_str()).collect();
+    for record in incoming {
+        let is_known = record["id"].as_str().is_some_and(|id| known.contains(id));
+        let is_attached = matches!(record["anchor_state"].as_str(), None | Some("attached"));
+        let rev = record["anchor"]["rev"].as_str();
+        let Some(rev) = rev.filter(|rev| !is_known && !is_attached && *rev != remote_head) else {
+            continue;
+        };
+        let text = store
+            .read_revision(rev)
+            .and_then(|rev| read_revision_text(store, &rev));
+        if text.is_ok_and(|text| verso_core::follow::has_known_start(record, &text)) {
+            record["anchor_state"] = "attached".into();
+        }
+    }
+    Ok(())
+}
+
 async fn pull_from_remote_inner(
     store: &Store,
     remote_name: &str,
@@ -7483,7 +7511,8 @@ async fn pull_from_remote_inner(
             .context("missing head")?;
 
         store_pulled_revisions(store, &result)?;
-        let annotations = accept_pulled_records(store, &result, None)?;
+        let mut annotations = accept_pulled_records(store, &result, None)?;
+        forget_later_states(store, &mut annotations, server_head)?;
 
         // Sync comments and suggestions from server
         let new_records = append_merged_annotations(store, &annotations)?;
@@ -18331,7 +18360,7 @@ pub(crate) mod tests {
 
         store.write_head(&rev_a).unwrap();
         store.overwrite_working_copy(&content_a).unwrap();
-        fs::write(&comments_path, comments_a).unwrap();
+        fs::write(&comments_path, &comments_a).unwrap();
         let contributors = store.read_contributors().unwrap();
         mock_pull_remote(
             &store,
@@ -18344,6 +18373,42 @@ pub(crate) mod tests {
         let outcome = pull_from_remote(&store, "origin").await.unwrap();
         assert!(matches!(outcome, PullOutcome::FastForwarded { .. }));
         assert_eq!(store.read_comments().unwrap(), one_by_one);
+
+        // The comment comes as stale, from a server that only re-anchored it to the last of its
+        // revisions. The pull can't move HEAD, so it is the next commit that re-anchors it.
+        store.write_head(&rev_a).unwrap();
+        fs::write(&comments_path, "").unwrap();
+        let theirs = "The cost is 20 dollars now.\n\nTheirs.\n";
+        store.overwrite_working_copy(theirs).unwrap();
+        cmd_commit(doc.clone(), Some("theirs"), true).unwrap();
+        let rev_d = store.read_head().unwrap().unwrap();
+        let d = store.read_revision(&rev_d).unwrap();
+        store.write_head(&rev_c).unwrap();
+        store
+            .overwrite_working_copy("The cost was 20 euros now.\n")
+            .unwrap();
+        let mut stale: serde_json::Value = serde_json::from_slice(&comments_a).unwrap();
+        stale["anchor_state"] = "stale".into();
+        mock_pull_remote(
+            &store,
+            serde_json::json!({
+                "head": rev_d, "comments": [stale], "suggestions": [],
+                "objects": [{
+                    "revisionData": d.to_storage_format(),
+                    "contentBlob": base64::engine::general_purpose::STANDARD.encode(theirs),
+                }],
+                "contributors": store.read_contributors().unwrap(),
+            }),
+        )
+        .await;
+        let outcome = pull_from_remote(&store, "origin").await.unwrap();
+        assert!(matches!(outcome, PullOutcome::Diverged { .. }));
+        store
+            .overwrite_working_copy("The cost was 20 euros now.\n\nMine.\n")
+            .unwrap();
+        cmd_commit(doc, Some("mine"), true).unwrap();
+        let comments = store.read_comments().unwrap();
+        assert_eq!(comments[0]["anchor_state"], "attached", "{comments:?}");
 
         fs::remove_dir_all(&dir).unwrap();
     }

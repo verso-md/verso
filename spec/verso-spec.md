@@ -1454,7 +1454,7 @@ The start isn't known if HEAD doesn't descend from `A.rev`, if that revision isn
 
 A revision whose content isn't available is left out. One whose parents aren't known is on no chain, so if that leaves no chain from `A.rev`, the start isn't known either.
 
-Implementations MAY skip work that doesn't change the result. In particular, if an annotation was re-anchored to an earlier HEAD as this section says, and that is on its chain, they can go on from there with the stored anchor and state. So for a commit, whose only parent is the HEAD before, one step is enough.
+Implementations MAY skip work that doesn't change the result. In particular, if an annotation was re-anchored to an earlier HEAD as this section says, and that is on its chain, they can go on from there with the stored anchor and state. So for a commit, whose only parent is the HEAD before, one step is enough. They MAY do the same for an annotation that they re-anchored to that HEAD by the rules before this section was added (2026-12-31).
 
 Conformance cases are in `spec/fixtures/reanchor.json`, under `historyCases`.
 

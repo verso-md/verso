@@ -210,6 +210,13 @@ pub fn follow(
         .collect()
 }
 
+/// Whether it is known where to start with the open comment or suggestion `record`: `text`, that
+/// of the revision its anchor is for, has the anchored text there. It is attached there then,
+/// whatever state is stored.
+pub fn has_known_start(record: &Value, text: &str) -> bool {
+    open_anchor(record).is_some_and(|anchor| NewText::new(text).holds(&anchor))
+}
+
 /// Re-anchor `record` to `new`, the text of `rev`. Whether that changed anything.
 fn step(record: &mut Value, new: &NewText, rev: &str) -> bool {
     let anchor = open_anchor(record).filter(|anchor| anchor.rev != rev);
