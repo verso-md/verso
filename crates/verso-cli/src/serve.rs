@@ -5465,6 +5465,14 @@ async fn serve_spa(
         return Redirect::to("/home").into_response();
     }
 
+    // The UI's own files, such as the icon, aren't the document, whatever
+    // `Accept` says. `index.html` is the document's page, so it negotiates.
+    // Not `get_file`, which also finds `index.html` as `index.html/`.
+    let name = uri.path().trim_start_matches('/');
+    if name != "index.html" && UI_DIST.files().any(|f| f.path().as_os_str() == name) {
+        return serve_spa_files(uri).await;
+    }
+
     // Content negotiation for the default document: single-document mode, or
     // a served directory of documents at `/`. A `--workspace` tree has no one
     // document to stand for, and its documents negotiate under /d/.
@@ -6520,6 +6528,67 @@ mod tests {
             "URL pins format; expected markdown, got: {}",
             ct
         );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_ui_files_are_not_negotiated() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        init_doc(&root);
+
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let single = build_router(DocRegistry::single(store));
+        let folder = DocRegistry::new(discover_folder(&root).unwrap(), ServeScope::Folder);
+        let folder = build_router(folder);
+        let get = |router: &Router, path: &str, accept: Option<&str>| {
+            let mut request = Request::get(path);
+            if let Some(accept) = accept {
+                request = request.header("Accept", accept);
+            }
+            let request = request.body(axum::body::Body::empty()).unwrap();
+            let router = router.clone();
+            async move {
+                let resp = router.oneshot(request).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let content_type = resp.headers()["content-type"].to_str().unwrap().to_string();
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (content_type, body)
+            }
+        };
+
+        let icon = UI_DIST.get_file("favicon.svg").unwrap().contents();
+        for router in [&single, &folder] {
+            for accept in [
+                Some("image/svg+xml,image/*,*/*;q=0.8"),
+                None,
+                Some("text/html"),
+                Some("application/json"),
+                Some("text/markdown"),
+            ] {
+                let (content_type, body) = get(router, "/favicon.svg", accept).await;
+                assert_eq!(content_type, "image/svg+xml", "Accept: {accept:?}");
+                assert_eq!(body, icon, "Accept: {accept:?}");
+            }
+
+            // The page itself still depends on `Accept`.
+            for (path, accept, expected) in [
+                ("/index.html", None, "text/markdown"),
+                ("/index.html", Some("application/json"), "application/json"),
+                ("/index.html", Some("text/html"), "text/html"),
+                ("/index.html/", None, "text/markdown"),
+            ] {
+                let (content_type, _) = get(router, path, accept).await;
+                assert!(
+                    content_type.starts_with(expected),
+                    "{path}, Accept: {accept:?}, got: {content_type}"
+                );
+            }
+        }
 
         fs::remove_dir_all(&root).unwrap();
     }
