@@ -139,10 +139,15 @@ fn anchors_after_several_revisions_match_shared_fixture() {
         let state = c["expected"]["state"].as_str().unwrap();
         expected["anchor_state"] = state.to_lowercase().into();
 
+        // It doesn't matter which HEAD there was before, since the record is new.
         let records = std::slice::from_ref(&record);
-        let mut updates = follow(records, None, (head, &head_text), parents, content);
-        assert_eq!(updates.is_empty(), expected == record, "{id}");
-        let now = updates.pop().map_or(record, |(updated, _)| updated);
-        assert_eq!(now, expected, "{id}");
+        let old_heads = revisions.iter().map(|r| r["rev"].as_str());
+        for old_head in old_heads.chain([None]) {
+            let head = (head, head_text.as_str());
+            let mut updates = follow(records, old_head, |_| true, head, parents, content);
+            assert_eq!(updates.is_empty(), expected == record, "{id}, {old_head:?}");
+            let now = updates.pop().map_or(record.clone(), |(updated, _)| updated);
+            assert_eq!(now, expected, "{id}, {old_head:?}");
+        }
     }
 }

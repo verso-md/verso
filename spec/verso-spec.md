@@ -1452,7 +1452,7 @@ There is no limit on the number of revisions.
 
 The start isn't known if HEAD doesn't descend from `A.rev`, if that revision isn't available, or if its content doesn't have the anchored text at `[A.start, A.end)`. It has it if the text there is `A.exact` after both are passed through `normalize_ws` (Section 14.2b), or if its plain text is, compared as in Section 14.9 (**Repeated text**). Then, the annotation MUST be re-anchored with the stored state: if it was already re-anchored to an earlier HEAD that the new one descends from, to each revision on the chain from there, and otherwise to the new HEAD only.
 
-A revision whose content isn't available is left out.
+A revision whose content isn't available is left out. One whose parents aren't known is on no chain, so if that leaves no chain from `A.rev`, the start isn't known either.
 
 Implementations MAY skip work that doesn't change the result. In particular, if an annotation was re-anchored to an earlier HEAD as this section says, and that is on its chain, they can go on from there with the stored anchor and state. So for a commit, whose only parent is the HEAD before, one step is enough.
 
@@ -1460,6 +1460,8 @@ Conformance cases are in `spec/fixtures/reanchor.json`, under `historyCases`.
 
 > **Rationale.**
 > Each step compares one revision with the one before it, as when it was committed. So copies with the same history agree about an annotation, whether they got the revisions one by one or together, if there are no merges between the revision it was made on and HEAD. If only the last revision counted, small edits on both sides of a text would count together, and a comment would be STALE in one copy and ATTACHED in another.
+>
+> Copies can also differ if the start isn't known. For example, a comment made on uncommitted changes names the revision before them. The copy where it was made follows it from there step by step, and one that gets it later with several revisions only has HEAD to compare it with.
 >
 > An anchor is only stored where it is ATTACHED (Section 14.9), or where the annotation was made. So its `rev` says where to start, and that its state was ATTACHED there. The stored state can be for a later revision, or from an implementation that skipped some.
 >

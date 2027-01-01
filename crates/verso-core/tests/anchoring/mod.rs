@@ -30,6 +30,7 @@ fn pull(record: &Value, texts: &[String]) -> Value {
     let updates = follow(
         std::slice::from_ref(record),
         Some("rev0"),
+        |_| false,
         (&format!("rev{last}"), &texts[last]),
         |id| {
             Some(

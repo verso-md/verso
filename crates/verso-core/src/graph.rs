@@ -165,10 +165,12 @@ impl Chains {
                 parents(&id)
             };
             is_bounded &= is_stop || found.as_ref().is_some_and(|ids| !ids.is_empty());
-            let Some(found) = found else {
+            let Some(mut found) = found else {
                 missing.insert(id);
                 continue;
             };
+            found.sort();
+            found.dedup();
             for parent in &found {
                 *children.entry(parent.clone()).or_default() += 1;
             }

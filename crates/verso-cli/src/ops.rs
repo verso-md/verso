@@ -3254,7 +3254,7 @@ fn commit_text(
     );
     let rev = Revision {
         rev_id: rev_id.clone(),
-        parents: vec![head],
+        parents: vec![head.clone()],
         contributor: contributor_id,
         message: message.map(|s| s.to_string()),
         content_hash,
@@ -3267,9 +3267,11 @@ fn commit_text(
     store.write_head(&rev_id)?;
 
     // Re-anchor comments and suggestions to the new revision
-    let anchor_changes = reanchor(store, canonical, &rev_id, notices).with_context(|| {
-        format!("committed as {rev_id}, but could not re-anchor comments and suggestions")
-    })?;
+    let new_head = (rev_id.as_str(), canonical);
+    let anchor_changes = reanchor(store, Some(&head), &HashSet::new(), new_head, notices)
+        .with_context(|| {
+            format!("committed as {rev_id}, but could not re-anchor comments and suggestions")
+        })?;
 
     Ok(Commit {
         committed: true,
@@ -4179,47 +4181,34 @@ pub(crate) fn anchor_notices(changes: &[AnchorChange], when: ChangeTime) -> Vec<
     notices
 }
 
-/// Re-anchor all active comments and pending suggestions to a new revision, whose only
-/// parent is the HEAD they were re-anchored to before. Returns those that became stale or
-/// orphaned, for [`anchor_notices`].
+/// Re-anchor all active comments and pending suggestions to `head`, whose text is `content`,
+/// through the revisions on the way from `old_head`, the HEAD before, if there was one (spec
+/// §14.10). It can be `head`, if only some of the records are new. `new` has the IDs of those
+/// that came with the revisions, and that can be for any of them. Returns those that became
+/// stale or orphaned, for [`anchor_notices`].
 pub(crate) fn reanchor(
     store: &Store,
-    content: &str,
-    rev_id: &str,
-    notices: &mut Vec<Notice>,
-) -> Result<Vec<AnchorChange>> {
-    let (records, changes) = reanchored(store.read_comments()?, content, rev_id, notices);
-    append_reanchored(store, &records)?;
-    Ok(changes)
-}
-
-/// [`reanchor`], for a HEAD that came with a pull, a merge or a sync: to each revision on
-/// the way from `old_head`, if there was one, to `head`, whose text is `content` (spec
-/// §14.10). Comments and suggestions that came along can be for any revision. `old_head` can
-/// be `head`, if only they are new.
-pub(crate) fn reanchor_on_the_way(
-    store: &Store,
     old_head: Option<&str>,
+    new: &HashSet<String>,
     (head, content): (&str, &str),
     notices: &mut Vec<Notice>,
 ) -> Result<Vec<AnchorChange>> {
     let (records, changes) = reanchored_by(store.read_comments()?, notices, |comments| {
+        let is_new = |record: &serde_json::Value| {
+            let id = record["id"].as_str();
+            id.is_none_or(|id| new.contains(id))
+        };
         let parents = |id: &str| Some(store.read_revision(id).ok()?.parents);
         let text = |id: &str| {
             let rev = store.read_revision(id).ok()?;
             String::from_utf8(store.read_object(&rev.content_hash).ok()?).ok()
         };
-        follow(comments, old_head, (head, content), parents, text)
+        follow(comments, old_head, is_new, (head, content), parents, text)
     });
-    append_reanchored(store, &records)?;
-    Ok(changes)
-}
-
-fn append_reanchored(store: &Store, records: &[serde_json::Value]) -> Result<()> {
-    for record in records {
+    for record in &records {
         store.append_comment(&to_storage_json(record))?;
     }
-    Ok(())
+    Ok(changes)
 }
 
 /// In place of a revision ID, to re-anchor to text that isn't committed.

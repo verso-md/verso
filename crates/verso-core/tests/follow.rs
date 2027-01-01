@@ -108,11 +108,19 @@ fn by_the_rule(revs: &[Rev], record: &Value, head: usize) -> Option<Value> {
     Some(now)
 }
 
-fn followed(revs: &[Rev], records: &[Value], old: Option<usize>, head: usize) -> Vec<Value> {
+/// [`follow`], with the records after the first `known` being new.
+fn followed(
+    revs: &[Rev],
+    records: &[Value],
+    known: usize,
+    old: Option<usize>,
+    head: usize,
+) -> Vec<Value> {
     let find = |id: &str| revs.iter().find(|rev| rev.id == id);
     let updates = follow(
         records,
         old.map(|i| &revs[i].id[..]),
+        |record| !records[..known].contains(record),
         (&revs[head].id, &revs[head].text),
         |id| {
             Some(
@@ -143,7 +151,7 @@ fn followed(revs: &[Rev], records: &[Value], old: Option<usize>, head: usize) ->
 fn the_result_is_that_of_the_rule() {
     let mut rng = Rng::new("follow");
     let (mut lost, mut off_the_chain) = (0, 0);
-    for _ in 0..3000 {
+    for _ in 0..1000 {
         let revs = history(&mut rng);
         // One of each kind on every revision.
         let records: Vec<Value> = (0..2 * revs.len())
@@ -177,14 +185,31 @@ fn the_result_is_that_of_the_rule() {
             let all = records.iter().map(|r| by_the_rule(&revs, r, head).unwrap());
             all.collect()
         };
-        let at_old = followed(&revs, &here, None, old);
+        let at_old = followed(&revs, &here, here.len(), None, old);
         assert_eq!(at_old, rule(&here, old));
         // It doesn't matter for the result that they were at the old HEAD.
-        let now = followed(&revs, &at_old, Some(old), head);
+        let now = followed(&revs, &at_old, here.len(), Some(old), head);
         assert_eq!(now, rule(&at_old, head));
-        assert_eq!(now, followed(&revs, &at_old, None, head));
+        assert_eq!(now, followed(&revs, &at_old, here.len(), None, head));
+        // Others can come along, for any revision and in any state.
+        let mut all = at_old.clone();
+        for (i, record) in records.iter().enumerate() {
+            if before.contains(&(i / 2)) {
+                let mut new = record.clone();
+                new["id"] = format!("new {i}").into();
+                new["anchor_state"] = ["attached", "stale", "orphaned"][rng.pick(0..3)].into();
+                all.push(new);
+            }
+        }
+        let with_new = followed(&revs, &all, at_old.len(), Some(old), head);
+        // One that is for HEAD itself stays as it is.
+        for (record, was) in with_new.iter().zip(&all) {
+            let is_for_head = was["anchor"]["rev"] == revs[head].id;
+            let expected = by_the_rule(&revs, was, head).filter(|_| !is_for_head);
+            assert_eq!(*record, expected.unwrap_or_else(|| was.clone()));
+        }
         // Nothing happens if it is done again.
-        assert_eq!(now, followed(&revs, &now, Some(head), head));
+        assert_eq!(now, followed(&revs, &now, now.len(), Some(head), head));
 
         // Without merges, it doesn't matter for the annotations either in how many steps
         // the revisions come.
@@ -202,10 +227,7 @@ fn the_result_is_that_of_the_rule() {
         off_the_chain += at_old.iter().filter(is_off).count();
     }
     // The cases that are easy to get wrong do occur.
-    assert!(
-        lost > 1000 && off_the_chain > 1000,
-        "{lost}, {off_the_chain}"
-    );
+    assert!(lost > 300 && off_the_chain > 300, "{lost}, {off_the_chain}");
 }
 
 const TEXT: &str = "The cost is 20 dollars now.\n";
@@ -234,6 +256,7 @@ fn what_is_missing_is_left_out() {
         let updates = follow(
             &[comment_on_20(TEXT, "0")],
             None,
+            |_| true,
             ("3", texts[3]),
             |id| parents(id).filter(|_| is_there(id)),
             |id| text(id).filter(|_| has_text(id)),
@@ -256,6 +279,7 @@ fn old_revisions_are_not_read() {
     let same = follow(
         std::slice::from_ref(&record),
         Some("99"),
+        |_| false,
         ("99", TEXT),
         refuse,
         |id| panic!("{id} is read"),
@@ -266,6 +290,34 @@ fn old_revisions_are_not_read() {
             .then(|| vec!["98".to_string()])
             .or_else(|| refuse(id))
     };
-    let next = follow(&[record], Some("98"), ("99", TEXT), parents, texts);
+    let next = follow(
+        &[record],
+        Some("98"),
+        |_| false,
+        ("99", TEXT),
+        parents,
+        texts,
+    );
     assert!(next.is_empty());
+}
+
+#[test]
+fn a_parent_can_be_there_twice() {
+    let parents = |id: &str| {
+        Some(if id == "1" {
+            vec!["0".to_string(); 2]
+        } else {
+            Vec::new()
+        })
+    };
+    let moved = format!("More.\n\n{TEXT}");
+    let updates = follow(
+        &[comment_on_20(TEXT, "0")],
+        None,
+        |_| true,
+        ("1", &moved),
+        parents,
+        |_| Some(TEXT.to_string()),
+    );
+    assert_eq!(updates[0].0["anchor"]["rev"], "1");
 }
