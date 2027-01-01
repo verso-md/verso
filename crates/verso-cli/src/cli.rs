@@ -16,6 +16,7 @@ use crate::ops::{
     format_contributor_record, replace_working_copy, resolve_asset_file, write_commit_asset_blobs,
     AnchorState, AnchorTarget, LogEntry, Notice, NoticeKind,
 };
+use crate::owner_keys::{self, OwnerKey, Saved};
 use crate::remote_api::{self, Operation};
 use crate::search::{self, command::SearchArgs};
 use crate::serve;
@@ -202,13 +203,14 @@ pub(crate) fn is_verso_url(s: &str) -> bool {
 /// using it as a filename or path component.
 pub(crate) fn parse_verso_url(url: &str) -> Result<(String, String, Option<String>)> {
     let parts = split_verso_url(url)?;
+    reject_misleading_url(&parts.0, "the URL")?;
     validate_doc_id(&parts.1)?;
     Ok(parts)
 }
 
 /// Reject a document ID that no server may assign (protocol §3.1). IDs go
 /// into share links and file names as they are.
-fn validate_doc_id(doc_id: &str) -> Result<()> {
+pub(crate) fn validate_doc_id(doc_id: &str) -> Result<()> {
     let valid = !doc_id.is_empty()
         && doc_id
             .chars()
@@ -647,6 +649,27 @@ enum Command {
         /// Publish to the default server (default_server, else https://vso.pub)
         /// without asking for confirmation. Required when stdin is not a terminal and
         /// no server is given explicitly.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Share without an owner key, the secret in ~/.verso/owner-keys.jsonl
+        /// that `verso unshare` needs. Nobody can delete the document from the
+        /// server with verso then, not even you.
+        #[arg(long)]
+        no_owner_key: bool,
+    },
+    /// Delete a document that you shared from its server
+    ///
+    /// Your file and its history stay. So do the copies that other people have
+    /// pulled. This needs the document's owner key, which `verso share` saved in
+    /// ~/.verso/owner-keys.jsonl on the computer it was shared from.
+    Unshare {
+        /// Path to the .md file, or the document's share URL (https://...)
+        target: String,
+        /// Remote name (default: origin). Not with a URL.
+        #[arg(long)]
+        remote: Option<String>,
+        /// Delete without asking for confirmation. Required when stdin is not a
+        /// terminal.
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -1365,11 +1388,25 @@ pub async fn run(cli: Cli) -> Result<()> {
             server,
             remote,
             yes,
+            no_owner_key,
         } => {
             let effective_server = share_server_override(url, server)?;
             validate_remote_name(&remote, "--remote", REMOTE_FLAG_URL_HINT)?;
-            cmd_share(file, effective_server, &remote, yes, cli.quiet).await
+            cmd_share(
+                file,
+                effective_server,
+                &remote,
+                yes,
+                !no_owner_key,
+                cli.quiet,
+            )
+            .await
         }
+        Command::Unshare {
+            target,
+            remote,
+            yes,
+        } => crate::unshare::run(&target, remote.as_deref(), yes, cli.quiet).await,
         Command::Push { file, remote } => cmd_server_push(file, remote, cli.quiet).await,
         Command::Pull {
             target,
@@ -5388,6 +5425,153 @@ impl std::fmt::Display for NotFastForward {
 
 impl std::error::Error for NotFastForward {}
 
+/// The document was deleted from the server (`DOCUMENT_DELETED`, protocol §3.6).
+#[derive(Debug)]
+pub(crate) struct DocumentDeleted;
+
+impl std::fmt::Display for DocumentDeleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the document was deleted from its server, so it doesn't sync any more. \
+             Copies on this machine and their history are kept",
+        )
+    }
+}
+
+impl std::error::Error for DocumentDeleted {}
+
+/// The server refused an owner key (protocol §3.2).
+#[derive(Debug)]
+pub(crate) struct OwnerKeyRefused {
+    /// `OwnerKeyRejected` or `OwnerKeyInUse`.
+    pub(crate) code: ErrorCode,
+    message: String,
+}
+
+impl std::fmt::Display for OwnerKeyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OwnerKeyRefused {}
+
+/// The server is full, the document is, or there were too many requests. Nothing
+/// was done (protocol §3.4). Has the server's message.
+#[derive(Debug)]
+pub(crate) struct LimitReached(String);
+
+impl std::fmt::Display for LimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LimitReached {}
+
+/// The server redirected a request that isn't sent anywhere else, as it has an
+/// owner key or decides whether to send one.
+#[derive(Debug)]
+pub(crate) struct Redirected(reqwest::StatusCode);
+
+impl std::fmt::Display for Redirected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.0;
+        write!(
+            f,
+            "the server redirects to another address ({status}), but an owner key is only sent \
+             to the address it was made for"
+        )
+    }
+}
+
+impl std::error::Error for Redirected {}
+
+/// Say how to share after [`Redirected`]. Other errors stay as they are.
+fn redirected_share_hint(e: anyhow::Error) -> anyhow::Error {
+    if !e.is::<Redirected>() {
+        return e;
+    }
+    anyhow::anyhow!("{e:#}. Share the document on the address it redirects to")
+}
+
+/// Any other error in a server's answer.
+#[derive(Debug)]
+pub(crate) struct ServerError {
+    text: String,
+    /// The messages of the GraphQL errors, except those with a code of ours. Only
+    /// from an answer with status 200 or 400, as anything can write the others.
+    pub(crate) messages: Vec<String>,
+    /// Whether an error names a place in the answer, so that the server had
+    /// accepted the request and began to run it.
+    pub(crate) is_at_a_path: bool,
+}
+
+impl ServerError {
+    fn new(text: String, errors: &[serde_json::Value]) -> Self {
+        let uncoded = errors.iter().filter(|e| ErrorCode::of(e).is_none());
+        let messages = uncoded.filter_map(|e| Some(e.get("message")?.as_str()?.to_string()));
+        ServerError {
+            text,
+            messages: messages.collect(),
+            is_at_a_path: errors
+                .iter()
+                .any(|e| e.get("path").is_some_and(|p| !p.is_null())),
+        }
+    }
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+/// How to go on with the document at `file` after [`DocumentDeleted`]. Other
+/// errors stay as they are.
+fn deleted_hint(e: anyhow::Error, file: &Path, remote: &str) -> anyhow::Error {
+    if !e.is::<DocumentDeleted>() {
+        return e;
+    }
+    let file = printable(&file.to_string_lossy());
+    let remove = verso_command(&["remote"], &[&file, "remove", remote], cfg!(windows));
+    anyhow::anyhow!(
+        "{DocumentDeleted}\n  hint: to share it again as a new document, run `{remove}`, then `{}`",
+        share_remote_hint(&file, remote, cfg!(windows))
+    )
+}
+
+/// [`graphql_post`] for the document `doc_id` on the server `url`. If the server
+/// says that it was deleted, that is recorded, so the daemon leaves it alone.
+async fn document_post(
+    url: &str,
+    doc_id: &str,
+    operation: Operation,
+    variables: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let result = graphql_post(&graphql_url(url), operation, variables).await;
+    if result.as_ref().is_err_and(|e| e.is::<DocumentDeleted>()) {
+        note_deleted(url, doc_id);
+    }
+    result
+}
+
+/// Record that the document `doc_id` was deleted from the server `url`.
+pub(crate) fn note_deleted(url: &str, doc_id: &str) {
+    if let Err(e) = run_blocking_sync(|| consent::note_deleted(url, doc_id)) {
+        warn_once(format!(
+            "could not record that the document was deleted from its server: {e:#}"
+        ));
+    }
+}
+
+/// The GraphQL endpoint of the server `url`.
+pub(crate) fn graphql_url(url: &str) -> String {
+    format!("{}/graphql", url.trim_end_matches('/'))
+}
+
 /// Send `operation` to the sync server whose GraphQL endpoint is `url`, and
 /// return the response's `data`.
 pub(crate) async fn graphql_post(
@@ -5399,7 +5583,20 @@ pub(crate) async fn graphql_post(
     if let Err(e) = crate::remote_api::check::request(operation.text(), &variables) {
         panic!("request doesn't match spec/sync.graphql: {e}\n{operation:?}\n{variables}");
     }
-    let client = http_client()?;
+    // Only the server that the user chose may get a secret, so no redirects, and
+    // it must not come back in an error message, which can end up in a log. Nor
+    // may another server say whether that one has owner keys.
+    let secret = owner_keys::in_variables(&variables);
+    let is_for_keys = secret.is_some() || operation == remote_api::GET_FEATURES;
+    if is_for_keys && is_exposed(url) {
+        warn_once(format!(
+            "the connection to {} isn't encrypted. Anyone on the way there can read the \
+             document's owner key and delete the document with it, or have it shared without a \
+             key; use https if the server has it",
+            url_without_userinfo(url).unwrap_or_default()
+        ));
+    }
+    let client = http_client(!is_for_keys)?;
     let body = serde_json::json!({
         "query": operation.text(),
         "variables": variables,
@@ -5413,12 +5610,34 @@ pub(crate) async fn graphql_post(
 
     let status = resp.status();
     let text = resp.text().await.context("failed to read response")?;
-
-    if !status.is_success() {
-        bail!("server returned {}: {}", status, text);
+    if is_for_keys && status.is_redirection() {
+        return Err(Redirected(status).into());
+    }
+    let mut json = serde_json::from_str::<serde_json::Value>(&text);
+    if let Some(key) = secret {
+        if let Ok(json) = &mut json {
+            owner_keys::redact_answer(json, key);
+        }
     }
 
-    let json: serde_json::Value = serde_json::from_str(&text).context("invalid JSON response")?;
+    if !status.is_success() {
+        let errors = json.ok().filter(|_| status.as_u16() == 400);
+        let errors = errors.as_ref().and_then(|j| j["errors"].as_array());
+        if let Some(e) = errors.and_then(|errors| owner_key_error(errors)) {
+            return Err(e);
+        }
+        // The text could have the key in some other encoding.
+        let text = match secret {
+            Some(_) => format!(
+                "server returned {status} (its answer isn't shown, as it can repeat the \
+                 document's owner key)"
+            ),
+            None => format!("server returned {status}: {text}"),
+        };
+        return Err(ServerError::new(text, errors.map_or(&[], Vec::as_slice)).into());
+    }
+
+    let json = json.context("invalid JSON response")?;
 
     if let Some(errors) = json.get("errors") {
         if let Some(arr) = errors.as_array() {
@@ -5437,7 +5656,7 @@ pub(crate) async fn graphql_post(
                     )
                 }) {
                     let msg = full.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                    bail!("{}", msg);
+                    return Err(LimitReached(msg.to_string()).into());
                 }
                 if let Some(e) = arr
                     .iter()
@@ -5449,15 +5668,14 @@ pub(crate) async fn graphql_post(
                     }
                     .into());
                 }
-                let msgs: Vec<&str> = arr
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                    .collect();
-                let message = format!("server error: {}", msgs.join("; "));
+                if let Some(e) = owner_key_error(arr) {
+                    return Err(e);
+                }
+                let message = server_error_text(arr);
                 if arr.iter().any(NotFastForward::matches) {
                     return Err(NotFastForward { message }.into());
                 }
-                bail!(message);
+                return Err(ServerError::new(message, arr).into());
             }
         }
     }
@@ -5465,14 +5683,37 @@ pub(crate) async fn graphql_post(
     json.get("data").cloned().context("no 'data' in response")
 }
 
+fn server_error_text(errors: &[serde_json::Value]) -> String {
+    let messages = errors.iter().filter_map(|e| e.get("message")?.as_str());
+    format!("server error: {}", messages.collect::<Vec<_>>().join("; "))
+}
+
+/// The error for a code of protocol §3.6, if one of `errors` has one. A server
+/// can send these with HTTP status 200 or 400.
+fn owner_key_error(errors: &[serde_json::Value]) -> Option<anyhow::Error> {
+    let has_code = |code| errors.iter().any(|e| ErrorCode::of(e) == Some(code));
+    if has_code(ErrorCode::DocumentDeleted) {
+        return Some(DocumentDeleted.into());
+    }
+    let codes = [ErrorCode::OwnerKeyRejected, ErrorCode::OwnerKeyInUse];
+    let code = codes.into_iter().find(|code| has_code(*code))?;
+    let message = server_error_text(errors);
+    Some(OwnerKeyRefused { code, message }.into())
+}
+
 /// Build the HTTP client for talking to a verso server.
 ///
 /// reqwest is compiled with `rustls-no-provider` (see verso-cli/Cargo.toml),
 /// so a rustls crypto provider must be installed before the first client is
 /// built. `install_default` fails harmlessly if one is already installed.
-fn http_client() -> Result<reqwest::Client> {
+fn http_client(follow_redirects: bool) -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let redirects = match follow_redirects {
+        true => reqwest::redirect::Policy::default(),
+        false => reqwest::redirect::Policy::none(),
+    };
     reqwest::Client::builder()
+        .redirect(redirects)
         // A server that stops answering fails the request instead of
         // holding it (and, in the daemon, the document's sync) forever.
         // Inactivity, not total time, so large transfers still finish.
@@ -5625,10 +5866,53 @@ pub(crate) fn same_server_url(a: &str, b: &str) -> bool {
     }
 }
 
-/// Reject a server URL with a query string or fragment. The GraphQL
+/// The server base URL `url` as requests to it are sent, but without a user name
+/// and password, and without a `/` at the end. `None` if it can't be parsed.
+///
+/// Parsed, not cut out of the text, for showing or saving which server gets a
+/// secret: that has to be the one that is contacted.
+pub(crate) fn url_without_userinfo(url: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(url.trim()).ok()?;
+    url.host_str()?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Whether others on the network can read what is sent to `url`: it isn't https,
+/// and not on this machine.
+fn is_exposed(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_local = host == "localhost"
+        || host.ends_with(".localhost")
+        || (host.parse::<std::net::IpAddr>()).is_ok_and(|ip| ip.to_canonical().is_loopback());
+    url.scheme() == "http" && !is_local
+}
+
+/// Reject a URL whose server isn't the one it seems to be. For URL parsers, `\`
+/// ends the host as `/` does, so `https://a\@b` is on `a`, and they leave out
+/// line breaks and tabs. `label` names where the URL came from.
+fn reject_misleading_url(url: &str, label: &str) -> Result<()> {
+    let what = match (url.contains('\\'), url.contains(char::is_control)) {
+        (true, _) => "a backslash",
+        (_, true) => "a control character",
+        _ => return Ok(()),
+    };
+    bail!(
+        "invalid server URL '{}' for {label}: it contains {what}",
+        crate::serve::redact_url_userinfo(url).escape_debug()
+    )
+}
+
+/// Reject a server URL that is misleading, or has a query string or fragment. The GraphQL
 /// endpoint is built as `<server>/graphql`, so `https://host?x=1` would
 /// become `https://host?x=1/graphql`. `label` names where the URL came from.
-fn validate_server_url(url: &str, label: &str) -> Result<()> {
+pub(crate) fn validate_server_url(url: &str, label: &str) -> Result<()> {
+    reject_misleading_url(url, label)?;
     let what = match (url.contains('?'), url.contains('#')) {
         (true, true) => "a query string and a fragment",
         (true, false) => "a query string",
@@ -5657,6 +5941,9 @@ fn share_server_override(
         (Some(u), None) => {
             // Users often paste this form from a browser, so say how to fix it.
             validate_server_url(&u, "the URL argument").map_err(|e| {
+                if !u.contains(['?', '#']) {
+                    return e;
+                }
                 anyhow::anyhow!(
                     "{}; if you pasted a share link, drop the `?` or `#` and everything after it",
                     e
@@ -5934,6 +6221,7 @@ async fn cmd_share(
     server: Option<(String, ServerSource)>,
     remote_name: &str,
     yes: bool,
+    owner_key: bool,
     quiet: bool,
 ) -> Result<()> {
     use std::io::IsTerminal;
@@ -5947,6 +6235,7 @@ async fn cmd_share(
         user_config: &load_user_config,
         remote_name,
         yes,
+        owner_key,
         env_server: env_server.as_deref(),
         is_tty,
         quiet,
@@ -5977,6 +6266,8 @@ struct ShareOpts<'a> {
     user_config: UserConfigLoader<'a>,
     remote_name: &'a str,
     yes: bool,
+    /// Whether to share with an owner key, if the server has them.
+    owner_key: bool,
     env_server: Option<&'a str>,
     is_tty: bool,
     quiet: bool,
@@ -5994,6 +6285,7 @@ async fn cmd_share_inner(
         user_config,
         remote_name,
         yes,
+        owner_key,
         env_server,
         is_tty,
         quiet,
@@ -6050,7 +6342,24 @@ async fn cmd_share_inner(
         eprintln!("Server: {}", resolved);
     }
     let server_url = resolved.url;
-    let graphql_url = format!("{}/graphql", server_url.trim_end_matches('/'));
+    let graphql_url = graphql_url(&server_url);
+
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let key = prepare_owner_key(&store, &server_url, &head, &name, owner_key).await?;
+    if let ShareKey::Used(key, doc_id) = key {
+        if !quiet {
+            eprintln!(
+                "note: an earlier `verso share` had created the document, but the server's \
+                 answer never arrived. Using that document"
+            );
+        }
+        save_shared(&store, remote_name, &server_url, &doc_id, Some(&key))?;
+        return cmd_server_push(file, Some(remote_name.to_string()), quiet).await;
+    }
+    let key = match key {
+        ShareKey::New(key) => Some(key),
+        _ => None,
+    };
 
     // Collect all revisions (new doc, so no stop_at)
     let objects = collect_revision_objects(&store, &head, None)?;
@@ -6064,7 +6373,7 @@ async fn cmd_share_inner(
     let assets = collect_asset_blobs(&store, &objects, true, &Default::default())?;
     let contributors = contributors_to_send(&store)?;
 
-    let input = serde_json::json!({
+    let mut input = serde_json::json!({
         "initialHead": head,
         "objects": objects,
         "comments": comments,
@@ -6072,41 +6381,46 @@ async fn cmd_share_inner(
         "assetBlobs": assets,
         "contributors": contributors,
     });
+    if let Some(key) = &key {
+        input["ownerKey"] = key.expose().into();
+    }
     let variables = serde_json::json!({ "input": input });
 
-    let data = graphql_post(&graphql_url, remote_api::CREATE_DOCUMENT, variables).await?;
-    let result = data
-        .get("createDocument")
-        .context("missing createDocument in response")?;
-    let doc_id = result
-        .get("id")
-        .and_then(|v| v.as_str())
-        .context("missing id in response")?;
+    let answer = graphql_post(&graphql_url, remote_api::CREATE_DOCUMENT, variables).await;
+    let created = answer.and_then(|data| {
+        let result = data
+            .get("createDocument")
+            .context("missing createDocument in response")?;
+        let id = result.get("id").and_then(|v| v.as_str());
+        let id = id.context("missing id in response")?.to_string();
+        Ok((result.clone(), id))
+    });
+    let (result, doc_id) = created
+        .map_err(|e| match is_surely_not_created(&e) {
+            true => e,
+            false => maybe_created_hint(e, &file, remote_name, key.is_some()),
+        })
+        .map_err(|e| match e.downcast_ref::<OwnerKeyRefused>() {
+            Some(refused) if refused.code == ErrorCode::OwnerKeyInUse => anyhow::anyhow!(
+                "an earlier `verso share` of this document has just arrived at the server; \
+                 run it again to use that document"
+            ),
+            _ => redirected_share_hint(e),
+        })?;
+    let (result, doc_id) = (&result, doc_id.as_str());
     validate_doc_id(doc_id).with_context(|| {
         format!(
-            "{server_url} created the document, but with an ID that can't be used; \
-             running `verso share` again would create another copy there"
+            "{server_url} created the document, but with an ID that can't be used; {}",
+            match key {
+                Some(_) =>
+                    "`verso share` would only find it again, except with --no-owner-key, \
+                            which creates another copy there",
+                None => "running `verso share` again would create another copy there",
+            }
         )
     })?;
 
-    // Save remote config
-    write_remote(
-        &store,
-        remote_name,
-        &verso_core::store::RemoteConfig {
-            url: server_url.clone(),
-            doc_id: doc_id.to_string(),
-            ..Default::default()
-        },
-    )?;
-
-    index::upsert(
-        &store.root.join(format!("{}.md", store.stem)),
-        &store.stem,
-        Some(doc_id),
-        Some(&server_url),
-    );
-    note_shared(&server_url, doc_id);
+    save_shared(&store, remote_name, &server_url, doc_id, key.as_ref())?;
 
     let stem = file.file_stem().and_then(|s| s.to_str());
     let url = share_url(&server_url, doc_id, stem);
@@ -6119,9 +6433,253 @@ async fn cmd_share_inner(
         )
     })?;
 
+    if key.is_none() && owner_key {
+        // Also with `--quiet`: what the user would expect isn't so.
+        eprintln!(
+            "warning: this server doesn't have owner keys, so `verso unshare` can't delete the \
+             document from it"
+        );
+    }
     if !quiet {
         print!("{}", format_first_share_result(&url, &file, remote_name));
+        if key.is_some() {
+            let unshare = unshare_command(&file, remote_name);
+            let unshare = unshare.unwrap_or_else(|| "verso unshare".to_string());
+            eprintln!(
+                "note: you can delete it from the server with `{unshare}`. The key for that is in \
+                 {}; nobody can recover it if you lose it",
+                owner_keys::display_path()
+            );
+        }
     }
+    Ok(())
+}
+
+/// Whether `createDocument` failed with `e` before the server can have stored
+/// the document: it couldn't be reached, or clearly refused the request.
+fn is_surely_not_created(e: &anyhow::Error) -> bool {
+    let is_refused = |e: &ServerError| !e.messages.is_empty() && !e.is_at_a_path;
+    e.is::<OwnerKeyRefused>()
+        || e.is::<LimitReached>()
+        || e.is::<Redirected>()
+        || e.downcast_ref().is_some_and(is_refused)
+        || (e.downcast_ref::<reqwest::Error>()).is_some_and(|e| e.is_connect() || e.is_builder())
+}
+
+/// Say that `file` may have been shared although the reply was lost. The user
+/// doesn't know its link, but the owner key finds it. Without one, nothing does.
+fn maybe_created_hint(
+    e: anyhow::Error,
+    file: &Path,
+    remote_name: &str,
+    has_key: bool,
+) -> anyhow::Error {
+    let what = "the document may be on the server all the same, where whoever has its link can \
+                read it";
+    if !has_key {
+        return anyhow::anyhow!(
+            "{e:#}\n  hint: {what}. It has no owner key, so verso can neither find its link nor \
+             delete it, and sharing again makes another document"
+        );
+    }
+    // The remote has no document, so this only shows the link.
+    let unshare = unshare_command(file, remote_name);
+    let unshare = unshare.map(|command| format!(", or `{command}` to see how to delete it"));
+    let unshare = unshare.unwrap_or_default();
+    anyhow::anyhow!(
+        "{e:#}\n  hint: {what}. Run the same `verso share` again to find it and get its \
+         link{unshare}. Do that before you move the file"
+    )
+}
+
+/// The command that deletes what `file` is shared as with the remote `remote_name`.
+/// `None` if they have characters that a terminal acts on: these can neither be
+/// shown as they are, nor changed.
+fn unshare_command(file: &Path, remote_name: &str) -> Option<String> {
+    let file = file.to_string_lossy();
+    if [&file, remote_name]
+        .iter()
+        .any(|text| text.contains(crate::terminal::is_control))
+    {
+        return None;
+    }
+    let remote = format!("--remote={}", quote_for_shell(remote_name, cfg!(windows)));
+    let words = ["unshare", &remote];
+    let count = if remote_name == "origin" { 1 } else { 2 };
+    Some(verso_command(&words[..count], &[&file], cfg!(windows)))
+}
+
+/// The owner key for a document that is about to be created on a server.
+enum ShareKey {
+    /// The server doesn't have owner keys, or the user doesn't want one.
+    None,
+    /// Saved already.
+    New(OwnerKey),
+    /// The document exists: its ID is all that was missing.
+    Used(OwnerKey, String),
+}
+
+/// Find or make the owner key to share the file `name`, whose HEAD is `head`, on
+/// the server `url` with, and save it. Without `is_wanted`, only looks whether an
+/// earlier `verso share` had arrived.
+async fn prepare_owner_key(
+    store: &Store,
+    url: &str,
+    head: &str,
+    name: &str,
+    is_wanted: bool,
+) -> Result<ShareKey> {
+    // Also adds a document that isn't in the index yet.
+    let copy = index::register(&[(store.working_copy_path(), store.stem.clone())]);
+    let local_id = copy.ok().and_then(|mut e| e.pop()).map(|e| e.local_id);
+    let copy = owner_keys::Copy {
+        store,
+        name,
+        local_id: local_id.as_deref(),
+    };
+    let earlier = find_earlier_share(&copy, url, head, is_wanted).await;
+    if !is_wanted {
+        return Ok(match earlier {
+            Ok(Some(ShareKey::Used(key, doc_id))) => ShareKey::Used(key, doc_id),
+            Ok(_) => ShareKey::None,
+            Err(e) => {
+                eprintln!(
+                    "warning: could not find out whether an earlier `verso share` had created the \
+                     document: {e:#}\n  If it had, this makes another copy on the server"
+                );
+                ShareKey::None
+            }
+        });
+    }
+    let hint = "nothing was shared\n  hint: to share all the same, with no way to delete the \
+                document from the server later, pass --no-owner-key";
+    let earlier = earlier.map_err(redirected_share_hint);
+    match earlier.map_err(|e| anyhow::anyhow!("{e:#}; {hint}"))? {
+        None => Ok(ShareKey::None),
+        Some(ShareKey::None) => {
+            let key = owner_keys::create(url, head, &copy).map_err(|e| {
+                anyhow::anyhow!("could not save the document's owner key: {e:#}; {hint}")
+            })?;
+            Ok(ShareKey::New(key))
+        }
+        Some(found) => Ok(found),
+    }
+}
+
+/// Look for a key that was sent before without an answer, so that the document
+/// isn't created twice (protocol §3.6). Only one for this very `copy`: another
+/// with the same history must not be linked to its document, and pushed there.
+/// `ShareKey::New` is one that no document has. `None` if the server doesn't have
+/// owner keys, which it is asked if there is a key to send, or if `is_wanted` says
+/// that there will be.
+async fn find_earlier_share(
+    copy: &owner_keys::Copy<'_>,
+    url: &str,
+    head: &str,
+    is_wanted: bool,
+) -> Result<Option<ShareKey>> {
+    let (mut earlier, mut of_others) = (Vec::new(), Vec::new());
+    for sent in owner_keys::unmatched(url)? {
+        if has_shared_revision(copy.store, &sent, head)? {
+            match copy.is_of(&sent) {
+                true => earlier.push(sent.key),
+                false => of_others.push(sent.key),
+            }
+        }
+    }
+    if earlier.is_empty() && of_others.is_empty() && !is_wanted {
+        return Ok(Some(ShareKey::None));
+    }
+    let graphql_url = graphql_url(url);
+    if !owner_keys::is_supported(&graphql_url).await? {
+        return Ok(None);
+    }
+    let mut found = ShareKey::None;
+    for key in earlier {
+        match owner_keys::document_of(&graphql_url, &key).await {
+            Ok(Some(doc_id)) => return Ok(Some(ShareKey::Used(key, doc_id))),
+            Ok(None) => found = ShareKey::New(key),
+            Err(e) if e.is::<DocumentDeleted>() => {
+                eprintln!(
+                    "note: an earlier `verso share` had created the document, but it was deleted \
+                     from the server since. This shares it as a new document"
+                );
+                owner_keys::note_deleted(&key)?;
+            }
+            Err(e) => return Err(e.context("could not ask the server about an earlier share")),
+        }
+    }
+    for key in of_others {
+        if let Some(note) = share_of_another_copy(url, &key).await {
+            eprintln!("note: {note}\n  This makes a new document there");
+        }
+    }
+    Ok(Some(found))
+}
+
+/// Whether the history of `head` has the revision that was shared with `sent`.
+pub(crate) fn has_shared_revision(store: &Store, sent: &Saved, head: &str) -> Result<bool> {
+    let initial_head = sent.initial_head.as_deref();
+    initial_head.map_or(Ok(false), |initial| is_ancestor(store, initial, head))
+}
+
+/// Where the document is that another copy was shared as with `key`, whose reply
+/// was lost, and how to delete it: only the key can still tell. `None` if there is
+/// none. The key's entry stays without the ID, or that copy, if it still exists,
+/// wouldn't find its document. Only for a server with owner keys.
+pub(crate) async fn share_of_another_copy(url: &str, key: &OwnerKey) -> Option<String> {
+    let what = "another copy of this document, or this one before it was moved or restored, was \
+                shared without an answer from the server";
+    match owner_keys::document_of(&graphql_url(url), key).await {
+        Ok(Some(doc_id)) => {
+            let link = share_url(
+                &url_without_userinfo(url).unwrap_or_default(),
+                &doc_id,
+                None,
+            );
+            let unshare = verso_command(&["unshare"], &[&link], cfg!(windows));
+            let text = format!("{what}. It is at {link}\n  To delete that one, run `{unshare}`");
+            Some(text)
+        }
+        Ok(None) => None,
+        Err(e) if e.is::<DocumentDeleted>() => None,
+        Err(e) => Some(format!("{what}. Could not find out where it is: {e:#}")),
+    }
+}
+
+/// Record that `store` is now shared as the document `doc_id` on the server
+/// `url`, and that `key` is the document's.
+fn save_shared(
+    store: &Store,
+    remote_name: &str,
+    url: &str,
+    doc_id: &str,
+    key: Option<&OwnerKey>,
+) -> Result<()> {
+    // First: until the key has the document's ID, sharing again finds the
+    // document by the key.
+    write_remote(
+        store,
+        remote_name,
+        &verso_core::store::RemoteConfig {
+            url: url.to_string(),
+            doc_id: doc_id.to_string(),
+            ..Default::default()
+        },
+    )?;
+    if let Some(Err(e)) = key.map(|key| owner_keys::set_document(key, doc_id)) {
+        eprintln!(
+            "warning: could not save which document the owner key is for: {e:#}\n  The key itself \
+             is saved, and `verso unshare` will ask the server for the document"
+        );
+    }
+    index::upsert(
+        &store.working_copy_path(),
+        &store.stem,
+        Some(doc_id),
+        Some(url),
+    );
+    note_shared(url, doc_id);
     Ok(())
 }
 
@@ -6228,12 +6786,20 @@ pub(crate) fn file_and_remote<'a>(file: &'a str, remote: &'a str) -> Vec<&'a str
 
 /// Quote `arg` as one word for POSIX `sh` (via `shell_quote`) or, with
 /// `windows`, PowerShell. PowerShell also takes a single-quoted string
-/// literally, but writes an embedded `'` as `''`, and reads a bare leading
-/// `@` as splatting, so those arguments are quoted too.
+/// literally, but writes an embedded `'` as `''`, where curly single quotes count
+/// as `'` too. It reads a bare leading `@` as splatting, so those arguments are
+/// quoted too.
 pub(crate) fn quote_for_shell(arg: &str, windows: bool) -> String {
     let quoted = shell_quote(arg);
     if windows && (quoted.starts_with('\'') || arg.starts_with('@')) {
-        format!("'{}'", arg.replace('\'', "''"))
+        let mut text = String::new();
+        for c in arg.chars() {
+            text.push(c);
+            if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                text.push(c);
+            }
+        }
+        format!("'{text}'")
     } else {
         quoted
     }
@@ -6278,8 +6844,7 @@ pub(crate) async fn push_to_remote(store: &Store, remote_name: &str) -> Result<P
         return Err(push_missing_doc_id_error(store, remote_name, &remote.url).into());
     }
 
-    let graphql_url = format!("{}/graphql", remote.url.trim_end_matches('/'));
-    let server_head = query_server_head(&graphql_url, doc_id).await?;
+    let server_head = query_server_head(&remote.url, doc_id).await?;
     push_from_server_head(store, remote_name, &remote, server_head, false, || Ok(())).await
 }
 
@@ -6307,7 +6872,6 @@ pub(crate) async fn push_from_server_head(
     may_push: impl FnOnce() -> Result<()>,
 ) -> Result<PushToRemoteResult> {
     let doc_id = &remote.doc_id;
-    let graphql_url = format!("{}/graphql", remote.url.trim_end_matches('/'));
 
     // Collect the push snapshot under a single store lock, then release it
     // before performing the push HTTP request.
@@ -6369,7 +6933,7 @@ pub(crate) async fn push_from_server_head(
         }
     });
 
-    let data = graphql_post(&graphql_url, remote_api::PUSH, variables).await?;
+    let data = document_post(&remote.url, doc_id, remote_api::PUSH, variables).await?;
     let result = data.get("push").context("missing push in response")?;
     check_returned_head(
         result,
@@ -6404,7 +6968,7 @@ fn push_rejection_hint(
     windows: bool,
 ) -> anyhow::Error {
     if !e.is::<NotFastForward>() {
-        return e;
+        return deleted_hint(e, file, remote);
     }
     let msg = format!("{e:#}");
     let file = file.display().to_string();
@@ -6430,9 +6994,9 @@ fn push_rejection_hint(
     )
 }
 
-async fn query_server_head(graphql_url: &str, doc_id: &str) -> Result<Option<String>> {
+pub(crate) async fn query_server_head(url: &str, doc_id: &str) -> Result<Option<String>> {
     let variables = serde_json::json!({ "id": doc_id });
-    let data = graphql_post(graphql_url, remote_api::GET_DOCUMENT, variables).await?;
+    let data = document_post(url, doc_id, remote_api::GET_DOCUMENT, variables).await?;
     Ok(data
         .get("document")
         .and_then(|d| d.get("head"))
@@ -6595,17 +7159,14 @@ fn batch_assets(
 /// landing partway doesn't change what they return.
 async fn pull_in_batches(
     store: &Store,
-    graphql_url: &str,
+    remote: &verso_core::store::RemoteConfig,
     variables: serde_json::Value,
     scope: &AssetsMode,
     limit: u64,
 ) -> Result<serde_json::Value> {
-    let data = graphql_post(
-        graphql_url,
-        remote_api::PULL_WITHOUT_BLOBS,
-        variables.clone(),
-    )
-    .await?;
+    let post =
+        |operation, variables| document_post(&remote.url, &remote.doc_id, operation, variables);
+    let data = post(remote_api::PULL_WITHOUT_BLOBS, variables.clone()).await?;
     let head = data["pull"]["head"].as_str().context("missing head")?;
 
     // Save the revisions, then list the blobs `scope` selects from them.
@@ -6640,7 +7201,7 @@ async fn pull_in_batches(
                 "assetsScope": "all",
             }
         });
-        let part = match graphql_post(graphql_url, remote_api::PULL_BLOBS, vars).await {
+        let part = match post(remote_api::PULL_BLOBS, vars).await {
             Ok(part) => part,
             // The recorded sizes were too small.
             Err(e) if e.is::<PullTooLarge>() && batch.len() > 1 => {
@@ -6748,7 +7309,6 @@ pub(crate) async fn fetch_pull(
         Ok((remote, head_opt, have, have_asset_hashes))
     })?;
     let doc_id = &remote.doc_id;
-    let graphql_url = format!("{}/graphql", remote.url.trim_end_matches('/'));
     let variables = serde_json::json!({
         "id": doc_id,
         "input": {
@@ -6765,9 +7325,10 @@ pub(crate) async fn fetch_pull(
         }
     });
 
-    let mut data = match graphql_post(&graphql_url, remote_api::PULL, variables.clone()).await {
+    let answer = document_post(&remote.url, doc_id, remote_api::PULL, variables.clone());
+    let mut data = match answer.await {
         Err(e) => match e.downcast_ref::<PullTooLarge>().and_then(|t| t.limit) {
-            Some(limit) => pull_in_batches(store, &graphql_url, variables, scope, limit).await?,
+            Some(limit) => pull_in_batches(store, &remote, variables, scope, limit).await?,
             None => return Err(e),
         },
         Ok(data) => data,
@@ -7169,7 +7730,9 @@ async fn cmd_server_pull(
     quiet: bool,
 ) -> Result<()> {
     let store = Store::open_for_file(&file)?;
-    let outcome = pull_from_remote_scoped(&store, remote_name, scope).await?;
+    let outcome = pull_from_remote_scoped(&store, remote_name, scope)
+        .await
+        .map_err(|e| deleted_hint(e, &file, remote_name))?;
     if let Ok(remote) = read_remote(&store, remote_name) {
         index::upsert(
             &store.root.join(format!("{}.md", store.stem)),
@@ -7203,7 +7766,9 @@ async fn cmd_pull_from_url(url: &str, scope: &AssetsMode, quiet: bool) -> Result
         if local_path.exists() {
             let store = Store::open_for_file(&local_path)?;
             let remote_name = ensure_remote_for_doc(&store, &server_url, &doc_id)?;
-            let outcome = pull_from_remote_scoped(&store, &remote_name, scope).await?;
+            let outcome = pull_from_remote_scoped(&store, &remote_name, scope)
+                .await
+                .map_err(|e| deleted_hint(e, &local_path, &remote_name))?;
             index::upsert(&local_path, &store.stem, Some(&doc_id), Some(&server_url));
             if !quiet {
                 print_pull_outcome(&store, &outcome, &local_path, &remote_name);
@@ -7355,7 +7920,7 @@ fn cmd_remote_add(
     quiet: bool,
 ) -> Result<()> {
     validate_server_url(url, "`remote add`").map_err(|e| {
-        if url.contains("/d/") {
+        if url.contains("/d/") && url.contains(['?', '#']) {
             // A pasted document link: say how to fix it rather than only
             // steering toward a base URL.
             anyhow::anyhow!(
@@ -8537,7 +9102,7 @@ pub(crate) mod tests {
         // crypto provider is installed on the rustls it links. This fails if
         // verso-cli's direct `rustls` dependency drifts to a different major
         // than reqwest's, where `install_default` would hit the wrong crate.
-        http_client().unwrap();
+        http_client(true).unwrap();
     }
 
     #[test]
@@ -8555,6 +9120,29 @@ pub(crate) mod tests {
         assert_eq!(shell_quote("a&b.md"), "'a&b.md'");
         assert_eq!(shell_quote("$(rm -rf /).md"), "'$(rm -rf /).md'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn test_curly_quotes_cannot_end_a_powershell_string() {
+        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
+            let quoted = quote_for_shell(&format!("a{quote}; b.md"), true);
+            assert_eq!(quoted, format!("'a{quote}{quote}; b.md'"));
+        }
+        assert_eq!(quote_for_shell("a\u{2019}b", false), "'a\u{2019}b'");
+        assert_eq!(quote_for_shell("a\u{201d}b", true), "'a\u{201d}b'");
+    }
+
+    #[test]
+    fn test_no_command_is_shown_for_a_path_with_control_characters() {
+        for path in ["a\x1b[2J/doc.md", "a\nb/doc.md", "a\u{202e}/doc.md"] {
+            assert_eq!(unshare_command(Path::new(path), "origin"), None);
+        }
+        let shown = |remote| unshare_command(Path::new("doc.md"), remote);
+        assert_eq!(shown("origin").as_deref(), Some("verso unshare doc.md"));
+        assert_eq!(
+            shown("work").as_deref(),
+            Some("verso unshare --remote=work doc.md")
+        );
     }
 
     #[test]
@@ -15824,6 +16412,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_url_without_userinfo() {
+        for (url, shown) in [
+            ("https://me:pw@host:8443/base/", "https://host:8443/base"),
+            (" http://token@HOST ", "http://host"),
+            ("https://vso.pub", "https://vso.pub"),
+            (r"https://evil\@vso.pub", "https://evil/@vso.pub"),
+            ("https://evil\n/@vso.pub", "https://evil/@vso.pub"),
+        ] {
+            assert_eq!(url_without_userinfo(url).as_deref(), Some(shown), "{url:?}");
+        }
+        for url in ["", "vso.pub", "https://", "mailto:me@host"] {
+            assert_eq!(url_without_userinfo(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn test_only_unencrypted_requests_to_other_machines_are_exposed() {
+        for url in [
+            "http://host/graphql",
+            "http://192.168.1.2:3000",
+            "http://localhost.example",
+            "http://localhost@host",
+            "http://[2001:db8::1]",
+            "http://0.0.0.0.example",
+        ] {
+            assert!(is_exposed(url), "{url}");
+        }
+        for url in [
+            "https://host",
+            "http://localhost:3000",
+            "http://a.localhost",
+            "http://127.0.0.1:1/graphql",
+            "http://127.1.2.3",
+            "http://[::1]:1",
+            "http://[::ffff:127.0.0.1]",
+            "not a url",
+        ] {
+            assert!(!is_exposed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn test_misleading_urls_are_rejected() {
+        for (url, what) in [
+            (r"https://evil\@vso.pub", "a backslash"),
+            ("https://evil\t/@vso.pub", "a control character"),
+            ("https://vso\n.pub", "a control character"),
+        ] {
+            let errors = [
+                validate_server_url(url, "--server").unwrap_err(),
+                parse_verso_url(&format!("{url}/d/abc")).unwrap_err(),
+            ];
+            for err in errors {
+                let err = err.to_string();
+                assert!(err.contains(what), "{url:?}: {err}");
+                assert!(!err.contains(char::is_control), "{err:?}");
+            }
+        }
+    }
+
+    #[test]
     fn test_validate_server_url() {
         for good in [
             "https://vso.pub",
@@ -16345,6 +16994,7 @@ pub(crate) mod tests {
             user_config: &empty_user_config,
             remote_name: "origin",
             yes: false,
+            owner_key: true,
             env_server: None,
             is_tty: false,
             quiet: true,
@@ -16867,7 +17517,8 @@ pub(crate) mod tests {
             cmd_share_inner(doc, opts, &mut std::io::empty())
                 .await
                 .unwrap_or_else(|e| panic!("{}: {}", case, e));
-            assert_eq!(hits.load(Ordering::SeqCst), 1, "{}", case);
+            // It is asked what it supports first.
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{}", case);
             let remote = read_remote(&store, "origin").unwrap();
             assert_eq!(remote.url, url, "{}", case);
             assert_eq!(remote.doc_id, "mockdoc12345", "{}", case);
@@ -18690,6 +19341,12 @@ pub(crate) mod tests {
                     } else if q.contains("createDocument(") {
                         let head = &input["initialHead"];
                         serde_json::json!({ "createDocument": { "id": "new123456789", "head": head } })
+                    } else if q.contains("capabilities") {
+                        serde_json::json!({ "capabilities": { "features": ["ownerKeys"] } })
+                    } else if q.contains("documentByOwnerKey(") {
+                        serde_json::json!({ "documentByOwnerKey": { "id": "new123456789" } })
+                    } else if q.contains("deleteDocument(") {
+                        serde_json::json!({ "deleteDocument": { "id": "new123456789" } })
                     } else if q.contains("documentSyncStates(") {
                         serde_json::json!({ "documentSyncStates": [
                             { "docId": "doc123456789", "head": null, "commentsDigest": "d" },
@@ -18958,6 +19615,13 @@ pub(crate) mod tests {
         let mut opts = share_opts(Some((url.clone(), ServerSource::Flag)));
         opts.remote_name = "new";
         cmd_share_inner(doc, opts, &mut std::io::empty())
+            .await
+            .unwrap();
+        let key = owner_keys::find(&url, "new123456789").unwrap().unwrap().key;
+        let found = owner_keys::document_of(&graphql_url(&url), &key).await;
+        assert_eq!(found.unwrap().as_deref(), Some("new123456789"));
+        let target = format!("{url}/d/new123456789");
+        crate::unshare::run(&target, None, true, true)
             .await
             .unwrap();
         push_to_remote(&src, "origin").await.unwrap();

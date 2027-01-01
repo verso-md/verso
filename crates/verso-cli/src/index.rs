@@ -282,8 +282,8 @@ fn find_local_copy_in(
 
 /// Record the document at `file_path` in the global index as just seen,
 /// keeping its `local_id` and flags, and its `doc_id` and `remote_url` unless
-/// new ones are given. Those are then known as a remote used from this
-/// machine ([`consent::note_set_up`]).
+/// new ones are given: only for a remote that was just used, as it is then
+/// known as one that works ([`consent::note_used`]).
 ///
 /// A failure is only a warning: it must never break normal commands.
 pub fn upsert(file_path: &Path, slug: &str, doc_id: Option<&str>, remote_url: Option<&str>) {
@@ -392,7 +392,7 @@ fn record(
 ) -> Result<IndexEntry> {
     let entry = upsert_row(tx, path, slug, doc_id, remote_url)?;
     if let (Some(doc_id), Some(url)) = (doc_id.filter(|id| !id.is_empty()), remote_url) {
-        consent::note_set_up(tx, url, doc_id)?;
+        consent::note_used(tx, url, doc_id)?;
     }
     note_remote(tx, entry, config)
 }
@@ -453,6 +453,25 @@ fn upsert_row(
     Ok(tx.query_row(&sql, values, IndexEntry::from_row)?)
 }
 
+/// Forget that the document at `file_path` is `doc_id` on the server `url`, which
+/// deleted it. [`upsert`] would keep that.
+pub(crate) fn forget_remote(file_path: &Path, url: &str, doc_id: &str) -> Result<()> {
+    let path = canonicalize_index_path(file_path)?;
+    write_home(|tx| {
+        let is_this = |e: &IndexEntry| {
+            let noted = e.remote_url.as_deref().unwrap_or_default();
+            e.doc_id.as_deref() == Some(doc_id) && crate::cli::same_server_url(noted, url)
+        };
+        if let Some(entry) = find(tx, "path", &path)?.filter(is_this) {
+            tx.execute(
+                "UPDATE documents SET doc_id = NULL, remote_url = NULL WHERE local_id = ?1",
+                [&entry.local_id],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 /// The entry whose `column`, a unique one, is `value`.
 fn find(conn: &Connection, column: &str, value: &str) -> rusqlite::Result<Option<IndexEntry>> {
     let sql = format!("SELECT {COLUMNS} FROM documents WHERE {column} = ?1");
@@ -509,6 +528,16 @@ pub(crate) fn is_excluded(store: &Store, config: Option<&Config>) -> Result<bool
     let path = canonicalize_index_path(&store.working_copy_path())?;
     let entry = find(&state::open_to_read(&home_dir)?, "path", &path)?;
     Ok(entry.is_some_and(|e| e.excluded))
+}
+
+/// The `local_id` of the document in `store`, if it is in the index.
+pub(crate) fn local_id_of(store: &Store) -> Result<Option<String>> {
+    let Some(home_dir) = home::verso_home_dir().filter(|dir| state::exists(dir)) else {
+        return Ok(None);
+    };
+    let path = canonicalize_index_path(&store.working_copy_path())?;
+    let entry = find(&state::open_to_read(&home_dir)?, "path", &path)?;
+    Ok(entry.map(|e| e.local_id))
 }
 
 /// The entry of the document `local_id`, as it is now.

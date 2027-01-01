@@ -62,6 +62,16 @@ describe('sync state', () => {
     expect(text).not.toContain('paused');
   });
 
+  it('says why syncing stopped, and nothing if it was never on', () => {
+    const off = { enabled: false, local_head: 'a', remote_head: null, state: 'disabled' as const, last_synced_at: null };
+    syncStatus.set({ ...off, error: 'the document was deleted from its server' });
+    show(SyncBanner);
+    expect(document.querySelector('.sync-banner')!.textContent).toContain('Not syncing: the document was deleted from its server');
+    syncStatus.set({ ...off, error: null });
+    flushSync();
+    expect(document.querySelector('.sync-banner')).toBeNull();
+  });
+
   it('marks a sync waiting for a commit as held, with the reason', () => {
     setStatus('behind', 'the file has uncommitted edits');
     show(TopBar);

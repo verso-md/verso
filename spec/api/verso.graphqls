@@ -9,8 +9,6 @@ extend schema {
 }
 
 extend type QueryRoot {
-  "What this server supports."
-  capabilities: ServerCapabilities!
   """
   The document that a local server shows at `/`, if it has one, as `verso serve`
   does. Null on a hosted server.
@@ -95,16 +93,8 @@ type SubscriptionRoot {
   documentEvents(docId: ID!): DocumentEvent!
 }
 
-"""
-What a server supports. Clients hide what isn't there.
-"""
-type ServerCapabilities {
-  """
-  The names of the features that this server has: those below that are true, and any
-  that were added to the API later. Clients can ask any server for this list,
-  whereas asking for a field that a server doesn't know makes the whole query fail.
-  """
-  features: [String!]!
+# `features` is in sync.graphql. It has the names of those below that are true.
+extend type ServerCapabilities {
   "Clients can sync with this server: `createDocument`, `push` and `pull`."
   sync: Boolean!
   "Lists its documents in `workspaceDocuments`."
@@ -368,7 +358,10 @@ type SyncStatus {
   "The remote's current revision, as last seen."
   remoteHead: String
   lastSyncedAt: String
-  "What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, if the server can say."
+  """
+  What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, or why syncing stopped, for
+  `DISABLED`, if the server can say.
+  """
   error: String
 }
 

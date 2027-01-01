@@ -13,7 +13,8 @@
   });
 
   let visible = $derived.by(() => {
-    if (!status || !status.enabled) return null;
+    if (!status) return null;
+    if (!status.enabled) return status.error ? ('stopped' as const) : null;
     if (status.state === 'conflict') return 'conflict' as const;
     if (status.state === 'error' && status.error && status.error !== dismissed) return 'error' as const;
     return null;
@@ -26,6 +27,11 @@
     <span class="banner-text">
       Merge conflict{status?.error ? `: ${status.error}` : ''}
     </span>
+  </div>
+{:else if visible === 'stopped' && status}
+  <div class="sync-banner error" role="status">
+    <span class="banner-icon" aria-hidden="true">!</span>
+    <span class="banner-text">Not syncing: {status.error}</span>
   </div>
 {:else if visible === 'error' && status}
   <div class="sync-banner error" role="alert">

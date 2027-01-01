@@ -818,6 +818,8 @@ pub(crate) enum SyncStatus {
         /// Optional human-readable reason (e.g. "no remote configured").
         reason: Option<String>,
     },
+    /// Sync ended, as it can't work any more. Pages show the reason.
+    Stopped { reason: String },
     /// Sync is running normally.
     Idle {
         interval_millis: u64,
@@ -906,9 +908,10 @@ pub(crate) fn redact_url_userinfo(url: &str) -> String {
         return url.to_string();
     };
     let authority_start = scheme_end + 3;
-    // Authority ends at the first '/', '?', or '#' — or end of string.
+    // Authority ends at the first '/', '\\', '?', or '#' — or end of string. URL
+    // parsers take '\\' for '/', so what is before it is the host, not userinfo.
     let authority_end = url[authority_start..]
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map(|i| authority_start + i)
         .unwrap_or(url.len());
     let authority = &url[authority_start..authority_end];
@@ -4123,6 +4126,8 @@ async fn start_sync_task(
 }
 
 /// Sync `doc` every `interval`, and when `head_changed_rx` says HEAD changed.
+/// Ends if the document was deleted from the remote, or the remote was removed
+/// from its config, as `verso unshare` does.
 async fn run_sync_loop(
     doc: Arc<DocRuntime>,
     remote_name: String,
@@ -4148,6 +4153,9 @@ async fn run_sync_loop(
             }
         }
         sync_once(&doc, &remote_name, interval, &mut progress).await;
+        if progress.is_stopped {
+            return;
+        }
     }
 }
 
@@ -4162,6 +4170,8 @@ struct SyncProgress {
     /// Why the last sync was held back, so that is logged once, not on every
     /// poll.
     held: Option<String>,
+    /// No other sync can work.
+    is_stopped: bool,
 }
 
 /// Sync `doc` with its remote, and record and broadcast the outcome.
@@ -4226,6 +4236,20 @@ async fn sync_once(
             }
             SyncStatus::after(&report, interval_millis, last_sync_at, Some(last_event))
         }
+        Err(e) if e.is::<crate::cli::DocumentDeleted>() => {
+            eprintln!("sync: stopped: {}. {RESTART}", crate::cli::DocumentDeleted);
+            progress.is_stopped = true;
+            SyncStatus::Stopped {
+                reason: format!("{DELETED_REASON}. {RESTART}"),
+            }
+        }
+        Err(_) if is_remote_gone(&doc.store, remote_name) => {
+            let reason =
+                format!("the remote '{remote_name}' was removed from the document. {RESTART}");
+            eprintln!("sync: stopped: {reason}");
+            progress.is_stopped = true;
+            SyncStatus::Stopped { reason }
+        }
         Err(e) => {
             // Log the full chained error for operators, but only expose a
             // sanitized message on /api/sync-status: the underlying reqwest
@@ -4245,6 +4269,18 @@ async fn sync_once(
         }
     };
     *doc.sync.write().await = status;
+}
+
+/// Why a deleted document isn't synced, for its page.
+/// The sync loop has ended, so it doesn't notice a new remote.
+const RESTART: &str = "If you share it again, restart `verso serve` to sync it";
+
+const DELETED_REASON: &str =
+    "the document was deleted from its server. This copy and its history stay here";
+
+fn is_remote_gone(store: &Store, name: &str) -> bool {
+    let config = store.read_config();
+    config.is_ok_and(|config| !config.remotes.contains_key(name))
 }
 
 /// What a sync did to HEAD, in a line. `None` if it didn't move.
@@ -5763,6 +5799,8 @@ impl IntoResponse for AppError {
             || crate::ops::is_dirty_working_copy(&self.0)
         {
             StatusCode::CONFLICT
+        } else if self.0.is::<crate::cli::DocumentDeleted>() {
+            StatusCode::GONE
         } else if self.0.downcast_ref::<ForbiddenError>().is_some() {
             StatusCode::FORBIDDEN
         } else if self.0.downcast_ref::<NotFoundError>().is_some() {
@@ -12209,6 +12247,11 @@ mod tests {
         assert_eq!(
             redact_url_userinfo("https://example.com/a@b"),
             "https://example.com/a@b"
+        );
+        // Nor one after a '\\': the request goes to the host before it.
+        assert_eq!(
+            redact_url_userinfo(r"https://me:pw@evil.example\@example.com"),
+            r"https://evil.example\@example.com"
         );
         // Non-URL input degrades gracefully.
         assert_eq!(redact_url_userinfo("not a url"), "not a url");

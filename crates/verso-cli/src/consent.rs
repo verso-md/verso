@@ -8,6 +8,8 @@
 //! - Nothing is uploaded before the user allowed that: by sharing the document,
 //!   with `verso daemon allow`, or by answering `verso daemon start`.
 //!   Nothing else counts: not `verso push`, nor being up to date.
+//! - A document that its server says was deleted isn't synced any more, whatever
+//!   the user decided (protocol §3.6).
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -25,16 +27,18 @@ pub(crate) struct Consent {
     pub(crate) is_set_up: bool,
     /// Whether to upload to it. `None` if that waits for the user.
     pub(crate) upload: Option<bool>,
+    /// The server said that the document was deleted from it.
+    pub(crate) is_deleted: bool,
 }
 
 impl Consent {
     pub(crate) fn may_upload(self) -> bool {
-        self.upload == Some(true)
+        self.upload == Some(true) && !self.is_deleted
     }
 
     /// Whether to talk to the server at all.
     pub(crate) fn may_contact(self) -> bool {
-        self.is_set_up || self.may_upload()
+        (self.is_set_up || self.may_upload()) && !self.is_deleted
     }
 }
 
@@ -46,11 +50,13 @@ pub(crate) struct Consents {
 
 impl Consents {
     pub(crate) fn read(conn: &Connection) -> Result<Self> {
-        let mut query = conn.prepare("SELECT url, doc_id, is_set_up, may_upload FROM remotes")?;
+        let mut query =
+            conn.prepare("SELECT url, doc_id, is_set_up, may_upload, is_deleted FROM remotes")?;
         let rows = query.query_map([], |row| {
             let consent = Consent {
                 is_set_up: row.get(2)?,
                 upload: row.get(3)?,
+                is_deleted: row.get(4)?,
             };
             Ok(((row.get(0)?, row.get(1)?), consent))
         })?;
@@ -64,6 +70,7 @@ impl Consents {
         let consent = Consent {
             is_set_up: true,
             upload: Some(true),
+            is_deleted: false,
         };
         let key = |(url, id): &(&str, &str)| (key_url(url).to_string(), id.to_string());
         Consents {
@@ -89,30 +96,53 @@ pub(crate) fn of(url: &str, doc_id: &str) -> Result<Consent> {
         return Ok(Consent::default());
     };
     let conn = state::open_to_read(&dir)?;
-    let sql = "SELECT is_set_up, may_upload FROM remotes WHERE url = ?1 AND doc_id = ?2";
+    let sql =
+        "SELECT is_set_up, may_upload, is_deleted FROM remotes WHERE url = ?1 AND doc_id = ?2";
     let consent = conn.query_row(sql, (key_url(url), doc_id), |row| {
         Ok(Consent {
             is_set_up: row.get(0)?,
             upload: row.get(1)?,
+            is_deleted: row.get(2)?,
         })
     });
     Ok(consent.optional()?.unwrap_or_default())
 }
 
-/// Record that a command on this machine set up or used this remote. That
-/// decides nothing about uploading.
-pub(crate) fn note_set_up(tx: &Transaction, url: &str, doc_id: &str) -> rusqlite::Result<()> {
+/// Record that a command on this machine used this remote, and that it worked.
+/// That decides nothing about uploading. A document that was said to be deleted
+/// is there after all, so it is synced again.
+pub(crate) fn note_used(tx: &Transaction, url: &str, doc_id: &str) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO remotes (url, doc_id, is_set_up) VALUES (?1, ?2, 1)
-         ON CONFLICT (url, doc_id) DO UPDATE SET is_set_up = 1",
+         ON CONFLICT (url, doc_id) DO UPDATE SET is_set_up = 1, is_deleted = 0",
         (key_url(url), doc_id),
     )?;
     Ok(())
 }
 
-/// [`note_set_up`], for a command that doesn't record the remote in the index.
+/// Record that a command on this machine set up this remote, without contacting
+/// it. So a deleted document stays that.
 pub(crate) fn set_up(url: &str, doc_id: &str) -> Result<()> {
-    index::write_home(|tx| Ok(note_set_up(tx, url, doc_id)?))
+    index::write_home(|tx| {
+        tx.execute(
+            "INSERT INTO remotes (url, doc_id, is_set_up) VALUES (?1, ?2, 1)
+             ON CONFLICT (url, doc_id) DO UPDATE SET is_set_up = 1",
+            (key_url(url), doc_id),
+        )?;
+        Ok(())
+    })
+}
+
+/// Record that the server says the document was deleted from it.
+pub(crate) fn note_deleted(url: &str, doc_id: &str) -> Result<()> {
+    index::write_home(|tx| {
+        tx.execute(
+            "INSERT INTO remotes (url, doc_id, is_deleted) VALUES (?1, ?2, 1)
+             ON CONFLICT (url, doc_id) DO UPDATE SET is_deleted = 1",
+            (key_url(url), doc_id),
+        )?;
+        Ok(())
+    })
 }
 
 /// Record the user's decision about these remotes, each a URL and `doc_id`.
@@ -121,7 +151,8 @@ pub(crate) fn decide(remotes: &[(&str, &str)], may_upload: bool) -> Result<()> {
         for (url, doc_id) in remotes {
             tx.execute(
                 "INSERT INTO remotes (url, doc_id, may_upload) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (url, doc_id) DO UPDATE SET may_upload = excluded.may_upload",
+                 ON CONFLICT (url, doc_id) DO UPDATE SET may_upload = excluded.may_upload,
+                     is_deleted = is_deleted AND NOT excluded.may_upload",
                 (key_url(url), doc_id, may_upload),
             )?;
         }
@@ -133,7 +164,7 @@ pub(crate) fn decide(remotes: &[(&str, &str)], may_upload: bool) -> Result<()> {
 /// decided against ones by the daemon.
 pub(crate) fn note_shared(url: &str, doc_id: &str) -> Result<()> {
     index::write_home(|tx| {
-        note_set_up(tx, url, doc_id)?;
+        note_used(tx, url, doc_id)?;
         tx.execute(
             "UPDATE remotes SET may_upload = 1
              WHERE url = ?1 AND doc_id = ?2 AND may_upload IS NULL",
@@ -177,7 +208,10 @@ pub(crate) fn undecided() -> Result<Vec<(String, crate::sync::SyncTarget)>> {
             continue;
         };
         let consent = consents.get(&target.url, &target.doc_id);
-        if consent.upload.is_none() && (target.auto_push || !consent.is_set_up) {
+        if consent.upload.is_none()
+            && !consent.is_deleted
+            && (target.auto_push || !consent.is_set_up)
+        {
             found.push((entry.path, target));
         }
     }
@@ -207,6 +241,21 @@ mod tests {
         assert!(at("a").may_upload());
         note_shared(URL, "d").unwrap();
         assert!(at("d").may_upload() && at("d").is_set_up);
+
+        // Until the user asks for it again.
+        note_deleted(URL, "d").unwrap();
+        assert!(at("d").is_deleted && !at("d").may_contact() && !at("d").may_upload());
+        decide(&[(URL, "d")], false).unwrap();
+        assert!(at("d").is_deleted);
+        decide(&[(URL, "d")], true).unwrap();
+        assert!(at("d").may_upload());
+        note_deleted(URL, "d").unwrap();
+        // `verso remote add` doesn't ask the server.
+        set_up(URL, "d").unwrap();
+        assert!(at("d").is_deleted && !at("d").may_contact());
+        note_shared(URL, "d").unwrap();
+        assert!(at("d").may_contact());
+        note_deleted(URL, "d").unwrap();
 
         let conn = state::open(&home::verso_home_dir().unwrap()).unwrap();
         let all = Consents::read(&conn).unwrap();
