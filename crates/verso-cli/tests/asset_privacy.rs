@@ -171,6 +171,10 @@ impl MockServer {
     fn answer(doc: &mut Value, req: &Value) -> Value {
         let query = req["query"].as_str().unwrap();
         let input = &req["variables"]["input"];
+        if query.contains("capabilities") {
+            // A server without owner keys (see owner_keys.rs).
+            return json!({});
+        }
         if query.contains("createDocument(") {
             *doc = input.clone();
             doc["head"] = doc["initialHead"].take();
