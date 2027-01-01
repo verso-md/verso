@@ -57,7 +57,7 @@ verso pull <target> [<remote>]
 
 If a fast-forward pull from a non-null local HEAD encounters uncommitted changes in the working copy, the implementation MUST still store the fetched revision objects, asset blobs, comments, and suggestions, MUST NOT overwrite the working copy, and MUST NOT advance HEAD. It MUST fail with an error telling the user to commit their changes before pulling again, so the subsequent pull sees diverged histories and directs a merge instead of fast-forwarding. Keeping HEAD unchanged prevents the next commit from descending from the remote revision with pre-pull text and silently reverting remote edits.
 
-When a pull succeeds and either advances HEAD or finds local HEAD equal to or ahead of remote HEAD, the implementation MUST re-anchor all comments and suggestions to HEAD. When histories have diverged or a fast-forward is refused, it MUST NOT re-anchor them against local HEAD.
+When a pull succeeds and either advances HEAD or finds local HEAD equal to or ahead of remote HEAD, the implementation MUST re-anchor all comments and suggestions to HEAD, through the revisions on the way, as spec §14.10 says. This includes those that came with the pull. A server MUST do the same when it accepts a `push`, for the comments and suggestions that it stores. When histories have diverged or a fast-forward is refused, it MUST NOT re-anchor them against local HEAD.
 
 **Background sync.** The local daemon (CLI Reference, `verso daemon`) and `verso serve --sync` sync without a user at the terminal. Unlike interactive `verso pull`, a background sync MAY auto-merge diverged histories, under these rules:
 
@@ -67,7 +67,7 @@ When a pull succeeds and either advances HEAD or finds local HEAD equal to or ah
 4. With a clean working copy, it fast-forwards, or merges as `verso merge` does (spec §8, §12.1). If the histories have no common ancestor, or `[merge] auto_resolve = false` and the merge settled any overlapping edit by last-writer-wins (in the text, or an asset file both sides changed, spec §23.5), it MUST NOT merge, and MUST NOT change HEAD, the working copy, or the stored comments and suggestions. It reports a **conflict** until the user merges.
 5. It MUST NOT write conflict markers into the working copy.
 6. It MUST replace the working copy only if the file still holds the text it read under the lock, by writing a temporary file and renaming it over the working copy, and MUST do so before moving HEAD. If the file changed, HEAD stays, and the document is remote ahead. With no local HEAD, only an existing empty working copy counts as clean. Asset files are updated after HEAD moves, the same way: each is replaced only if it still holds the bytes it was checked to hold, and is otherwise kept. An asset file that can't be written is reported, and written by a later sync.
-7. After moving HEAD, it MUST merge the remote's comments and suggestions (Section 4.2) and re-anchor them to HEAD, as a pull does.
+7. After moving HEAD, it MUST merge the remote's comments and suggestions (Section 4.2) and re-anchor them to HEAD through the revisions on the way (spec §14.10), as a pull does.
 8. The local daemon MUST NOT sync a document whose config has `[sync] excluded = true` (spec Appendix E). It pushes only committed state (Section 2.1), never the working copy. It MUST NOT push to a remote whose `auto_push` is `false`, or, if the remote doesn't set it, when `[sync] auto_push` is (spec Appendix E). It MUST check these, and that the remote is still the same one, under the lock it reads what it pushes under, so that nothing committed after the user changed any of them is sent. When a push is rejected as not a fast-forward, it MAY repeat the sync from step 1.
 9. A program that syncs documents the user didn't name, as the local daemon does, MUST NOT upload anything to a remote before the user agreed to that for the document (CLI Reference, "Consent to uploads"). Sharing the document counts as agreeing. Having pushed or pulled it, or its being up to date with the remote, doesn't. It MUST check this under the lock too. It MUST NOT contact a remote that was never used on the machine, such as one that came with a copy of the document, before the user allowed it.
 
@@ -565,7 +565,7 @@ Sync uses **last-writer-wins (LWW)** per record, keyed by `last_modified`. One v
 | `resolved_at`, `resolved_by`, `deleted_at` (comments) | Taken from the winning record. |
 | `applied_at`, `applied_in_rev`, `accepted_by`, `rejected_by`, `rejection_reason` (suggestions) | Taken from the winning record. |
 | `body`, `replacement`, and the other fields set at creation | Immutable after creation. Edits to a comment are expressed as reply comments. |
-| `anchor` | Local to each replica. Sent with a new record as its starting point, then re-computed based on local HEAD. Never overwritten by a merge. |
+| `anchor` | Local to each replica. Sent with a new record as its starting point, then re-computed by re-anchoring it up to local HEAD (spec §14.10). Never overwritten by a merge. |
 
 The fields in the first three rows are the **mutable synced fields**.
 
@@ -596,7 +596,7 @@ Sync MUST proceed in this order:
 1. Push/pull revision objects first.
 2. Transfer asset blobs the receiver does not already have (Section 5).
 3. Sync comments and suggestions.
-4. Re-anchor comments and suggestions to local HEAD when required by Section 2.2.
+4. Re-anchor comments and suggestions to local HEAD when required by Section 2.2, through the revisions on the way (spec §14.10).
 
 This ordering is REQUIRED. Implementations MUST NOT interleave revision sync with comment sync.
 

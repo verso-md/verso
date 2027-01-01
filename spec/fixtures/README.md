@@ -10,7 +10,7 @@ These files have cases for the parts of the [specification](../verso-spec.md) wh
 | `merge.json` | 8 | the base and two sides, with their revision IDs and times | the merged text and what was resolved |
 | `merge-base.json` | 9 | a graph of revisions, and two of them | the merge base |
 | `anchors.json` | 13.2 | a text and a range in it | the anchor |
-| `reanchor.json` | 14 | an anchor and a new text | the new state and place; in `commitCases`, after each of several revisions |
+| `reanchor.json` | 14 | an anchor and a new text | the new state and place; in `commitCases`, after each of several revisions; in `historyCases`, after several at once |
 | `assets.json` | 23.3 | a text, the assets directories and the paths in `HEAD` | the paths it references |
 
 ## Running them
@@ -51,6 +51,8 @@ for case in json.load(open("spec/fixtures/revision-ids.json", encoding="utf-8"))
 - `autoResolve` is the setting from Section 8.3.6.
 - The spec only guarantees the same result for canonical inputs (Section 8.4). The cases `no-final-newline/*`, those with an empty base, and `appendix-a3/4d` go beyond that, and follow the rules in Section 8. In `no-final-newline/words`, neither the base line nor the merged line has a newline. The case reads the end of Section 8.3.3 so that the rule still applies: only a merged line that loses the newline of the base line rules it out.
 - The texts in `generatedCases` are too long to spell out. Each is a list of `runs` to join: `{"text": "last\n"}` is that text, and `{"prefix": "line ", "from": 0, "to": 3}` is `line 0\nline 1\nline 2\n`, so `to` is not included. `contentHash` is the SHA-256 of the whole text.
+
+**`reanchor.json`:** in `historyCases`, `revisions` has the parents and the text of each revision, in an order where parents come first. `anchor` and `state` are what is stored before, and `expected` is what is stored once the annotation is re-anchored to `head` (Section 14.10). The annotation wasn't re-anchored to any of the revisions before. The IDs are made up.
 
 **`merge-base.json`:** also run each case with `a` and `b` swapped. `lcas` has all candidates (Section 9.2), sorted, and `mergeBase` is the one to take, or `null` if there is none. With `"error": "missing-revision"`, a revision that `a` or `b` descends from isn't in `revisions`, and the computation has to fail.
 

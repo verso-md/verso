@@ -931,7 +931,7 @@ All pairwise merges produce clean output (via auto-resolution and LWW per Sectio
 
 ## 10.3 Anchor Re-Anchoring During N-Way Merge
 
-Comment and suggestion anchors MUST be re-anchored only once, against the final merge result — NOT after each intermediate pairwise step.
+Comments and suggestions MUST NOT be re-anchored after each intermediate pairwise step, but only when HEAD is the final merge result. They are then re-anchored to it as Section 14.10 says. An intermediate result that was stored as a revision can then be on the way, like any other revision that HEAD descends from.
 
 ---
 
@@ -1027,7 +1027,7 @@ verso anchors are not readable by W3C-based tools without such a conversion, and
 
 # 14. Re-Anchoring Algorithm
 
-Given an anchor **A** created at revision **R_old**, to re-anchor to revision **R_new**, implementations MUST execute the following steps in order, stopping at the first step that produces a result. Section 14.9 says what is then stored: for the next revision, that is **A**.
+Given an anchor **A** created at revision **R_old**, to re-anchor to revision **R_new**, implementations MUST execute the following steps in order, stopping at the first step that produces a result. Section 14.9 says what is then stored: for the next revision, that is **A**. Section 14.10 says which revisions to re-anchor to if there are several new ones.
 
 For comment anchors specifically, re-anchoring operates on thread roots only (see Section 15.1); a reply has no anchor state of its own and is never re-anchored independently (see Section 15.2). Suggestion anchors (Section 16) are unaffected by this scoping.
 
@@ -1438,7 +1438,34 @@ Conformance cases are in `spec/fixtures/reanchor.json`, under `commitCases`.
 >
 > A suggestion can only be applied if its anchor is for the current revision, so that is always stored.
 >
-> The result depends on which revisions a copy of a document was re-anchored to, not only on the last one. A copy that gets several revisions in one pull or merge is re-anchored to the last of them only (protocol §2.2), so it compares all of their edits at once. A comment can then be STALE there, and stay so, while it is ATTACHED in the copy where they were committed one by one. The cases `commits/comment-context-edited-on-both-sides` and `commits/both-sides-edited-at-once` show this for the same two edits. A merge doesn't change that, as each copy keeps its own anchors (protocol §4.1).
+> The result depends on the revisions that an anchor was re-anchored to on the way, not only on the last one. The cases `commits/comment-context-edited-on-both-sides` and `commits/both-sides-edited-at-once` show this for the same two edits. Section 14.10 says which revisions these are.
+
+## 14.10 Several Revisions at Once
+
+HEAD can move by more than one revision at a time, as in a pull, a merge or a sync, and a comment or suggestion that comes along can be for any revision. Implementations MUST then re-anchor each annotation to every revision on a chain that leads to the new HEAD, in this order, and to no others:
+
+1. **Start.** The chain starts at the revision that the stored anchor names (`A.rev`), and the anchor state there is ATTACHED, whatever state is stored. Nothing is done for that revision itself. If it is HEAD, the annotation stays as it is.
+2. **Order.** In a chain, each revision is a parent of the next, and the last one is HEAD. If merges make several chains possible, take the one with the most revisions. If several have the most, compare the IDs of their first revisions that differ, and take the chain where that is lexicographically smaller.
+3. **Each revision.** Re-anchor to each revision of the chain after the first, as in Sections 14.1 to 14.9 and 16.2. The anchor and the state that Section 14.9 stores are those to start from for the next. Only the last ones need to be written.
+
+There is no limit on the number of revisions.
+
+The start isn't known if HEAD doesn't descend from `A.rev`, if that revision isn't available, or if its content doesn't have the anchored text at `[A.start, A.end)`. It has it if the text there is `A.exact` after both are passed through `normalize_ws` (Section 14.2b), or if its plain text is, compared as in Section 14.9 (**Repeated text**). Then, the annotation MUST be re-anchored with the stored state: if it was already re-anchored to an earlier HEAD that the new one descends from, to each revision on the chain from there, and otherwise to the new HEAD only.
+
+A revision whose content isn't available is left out.
+
+Implementations MAY skip work that doesn't change the result. In particular, if an annotation was re-anchored to an earlier HEAD as this section says, and that is on its chain, they can go on from there with the stored anchor and state. So for a commit, whose only parent is the HEAD before, one step is enough.
+
+Conformance cases are in `spec/fixtures/reanchor.json`, under `historyCases`.
+
+> **Rationale.**
+> Each step compares one revision with the one before it, as when it was committed. So copies with the same history agree about an annotation, whether they got the revisions one by one or together, if there are no merges between the revision it was made on and HEAD. If only the last revision counted, small edits on both sides of a text would count together, and a comment would be STALE in one copy and ATTACHED in another.
+>
+> An anchor is only stored where it is ATTACHED (Section 14.9), or where the annotation was made. So its `rev` says where to start, and that its state was ATTACHED there. The stored state can be for a later revision, or from an implementation that skipped some.
+>
+> With a merge, the chain has to choose a side: going through the revisions of both sides in turn would compare texts that don't follow from each other. The longest chain has the smallest steps, so the fewest edits count together. It also doesn't depend on which side a copy was on, as long as its stored anchor is still the same. Copies can still differ if one of them stored a new anchor on the side that the chain of the other doesn't go through. An anchor only stores the last place, so that can't be undone.
+>
+> With a limit, copies would differ again after a long time without a sync. The cost is that of the same commits one by one.
 
 ---
 

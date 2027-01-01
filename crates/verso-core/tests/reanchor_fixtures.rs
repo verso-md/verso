@@ -5,9 +5,11 @@
 //!
 //! Each of `cases` is one anchor and one new text, with the match that is found. Each of
 //! `commitCases` is a comment or suggestion and several texts, committed one after another,
-//! with the anchor that is stored after each (§14.9).
+//! with the anchor that is stored after each (§14.9). Each of `historyCases` is one in a
+//! history of revisions that come all at once, with the anchor that is stored then (§14.10).
 
 use serde_json::{json, Value};
+use verso_core::follow::follow;
 use verso_core::objects::Anchor;
 use verso_core::reanchor::{reanchor, reanchor_all_comments, AnchorState};
 
@@ -63,6 +65,19 @@ fn reanchor_matches_shared_fixture() {
     }
 }
 
+/// The comment or suggestion of the case `c`, in `state`.
+fn record(c: &Value, state: &str) -> Value {
+    let status = match c["type"].as_str().unwrap() {
+        "comment" => "active",
+        "suggestion" => "pending",
+        other => panic!("{}: unknown type {other}", c["id"]),
+    };
+    json!({
+        "id": "a", "type": c["type"], "status": status, "anchor": c["anchor"],
+        "anchor_state": state, "last_modified": "2026-01-01T00:00:00Z",
+    })
+}
+
 #[test]
 fn stored_anchors_match_shared_fixture() {
     let f = fixture();
@@ -73,15 +88,7 @@ fn stored_anchors_match_shared_fixture() {
     for c in cases {
         let id = c["id"].as_str().unwrap();
         assert!(ids.insert(id), "duplicate case id {id}");
-        let status = match c["type"].as_str().unwrap() {
-            "comment" => "active",
-            "suggestion" => "pending",
-            other => panic!("{id}: unknown type {other}"),
-        };
-        let mut record = json!({
-            "id": "a", "type": c["type"], "status": status, "anchor": c["anchor"],
-            "anchor_state": "attached", "last_modified": "2026-01-01T00:00:00Z",
-        });
+        let mut record = record(c, "attached");
         for commit in c["commits"].as_array().unwrap() {
             let rev = commit["rev"].as_str().unwrap();
             let content = commit["content"].as_str().unwrap();
@@ -99,5 +106,43 @@ fn stored_anchors_match_shared_fixture() {
             }
             assert_eq!(record, expected, "{id}, {rev}");
         }
+    }
+}
+
+#[test]
+fn anchors_after_several_revisions_match_shared_fixture() {
+    let f = fixture();
+    let cases = f["historyCases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+
+    let mut ids = std::collections::HashSet::new();
+    for c in cases {
+        let id = c["id"].as_str().unwrap();
+        assert!(ids.insert(id), "duplicate case id {id}");
+        let record = record(c, &c["state"].as_str().unwrap().to_lowercase());
+        let revisions = c["revisions"].as_array().unwrap();
+        let find = |rev: &str| revisions.iter().find(|r| r["rev"] == rev);
+        let content = |rev: &str| Some(find(rev)?["content"].as_str().unwrap().to_string());
+        let parents = |rev: &str| {
+            let parents = find(rev)?["parents"].as_array().unwrap();
+            Some(
+                parents
+                    .iter()
+                    .map(|p| p.as_str().unwrap().to_string())
+                    .collect(),
+            )
+        };
+        let head = c["head"].as_str().unwrap();
+        let head_text = content(head).unwrap();
+        let mut expected = record.clone();
+        expected["anchor"] = c["expected"]["anchor"].clone();
+        let state = c["expected"]["state"].as_str().unwrap();
+        expected["anchor_state"] = state.to_lowercase().into();
+
+        let records = std::slice::from_ref(&record);
+        let mut updates = follow(records, None, (head, &head_text), parents, content);
+        assert_eq!(updates.is_empty(), expected == record, "{id}");
+        let now = updates.pop().map_or(record, |(updated, _)| updated);
+        assert_eq!(now, expected, "{id}");
     }
 }

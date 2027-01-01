@@ -117,6 +117,7 @@ text, or leave it. Resolve it once it is dealt with. Reject a stale or orphaned
 suggestion, and make a new one.
 
 Each copy of a document keeps its own anchors. A pull or merge that brings
-several revisions compares only the last one with the anchors, so small edits on
-both sides of a text count together. An annotation can then be stale in that
-copy, but attached in the one where the edits were committed one by one.
+several revisions re-anchors to each of them in turn, so small edits don't count
+together, and the result is the same as in the copy where they were committed
+one by one. Only if there are merges in between, which have two sides, can an
+annotation be stale in one copy and attached in another.

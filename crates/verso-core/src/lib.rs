@@ -5,6 +5,7 @@ pub mod blocks;
 pub mod canon;
 pub mod config_edit;
 pub mod edit;
+pub mod follow;
 pub mod graph;
 pub mod html;
 pub mod http_neg;

@@ -1721,9 +1721,17 @@ fn commit_on_head(
 /// holds `seen`, the text it was read as (`None`: no file), nothing is changed
 /// and this fails with `WorkingCopyChanged`.
 fn make_head(store: &Store, rev_id: &str, canonical: &str, seen: Option<&str>) -> Result<()> {
+    let old_head = store.read_head()?;
     crate::ops::replace_working_copy(store, seen, canonical)?;
     store.write_head(rev_id)?;
-    crate::cli::reanchor_comments_to_rev(store, canonical, rev_id, true)
+    let parents = store.read_revision(rev_id)?.parents;
+    if old_head.as_slice() == parents {
+        crate::cli::reanchor_comments_to_rev(store, canonical, rev_id, true)
+    } else {
+        // A save that was merged with other changes makes several revisions.
+        let head = (rev_id, canonical);
+        crate::cli::reanchor_comments_on_the_way(store, old_head.as_deref(), head, true)
+    }
 }
 
 /// The bytes of `text` that replacing `at` with `replacement` changes, leaving out what

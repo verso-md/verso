@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 5,
+  "fixtureSetVersion": 6,
   "cases": [
     {
       "id": "empty-both/nearest-occurrence",
@@ -4264,6 +4264,740 @@
           }
         }
       ]
+    }
+  ],
+  "historyCases": [
+    {
+      "id": "histories/several-at-once",
+      "section": "14.10",
+      "description": "each revision edits one side. The result is the same as in `commits/comment-context-edited-on-both-sides`, where they come one by one",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost was 20 euros now.\n"
+        }
+      ],
+      "head": "rev3",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev3",
+          "start": 13,
+          "end": 15,
+          "exact": "20",
+          "prefix": "The cost was ",
+          "suffix": " euros now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/several-at-once-suggestion",
+      "section": "14.10",
+      "description": "the same for a suggestion",
+      "type": "suggestion",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost was 20 euros now.\n"
+        }
+      ],
+      "head": "rev3",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev3",
+          "start": 13,
+          "end": 15,
+          "exact": "20",
+          "prefix": "The cost was ",
+          "suffix": " euros now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/nothing-nearby-edited",
+      "section": "14.10",
+      "description": "an anchor that fits everywhere on the way stays as it is, with its `rev`",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is 20 dollars now.\n\nMore.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost is 20 dollars now.\n\nMuch more.\n"
+        }
+      ],
+      "head": "rev3",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev1",
+          "start": 12,
+          "end": 14,
+          "exact": "20",
+          "prefix": "The cost is ",
+          "suffix": " dollars now."
+        }
+      }
+    },
+    {
+      "id": "histories/made-on-the-way",
+      "section": "14.10",
+      "description": "a comment that comes with the revisions, for one in the middle, starts there",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev2",
+        "start": 13,
+        "end": 15,
+        "exact": "20",
+        "prefix": "The cost was ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost was 20 euros now.\n"
+        },
+        {
+          "rev": "rev4",
+          "parents": [
+            "rev3"
+          ],
+          "content": "A price was 20 euros now.\n"
+        }
+      ],
+      "head": "rev4",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev4",
+          "start": 12,
+          "end": 14,
+          "exact": "20",
+          "prefix": "A price was ",
+          "suffix": " euros now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/stale-elsewhere",
+      "section": "14.10",
+      "description": "a comment that is STALE because it was re-anchored to both edits at once starts as ATTACHED at the revision that its anchor is for",
+      "type": "comment",
+      "state": "STALE",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost was 20 euros now.\n"
+        }
+      ],
+      "head": "rev3",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev3",
+          "start": 13,
+          "end": 15,
+          "exact": "20",
+          "prefix": "The cost was ",
+          "suffix": " euros now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/edited-and-undone",
+      "section": "14.10",
+      "description": "the anchored text is edited and put back on the way. The comment is ATTACHED again there, so a new anchor is stored",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is unknown.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost is 20 dollars now.\n"
+        }
+      ],
+      "head": "rev3",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev3",
+          "start": 12,
+          "end": 14,
+          "exact": "20",
+          "prefix": "The cost is ",
+          "suffix": " dollars now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/edited-on-the-way",
+      "section": "14.10",
+      "description": "the anchored text is edited after the context. The anchor is the one from before that edit",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost was high.\n"
+        },
+        {
+          "rev": "rev4",
+          "parents": [
+            "rev3"
+          ],
+          "content": "The cost was high now.\n"
+        }
+      ],
+      "head": "rev4",
+      "expected": {
+        "state": "ORPHANED",
+        "anchor": {
+          "rev": "rev2",
+          "start": 13,
+          "end": 15,
+          "exact": "20",
+          "prefix": "The cost was ",
+          "suffix": " dollars now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/merge-longest-chain",
+      "section": "14.10",
+      "description": "one side of a merge has one revision, and the other has two that edit one side of the anchored text each. Those two are on the longest chain, although the ID of the other is smaller. The comment would be STALE on the short one",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is 20 dollars now.\n\nOther.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev4",
+          "parents": [
+            "rev3"
+          ],
+          "content": "The cost was 20 euros now.\n"
+        },
+        {
+          "rev": "rev5",
+          "parents": [
+            "rev2",
+            "rev4"
+          ],
+          "content": "The cost was 20 euros now.\n\nOther.\n"
+        }
+      ],
+      "head": "rev5",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev4",
+          "start": 13,
+          "end": 15,
+          "exact": "20",
+          "prefix": "The cost was ",
+          "suffix": " euros now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/merge-equal-chains",
+      "section": "14.10",
+      "description": "both sides of a merge have one revision, so the one with the smaller ID is on the way. It doesn't change the context, and the merge does",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is 20 dollars now.\n\nOther.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev4",
+          "parents": [
+            "rev2",
+            "rev3"
+          ],
+          "content": "The cost was 20 dollars now.\n\nOther.\n"
+        }
+      ],
+      "head": "rev4",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev4",
+          "start": 13,
+          "end": 15,
+          "exact": "20",
+          "prefix": "The cost was ",
+          "suffix": " dollars now.\n\nOther.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/merge-equal-chains-swapped",
+      "section": "14.10",
+      "description": "the same with the two IDs swapped. Now the context changes before the merge, and the new anchor is for that revision",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is 20 dollars now.\n\nOther.\n"
+        },
+        {
+          "rev": "rev4",
+          "parents": [
+            "rev2",
+            "rev3"
+          ],
+          "content": "The cost was 20 dollars now.\n\nOther.\n"
+        }
+      ],
+      "head": "rev4",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev2",
+          "start": 13,
+          "end": 15,
+          "exact": "20",
+          "prefix": "The cost was ",
+          "suffix": " dollars now.\n"
+        }
+      }
+    },
+    {
+      "id": "histories/made-on-one-side",
+      "section": "14.10",
+      "description": "a comment made on one side of a merge only follows that side",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev2",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 10 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is 10 dollars now.\n\nOther.\n"
+        },
+        {
+          "rev": "rev4",
+          "parents": [
+            "rev3"
+          ],
+          "content": "The cost is 10 dollars now.\n\nOthers.\n"
+        },
+        {
+          "rev": "rev5",
+          "parents": [
+            "rev2",
+            "rev4"
+          ],
+          "content": "The cost is 20 dollars now.\n\nOthers.\n"
+        }
+      ],
+      "head": "rev5",
+      "expected": {
+        "state": "ATTACHED",
+        "anchor": {
+          "rev": "rev2",
+          "start": 12,
+          "end": 14,
+          "exact": "20",
+          "prefix": "The cost is ",
+          "suffix": " dollars now."
+        }
+      }
+    },
+    {
+      "id": "histories/not-in-the-history",
+      "section": "14.10",
+      "description": "the revision that the anchor is for isn't one that HEAD descends from. The comment is re-anchored to HEAD only",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev9",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost was 20 euros now.\n"
+        }
+      ],
+      "head": "rev3",
+      "expected": {
+        "state": "STALE",
+        "anchor": {
+          "rev": "rev9",
+          "start": 12,
+          "end": 14,
+          "exact": "20",
+          "prefix": "The cost is ",
+          "suffix": " dollars now."
+        }
+      }
+    },
+    {
+      "id": "histories/not-in-the-history-stays-stale",
+      "section": "14.10",
+      "description": "the same for a STALE comment, which then starts as STALE: its text is there twice, and not at its old offsets",
+      "type": "comment",
+      "state": "STALE",
+      "anchor": {
+        "rev": "rev9",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "The cost was high.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "Then:\n\nThe cost is 20 dollars now.\n\nThe cost is 20 dollars now.\n"
+        }
+      ],
+      "head": "rev2",
+      "expected": {
+        "state": "STALE",
+        "anchor": {
+          "rev": "rev9",
+          "start": 12,
+          "end": 14,
+          "exact": "20",
+          "prefix": "The cost is ",
+          "suffix": " dollars now."
+        }
+      }
+    },
+    {
+      "id": "histories/text-not-in-its-revision",
+      "section": "14.10",
+      "description": "the anchored text isn't at the offsets in the revision that the anchor is for, as when the comment was made on uncommitted changes. It is re-anchored to HEAD only",
+      "type": "comment",
+      "state": "ATTACHED",
+      "anchor": {
+        "rev": "rev1",
+        "start": 12,
+        "end": 14,
+        "exact": "20",
+        "prefix": "The cost is ",
+        "suffix": " dollars now."
+      },
+      "revisions": [
+        {
+          "rev": "rev1",
+          "parents": [],
+          "content": "Nothing yet.\n"
+        },
+        {
+          "rev": "rev2",
+          "parents": [
+            "rev1"
+          ],
+          "content": "The cost is 20 dollars now.\n"
+        },
+        {
+          "rev": "rev3",
+          "parents": [
+            "rev2"
+          ],
+          "content": "The cost was 20 dollars now.\n"
+        },
+        {
+          "rev": "rev4",
+          "parents": [
+            "rev3"
+          ],
+          "content": "The cost was 20 euros now.\n"
+        }
+      ],
+      "head": "rev4",
+      "expected": {
+        "state": "STALE",
+        "anchor": {
+          "rev": "rev1",
+          "start": 12,
+          "end": 14,
+          "exact": "20",
+          "prefix": "The cost is ",
+          "suffix": " dollars now."
+        }
+      }
     }
   ]
 }

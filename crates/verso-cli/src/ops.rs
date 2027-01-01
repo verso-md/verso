@@ -28,6 +28,7 @@ use verso_core::assets::{references, without_dot_segments, Scope};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
 use verso_core::edit::{accept_span, moved_span, occurrences, usv_range_to_bytes, MAX_EDITS};
+use verso_core::follow::follow;
 use verso_core::identity::contributor_for;
 use verso_core::objects::{
     self, compute_suggestion_id, Anchor, Comment, Contributor, Revision, Suggestion,
@@ -4178,8 +4179,9 @@ pub(crate) fn anchor_notices(changes: &[AnchorChange], when: ChangeTime) -> Vec<
     notices
 }
 
-/// Re-anchor all active comments and pending suggestions to a new revision. Returns
-/// those that became stale or orphaned, for [`anchor_notices`].
+/// Re-anchor all active comments and pending suggestions to a new revision, whose only
+/// parent is the HEAD they were re-anchored to before. Returns those that became stale or
+/// orphaned, for [`anchor_notices`].
 pub(crate) fn reanchor(
     store: &Store,
     content: &str,
@@ -4187,10 +4189,37 @@ pub(crate) fn reanchor(
     notices: &mut Vec<Notice>,
 ) -> Result<Vec<AnchorChange>> {
     let (records, changes) = reanchored(store.read_comments()?, content, rev_id, notices);
-    for record in &records {
+    append_reanchored(store, &records)?;
+    Ok(changes)
+}
+
+/// [`reanchor`], for a HEAD that came with a pull, a merge or a sync: to each revision on
+/// the way from `old_head`, if there was one, to `head`, whose text is `content` (spec
+/// §14.10). Comments and suggestions that came along can be for any revision. `old_head` can
+/// be `head`, if only they are new.
+pub(crate) fn reanchor_on_the_way(
+    store: &Store,
+    old_head: Option<&str>,
+    (head, content): (&str, &str),
+    notices: &mut Vec<Notice>,
+) -> Result<Vec<AnchorChange>> {
+    let (records, changes) = reanchored_by(store.read_comments()?, notices, |comments| {
+        let parents = |id: &str| Some(store.read_revision(id).ok()?.parents);
+        let text = |id: &str| {
+            let rev = store.read_revision(id).ok()?;
+            String::from_utf8(store.read_object(&rev.content_hash).ok()?).ok()
+        };
+        follow(comments, old_head, (head, content), parents, text)
+    });
+    append_reanchored(store, &records)?;
+    Ok(changes)
+}
+
+fn append_reanchored(store: &Store, records: &[serde_json::Value]) -> Result<()> {
+    for record in records {
         store.append_comment(&to_storage_json(record))?;
     }
-    Ok(changes)
+    Ok(())
 }
 
 /// In place of a revision ID, to re-anchor to text that isn't committed.
@@ -4402,12 +4431,23 @@ fn may_be_markers(line: &[char]) -> bool {
 /// `comments` re-anchored to `content`: the records to append, and what became
 /// stale or orphaned. Writes nothing.
 fn reanchored(
-    mut comments: Vec<serde_json::Value>,
+    comments: Vec<serde_json::Value>,
     content: &str,
     rev_id: &str,
     notices: &mut Vec<Notice>,
 ) -> (Vec<serde_json::Value>, Vec<AnchorChange>) {
-    // `reanchor_all_comments` skips these too, but reports them on stderr, where
+    reanchored_by(comments, notices, |comments| {
+        reanchor::reanchor_all_comments(comments, content, rev_id)
+    })
+}
+
+/// [`reanchored`], with `update` to give the records that change, and their new states.
+fn reanchored_by(
+    mut comments: Vec<serde_json::Value>,
+    notices: &mut Vec<Notice>,
+    update: impl FnOnce(&[serde_json::Value]) -> Vec<(serde_json::Value, reanchor::AnchorState)>,
+) -> (Vec<serde_json::Value>, Vec<AnchorChange>) {
+    // `verso_core` skips these too, but reports them on stderr, where
     // that can block while the store is locked.
     comments.retain(|obj| {
         let open = obj["type"] == "comment" && obj["status"] == "active"
@@ -4427,7 +4467,7 @@ fn reanchored(
         notices.push(Notice::new(NoticeKind::MalformedAnchor, message));
         false
     });
-    let updates = reanchor::reanchor_all_comments(&comments, content, rev_id);
+    let updates = update(&comments);
 
     let old_states: HashMap<&str, AnchorState> = comments
         .iter()
