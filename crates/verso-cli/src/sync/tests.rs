@@ -1312,6 +1312,7 @@ async fn a_push_refused_for_any_reason_is_sent_again_in_full() {
         coded("DOCUMENT_FULL"),
         coded("STORAGE_FULL"),
         coded("RATE_LIMITED"),
+        coded("PUSH_TOO_LARGE"),
         coded("SOMETHING_NEW"),
         json!({ "message": "not now" }),
     ];

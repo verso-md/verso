@@ -1448,7 +1448,7 @@ HEAD can move by more than one revision at a time, as in a pull, a merge or a sy
 2. **Order.** In a chain, each revision is a parent of the next, and the last one is HEAD. If merges make several chains possible, take the one with the most revisions. If several have the most, compare the IDs of their first revisions that differ, and take the chain where that is lexicographically smaller.
 3. **Each revision.** Re-anchor to each revision of the chain after the first, as in Sections 14.1 to 14.9 and 16.2. The anchor and the state that Section 14.9 stores are those to start from for the next. Only the last ones need to be written.
 
-There is no limit on the number of revisions.
+There is no limit on the number of revisions, and implementations MUST NOT leave any out because there are many. A server can reject a push that would take too much (protocol §3.2).
 
 The start isn't known if HEAD doesn't descend from `A.rev`, if that revision isn't available, or if its content doesn't have the anchored text at `[A.start, A.end)`. It has it if the text there is `A.exact` after both are passed through `normalize_ws` (Section 14.2b), or if its plain text is, compared as in Section 14.9 (**Repeated text**). Then, the annotation MUST be re-anchored with the stored state: if it was already re-anchored to an earlier HEAD that the new one descends from, to each revision on the chain from there, and otherwise to the new HEAD only.
 

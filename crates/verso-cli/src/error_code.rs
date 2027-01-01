@@ -33,6 +33,7 @@ error_codes! {
     StorageFull => "STORAGE_FULL",
     RateLimited => "RATE_LIMITED",
     PullTooLarge => "PULL_TOO_LARGE",
+    PushTooLarge => "PUSH_TOO_LARGE",
     Conflict => "CONFLICT",
     DocumentDeleted => "DOCUMENT_DELETED",
     OwnerKeyRejected => "OWNER_KEY_REJECTED",

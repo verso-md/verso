@@ -57,7 +57,7 @@ verso pull <target> [<remote>]
 
 If a fast-forward pull from a non-null local HEAD encounters uncommitted changes in the working copy, the implementation MUST still store the fetched revision objects, asset blobs, comments, and suggestions, MUST NOT overwrite the working copy, and MUST NOT advance HEAD. It MUST fail with an error telling the user to commit their changes before pulling again, so the subsequent pull sees diverged histories and directs a merge instead of fast-forwarding. Keeping HEAD unchanged prevents the next commit from descending from the remote revision with pre-pull text and silently reverting remote edits.
 
-When a pull succeeds and either advances HEAD or finds local HEAD equal to or ahead of remote HEAD, the implementation MUST re-anchor all comments and suggestions to HEAD, through the revisions on the way, as spec §14.10 says. This includes those that came with the pull. A server MUST do the same when it accepts a `push`, for the comments and suggestions that it stores. When histories have diverged or a fast-forward is refused, it MUST NOT re-anchor them against local HEAD.
+When a pull succeeds and either advances HEAD or finds local HEAD equal to or ahead of remote HEAD, the implementation MUST re-anchor all comments and suggestions to HEAD, through the revisions on the way, as spec §14.10 says. This includes those that came with the pull. A server MUST do the same when it accepts a `push`, for the comments and suggestions that it stores. It MAY reject a push that would take too much work instead (Section 3.2). When histories have diverged or a fast-forward is refused, it MUST NOT re-anchor them against local HEAD.
 
 **Background sync.** The local daemon (CLI Reference, `verso daemon`) and `verso serve --sync` sync without a user at the terminal. Unlike interactive `verso pull`, a background sync MAY auto-merge diverged histories, under these rules:
 
@@ -377,7 +377,16 @@ A client therefore has to assume that nothing from a rejected push has arrived, 
 
 The rule is for one `push`. If a GraphQL request has several `push` fields, some can succeed and others be rejected. A comment or suggestion that loses to the stored one (Section 4.2) was merged, not rejected.
 
-A storage or internal failure is not a rejection, and neither is a lost response. The push may then have been stored in full, but MUST NOT be stored in part, except that asset blobs can be left over as above. The client MUST check the server's state, for example by pulling, before it assumes that the push was stored, or that it wasn't. An error with the code `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED`, `CONFLICT` or `DOCUMENT_DELETED` always means a rejection (Section 3.4), so a server can't use one if it may have stored the push. Any other error can mean either. Sending the same push again, as Section 3.3 allows after some failures, assumes neither. The answer is only about that attempt: if it is rejected, the earlier one may still have been stored.
+**Large pushes.** Re-anchoring on a push (Section 2.2) takes work that grows with the number of revisions times the number of open comments and suggestions, and one that is new to the server can be for a revision long before the push. A server MAY reject a push that would take more than it allows for one request, with the code `PUSH_TOO_LARGE` (Section 3.4). It MUST then reject the whole push, as above, and MUST NOT leave out revisions when it re-anchors. It SHOULD NOT use this code for a push that has at most one new revision, and no comments or suggestions that are new to it, since a client can't make that any smaller.
+
+After a `PUSH_TOO_LARGE`, a client MAY send the same in several pushes, one after another:
+
+- **Fewer revisions.** `newHead` can be any revision between the server's head and the client's HEAD, if it descends from the server's head. Its objects are those of the revisions that it descends from and that the server lacks.
+- **Fewer comments and suggestions.** They can be spread over several pushes, also with the same `newHead`. One that is for an earlier revision takes less work if it comes with the first push that has that revision.
+
+The result is the same as for a single push, except where a merge on the way makes a difference (spec §14.10). The reference CLI doesn't do this: it sends everything that the server lacks in one push, and shows the server's message if that is rejected.
+
+A storage or internal failure is not a rejection, and neither is a lost response. The push may then have been stored in full, but MUST NOT be stored in part, except that asset blobs can be left over as above. The client MUST check the server's state, for example by pulling, before it assumes that the push was stored, or that it wasn't. An error with the code `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED`, `PUSH_TOO_LARGE`, `CONFLICT` or `DOCUMENT_DELETED` always means a rejection (Section 3.4), so a server can't use one if it may have stored the push. Any other error can mean either. Sending the same push again, as Section 3.3 allows after some failures, assumes neither. The answer is only about that attempt: if it is rejected, the earlier one may still have been stored.
 
 If `newHead` equals the current head, `objects` MAY be empty, and the server MUST still merge the comments, suggestions and contributors. This is how a client sends new comments without a new revision. A revision the server already has MUST be accepted and changes nothing.
 
@@ -440,6 +449,7 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 | `STORAGE_FULL` | The server is out of storage and accepts no writes | | Not automatically |
 | `RATE_LIMITED` | Too many requests | `retryAfter`, in whole seconds | After `retryAfter` |
 | `PULL_TOO_LARGE` | The asset blobs a pull selects exceed the server's cap (Section 5.2) | `limit`, in bytes | In batches |
+| `PUSH_TOO_LARGE` | Re-anchoring for this push would take more work than the server allows (Section 3.2) | | In smaller pushes |
 | `CONFLICT` | The push is not a fast-forward (Section 3.2) | | After pulling, and merging if diverged |
 | `DOCUMENT_DELETED` | The document was deleted from the server, and stays deleted (Section 3.6) | | No |
 | `OWNER_KEY_REJECTED` | The owner key isn't the document's, the document has none, or the key is malformed (Section 3.2) | | No |
@@ -456,14 +466,14 @@ A GraphQL error can carry a code in `extensions.code`, so that a client can act 
 }
 ```
 
-1. Limits are optional. A server that enforces one of these SHOULD use its code. For `PULL_TOO_LARGE` and `TOO_MANY_IDS`, Sections 5.2 and 3.2 require it. `CONFLICT` is not a limit, and Section 3.2 requires it. Neither are the codes for deleted documents and owner keys, which Section 3.6 requires. A `RATE_LIMITED` error SHOULD carry `retryAfter`; without it, the client chooses how long to wait.
+1. Limits are optional. A server that enforces one of these SHOULD use its code. For `PULL_TOO_LARGE`, `TOO_MANY_IDS` and `PUSH_TOO_LARGE`, Sections 5.2 and 3.2 require it. `CONFLICT` is not a limit, and Section 3.2 requires it. Neither are the codes for deleted documents and owner keys, which Section 3.6 requires. A `RATE_LIMITED` error SHOULD carry `retryAfter`; without it, the client chooses how long to wait.
 2. When a server rejects a `push` or `createDocument` with a code from this table, it MUST store nothing from that mutation. The only exception is for `push`: Section 3.2 allows leftover asset blobs that are not part of the document. A `deleteDocument` that fails with one, other than `DOCUMENT_DELETED`, MUST have deleted nothing.
-3. The message of a `DOCUMENT_FULL`, `STORAGE_FULL` or `RATE_LIMITED` error SHOULD tell the user what to do next, since `verso push`, `verso pull` and `verso share` show it unchanged. It SHOULD be short: the daemon shows errors on one line, cut to 500 characters, and puts `push failed: ` before the message when a push fails.
+3. The message of a `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `PUSH_TOO_LARGE` error SHOULD tell the user what to do next, since `verso push`, `verso pull` and `verso share` show it unchanged. It SHOULD be short: the daemon shows errors on one line, cut to 500 characters, and puts `push failed: ` before the message when a push fails.
 4. The message of an error with a code from this table SHOULD NOT contain `documentSyncStates` or `capabilities`. A client can take an error that names `capabilities` to mean that the server has no owner keys (Section 3.6). The daemon takes any error that names `documentSyncStates` to mean that the server doesn't have that query (see "What a server needs" in Known gaps), and then asks for each recently used document in full.
 5. Errors with a code SHOULD be returned as HTTP 200 with an `errors` array. The CLI reads codes only from successful responses (Section 3.3), except for `DOCUMENT_DELETED`, `OWNER_KEY_REJECTED` and `OWNER_KEY_IN_USE`: a server MUST return these with HTTP status 200 or 400, and a client MUST act on them with either.
 6. Clients MUST treat an error with an unknown code as an ordinary error, like one without a code.
 
-The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED` or `CONFLICT`; for `CONFLICT`, `verso push` prints the steps to recover. After a `CONFLICT`, a background sync (the daemon or `verso serve --sync`) starts over at once, up to twice (Section 2.2). Otherwise the daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
+The "Retry?" column says when sending the request again can help. The CLI does not read `retryAfter`. Its commands do not retry `DOCUMENT_FULL`, `STORAGE_FULL`, `RATE_LIMITED`, `PUSH_TOO_LARGE` or `CONFLICT`; for `CONFLICT`, `verso push` prints the steps to recover. After a `CONFLICT`, a background sync (the daemon or `verso serve --sync`) starts over at once, up to twice (Section 2.2). Otherwise the daemon tries a failed sync again at growing intervals, whatever the code (CLI Reference, `verso daemon`), and repeats a failed `documentSyncStates` query at its usual interval.
 
 ## 3.5 Document Links
 

@@ -5672,6 +5672,7 @@ pub(crate) async fn graphql_post(
                             ErrorCode::DocumentFull
                                 | ErrorCode::StorageFull
                                 | ErrorCode::RateLimited
+                                | ErrorCode::PushTooLarge
                         )
                     )
                 }) {
@@ -15111,56 +15112,76 @@ pub(crate) mod tests {
     #[test]
     fn test_failed_merge_leaves_no_comment_stale() {
         // A comment comes as stale, from a copy that only re-anchored it to the last of its
-        // revisions. The merge fails after storing it, so the next commit re-anchors it.
-        let dir_a = setup_doc("The cost is 20 dollars now.\n");
-        let dir_b = tmp_dir();
-        let (doc_a, doc_b) = (dir_a.join("document.md"), dir_b.join("document.md"));
-        let bundle = dir_b.join("document.verso");
-        cmd_pack(
-            doc_a.clone(),
-            Some(bundle.clone()),
-            false,
-            AssetsMode::All,
-            true,
-        )
-        .unwrap();
-        cmd_unpack(bundle, false, true).unwrap();
-        let commit = |doc: &Path, text: &str| {
-            let store = Store::open_for_file(doc).unwrap();
-            store.overwrite_working_copy(text).unwrap();
-            cmd_commit(doc.to_path_buf(), Some("edit"), true).unwrap();
-            store
-        };
+        // revisions. The merge fails after storing it, so the next commit re-anchors it, or
+        // the second merge, which succeeds.
+        for is_commit_between in [true, false] {
+            let dir_a = setup_doc("The cost is 20 dollars now.\n");
+            let dir_b = tmp_dir();
+            let (doc_a, doc_b) = (dir_a.join("document.md"), dir_b.join("document.md"));
+            let bundle = dir_b.join("document.verso");
+            cmd_pack(
+                doc_a.clone(),
+                Some(bundle.clone()),
+                false,
+                AssetsMode::All,
+                true,
+            )
+            .unwrap();
+            cmd_unpack(bundle, false, true).unwrap();
+            let commit = |doc: &Path, text: &str| {
+                let store = Store::open_for_file(doc).unwrap();
+                store.overwrite_working_copy(text).unwrap();
+                cmd_commit(doc.to_path_buf(), Some("edit"), true).unwrap();
+                store
+            };
 
-        let first = Store::open_for_file(&doc_a).unwrap().read_head().unwrap();
-        let store_a = commit(&doc_a, "The cost is 20 dollars now.\n\nTheirs.\n");
-        let id = "1111111111111111";
-        let stale = serde_json::json!({
-            "id": id, "type": "comment", "thread_id": id, "parent_comment_id": null,
-            "contributor": "c0c0c0c0c0c0c0c0", "body": "note", "status": "active",
-            "created_at": "2026-01-01T00:00:00Z", "last_modified": "2026-01-01T00:00:00Z",
-            "anchor": { "rev": first, "start": 12, "end": 14, "exact": "20",
-                        "prefix": "The cost is ", "suffix": " dollars now." },
-            "anchor_state": "stale",
-        });
-        store_a.append_comment(&to_storage_json(&stale)).unwrap();
+            let first = Store::open_for_file(&doc_a).unwrap().read_head().unwrap();
+            let store_a = commit(&doc_a, "The cost is 20 dollars now.\n\nTheirs.\n");
+            let id = "1111111111111111";
+            let stale = serde_json::json!({
+                "id": id, "type": "comment", "thread_id": id, "parent_comment_id": null,
+                "contributor": "c0c0c0c0c0c0c0c0", "body": "note", "status": "active",
+                "created_at": "2026-01-01T00:00:00Z", "last_modified": "2026-01-01T00:00:00Z",
+                "anchor": { "rev": first, "start": 12, "end": 14, "exact": "20",
+                            "prefix": "The cost is ", "suffix": " dollars now." },
+                "anchor_state": "stale",
+            });
+            store_a.append_comment(&to_storage_json(&stale)).unwrap();
 
-        commit(&doc_b, "The cost was 20 dollars now.\n");
-        let store_b = commit(&doc_b, "The cost was 20 euros now.\n");
-        let mine = "The cost was 20 euros now.\n\nMine.\n";
-        let edit = outside_edit::before_next_write(mine);
-        let source = MergeSource::Copy(dir_a.clone());
-        let err = cmd_merge(doc_b.clone(), source, MergeOptions::default(), true).unwrap_err();
-        assert!(is_working_copy_changed(&err), "{err:#}");
-        drop(edit);
-        assert_eq!(store_b.read_comments().unwrap().len(), 1);
+            commit(&doc_b, "The cost was 20 dollars now.\n");
+            let store_b = commit(&doc_b, "The cost was 20 euros now.\n");
+            let mine = "The cost was 20 euros now.\n\nMine.\n";
+            let merge = || {
+                let source = MergeSource::Copy(dir_a.clone());
+                cmd_merge(doc_b.clone(), source, MergeOptions::default(), true)
+            };
+            let edit = outside_edit::before_next_write(mine);
+            let err = merge().unwrap_err();
+            assert!(is_working_copy_changed(&err), "{err:#}");
+            drop(edit);
+            assert_eq!(store_b.read_comments().unwrap().len(), 1);
+            let is_attached = || {
+                let comments = store_b.read_comments().unwrap();
+                assert_eq!(comments[0]["anchor_state"], "attached", "{comments:?}");
+            };
 
-        commit(&doc_b, mine);
-        let comments = store_b.read_comments().unwrap();
-        assert_eq!(comments[0]["anchor_state"], "attached", "{comments:?}");
+            if is_commit_between {
+                commit(&doc_b, mine);
+                is_attached();
+            } else {
+                store_b
+                    .overwrite_working_copy("The cost was 20 euros now.\n")
+                    .unwrap();
+            }
+            merge().unwrap();
+            let merged = store_b.read_working_copy().unwrap();
+            assert!(merged.contains("Theirs."), "{merged}");
+            assert_eq!(merged.contains("Mine."), is_commit_between, "{merged}");
+            is_attached();
 
-        fs::remove_dir_all(&dir_a).unwrap();
-        fs::remove_dir_all(&dir_b).unwrap();
+            fs::remove_dir_all(&dir_a).unwrap();
+            fs::remove_dir_all(&dir_b).unwrap();
+        }
     }
 
     #[test]
@@ -17705,6 +17726,22 @@ pub(crate) mod tests {
             Err(e) => e,
         };
         assert_eq!(format!("{:#}", err), STORAGE_FULL_MESSAGE);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_push_shows_too_large_message_unchanged() {
+        let dir = setup_doc("# Hi\n");
+        let store = Store::open_for_file(&dir.join("document.md")).unwrap();
+        let message = "This push has too many revisions and open comments at once.";
+        let remote = verso_core::store::RemoteConfig {
+            url: mock_mutation_error_server(message, "PUSH_TOO_LARGE").await,
+            doc_id: "doc123456789".to_string(),
+            ..Default::default()
+        };
+        write_remote(&store, "origin", &remote).unwrap();
+        let err = push_to_remote(&store, "origin").await.err().unwrap();
+        assert_eq!(format!("{err:#}"), message);
         fs::remove_dir_all(&dir).unwrap();
     }
 
