@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -1518,6 +1518,54 @@ impl Store {
         let record = format!("{}\n", json_line.trim_end_matches('\n'));
         file.write_all(record.as_bytes())
             .context("failed to append to comments.jsonl")
+    }
+
+    /// The comments and suggestions that came from another copy and were stored, but not
+    /// re-anchored to HEAD yet: a pull or merge that can't move HEAD leaves them for the next
+    /// time. Their stored state is for a HEAD of that copy (spec Section 14.10).
+    ///
+    /// The file is this copy's own, and isn't there if it has none. One that is in it without
+    /// need only costs time.
+    fn unfollowed_path(&self) -> PathBuf {
+        self.verso_dir().join("unfollowed")
+    }
+
+    /// The IDs of the comments and suggestions that are still to be re-anchored from the
+    /// revision their anchor is for, because they came from another copy.
+    pub fn read_unfollowed(&self) -> Result<HashSet<String>> {
+        let _guard = self.read_lock()?;
+        match fs::read_to_string(self.unfollowed_path()) {
+            Ok(ids) => Ok(ids.lines().map(str::to_string).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(e) => Err(anyhow::anyhow!(e).context("failed to read unfollowed")),
+        }
+    }
+
+    /// Add to [`read_unfollowed`](Self::read_unfollowed). To be called before the records are
+    /// stored, so that none is there without being in it.
+    pub fn add_unfollowed<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let _guard = self.lock()?;
+        let mut all = self.read_unfollowed()?;
+        let known = all.len();
+        all.extend(ids.into_iter().map(str::to_string));
+        if all.len() == known {
+            return Ok(());
+        }
+        let mut lines: Vec<String> = all.into_iter().map(|id| id + "\n").collect();
+        lines.sort();
+        write_atomic(&self.unfollowed_path(), lines.concat().as_bytes())
+            .context("failed to write unfollowed")
+    }
+
+    /// Empty [`read_unfollowed`](Self::read_unfollowed), once all are re-anchored to HEAD.
+    pub fn clear_unfollowed(&self) -> Result<()> {
+        let _guard = self.lock()?;
+        match fs::remove_file(self.unfollowed_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(anyhow::anyhow!(e).context("failed to remove unfollowed"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Read `comments.jsonl` using last-record-wins per `id` field.

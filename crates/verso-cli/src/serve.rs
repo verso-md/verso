@@ -1724,8 +1724,7 @@ fn make_head(store: &Store, rev_id: &str, canonical: &str, seen: Option<&str>) -
     let old_head = store.read_head()?;
     crate::ops::replace_working_copy(store, seen, canonical)?;
     store.write_head(rev_id)?;
-    let (head, new) = ((rev_id, canonical), HashSet::new());
-    crate::cli::reanchor_comments(store, old_head.as_deref(), &new, head, true)
+    crate::cli::reanchor_comments(store, old_head.as_deref(), (rev_id, canonical), true)
 }
 
 /// The bytes of `text` that replacing `at` with `replacement` changes, leaving out what
@@ -3712,8 +3711,8 @@ async fn accept_suggestion_as(
             if created_new_rev {
                 let parents = store.read_revision(&new_rev_id)?.parents;
                 let old_head = parents.first().map(String::as_str);
-                let (new_head, new) = ((new_rev_id.as_str(), &canonical[..]), HashSet::new());
-                crate::cli::reanchor_comments(store, old_head, &new, new_head, true)?;
+                let new_head = (new_rev_id.as_str(), &canonical[..]);
+                crate::cli::reanchor_comments(store, old_head, new_head, true)?;
             }
 
             Ok((updated, canonical, new_rev_id))

@@ -36,7 +36,8 @@ impl Follower {
 /// Re-anchor the open `records` to `head`, whose text is `head_text`, through the revisions
 /// on the way. `old_head` is the HEAD that they were re-anchored to before, if there was one:
 /// `head` itself, or a revision that it descends from. `is_new` says which records weren't,
-/// because they came with the revisions. Returns the records to append, as [`reanchor_all_comments`] does.
+/// because they came with the revisions, now or in a pull that couldn't move HEAD. Returns the
+/// records to append, as [`reanchor_all_comments`] does.
 ///
 /// `parents` and `text` give the parents and the text of a revision, or `None` if it isn't
 /// there. One without a text is left out. If that of `head` aren't known, all are re-anchored
@@ -64,11 +65,8 @@ pub fn follow(
         .collect();
 
     // One that was re-anchored to the old HEAD doesn't change if that is done again. If one
-    // does, it wasn't, although it isn't new: a pull that can't move HEAD stores what came
-    // with it, and leaves it for later. If such a one doesn't change, it is taken as settled.
-    // For one that is stored as attached, that is right except in rare cases with repeated
-    // text. So whoever leaves one that isn't has to store it as attached, if
-    // [`has_known_start`].
+    // does, it wasn't, although it isn't new. Without the text of the old HEAD, that can't be
+    // checked.
     let is_any_old = followers.iter().any(|follower| !is_new(&follower.record));
     if let Some(old_head) = old_head.filter(|_| is_any_old) {
         let old_text = if old_head == head {
@@ -76,12 +74,11 @@ pub fn follow(
         } else {
             text(old_head)
         };
-        if let Some(old_text) = old_text {
-            let old = NewText::new(&old_text);
-            for follower in &mut followers {
-                follower.is_settled = !is_new(&follower.record)
-                    && !step(&mut follower.record.clone(), &old, old_head);
-            }
+        let old = old_text.as_deref().map(NewText::new);
+        for follower in &mut followers {
+            let is_changed = |old| step(&mut follower.record.clone(), old, old_head);
+            follower.is_settled =
+                !is_new(&follower.record) && !old.as_ref().is_some_and(is_changed);
         }
         if old_head == head {
             followers.retain(|follower| !follower.is_settled);
@@ -91,14 +88,17 @@ pub fn follow(
         return Vec::new();
     }
 
-    // Usually, all ways lead through the old HEAD, and what is before it isn't needed.
+    // Usually, all ways lead through the old HEAD, and what is before it isn't needed, unless
+    // one starts there.
     let mut known: HashMap<String, Option<Vec<String>>> = HashMap::new();
     let mut parents = |id: &str| {
         let parents = known.entry(id.to_string()).or_insert_with(|| parents(id));
         parents.clone()
     };
     let mut chains = Chains::new(head, old_head, &mut parents);
-    if !chains.is_bounded() || followers.iter().any(|follower| !follower.is_settled) {
+    let is_enough =
+        |follower: &Follower| follower.is_settled || chains.find(&follower.anchor().rev).is_some();
+    if !chains.is_bounded() || !followers.iter().all(is_enough) {
         chains = Chains::new(head, None, &mut parents);
     }
     let old_at = old_head.and_then(|id| chains.find(id));
@@ -211,13 +211,6 @@ pub fn follow(
             (follower.record != records[follower.index]).then_some((follower.record, state))
         })
         .collect()
-}
-
-/// Whether it is known where to start with the open comment or suggestion `record`: `text`, that
-/// of the revision its anchor is for, has the anchored text there. It is attached there then,
-/// whatever state is stored.
-pub fn has_known_start(record: &Value, text: &str) -> bool {
-    open_anchor(record).is_some_and(|anchor| NewText::new(text).holds(&anchor))
 }
 
 /// Re-anchor `record` to `new`, the text of `rev`. Whether that changed anything.

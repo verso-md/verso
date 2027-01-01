@@ -338,3 +338,54 @@ fn a_parent_can_be_there_twice() {
     );
     assert_eq!(updates[0].0["anchor"]["rev"], "1");
 }
+
+/// A suggestion that was re-anchored to the old HEAD goes on from there, also if the text of
+/// that isn't there.
+#[test]
+fn the_old_head_can_be_without_a_text() {
+    let texts = [
+        TEXT,
+        "The cost was 20 dollars now.\n",
+        "The cost was 20 euros now.\n",
+    ];
+    let mut record = comment_on_20(TEXT, "0");
+    record["type"] = "suggestion".into();
+    record["status"] = "pending".into();
+    let index = |id: &str| id.parse::<usize>().unwrap();
+    let updates = follow(
+        &[record],
+        Some("0"),
+        |_| false,
+        ("2", texts[2]),
+        |id| {
+            Some(
+                index(id)
+                    .checked_sub(1)
+                    .map(|i| i.to_string())
+                    .into_iter()
+                    .collect(),
+            )
+        },
+        |id| (id != "0").then(|| texts[index(id)].to_string()),
+    );
+    assert_eq!(updates[0].0["anchor_state"], "attached");
+}
+
+/// A new comment for a revision that isn't before the old HEAD doesn't need older ones.
+#[test]
+fn a_new_comment_reads_no_more_than_it_needs() {
+    let mut read = Vec::new();
+    let updates = follow(
+        &[comment_on_20(TEXT, "98"), comment_on_20(TEXT, "99")],
+        Some("98"),
+        |_| true,
+        ("100", &format!("More.\n\n{TEXT}")),
+        |id| {
+            read.push(id.to_string());
+            Some(vec![(id.parse::<usize>().unwrap() - 1).to_string()])
+        },
+        |_| Some(TEXT.to_string()),
+    );
+    assert_eq!(updates.len(), 2);
+    assert_eq!(read, ["100", "99"]);
+}

@@ -3268,10 +3268,9 @@ fn commit_text(
 
     // Re-anchor comments and suggestions to the new revision
     let new_head = (rev_id.as_str(), canonical);
-    let anchor_changes = reanchor(store, Some(&head), &HashSet::new(), new_head, notices)
-        .with_context(|| {
-            format!("committed as {rev_id}, but could not re-anchor comments and suggestions")
-        })?;
+    let anchor_changes = reanchor(store, Some(&head), new_head, notices).with_context(|| {
+        format!("committed as {rev_id}, but could not re-anchor comments and suggestions")
+    })?;
 
     Ok(Commit {
         committed: true,
@@ -4183,16 +4182,18 @@ pub(crate) fn anchor_notices(changes: &[AnchorChange], when: ChangeTime) -> Vec<
 
 /// Re-anchor all active comments and pending suggestions to `head`, whose text is `content`,
 /// through the revisions on the way from `old_head`, the HEAD before, if there was one (spec
-/// §14.10). It can be `head`, if only some of the records are new. `new` has the IDs of those
-/// that came with the revisions, and that can be for any of them. Returns those that became
-/// stale or orphaned, for [`anchor_notices`].
+/// §14.10). It can be `head`, if records came from another copy. Those are followed from the
+/// revision that they are for ([`Store::read_unfollowed`]). Returns those that became stale or
+/// orphaned, for [`anchor_notices`].
 pub(crate) fn reanchor(
     store: &Store,
     old_head: Option<&str>,
-    new: &HashSet<String>,
     (head, content): (&str, &str),
     notices: &mut Vec<Notice>,
 ) -> Result<Vec<AnchorChange>> {
+    // So that no other process adds to what is cleared at the end.
+    let _guard = store.lock()?;
+    let new = store.read_unfollowed()?;
     let (records, changes) = reanchored_by(store.read_comments()?, notices, |comments| {
         let is_new = |record: &serde_json::Value| {
             let id = record["id"].as_str();
@@ -4208,6 +4209,7 @@ pub(crate) fn reanchor(
     for record in &records {
         store.append_comment(&to_storage_json(record))?;
     }
+    store.clear_unfollowed()?;
     Ok(changes)
 }
 
