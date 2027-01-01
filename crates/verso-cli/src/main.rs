@@ -14,6 +14,7 @@ mod index;
 mod licenses;
 mod mcp;
 mod ops;
+mod owner_keys;
 mod remote_api;
 mod search;
 mod serve;
@@ -23,6 +24,7 @@ mod sync;
 mod sync_line;
 mod terminal;
 mod time;
+mod unshare;
 mod watch;
 
 use anyhow::Result;

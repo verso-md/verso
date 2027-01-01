@@ -1307,7 +1307,7 @@ pub(crate) fn commit_notice(store: &Store) -> Option<String> {
         && !index::is_archived(store).ok()?;
     let consent = consent::of(&target.url, &target.doc_id).ok()?;
     match consent.upload {
-        _ if !syncs => None,
+        _ if !syncs || consent.is_deleted => None,
         Some(true) => Some(format!("syncing to {}", target.name)),
         Some(false) => None,
         None => Some(format!(

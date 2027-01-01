@@ -30,7 +30,7 @@ export interface DaemonDocument {
   pinnedByConfig: boolean;
   archived: boolean;
   /** Null without a remote. */
-  upload: 'ALLOWED' | 'HELD' | 'UNKNOWN_REMOTE' | 'KEPT_LOCAL' | 'OFF' | null;
+  upload: 'ALLOWED' | 'HELD' | 'UNKNOWN_REMOTE' | 'KEPT_LOCAL' | 'OFF' | 'DELETED' | null;
   lastUsedAt: string | null;
   remoteUrl: string | null;
   /** Null until the daemon has read the document. */

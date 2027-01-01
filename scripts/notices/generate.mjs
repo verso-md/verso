@@ -336,7 +336,7 @@ const NOT_BUNDLES = new Set(['svelte']);
 
 // Fonts and images of the UI. These are verso's own. One from elsewhere needs
 // its notice.
-const OWN_ASSETS = new Set(['public/favicon.svg', 'src/assets/verso-mark.svg']);
+const OWN_ASSETS = new Set(['public/favicon.svg', 'src/assets/verso-mark.svg', 'src/assets/verso-mark-small.svg']);
 const ASSET = /\.(svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|mp3|mp4|wasm)$/i;
 
 // How a stylesheet names another: `@import "…"`, `@import url(…)`, and in CSS

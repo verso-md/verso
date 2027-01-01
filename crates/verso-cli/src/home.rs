@@ -124,6 +124,19 @@ pub fn create_state_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Give `file`, just created in the state directory `dir`, to whoever owns that:
+/// root running verso on a user's state directory must not lock the user out.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub fn give_to_owner_of(dir: &Path, file: &std::fs::File) {
+    #[cfg(unix)]
+    if let (Ok(dir), Ok(meta)) = (std::fs::metadata(dir), file.metadata()) {
+        use std::os::unix::fs::{fchown, MetadataExt};
+        if dir.uid() != meta.uid() {
+            let _ = fchown(file, Some(dir.uid()), Some(dir.gid()));
+        }
+    }
+}
+
 /// Directory of the `verso search` index (`$VERSO_HOME/search` or `~/.verso/search`).
 pub fn search_dir() -> Option<PathBuf> {
     verso_home_dir().map(|d| d.join("search"))

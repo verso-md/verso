@@ -6,14 +6,31 @@ schema {
 }
 
 type QueryRoot {
+  "What this server supports."
+  capabilities: ServerCapabilities!
   document(id: ID!): Document
   documentSyncStates(ids: [ID!]!): [DocumentSyncState!]!
+  "The document that was created with this owner key, or null (Section 3.6)."
+  documentByOwnerKey(ownerKey: String!): Document
 }
 
 type MutationRoot {
   createDocument(input: CreateDocumentInput!): CreateDocumentResult!
   push(id: ID!, input: PushInput!): PushResult!
   pull(id: ID!, input: PullInput!): PullResult!
+  "Delete a document for good. Needs its owner key (Section 3.6)."
+  deleteDocument(id: ID!, ownerKey: String!): DeleteDocumentResult!
+}
+
+"""
+What a server supports. Clients hide what isn't there.
+"""
+type ServerCapabilities {
+  """
+  The names of the features that this server has. Clients can ask any server for this
+  list, whereas asking for a field that a server doesn't know makes the whole query fail.
+  """
+  features: [String!]!
 }
 
 type Document {
@@ -38,6 +55,8 @@ input CreateDocumentInput {
   assetBlobs: [AssetBlobInput!]
   "Contributor records (spec §5.1.2): at least those the comments and suggestions refer to."
   contributors: [JSON!]
+  "A secret that the client made, to delete the document with later (Section 3.6)."
+  ownerKey: String
 }
 
 input PushInput {
@@ -81,6 +100,10 @@ input AssetBlobInput {
 type CreateDocumentResult {
   id: ID!
   head: String!
+}
+
+type DeleteDocumentResult {
+  id: ID!
 }
 
 type PushResult {

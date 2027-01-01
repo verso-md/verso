@@ -162,7 +162,8 @@ pub struct SyncStatus {
     /// The remote's current revision, as last seen.
     pub remote_head: Option<String>,
     pub last_synced_at: Option<String>,
-    /// What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, if the server can say.
+    /// What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, or why syncing stopped, for
+    /// `DISABLED`, if the server can say.
     pub error: Option<String>,
 }
 

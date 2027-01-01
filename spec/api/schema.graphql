@@ -3,10 +3,14 @@
 scalar JSON
 
 type Query {
-  document(id: ID!): Document
-  documentSyncStates(ids: [ID!]!): [DocumentSyncState!]!
   """What this server supports."""
   capabilities: ServerCapabilities!
+  document(id: ID!): Document
+  documentSyncStates(ids: [ID!]!): [DocumentSyncState!]!
+  """
+  The document that was created with this owner key, or null (Section 3.6).
+  """
+  documentByOwnerKey(ownerKey: String!): Document
   """
   The document that a local server shows at `/`, if it has one, as `verso serve`
   does. Null on a hosted server.
@@ -23,6 +27,8 @@ type Mutation {
   createDocument(input: CreateDocumentInput!): CreateDocumentResult!
   push(id: ID!, input: PushInput!): PushResult!
   pull(id: ID!, input: PullInput!): PullResult!
+  """Delete a document for good. Needs its owner key (Section 3.6)."""
+  deleteDocument(id: ID!, ownerKey: String!): DeleteDocumentResult!
   """
   Save the whole text as a new revision. If the current revision is no longer
   `baseRev`, the two are merged, and nobody's revision is lost. Look at `outcome`:
@@ -80,6 +86,28 @@ type Mutation {
   beforehand, and with `REMOTE_FAILED` if the remote didn't take it.
   """
   pushToRemote(docId: ID!): PushToRemoteResult
+}
+
+"""What a server supports. Clients hide what isn't there."""
+type ServerCapabilities {
+  """
+  The names of the features that this server has. Clients can ask any server for this
+  list, whereas asking for a field that a server doesn't know makes the whole query fail.
+  """
+  features: [String!]!
+  """
+  Clients can sync with this server: `createDocument`, `push` and `pull`.
+  """
+  sync: Boolean!
+  """Lists its documents in `workspaceDocuments`."""
+  workspace: Boolean!
+  """Documents can have a remote: `share`, `syncStatus` and `pushToRemote`."""
+  remotes: Boolean!
+  """
+  The address of an image or other asset can name a revision with `?rev=`
+  (protocol §5.6), so an old revision can be shown with its own images.
+  """
+  assetsByRevision: Boolean!
 }
 
 type Document {
@@ -181,6 +209,10 @@ input CreateDocumentInput {
   Contributor records (spec §5.1.2): at least those the comments and suggestions refer to.
   """
   contributors: [JSON!]
+  """
+  A secret that the client made, to delete the document with later (Section 3.6).
+  """
+  ownerKey: String
 }
 
 input PushInput {
@@ -230,6 +262,10 @@ type CreateDocumentResult {
   head: String!
 }
 
+type DeleteDocumentResult {
+  id: ID!
+}
+
 type PushResult {
   head: String!
   revisionCount: Int!
@@ -261,29 +297,6 @@ type Subscription {
   again.
   """
   documentEvents(docId: ID!): DocumentEvent!
-}
-
-"""What a server supports. Clients hide what isn't there."""
-type ServerCapabilities {
-  """
-  The names of the features that this server has: those below that are true, and any
-  that were added to the API later. Clients can ask any server for this list,
-  whereas asking for a field that a server doesn't know makes the whole query fail.
-  """
-  features: [String!]!
-  """
-  Clients can sync with this server: `createDocument`, `push` and `pull`.
-  """
-  sync: Boolean!
-  """Lists its documents in `workspaceDocuments`."""
-  workspace: Boolean!
-  """Documents can have a remote: `share`, `syncStatus` and `pushToRemote`."""
-  remotes: Boolean!
-  """
-  The address of an image or other asset can name a revision with `?rev=`
-  (protocol §5.6), so an old revision can be shown with its own images.
-  """
-  assetsByRevision: Boolean!
 }
 
 type Revision {
@@ -472,7 +485,8 @@ type SyncStatus {
   remoteHead: String
   lastSyncedAt: String
   """
-  What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, if the server can say.
+  What is wrong, for `BEHIND`, `CONFLICT` and `ERROR`, or why syncing stopped, for
+  `DISABLED`, if the server can say.
   """
   error: String
 }

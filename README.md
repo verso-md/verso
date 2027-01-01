@@ -158,6 +158,8 @@ verso share draft.md --server https://vso.pub
 
 This uploads all revisions, comments, suggestions and referenced attachments to the server, along with contributors' names and email addresses, saves the remote as `origin`, and prints a shareable URL. The server is taken from `--server` (or a server argument), the document's configured remote, `VERSO_SERVER`, or `default_server` in your user config, in that order. If none is set, `verso share` asks before publishing to the public default `https://vso.pub`. It also asks before using `default_server`. In non-interactive use it fails unless you pass `--yes`.
 
+To take it down again, run `verso unshare draft.md`. It deletes the document from the server and keeps your file and its history. Copies that others have pulled remain. Only you can do this: `verso share` saves a secret key for it in `~/.verso/owner-keys.jsonl`. Back that file up, as nobody can recover a lost key. Documents shared with a version of verso from before `verso unshare` have no key, so it can't delete them.
+
 Servers you use often can be named once in `~/.verso/config.toml`:
 
 ```toml

@@ -98,6 +98,8 @@ pub(crate) enum UploadState {
     KeptLocal,
     /// The document or its remote has `auto_push = false`.
     Off,
+    /// The document was deleted from its server, so it isn't synced at all.
+    Deleted,
 }
 
 impl UploadState {
@@ -105,6 +107,7 @@ impl UploadState {
     /// about that.
     pub(crate) fn of(target: &SyncTarget, consent: Consent) -> Self {
         match consent.upload {
+            _ if consent.is_deleted => UploadState::Deleted,
             Some(false) => UploadState::KeptLocal,
             None if !consent.is_set_up => UploadState::UnknownRemote,
             _ if !target.auto_push => UploadState::Off,

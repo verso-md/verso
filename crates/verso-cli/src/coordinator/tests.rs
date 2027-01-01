@@ -616,9 +616,10 @@ impl Failed {
     async fn check(&self, since: Instant) {
         let server = &self.docs[0].1.target.url;
         let coordinator = &self.coordinator;
-        coordinator
-            .check_batch(server, &self.docs, since, false)
-            .await;
+        let missing = coordinator.check_batch(server, &self.docs, since, false);
+        if let Some(missing) = missing.await {
+            missing.await.unwrap();
+        }
     }
 
     fn shows_failure(&self) -> bool {
@@ -1021,4 +1022,66 @@ fn a_long_error_never_loses_how_to_get_discarded_text_back() {
     let plain = describe(&anyhow::anyhow!("a\n{}", "é".repeat(5000)));
     assert!(plain.starts_with("a é") && plain.ends_with('…'), "{plain}");
     assert_eq!(plain.chars().count(), MAX_ERROR + 1);
+}
+
+/// A server that takes long to say why it left out some documents holds up no
+/// others.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_that_the_server_leaves_out_hold_up_no_others() {
+    use serde_json::{json, Value};
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    let answer = move |axum::Json(req): axum::Json<Value>| {
+        let query = req["query"].as_str().unwrap().to_string();
+        let is_state = query.contains("documentSyncStates(");
+        let is_pull = query.contains("pull(");
+        if !is_state {
+            let name = if is_pull { "pull" } else { "document" };
+            let id = &req["variables"]["id"];
+            seen.lock().unwrap().push(format!("{name} {id}"));
+        }
+        async move {
+            if !is_state && !is_pull {
+                std::future::pending::<()>().await;
+            }
+            let state = json!({ "docId": "here", "head": "f".repeat(64), "commentsDigest": "" });
+            axum::Json(match is_state {
+                true => json!({ "data": { "documentSyncStates": [state] } }),
+                false => json!({ "errors": [{ "message": "not now" }] }),
+            })
+        }
+    };
+    let app = axum::Router::new().route("/graphql", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let tmp = tempfile::tempdir().unwrap();
+    for id in ["here", "gone"] {
+        let store = Store::init(tmp.path(), id).unwrap();
+        commit(&store, &contributor("Ann"), BASE);
+        let mut config = store.read_config().unwrap();
+        let origin = verso_core::store::RemoteConfig {
+            url: url.clone(),
+            doc_id: id.into(),
+            ..Default::default()
+        };
+        config.remotes.insert("origin".into(), origin);
+        store.write_config(&config).unwrap();
+        consent::set_up(&url, id).unwrap();
+        register(&store);
+    }
+    let registry = DocRegistry::daemon_under(tmp.path());
+    let catalog = Catalog::new(registry.clone());
+    // Only the sweep at the start.
+    catalog.set_max_active(0);
+    let coordinator = Arc::new(Coordinator::new(catalog.clone(), registry, TIMING));
+    catalog.start();
+    coordinator.start();
+
+    let has = |what: &str| asked.lock().unwrap().iter().any(|a| a == what);
+    wait_for("the question", || has("document \"gone\"")).await;
+    let since = Instant::now();
+    wait_for("the pull", || has("pull \"here\"")).await;
+    assert!(since.elapsed() < ANSWER_TIMEOUT / 2, "it waited");
 }

@@ -34,6 +34,26 @@ operations! {
         }
     "#;
 
+    GET_FEATURES = r#"
+        query GetFeatures {
+            capabilities { features }
+        }
+    "#;
+
+    /// Has a secret in its variables, as `DELETE_DOCUMENT` and, with an owner
+    /// key, `CREATE_DOCUMENT` do (`owner_keys::in_variables`).
+    GET_DOCUMENT_BY_OWNER_KEY = r#"
+        query GetDocumentByOwnerKey($ownerKey: String!) {
+            documentByOwnerKey(ownerKey: $ownerKey) { id }
+        }
+    "#;
+
+    DELETE_DOCUMENT = r#"
+        mutation DeleteDocument($id: ID!, $ownerKey: String!) {
+            deleteDocument(id: $id, ownerKey: $ownerKey) { id }
+        }
+    "#;
+
     GET_DOCUMENT = r#"
         query GetDocument($id: ID!) {
             document(id: $id) {
@@ -186,7 +206,7 @@ mod tests {
     #[test]
     fn test_operations_in_the_spec_are_valid() {
         let blocks = spec_blocks();
-        assert_eq!(blocks.len(), 6, "the schema and one block per operation");
+        assert_eq!(blocks.len(), 9, "the schema and one block per operation");
         for block in &blocks[1..] {
             check::operation(block).unwrap_or_else(|e| panic!("{block}\n{e}"));
         }
@@ -322,6 +342,8 @@ mod tests {
         "addSuggestion",
         "applyEdits",
         "createDocument",
+        "deleteDocument",
+        "documentByOwnerKey",
         "documentEvents",
         "documentSyncStates",
         "pull",

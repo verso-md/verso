@@ -821,6 +821,8 @@ pub(crate) enum SyncStatus {
         /// Optional human-readable reason (e.g. "no remote configured").
         reason: Option<String>,
     },
+    /// Sync ended, as it can't work any more. Pages show the reason.
+    Stopped { reason: String },
     /// Sync is running normally.
     Idle {
         interval_millis: u64,
@@ -909,9 +911,10 @@ pub(crate) fn redact_url_userinfo(url: &str) -> String {
         return url.to_string();
     };
     let authority_start = scheme_end + 3;
-    // Authority ends at the first '/', '?', or '#' — or end of string.
+    // Authority ends at the first '/', '\\', '?', or '#' — or end of string. URL
+    // parsers take '\\' for '/', so what is before it is the host, not userinfo.
     let authority_end = url[authority_start..]
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .map(|i| authority_start + i)
         .unwrap_or(url.len());
     let authority = &url[authority_start..authority_end];
@@ -4127,6 +4130,8 @@ async fn start_sync_task(
 }
 
 /// Sync `doc` every `interval`, and when `head_changed_rx` says HEAD changed.
+/// Ends if the document was deleted from the remote, or the remote was removed
+/// from its config, as `verso unshare` does.
 async fn run_sync_loop(
     doc: Arc<DocRuntime>,
     remote_name: String,
@@ -4152,6 +4157,9 @@ async fn run_sync_loop(
             }
         }
         sync_once(&doc, &remote_name, interval, &mut progress).await;
+        if progress.is_stopped {
+            return;
+        }
     }
 }
 
@@ -4166,6 +4174,8 @@ struct SyncProgress {
     /// Why the last sync was held back, so that is logged once, not on every
     /// poll.
     held: Option<String>,
+    /// No other sync can work.
+    is_stopped: bool,
 }
 
 /// Sync `doc` with its remote, and record and broadcast the outcome.
@@ -4230,6 +4240,20 @@ async fn sync_once(
             }
             SyncStatus::after(&report, interval_millis, last_sync_at, Some(last_event))
         }
+        Err(e) if e.is::<crate::cli::DocumentDeleted>() => {
+            eprintln!("sync: stopped: {}. {RESTART}", crate::cli::DocumentDeleted);
+            progress.is_stopped = true;
+            SyncStatus::Stopped {
+                reason: format!("{DELETED_REASON}. {RESTART}"),
+            }
+        }
+        Err(_) if is_remote_gone(&doc.store, remote_name) => {
+            let reason =
+                format!("the remote '{remote_name}' was removed from the document. {RESTART}");
+            eprintln!("sync: stopped: {reason}");
+            progress.is_stopped = true;
+            SyncStatus::Stopped { reason }
+        }
         Err(e) => {
             // Log the full chained error for operators, but only expose a
             // sanitized message on /api/sync-status: the underlying reqwest
@@ -4249,6 +4273,18 @@ async fn sync_once(
         }
     };
     *doc.sync.write().await = status;
+}
+
+/// Why a deleted document isn't synced, for its page.
+/// The sync loop has ended, so it doesn't notice a new remote.
+const RESTART: &str = "If you share it again, restart `verso serve` to sync it";
+
+const DELETED_REASON: &str =
+    "the document was deleted from its server. This copy and its history stay here";
+
+fn is_remote_gone(store: &Store, name: &str) -> bool {
+    let config = store.read_config();
+    config.is_ok_and(|config| !config.remotes.contains_key(name))
 }
 
 /// What a sync did to HEAD, in a line. `None` if it didn't move.
@@ -5444,6 +5480,14 @@ async fn serve_spa(
         return Redirect::to("/home").into_response();
     }
 
+    // The UI's own files, such as the icon, aren't the document, whatever
+    // `Accept` says. `index.html` is the document's page, so it negotiates.
+    // Not `get_file`, which also finds `index.html` as `index.html/`.
+    let name = uri.path().trim_start_matches('/');
+    if name != "index.html" && UI_DIST.files().any(|f| f.path().as_os_str() == name) {
+        return serve_spa_files(uri).await;
+    }
+
     // Content negotiation for the default document: single-document mode, or
     // a served directory of documents at `/`. A `--workspace` tree has no one
     // document to stand for, and its documents negotiate under /d/.
@@ -5778,6 +5822,8 @@ impl IntoResponse for AppError {
             || crate::ops::is_dirty_working_copy(&self.0)
         {
             StatusCode::CONFLICT
+        } else if self.0.is::<crate::cli::DocumentDeleted>() {
+            StatusCode::GONE
         } else if self.0.downcast_ref::<ForbiddenError>().is_some() {
             StatusCode::FORBIDDEN
         } else if self.0.downcast_ref::<NotFoundError>().is_some() {
@@ -6497,6 +6543,67 @@ mod tests {
             "URL pins format; expected markdown, got: {}",
             ct
         );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_ui_files_are_not_negotiated() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tmp_dir();
+        init_doc(&root);
+
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let single = build_router(DocRegistry::single(store));
+        let folder = DocRegistry::new(discover_folder(&root).unwrap(), ServeScope::Folder);
+        let folder = build_router(folder);
+        let get = |router: &Router, path: &str, accept: Option<&str>| {
+            let mut request = Request::get(path);
+            if let Some(accept) = accept {
+                request = request.header("Accept", accept);
+            }
+            let request = request.body(axum::body::Body::empty()).unwrap();
+            let router = router.clone();
+            async move {
+                let resp = router.oneshot(request).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let content_type = resp.headers()["content-type"].to_str().unwrap().to_string();
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (content_type, body)
+            }
+        };
+
+        let icon = UI_DIST.get_file("favicon.svg").unwrap().contents();
+        for router in [&single, &folder] {
+            for accept in [
+                Some("image/svg+xml,image/*,*/*;q=0.8"),
+                None,
+                Some("text/html"),
+                Some("application/json"),
+                Some("text/markdown"),
+            ] {
+                let (content_type, body) = get(router, "/favicon.svg", accept).await;
+                assert_eq!(content_type, "image/svg+xml", "Accept: {accept:?}");
+                assert_eq!(body, icon, "Accept: {accept:?}");
+            }
+
+            // The page itself still depends on `Accept`.
+            for (path, accept, expected) in [
+                ("/index.html", None, "text/markdown"),
+                ("/index.html", Some("application/json"), "application/json"),
+                ("/index.html", Some("text/html"), "text/html"),
+                ("/index.html/", None, "text/markdown"),
+            ] {
+                let (content_type, _) = get(router, path, accept).await;
+                assert!(
+                    content_type.starts_with(expected),
+                    "{path}, Accept: {accept:?}, got: {content_type}"
+                );
+            }
+        }
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -12246,6 +12353,11 @@ mod tests {
         assert_eq!(
             redact_url_userinfo("https://example.com/a@b"),
             "https://example.com/a@b"
+        );
+        // Nor one after a '\\': the request goes to the host before it.
+        assert_eq!(
+            redact_url_userinfo(r"https://me:pw@evil.example\@example.com"),
+            r"https://evil.example\@example.com"
         );
         // Non-URL input degrades gracefully.
         assert_eq!(redact_url_userinfo("not a url"), "not a url");
