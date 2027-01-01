@@ -39,7 +39,8 @@ impl Follower {
 /// because they came with the revisions. Returns the records to append, as [`reanchor_all_comments`] does.
 ///
 /// `parents` and `text` give the parents and the text of a revision, or `None` if it isn't
-/// there. One without a text is left out.
+/// there. One without a text is left out. If that of `head` aren't known, all are re-anchored
+/// to it only.
 ///
 /// `old_head` only saves work: without it, each record starts at the revision that its anchor
 /// is for, which can be long ago. It also matters for one whose start isn't known.
@@ -64,8 +65,10 @@ pub fn follow(
 
     // One that was re-anchored to the old HEAD doesn't change if that is done again. If one
     // does, it wasn't, although it isn't new: a pull that can't move HEAD stores what came
-    // with it, and leaves it for later. (If such a one doesn't change, where it is at the old
-    // HEAD is right too, except in rare cases with repeated text.)
+    // with it, and leaves it for later. If such a one doesn't change, it is taken as settled.
+    // For one that is stored as attached, that is right except in rare cases with repeated
+    // text. So whoever leaves one that isn't has to store it as attached, if
+    // [`has_known_start`].
     let is_any_old = followers.iter().any(|follower| !is_new(&follower.record));
     if let Some(old_head) = old_head.filter(|_| is_any_old) {
         let old_text = if old_head == head {

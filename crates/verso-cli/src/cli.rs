@@ -5227,6 +5227,9 @@ fn merge_annotations(local: &Store, remote: &Store) -> Result<HashSet<String>> {
         remote_records.push(record);
     }
 
+    // If the merge fails, the records stay without being re-anchored.
+    let remote_head = remote.read_head()?.unwrap_or_default();
+    forget_later_states(local, &mut remote_records, &remote_head)?;
     append_merged_annotations(local, &remote_records)
 }
 
@@ -7464,7 +7467,7 @@ pub(crate) fn accept_pulled_records(
 }
 
 /// Store the new ones of `incoming` with the state they have in the revision that their
-/// anchor is for: attached (spec §14.10). If the pull can't move HEAD, they are only
+/// anchor is for: attached (spec §14.10). If a pull or merge can't move HEAD, they are only
 /// re-anchored later, and nothing tells then that the remote's state was for other revisions.
 /// Those for the remote's HEAD, or whose text isn't in their revision, keep their state.
 fn forget_later_states(
@@ -15103,6 +15106,61 @@ pub(crate) mod tests {
         assert_eq!(states(), ["attached", "attached"]);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_failed_merge_leaves_no_comment_stale() {
+        // A comment comes as stale, from a copy that only re-anchored it to the last of its
+        // revisions. The merge fails after storing it, so the next commit re-anchors it.
+        let dir_a = setup_doc("The cost is 20 dollars now.\n");
+        let dir_b = tmp_dir();
+        let (doc_a, doc_b) = (dir_a.join("document.md"), dir_b.join("document.md"));
+        let bundle = dir_b.join("document.verso");
+        cmd_pack(
+            doc_a.clone(),
+            Some(bundle.clone()),
+            false,
+            AssetsMode::All,
+            true,
+        )
+        .unwrap();
+        cmd_unpack(bundle, false, true).unwrap();
+        let commit = |doc: &Path, text: &str| {
+            let store = Store::open_for_file(doc).unwrap();
+            store.overwrite_working_copy(text).unwrap();
+            cmd_commit(doc.to_path_buf(), Some("edit"), true).unwrap();
+            store
+        };
+
+        let first = Store::open_for_file(&doc_a).unwrap().read_head().unwrap();
+        let store_a = commit(&doc_a, "The cost is 20 dollars now.\n\nTheirs.\n");
+        let id = "1111111111111111";
+        let stale = serde_json::json!({
+            "id": id, "type": "comment", "thread_id": id, "parent_comment_id": null,
+            "contributor": "c0c0c0c0c0c0c0c0", "body": "note", "status": "active",
+            "created_at": "2026-01-01T00:00:00Z", "last_modified": "2026-01-01T00:00:00Z",
+            "anchor": { "rev": first, "start": 12, "end": 14, "exact": "20",
+                        "prefix": "The cost is ", "suffix": " dollars now." },
+            "anchor_state": "stale",
+        });
+        store_a.append_comment(&to_storage_json(&stale)).unwrap();
+
+        commit(&doc_b, "The cost was 20 dollars now.\n");
+        let store_b = commit(&doc_b, "The cost was 20 euros now.\n");
+        let mine = "The cost was 20 euros now.\n\nMine.\n";
+        let edit = outside_edit::before_next_write(mine);
+        let source = MergeSource::Copy(dir_a.clone());
+        let err = cmd_merge(doc_b.clone(), source, MergeOptions::default(), true).unwrap_err();
+        assert!(is_working_copy_changed(&err), "{err:#}");
+        drop(edit);
+        assert_eq!(store_b.read_comments().unwrap().len(), 1);
+
+        commit(&doc_b, mine);
+        let comments = store_b.read_comments().unwrap();
+        assert_eq!(comments[0]["anchor_state"], "attached", "{comments:?}");
+
+        fs::remove_dir_all(&dir_a).unwrap();
+        fs::remove_dir_all(&dir_b).unwrap();
     }
 
     #[test]

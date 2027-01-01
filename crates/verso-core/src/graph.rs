@@ -143,7 +143,8 @@ pub(crate) struct Chains {
 impl Chains {
     /// The chains to `head`. Those of the revisions that `stop` descends from, if there is
     /// one, are left out, unless another way back from `head` leads to them. `parents` is
-    /// `None` for a revision that isn't there, which is then on no chain.
+    /// `None` for a revision that isn't there, which is then on no chain. `head` always is on
+    /// one, at least alone.
     pub(crate) fn new(
         head: &str,
         stop: Option<&str>,
@@ -165,7 +166,8 @@ impl Chains {
                 parents(&id)
             };
             is_bounded &= is_stop || found.as_ref().is_some_and(|ids| !ids.is_empty());
-            let Some(mut found) = found else {
+            let is_head = known.is_empty();
+            let Some(mut found) = found.or_else(|| is_head.then(Vec::new)) else {
                 missing.insert(id);
                 continue;
             };

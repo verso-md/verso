@@ -762,7 +762,8 @@ fn hold(
 }
 
 /// Move the comments' and suggestions' anchors to `head`, through the revisions since
-/// `old_head` (protocol §2.2). `new` has the IDs of those that came along. The records are already saved, so a failure only warns.
+/// `old_head` (protocol §2.2). `new` has the IDs of those that came along. The records are
+/// already saved, so a failure only warns.
 fn reanchor(
     store: &Store,
     old_head: Option<&str>,

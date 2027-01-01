@@ -267,6 +267,23 @@ fn what_is_missing_is_left_out() {
     // It isn't known how to get to the HEAD, so all edits count at once.
     assert_eq!(run(&|id| id != "2", &|_| true), "stale");
     assert_eq!(run(&|_| true, &|id| id != "0"), "stale");
+    assert_eq!(run(&|id| id != "3", &|_| true), "stale");
+
+    // The same with a HEAD from before, also if the comment was re-anchored to that.
+    for is_new in [true, false] {
+        for old_head in ["0", "1", "3"] {
+            let updates = follow(
+                &[comment_on_20(TEXT, "0")],
+                Some(old_head),
+                |_| is_new,
+                ("3", texts[3]),
+                |id| parents(id).filter(|_| id != "3"),
+                text,
+            );
+            let state = &updates[0].0["anchor_state"];
+            assert_eq!(state, "stale", "{old_head}, {is_new}");
+        }
+    }
 }
 
 /// A pull of one revision doesn't read the whole history, and one without any doesn't read
