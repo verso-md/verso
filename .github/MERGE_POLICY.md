@@ -17,13 +17,19 @@ Escalate if the pull request does any of these, whatever its reviews say:
   `scripts/`, or a `build.rs`. `scripts/notices/` is an exception.
 - **Weakens a security check:** authentication, the daemon's token, the origin checks, consent to
   upload, or limits on untrusted input.
+- **Can lose, publish or delete a user's documents, or handles a secret:** sharing, syncing, deleting,
+  or where keys and tokens are kept.
+- **Breaks an existing user or server:** removes or changes a command, option, JSON field or protocol
+  operation that worked before. Adding one doesn't.
+- **Changes what agents are told to do:** `CLAUDE.md`, `.claude/`, `crates/verso-cli/src/guides/`, or the
+  instructions of the MCP server.
 - **Leaves a decision to the maintainer**, in its description or in a reply, that affects whether to
   merge it.
 
 ## Needs an independent review
 
-This applies to changes under `crates/verso-core/` or `spec/`, and to `Cargo.toml`, `Cargo.lock`,
-`package.json` and `package-lock.json` in any folder.
+This applies to changes under `crates/verso-core/`, `crates/verso-api/` or `spec/`, and to `Cargo.toml`,
+`Cargo.lock`, `package.json` and `package-lock.json` in any folder.
 
 Merge only if a review on the pull request:
 
