@@ -7471,7 +7471,8 @@ async fn pull_from_remote_inner(
             .context("missing head")?;
 
         store_pulled_revisions(store, &result)?;
-        let annotations = accept_pulled_records(store, &result, None)?;
+        let own_id = crate::sync::own_author_id(store);
+        let annotations = accept_pulled_records(store, &result, own_id.as_deref())?;
 
         // Sync comments and suggestions from server
         append_merged_annotations(store, &annotations)?;

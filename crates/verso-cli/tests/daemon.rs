@@ -9,6 +9,9 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use verso_core::identity::contributor_for;
+use verso_core::objects::compute_contributor_id;
+use verso_core::store::Store;
 
 const VERSO: &str = env!("CARGO_BIN_EXE_verso");
 
@@ -2148,6 +2151,107 @@ fn commits_are_pushed_by_a_running_daemon_unless_that_is_turned_off() {
     let out = env.ok(&["daemon", "sync", &file]);
     assert!(out.contains("run `verso push`"), "{out}");
     assert_eq!(pushes(), before);
+}
+
+/// The name in the last record of the contributor with `email` in `file`'s store.
+fn recorded_name(file: &str, email: &str) -> String {
+    let store = Store::open_for_file(Path::new(file)).unwrap();
+    let id = compute_contributor_id(email);
+    let all = store.read_contributors().unwrap();
+    all.into_iter().find(|c| c.id == id).unwrap().name
+}
+
+/// Record the contributor with `email` under `name` in `file`'s store.
+fn record_name(file: &str, email: &str, name: &str) {
+    let store = Store::open_for_file(Path::new(file)).unwrap();
+    store
+        .append_contributor(&contributor_for(name.into(), email.into(), None))
+        .unwrap();
+}
+
+/// A document whose remote still has the author's earlier name, and has a new
+/// one of somebody else's. Returns its file and the number of pushes. Only with
+/// `is_saved` is the author in the document's config.
+fn renamed_author(
+    env: &Env,
+    is_saved: bool,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let file = env.doc("a", "plan");
+    env.ok(&["commit", "-m", "write", &file]);
+    record_name(&file, "bob@example.com", "Bob");
+    let copy = env.tmp.path().join("remote");
+    copy_dir(Path::new(&file).parent().unwrap(), &copy);
+    let remote = copy.join("plan.md").to_str().unwrap().to_string();
+    record_name(&remote, "bob@example.com", "Robert");
+
+    let new_name = "New Name <test@example.com>";
+    env.ok(&["config", &file, "set", "author", new_name]);
+    record_name(&file, "test@example.com", "New Name");
+    if !is_saved {
+        // As for a document that only the browser writes to.
+        let config = Path::new(&file).with_file_name(".verso.plan/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let (start, rest) = text.split_once("[author]\n").unwrap();
+        let rest = rest.find("\n[").map_or("", |end| &rest[end..]);
+        std::fs::write(&config, format!("{start}{rest}")).unwrap();
+    }
+    let (url, pushes) = store_remote(&remote);
+    set_origin(env, &file, &url);
+    (file, pushes)
+}
+
+/// The name recorded here for the author that a commit would have outlives the
+/// remote's earlier one, whether the author is saved in the document or comes
+/// from elsewhere. Of anybody else, the remote's name is taken.
+#[test]
+fn a_pull_and_a_sync_keep_the_authors_new_name() {
+    use std::sync::atomic::Ordering;
+    let (pull, sync): (&[&str], &[&str]) = (&["pull"], &["daemon", "sync"]);
+    for (command, is_saved) in [(pull, true), (pull, false), (sync, true), (sync, false)] {
+        let env = Env::new();
+        let (file, pushes) = renamed_author(&env, is_saved);
+        env.ok(&[command, &[file.as_str()]].concat());
+        let names = ["test@example.com", "bob@example.com"].map(|e| recorded_name(&file, e));
+        assert_eq!(names, ["New Name", "Robert"], "{command:?}, {is_saved}");
+        // A pull sends nothing. The next push brings the remote the name.
+        let is_pushed = pushes.load(Ordering::SeqCst) > 0;
+        assert_eq!(is_pushed, command == sync, "{command:?}, {is_saved}");
+    }
+}
+
+/// Replicas whose names for one author differ don't push over each other on
+/// every poll: a name is pushed once.
+#[test]
+fn serve_pushes_the_name_of_an_author_from_the_environment_once() {
+    use std::sync::atomic::Ordering;
+    let env = Env::new();
+    let (file, pushes) = renamed_author(&env, false);
+    let port = free_port();
+    let _server = env.serve(port, &[&file, "--sync", "--sync-interval", "1s"]);
+    // This remote keeps the earlier name, as if another replica had pushed it.
+    let mut synced_at = std::collections::BTreeSet::new();
+    wait_for("four syncs", || {
+        let status = get_json(port, "/api/sync-status", "");
+        synced_at.extend(status["last_synced_at"].as_str().map(str::to_string));
+        synced_at.len() == 4
+    });
+    assert_eq!(recorded_name(&file, "test@example.com"), "New Name");
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+}
+
+/// Without a saved author, the user config is read for one. If it is invalid,
+/// the pull still succeeds, and says that the name isn't protected.
+#[test]
+fn a_pull_works_if_the_author_cant_be_found() {
+    let env = Env::new();
+    let (file, _) = renamed_author(&env, false);
+    std::fs::write(env.home().join("config.toml"), "[author\n").unwrap();
+    let mut cmd = env.command(Path::new(VERSO), &["pull", &file]);
+    cmd.env_remove("VERSO_AUTHOR_NAME");
+    let out = cmd.env_remove("VERSO_AUTHOR_EMAIL").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("invalid user config"), "{stderr}");
 }
 
 #[test]

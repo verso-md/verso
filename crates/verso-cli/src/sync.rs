@@ -206,9 +206,10 @@ pub(crate) struct SyncReport {
     pub(crate) asset_restore_error: Option<String>,
     /// Set along with `asset_restore_error`.
     pub(crate) asset_retry: Option<AssetRetry>,
-    /// The name and email of `[author]` in this replica's config, which its
-    /// contributor record holds too, if it has one. `None` if a push was
-    /// withheld, which may have been to bring the remote this name.
+    /// The name and email of this replica's author ([`own_author_id`]), as in
+    /// its contributor record. Without a record, those of `[author]` in the
+    /// config. `None` if a push was withheld, which may have been to bring the
+    /// remote this name.
     pub(crate) author: Option<(String, String)>,
     /// For `RemoteAhead` and `Conflict`: the remote's comments and
     /// suggestions that are new or newer than the local ones, not written.
@@ -508,13 +509,20 @@ fn apply_locked(
     // This replica's own author keeps the name and email it has here, so a
     // rename made here is pushed rather than undone by the remote's record.
     let config = store.read_config()?;
-    let own = config.author.as_ref().map(|a| a.contributor(None));
-    let own_id = own.as_ref().map(|own| own.id.as_str());
-    let annotations = cli::accept_pulled_records(store, pulled, own_id)?;
-    if let Some(own) = &own {
-        reconcile_author(store, own)?;
-    }
-    let author = config.author.map(|a| (a.name, a.email));
+    let own_id = own_author_id(store);
+    let annotations = cli::accept_pulled_records(store, pulled, own_id.as_deref())?;
+    let author = match config.author {
+        Some(author) => {
+            reconcile_author(store, &author.contributor(None))?;
+            Some((author.name, author.email))
+        }
+        // The record isn't changed: the environment of a daemon may be older.
+        None => {
+            let mut known = store.read_contributors()?.into_iter();
+            let own = known.find(|c| Some(&c.id) == own_id.as_ref());
+            own.map(|c| (c.name, c.email))
+        }
+    };
     let blobs = pulled
         .get("assetBlobs")
         .and_then(Value::as_array)
@@ -680,6 +688,22 @@ fn restore_assets(store: &Store, old_head: Option<&str>, new_head: &str, report:
     report.asset_retry = report.asset_restore_error.as_ref().map(|_| AssetRetry {
         old_head: old_head.map(str::to_string),
     });
+}
+
+/// The ID of the contributor that a commit here would be recorded as, wherever
+/// its name and email are set. Its record keeps the local ones when a remote's
+/// records are saved. `None` if there is no author, and also if none can be
+/// found out, as that must not stop a pull or a sync.
+pub(crate) fn own_author_id(store: &Store) -> Option<String> {
+    let found = serve::find_author(store).unwrap_or_else(|e| {
+        let file = crate::terminal::printable_path(&store.working_copy_path());
+        let problem = printable(&format!("{e:#}"));
+        cli::warn_once(format!(
+            "can't tell who the author of {file} is, so the remote may replace their name: {problem}"
+        ));
+        None
+    });
+    found.map(|(_, email, _)| verso_core::objects::compute_contributor_id(&email))
 }
 
 /// Bring the record of `own`, the contributor of `[author]` in the config, up

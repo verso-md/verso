@@ -62,7 +62,7 @@ When a pull succeeds and either advances HEAD or finds local HEAD equal to or ah
 **Background sync.** The local daemon (CLI Reference, `verso daemon`) and `verso serve --sync` sync without a user at the terminal. Unlike interactive `verso pull`, a background sync MAY auto-merge diverged histories, under these rules:
 
 1. It MUST do its network I/O without holding the store lock. Then, holding the lock, it MUST read HEAD, the working copy, and the comments and suggestions again, and decide from that state, not the state before the fetch. If the remote has been changed since, it MUST NOT apply what it fetched.
-2. It MUST store fetched revision objects, asset blobs and contributors whatever it decides, except that the record of the replica's own author (`[author]` in its `config.toml`) keeps its local name and email, so that a change to them is pushed rather than undone. An `agent` that only one copy of a record has is kept (spec §5.1.4). If both copies have one, the remote's is kept, even for the replica's own author, so that replicas spelling it differently (`Claude` and `claude` share an ID) converge.
+2. It MUST store fetched revision objects, asset blobs and contributors whatever it decides, except that the record of the replica's own author keeps its local name and email, so that a change to them is pushed rather than undone. The own author is the contributor that a commit in the replica would be recorded as at that time, wherever the name and email are set (CLI Reference, Section 8). If it can't be found out, for example because a configuration file is invalid, the sync goes on as if there were none. An `agent` that only one copy of a record has is kept (spec §5.1.4). If both copies have one, the remote's is kept, even for the replica's own author, so that replicas spelling it differently (`Claude` and `claude` share an ID) converge.
 3. If the working copy or an asset file HEAD tracks or the working copy references has uncommitted changes, or the working copy is missing, and remote HEAD has revisions local HEAD lacks, it MUST NOT change HEAD, the working copy, or the stored comments and suggestions. It reports the document as **remote ahead**. It MAY hold the remote's comments and suggestions in memory, for display, until a later sync can merge.
 4. With a clean working copy, it fast-forwards, or merges as `verso merge` does (spec §8, §12.1). If the histories have no common ancestor, or `[merge] auto_resolve = false` and the merge settled any overlapping edit by last-writer-wins (in the text, or an asset file both sides changed, spec §23.5), it MUST NOT merge, and MUST NOT change HEAD, the working copy, or the stored comments and suggestions. It reports a **conflict** until the user merges.
 5. It MUST NOT write conflict markers into the working copy.
@@ -652,7 +652,7 @@ Clients MUST NOT send a record whose `agent` is `null` or a string that breaks t
 
 `pull` SHOULD return every stored record, not only those that comments and suggestions name. Revisions name contributors too, and when the server's `contributors` lack a record the CLI has, its background sync pushes again, possibly on every sync.
 
-Clients MUST also merge the records a pull returns by rules 1 and 2, except for the replica's own author in a background sync (Section 2.2, rule 2).
+Clients MUST also merge the records a pull returns by rules 1 and 2, except for the replica's own author, whose record keeps its local name and email (Section 2.2, rule 2, which holds for an interactive pull too).
 
 ---
 
