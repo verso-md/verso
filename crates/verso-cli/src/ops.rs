@@ -28,6 +28,7 @@ use verso_core::assets::{references, without_dot_segments, Scope};
 use verso_core::blocks::{self, Block, TokenError};
 use verso_core::canon;
 use verso_core::edit::{accept_span, moved_span, occurrences, usv_range_to_bytes, MAX_EDITS};
+use verso_core::follow::follow;
 use verso_core::identity::contributor_for;
 use verso_core::objects::{
     self, compute_suggestion_id, Anchor, Comment, Contributor, Revision, Suggestion,
@@ -3253,7 +3254,7 @@ fn commit_text(
     );
     let rev = Revision {
         rev_id: rev_id.clone(),
-        parents: vec![head],
+        parents: vec![head.clone()],
         contributor: contributor_id,
         message: message.map(|s| s.to_string()),
         content_hash,
@@ -3266,7 +3267,8 @@ fn commit_text(
     store.write_head(&rev_id)?;
 
     // Re-anchor comments and suggestions to the new revision
-    let anchor_changes = reanchor(store, canonical, &rev_id, notices).with_context(|| {
+    let new_head = (rev_id.as_str(), canonical);
+    let anchor_changes = reanchor(store, Some(&head), new_head, notices).with_context(|| {
         format!("committed as {rev_id}, but could not re-anchor comments and suggestions")
     })?;
 
@@ -4178,18 +4180,36 @@ pub(crate) fn anchor_notices(changes: &[AnchorChange], when: ChangeTime) -> Vec<
     notices
 }
 
-/// Re-anchor all active comments and pending suggestions to a new revision. Returns
-/// those that became stale or orphaned, for [`anchor_notices`].
+/// Re-anchor all active comments and pending suggestions to `head`, whose text is `content`,
+/// through the revisions on the way from `old_head`, the HEAD before, if there was one (spec
+/// §14.10). It can be `head`, if records came from another copy. Those are followed from the
+/// revision that they are for ([`Store::read_unfollowed`]). Returns those that became stale or
+/// orphaned, for [`anchor_notices`].
 pub(crate) fn reanchor(
     store: &Store,
-    content: &str,
-    rev_id: &str,
+    old_head: Option<&str>,
+    (head, content): (&str, &str),
     notices: &mut Vec<Notice>,
 ) -> Result<Vec<AnchorChange>> {
-    let (records, changes) = reanchored(store.read_comments()?, content, rev_id, notices);
+    // So that no other process adds to what is cleared at the end.
+    let _guard = store.lock()?;
+    let new = store.read_unfollowed()?;
+    let (records, changes) = reanchored_by(store.read_comments()?, notices, |comments| {
+        let is_new = |record: &serde_json::Value| {
+            let id = record["id"].as_str();
+            id.is_none_or(|id| new.contains(id))
+        };
+        let parents = |id: &str| Some(store.read_revision(id).ok()?.parents);
+        let text = |id: &str| {
+            let rev = store.read_revision(id).ok()?;
+            String::from_utf8(store.read_object(&rev.content_hash).ok()?).ok()
+        };
+        follow(comments, old_head, is_new, (head, content), parents, text)
+    });
     for record in &records {
         store.append_comment(&to_storage_json(record))?;
     }
+    store.clear_unfollowed()?;
     Ok(changes)
 }
 
@@ -4402,12 +4422,23 @@ fn may_be_markers(line: &[char]) -> bool {
 /// `comments` re-anchored to `content`: the records to append, and what became
 /// stale or orphaned. Writes nothing.
 fn reanchored(
-    mut comments: Vec<serde_json::Value>,
+    comments: Vec<serde_json::Value>,
     content: &str,
     rev_id: &str,
     notices: &mut Vec<Notice>,
 ) -> (Vec<serde_json::Value>, Vec<AnchorChange>) {
-    // `reanchor_all_comments` skips these too, but reports them on stderr, where
+    reanchored_by(comments, notices, |comments| {
+        reanchor::reanchor_all_comments(comments, content, rev_id)
+    })
+}
+
+/// [`reanchored`], with `update` to give the records that change, and their new states.
+fn reanchored_by(
+    mut comments: Vec<serde_json::Value>,
+    notices: &mut Vec<Notice>,
+    update: impl FnOnce(&[serde_json::Value]) -> Vec<(serde_json::Value, reanchor::AnchorState)>,
+) -> (Vec<serde_json::Value>, Vec<AnchorChange>) {
+    // `verso_core` skips these too, but reports them on stderr, where
     // that can block while the store is locked.
     comments.retain(|obj| {
         let open = obj["type"] == "comment" && obj["status"] == "active"
@@ -4427,7 +4458,7 @@ fn reanchored(
         notices.push(Notice::new(NoticeKind::MalformedAnchor, message));
         false
     });
-    let updates = reanchor::reanchor_all_comments(&comments, content, rev_id);
+    let updates = update(&comments);
 
     let old_states: HashMap<&str, AnchorState> = comments
         .iter()

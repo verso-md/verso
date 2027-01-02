@@ -566,7 +566,7 @@ fn apply_locked(
             // be moved to HEAD even with uncommitted edits, which they
             // don't depend on.
             cli::append_merged_annotations(store, &annotations)?;
-            reanchor(store, h)?;
+            reanchor(store, Some(h), h)?;
             return applied(store, report, h, &remote_head, pulled);
         }
         Some(h) => cli::is_ancestor(store, h, &remote_head)?,
@@ -657,7 +657,7 @@ fn apply_locked(
     restore_assets(store, head.as_deref(), &new_head, &mut report);
     report.head = Some(new_head.clone());
     let finished = cli::append_merged_annotations(store, &annotations)
-        .and_then(|_| reanchor(store, &new_head))
+        .and_then(|()| reanchor(store, head.as_deref(), &new_head))
         .and_then(|_| applied(store, report.clone(), &new_head, &remote_head, pulled));
     Ok(finished.unwrap_or_else(|e| Applied {
         report,
@@ -761,14 +761,14 @@ fn hold(
     })
 }
 
-/// Move the comments' and suggestions' anchors to `head` (protocol §2.2).
-/// The records are already saved, so a failure only warns.
-fn reanchor(store: &Store, head: &str) -> Result<()> {
+/// Move the comments' and suggestions' anchors to `head`, through the revisions since
+/// `old_head` (protocol §2.2). The records are already saved, so a failure only warns.
+fn reanchor(store: &Store, old_head: Option<&str>, head: &str) -> Result<()> {
     let result = (|| -> Result<()> {
         let rev = store.read_revision(head)?;
         let text = String::from_utf8(store.read_object(&rev.content_hash)?)
             .context("HEAD's text is not valid UTF-8")?;
-        cli::reanchor_comments_to_rev(store, &text, head, true)
+        cli::reanchor_comments(store, old_head, (head, &text), true)
     })();
     if let Err(e) = result {
         cli::warn_once(format!("failed to re-anchor comments to {head}: {e:#}"));
