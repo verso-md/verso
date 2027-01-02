@@ -1585,7 +1585,9 @@ struct WriteAuthor {
 /// A missing config.toml names no author. One that can't be read may name one,
 /// so it is an error rather than a write under someone else's name. So is a
 /// user config that can't be read.
-fn find_author(store: &Store) -> Result<Option<(String, String, crate::ops::AuthorSource)>> {
+pub(crate) fn find_author(
+    store: &Store,
+) -> Result<Option<(String, String, crate::ops::AuthorSource)>> {
     let config_author = match store.read_config() {
         Ok(config) => config.author,
         Err(e)
