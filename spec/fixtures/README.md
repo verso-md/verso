@@ -67,4 +67,4 @@ The spec leaves these open, or `verso-core` differs from it:
 
 ## Changing them
 
-The expected values follow from the spec, not from what an implementation does. If a case fails, find out which of the two is wrong before you change it. Changes under `spec/` need an independent review.
+The expected values follow from the spec, not from what an implementation does, except for the two cases named above that depend on the diff. If a case fails, find out which of the two is wrong before you change it. Changes under `spec/` need an independent review.
