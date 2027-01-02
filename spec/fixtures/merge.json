@@ -762,6 +762,72 @@
       }
     },
     {
+      "id": "appendix-a3/6d",
+      "section": "8.3.3",
+      "description": "the same words inserted by both sides at the same place: the insertion is made once",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a new b c D\n",
+        "contentHexUtf8": "61206e65772062206320440a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b C d\n",
+        "contentHexUtf8": "61206e65772062204320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new b C D\n",
+        "contentHexUtf8": "61206e65772062204320440a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6d-other-ids",
+      "section": "8.3.3",
+      "description": "the same words inserted by both sides at the same place: the insertion is made once",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a new b c D\n",
+        "contentHexUtf8": "61206e65772062206320440a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b C d\n",
+        "contentHexUtf8": "61206e65772062204320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new b C D\n",
+        "contentHexUtf8": "61206e65772062204320440a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
       "id": "appendix-a3/7",
       "section": "8.3.3",
       "description": "the same word of one line",

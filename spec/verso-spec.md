@@ -826,7 +826,7 @@ Edits that only touch do not overlap. In particular, an insertion directly befor
 
 For example, with base `a b c`, one side `a X c` and the other `a new b c`, the merged line is `a new X c`. If the first side is `a c` instead, it is `a new c` (Appendix A.3, Tests 6a to 6c).
 
-With base `a b c d`, one side `a new b c D` and the other `a new b C d`, the merged line is `a new b C D`. With sides `a X c D` and `a X C d`, the edits of `b` are not the same: the second side also changes the next token, so its edit replaces `b c`, and the two overlap. If the first side is `a new b c D` and the other `a new big b C d`, the insertions are only partly the same. The merged line is then `a new new big b C D` if the first side has the smaller revision ID, and `a new big new b C D` if it has the larger one.
+With base `a b c d`, one side `a new b c D` and the other `a new b C d`, the merged line is `a new b C D` (Appendix A.3, Test 6d). With sides `a X c D` and `a X C d`, the edits of `b` are not the same: the second side also changes the next token, so its edit replaces `b c`, and the two overlap. If the first side is `a new b c D` and the other `a new big b C d`, the insertions are only partly the same. The merged line is then `a new new big b C D` if the first side has the smaller revision ID, and `a new big new b C D` if it has the larger one.
 
 > **Compatibility note:** The order was added during the 1.0 draft (Appendix D.5). Earlier versions of the reference implementation could write the replaced or deleted token again after an insertion directly before it. They produce different merge output for such lines, and therefore different merge `rev_id`s, for the same parents, with the consequences described in Section 8.3.1. Collaborators on a shared document should upgrade together.
 
@@ -2109,6 +2109,12 @@ Base: `Line 1\nLine 2\nLine 3\n`
 - Left (rev `aaa`): `a one b c\n`
 - Right (rev `bbb`): `a two b c\n`
 - Expected (auto-resolve on): `a one two b c\n` (lex-smaller rev's insertion first; `a two one b c\n` if Left is `bbb` and Right is `aaa`)
+
+**Test 6d: Auto-resolve — The same words inserted by both sides (Section 8.3.3)**
+- Base: `a b c d\n`
+- Left (rev `aaa`): `a new b c D\n`
+- Right (rev `bbb`): `a new b C d\n`
+- Expected (auto-resolve on): `a new b C D\n` (the insertion is made once; the same if Left is `bbb` and Right is `aaa`)
 
 **Test 7: Auto-resolve — Sub-line overlap (LWW fallback)**
 - Base: `the quick brown fox\n`
