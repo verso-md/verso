@@ -3,6 +3,7 @@ use crate::edit::{is_spaced, occurrences, usv_range_to_bytes, LineEdits};
 use crate::objects::Anchor;
 use crate::tables::{is_evidence, TableContext, Tables};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use serde::Deserialize;
 use std::cell::{Cell, LazyCell, OnceCell};
 use unicode_normalization::UnicodeNormalization;
 
@@ -510,19 +511,19 @@ impl StoredContext {
 
 /// The text that anchors are re-anchored to, with what is derived from it when the first
 /// anchor needs it. All anchors of a commit share it.
-struct NewText<'a> {
+pub(crate) struct NewText<'a> {
     text: &'a str,
     chars: Vec<char>,
     /// [`markdown_plaintext_ws_map`] of the text, for Step 2c.
     plaintext: OnceCell<(String, Vec<PlainTextMapEntry>)>,
-    /// [`normalize_ws`] of the text, to count the copies of a stale anchor's text.
+    /// [`normalize_ws`] of the text, to see whether an anchor's text is in it, and how often.
     normalized: OnceCell<String>,
     tables: OnceCell<Tables>,
     code: CodeLines,
 }
 
 impl<'a> NewText<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(crate) fn new(text: &'a str) -> Self {
         #[cfg(test)]
         tests::NEW_TEXT_COUNT.with(|c| c.set(c.get() + 1));
 
@@ -550,8 +551,20 @@ impl<'a> NewText<'a> {
     fn has_copies_of(&self, exact: &str) -> bool {
         let exact = normalize_ws(exact);
         let is_repeated_in = |text| find_all_overlapping(text, &exact, 2).len() > 1;
-        is_repeated_in(self.normalized.get_or_init(|| normalize_ws(self.text)))
-            || is_repeated_in(&self.plaintext().0)
+        is_repeated_in(self.normalized()) || is_repeated_in(&self.plaintext().0)
+    }
+
+    fn normalized(&self) -> &str {
+        self.normalized.get_or_init(|| normalize_ws(self.text))
+    }
+
+    /// Whether the text has that of `anchor` at its offsets, in the source or in what it
+    /// renders to, any run of whitespace matching any other.
+    pub(crate) fn holds(&self, anchor: &Anchor) -> bool {
+        let span = self.chars.get(anchor.start..anchor.end);
+        span.is_some_and(|span| {
+            normalize_ws(&String::from_iter(span)) == normalize_ws(&anchor.exact)
+        }) || self.renders_to(anchor.start, anchor.end, &anchor.exact)
     }
 
     /// Whether what the USV span `start..end` of the text renders to, apart from whitespace
@@ -1027,8 +1040,16 @@ fn search_text(
         placed(new_chars, new_rev, (start, end), exact, is_doubtful)
     };
 
-    // Step 2: Exact Text Search (Section 14.2)
-    let occurrences = find_all_exact(new_content, &anchor.exact);
+    // Step 2: Exact Text Search (Section 14.2). What Steps 2 and 2b find is in the
+    // normalized text too. All anchors share that, so if the text is gone, as it is for most
+    // that get here again and again, one search is enough for both.
+    let normalized_exact = normalize_ws(&anchor.exact);
+    let is_there = new.normalized().contains(&normalized_exact);
+    let occurrences = if is_there {
+        find_all_exact(new_content, &anchor.exact)
+    } else {
+        Vec::new()
+    };
 
     match occurrences.len() {
         1 => return place(occurrences[0], occurrences[0] + exact_len),
@@ -1042,9 +1063,12 @@ fn search_text(
             // lines with spaces, so a byte-exact search (Step 2) against raw
             // Markdown routinely finds nothing even though the text is present
             // verbatim modulo whitespace.
-            let ws_matches = ws_insensitive_matches(new_content, &anchor.exact, 2);
-            if ws_matches.len() == 1 {
-                let byte_range = ws_matches[0].clone();
+            let ws_matches = if is_there {
+                ws_insensitive_matches(new_content, &anchor.exact, 2)
+            } else {
+                Vec::new()
+            };
+            if let [byte_range] = &ws_matches[..] {
                 let start = new_content[..byte_range.start].chars().count();
                 let end = new_content[..byte_range.end].chars().count();
                 return place(start, end);
@@ -1055,7 +1079,6 @@ fn search_text(
             // Step 2b's whitespace-only normalization doesn't recover. Render
             // the source to the same plain text a Markdown renderer would show
             // and retry the whitespace-normalized search against that.
-            let normalized_exact = normalize_ws(&anchor.exact);
             if !normalized_exact.trim().is_empty() {
                 let (plain, map) = new.plaintext();
                 // Overlapping occurrences count: with block separators,
@@ -2018,137 +2041,129 @@ fn reanchor_in_place(stored: &Anchor, new: &NewText, new_rev: &str) -> ReanchorR
 /// Returns the records to append to comments.jsonl for those whose stored anchor or
 /// state changes (Section 14.9). Nothing else in a record does, `last_modified` included:
 /// a newer one could win over someone's edit in a sync.
+///
+/// This is for one new revision, whose only parent is the one they were re-anchored to
+/// before. For several, or a merge, see [`crate::follow`].
 pub fn reanchor_all_comments(
     comments: &[serde_json::Value],
     new_content: &str,
     new_rev: &str,
 ) -> Vec<(serde_json::Value, AnchorState)> {
-    let mut updates = Vec::new();
     // Shared across every anchor in this batch: the step-2c Markdown render and the
     // tables are identical for every anchor since they all reanchor against the
     // same `new_content`, so compute them at most once per call. Often, there is
     // nothing to re-anchor, and then the text isn't even decoded.
     let new = LazyCell::new(|| NewText::new(new_content));
 
+    let mut updates = Vec::new();
     for obj in comments {
-        let obj_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if obj_type != "comment" && obj_type != "suggestion" {
-            continue;
+        if let Some(anchor) = open_anchor(obj).filter(|anchor| anchor.rev != new_rev) {
+            updates.extend(reanchor_record(obj, &anchor, &new, new_rev));
         }
+    }
+    updates
+}
 
-        // Skip resolved/deleted comments and non-pending suggestions
-        match obj_type {
-            "comment" => {
-                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                if status != "active" {
-                    continue;
-                }
-            }
-            "suggestion" => {
-                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                if status != "pending" {
-                    continue;
-                }
-            }
-            _ => continue,
+/// The anchor of an active comment or a pending suggestion. `None` for others, which aren't
+/// re-anchored, and for a document-level comment or a reply, which have no anchor. One that
+/// is malformed is skipped with a warning.
+pub(crate) fn open_anchor(obj: &serde_json::Value) -> Option<Anchor> {
+    let is_open = obj["type"] == "comment" && obj["status"] == "active"
+        || obj["type"] == "suggestion" && obj["status"] == "pending";
+    let anchor = obj.get("anchor").filter(|a| is_open && !a.is_null())?;
+    match Anchor::deserialize(anchor) {
+        Ok(anchor) => Some(anchor),
+        Err(e) => {
+            let field = |name: &str| obj[name].as_str().unwrap_or("?");
+            eprintln!(
+                "warning: skipping malformed anchor on {} ({}): {}",
+                field("type"),
+                field("id"),
+                e
+            );
+            None
         }
+    }
+}
 
-        // Get anchor - skip document-level comments (null anchor)
-        let anchor_val = match obj.get("anchor") {
-            Some(v) if !v.is_null() => v,
-            _ => continue,
-        };
-
-        let anchor: Anchor = match serde_json::from_value(anchor_val.clone()) {
-            Ok(a) => a,
-            Err(e) => {
-                let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                eprintln!(
-                    "warning: skipping malformed anchor on {} ({}): {}",
-                    obj_type, id, e
-                );
-                continue;
-            }
-        };
-
-        // Skip if already anchored to this revision
-        if anchor.rev == new_rev {
-            continue;
-        }
-
-        let prev_state = obj
-            .get("anchor_state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("attached");
-        let mut result = reanchor_to(&anchor, &new, new_rev);
-        if prev_state == "stale" && is_maybe_other_copy(&anchor, &result, &new) {
-            result = reanchor_in_place(&anchor, &new, new_rev);
-        }
-
-        // A suggestion's replacement was written for the text it anchors, so it
-        // can only follow that text, not an edited version of it: a fuzzy match
-        // (step 4) or a Markdown-normalized one (step 2c) lands on a span whose
-        // text differs, and applying the replacement there would splice it over
-        // an approximate range, leaving part of the edited text behind or
-        // reverting the edit. So it is STALE (spec §16.2: never applied).
-        // Whitespace-only differences (re-wrapping, found by step 2b) don't
-        // count as a text change.
-        let is_on_changed_text = obj_type == "suggestion"
-            && result.state != AnchorState::Orphaned
-            && !span_matches_ignoring_ws(new_content, &result.anchor, &anchor.exact);
-        // What is STALE keeps its original anchor, as if ORPHANED (spec §14.9). The match
-        // may be other text: with the context there, it would be ATTACHED to that on
-        // the next commit. With its own, it is only when its text is found again, and if
-        // that is there several times, only where it was.
-        if is_on_changed_text || result.state == AnchorState::Stale {
-            result = ReanchorResult {
-                state: AnchorState::Stale,
-                anchor: anchor.clone(),
-            };
-        }
-
-        // Skip writing a comment if its anchor position/text is unchanged, its state
-        // is still ATTACHED, and its context still fits (spec §14.9). Trade-off: the
-        // anchor's `rev` field stays at the old revision, so it will be re-processed
-        // on every subsequent commit. This avoids
-        // unbounded comments.jsonl growth (O(commits × active_comments) records) at the
-        // cost of O(comments) re-anchoring work per commit when nothing moved.
-        //
-        // Pending suggestions are always written: `suggest apply` requires
-        // `anchor.rev` to equal HEAD (spec §16.2), so leaving it behind would make
-        // an untouched suggestion unappliable. The `anchor.rev == new_rev` check
-        // above keeps this idempotent: each suggestion is rewritten at most once
-        // per revision.
-        let position_unchanged = result.anchor.start == anchor.start
-            && result.anchor.end == anchor.end
-            && result.anchor.exact == anchor.exact;
-        if obj_type == "comment"
-            && result.state == AnchorState::Attached
-            && position_unchanged
-            && prev_state == "attached"
-            && !is_context_outdated(&anchor, &result.anchor, &new)
-        {
-            continue;
-        }
-
-        let mut updated_obj = obj.clone();
-        updated_obj["anchor"] = serde_json::to_value(&result.anchor).unwrap();
-        updated_obj["anchor_state"] = serde_json::Value::String(match result.state {
-            AnchorState::Attached => "attached".to_string(),
-            AnchorState::Stale => "stale".to_string(),
-            AnchorState::Orphaned => "orphaned".to_string(),
-        });
-
-        // An already-orphaned anchor keeps its old `rev`, so it is re-processed
-        // on every call; skip rewriting it when nothing changed.
-        if updated_obj == *obj {
-            continue;
-        }
-
-        updates.push((updated_obj, result.state));
+/// Re-anchor the comment or suggestion `obj`, whose [`open_anchor`] is `anchor`, to `new`,
+/// the text of `new_rev`. `None` if nothing changes in the record.
+pub(crate) fn reanchor_record(
+    obj: &serde_json::Value,
+    anchor: &Anchor,
+    new: &NewText,
+    new_rev: &str,
+) -> Option<(serde_json::Value, AnchorState)> {
+    let prev_state = obj
+        .get("anchor_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("attached");
+    let mut result = reanchor_to(anchor, new, new_rev);
+    if prev_state == "stale" && is_maybe_other_copy(anchor, &result, new) {
+        result = reanchor_in_place(anchor, new, new_rev);
     }
 
-    updates
+    // A suggestion's replacement was written for the text it anchors, so it
+    // can only follow that text, not an edited version of it: a fuzzy match
+    // (step 4) or a Markdown-normalized one (step 2c) lands on a span whose
+    // text differs, and applying the replacement there would splice it over
+    // an approximate range, leaving part of the edited text behind or
+    // reverting the edit. So it is STALE (spec §16.2: never applied).
+    // Whitespace-only differences (re-wrapping, found by step 2b) don't
+    // count as a text change.
+    let is_on_changed_text = obj["type"] == "suggestion"
+        && result.state != AnchorState::Orphaned
+        && !span_matches_ignoring_ws(new.text, &result.anchor, &anchor.exact);
+    // What is STALE keeps its original anchor, as if ORPHANED (spec §14.9). The match
+    // may be other text: with the context there, it would be ATTACHED to that on
+    // the next commit. With its own, it is only when its text is found again, and if
+    // that is there several times, only where it was.
+    if is_on_changed_text || result.state == AnchorState::Stale {
+        result = ReanchorResult {
+            state: AnchorState::Stale,
+            anchor: anchor.clone(),
+        };
+    }
+
+    // Skip writing a comment if its anchor position/text is unchanged, its state
+    // is still ATTACHED, and its context still fits (spec §14.9). Trade-off: the
+    // anchor's `rev` field stays at the old revision, so it will be re-processed
+    // on every subsequent commit. This avoids
+    // unbounded comments.jsonl growth (O(commits × active_comments) records) at the
+    // cost of O(comments) re-anchoring work per commit when nothing moved.
+    //
+    // Pending suggestions are always written: `suggest apply` requires
+    // `anchor.rev` to equal HEAD (spec §16.2), so leaving it behind would make
+    // an untouched suggestion unappliable. Callers skip an `anchor.rev == new_rev`,
+    // which keeps this idempotent: each suggestion is rewritten at most once
+    // per revision.
+    let position_unchanged = result.anchor.start == anchor.start
+        && result.anchor.end == anchor.end
+        && result.anchor.exact == anchor.exact;
+    if obj["type"] == "comment"
+        && result.state == AnchorState::Attached
+        && position_unchanged
+        && prev_state == "attached"
+        && !is_context_outdated(anchor, &result.anchor, new)
+    {
+        return None;
+    }
+
+    let mut updated_obj = obj.clone();
+    updated_obj["anchor"] = serde_json::to_value(&result.anchor).unwrap();
+    updated_obj["anchor_state"] = serde_json::Value::String(match result.state {
+        AnchorState::Attached => "attached".to_string(),
+        AnchorState::Stale => "stale".to_string(),
+        AnchorState::Orphaned => "orphaned".to_string(),
+    });
+
+    // An already-orphaned anchor keeps its old `rev`, so it is re-processed
+    // on every call; skip rewriting it when nothing changed.
+    if updated_obj == *obj {
+        return None;
+    }
+
+    Some((updated_obj, result.state))
 }
 
 /// Find the text span of `anchor.exact` in `content`, using prefix/suffix for disambiguation.

@@ -660,6 +660,38 @@ async fn clean_copy_fast_forwards() {
     assert!(!report.pushed);
 }
 
+/// Two revisions of the remote edit one side of the commented text each. The comment stays
+/// attached, as it does where they were committed, also if the sync has to merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn comments_are_reanchored_to_each_revision() {
+    for is_merge in [false, true] {
+        let (_tmp, a, remote) = setup().await;
+        let mut note = comment("c1c1c1c1c1c1c1c1", &remote.head(), &contributor("Ann"));
+        let start = BASE.find("line").unwrap();
+        note["anchor"] = json!({
+            "rev": remote.head(), "start": start, "end": start + 4, "exact": "line",
+            "prefix": "Second ", "suffix": ".",
+        });
+        a.append_comment(&to_storage_json(&note)).unwrap();
+        if is_merge {
+            let ours = BASE.replace("First", "1st");
+            commit(&a, &contributor("Ann"), &ours);
+        }
+        push_from_elsewhere(&remote, &BASE.replace("Second line", "2nd line"));
+        let theirs = BASE.replace("Second line.", "2nd line, edited.");
+        push_from_elsewhere(&remote, &theirs);
+
+        let report = sync_document(&a, "origin", None).await.unwrap();
+        let change = [HeadChange::FastForward, HeadChange::Merge][usize::from(is_merge)];
+        assert_eq!(report.change, change);
+        let text = a.read_working_copy().unwrap();
+        assert!(text.contains("2nd line, edited."), "{text}");
+        let now = &a.read_comments().unwrap()[0];
+        assert_eq!(now["anchor_state"], "attached", "{now}");
+        assert_eq!(now["anchor"]["suffix"], ", edited.\n\nThird.\n", "{now}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn local_commits_are_pushed_but_not_uncommitted_edits() {
     let (_tmp, a, remote) = setup().await;
@@ -1280,6 +1312,7 @@ async fn a_push_refused_for_any_reason_is_sent_again_in_full() {
         coded("DOCUMENT_FULL"),
         coded("STORAGE_FULL"),
         coded("RATE_LIMITED"),
+        coded("PUSH_TOO_LARGE"),
         coded("SOMETHING_NEW"),
         json!({ "message": "not now" }),
     ];

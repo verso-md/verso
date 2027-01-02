@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -2940,14 +2940,14 @@ fn safe_join(base: &Path, path: &str) -> Option<PathBuf> {
 }
 
 /// [`ops::reanchor`], showing any warnings unless `quiet`.
-pub(crate) fn reanchor_comments_to_rev(
+pub(crate) fn reanchor_comments(
     store: &Store,
-    content: &str,
-    rev_id: &str,
+    old_head: Option<&str>,
+    head: (&str, &str),
     quiet: bool,
 ) -> Result<()> {
     let mut notices = Vec::new();
-    let result = ops::reanchor(store, content, rev_id, &mut notices).map(|changes| {
+    let result = ops::reanchor(store, old_head, head, &mut notices).map(|changes| {
         notices.extend(ops::anchor_notices(&changes, ops::ChangeTime::Now));
     });
     show_notices(&notices, quiet);
@@ -3482,7 +3482,7 @@ pub(crate) fn cmd_merge(
         // Imported records may be anchored to an older revision, and `suggest
         // apply` requires `anchor.rev == HEAD`.
         let content = read_revision_text(&store, &store.read_revision(&head)?)?;
-        reanchor_comments_to_rev(&store, &content, &head, quiet)?;
+        reanchor_comments(&store, Some(&head), (&head, &content), quiet)?;
         if !quiet {
             println!("No revision changes (comments may still have been updated).");
         }
@@ -3496,8 +3496,7 @@ pub(crate) fn cmd_merge(
         move_head(
             &store,
             seen.as_deref(),
-            &head,
-            &other,
+            (&head, &other),
             &right_content,
             quiet,
         )?;
@@ -3574,7 +3573,7 @@ pub(crate) fn cmd_merge(
         session: None,
     };
     store.store_revision(&rev)?;
-    move_head(&store, seen.as_deref(), &head, &id, &canonical, quiet)?;
+    move_head(&store, seen.as_deref(), (&head, &id), &canonical, quiet)?;
 
     if !quiet {
         print!("{}", text_merge_report(&auto_stats, &file));
@@ -3608,8 +3607,7 @@ fn revision_text(rev: &Revision, content: Vec<u8>) -> Result<String> {
 fn move_head(
     store: &Store,
     seen: Option<&str>,
-    old: &str,
-    new: &str,
+    (old, new): (&str, &str),
     content: &str,
     quiet: bool,
 ) -> Result<()> {
@@ -3620,7 +3618,7 @@ fn move_head(
     if let Err(e) = restore_fast_forward_assets(store, Some(old), new) {
         warn_once(format!("failed to restore asset files: {e:#}"));
     }
-    reanchor_comments_to_rev(store, content, new, quiet)
+    reanchor_comments(store, Some(old), (new, content), quiet)
 }
 
 /// How a merge over the edit distance cap is reported. Spec Section 8.2.1
@@ -5298,13 +5296,19 @@ fn merge_annotations(local: &Store, remote: &Store) -> Result<()> {
 
 /// Merge pulled comments and suggestions into the store with the shared sync
 /// rule, appending one line per record that was added or changed. The caller
-/// re-anchors new records to local HEAD where the protocol requires it.
+/// re-anchors the records to local HEAD where the protocol requires it. Until then, the
+/// new ones keep the state they came with, and are in [`Store::read_unfollowed`].
 pub(crate) fn append_merged_annotations(
     store: &Store,
     incoming: &[serde_json::Value],
 ) -> Result<()> {
+    let _guard = store.lock()?;
     let mut records = store.read_comments()?;
-    for i in verso_core::annotations::merge_annotations(&mut records, incoming) {
+    let known = records.len();
+    let changed = verso_core::annotations::merge_annotations(&mut records, incoming);
+    let new = changed.iter().filter(|i| **i >= known);
+    store.add_unfollowed(new.filter_map(|i| records[*i]["id"].as_str()))?;
+    for i in changed {
         store.append_comment(&to_storage_json(&records[i]))?;
     }
     Ok(())
@@ -5349,7 +5353,7 @@ fn read_clean_working_copy(
 
 /// Check if `ancestor` is an ancestor of `descendant` in the revision DAG.
 pub(crate) fn is_ancestor(store: &Store, ancestor: &str, descendant: &str) -> Result<bool> {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::VecDeque;
 
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -5730,6 +5734,7 @@ pub(crate) async fn graphql_post(
                             ErrorCode::DocumentFull
                                 | ErrorCode::StorageFull
                                 | ErrorCode::RateLimited
+                                | ErrorCode::PushTooLarge
                         )
                     )
                 }) {
@@ -6139,7 +6144,7 @@ fn collect_revision_objects(
     head: &str,
     stop_at: Option<&str>,
 ) -> Result<Vec<serde_json::Value>> {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::VecDeque;
 
     // If there's a known remote head, collect its ancestor set so we can skip them.
     let skip: HashSet<String> = if let Some(remote_head) = stop_at {
@@ -6187,7 +6192,7 @@ fn collect_revision_objects(
 
 /// Collect revision IDs reachable from head.
 fn collect_revision_ids(store: &Store, head: &str) -> Result<Vec<String>> {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::VecDeque;
 
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -7537,6 +7542,7 @@ async fn pull_from_remote_inner(
     run_blocking_sync(|| -> Result<PullOutcome> {
         let _guard = store.lock()?;
         let head_opt = store.read_head()?;
+        let old_head = head_opt.clone();
 
         let server_head = result
             .get("head")
@@ -7630,7 +7636,8 @@ async fn pull_from_remote_inner(
             let head_rev = store.read_revision(&local_head)?;
             let head_content = String::from_utf8(store.read_object(&head_rev.content_hash)?)
                 .context("HEAD content is not valid UTF-8")?;
-            reanchor_comments_to_rev(store, &head_content, &local_head, true)
+            let new_head = (local_head.as_str(), head_content.as_str());
+            reanchor_comments(store, old_head.as_deref(), new_head, true)
                 .with_context(|| format!("re-anchoring to {}", local_head))
         })();
         if let Err(e) = reanchored {
@@ -15059,6 +15066,196 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_merge_reanchors_to_each_revision() {
+        // Two commits edit one side of the commented text each. They come to B in one
+        // merge, and the comment stays attached as in A, where they were made (issue 151).
+        let dir = tmp_dir();
+        let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        init_in_dir(&dir_a);
+        let (doc_a, doc_b) = (dir_a.join("document.md"), dir_b.join("document.md"));
+        let store_a = Store::open_for_file(&doc_a).unwrap();
+        let commit = |text: &str| {
+            store_a.overwrite_working_copy(text).unwrap();
+            cmd_commit(doc_a.clone(), Some("edit"), true).unwrap();
+        };
+        let pack = |name: &str| {
+            let bundle = dir.join(name);
+            cmd_pack(
+                doc_a.clone(),
+                Some(bundle.clone()),
+                false,
+                AssetsMode::All,
+                true,
+            )
+            .unwrap();
+            bundle
+        };
+        let merge = |bundle: PathBuf| {
+            let source = MergeSource::Copy(bundle);
+            cmd_merge(doc_b.clone(), source, MergeOptions::default(), true).unwrap();
+        };
+        let quote = || AnchorTarget::Quote {
+            text: "20".to_string(),
+            occurrence: None,
+        };
+        let comment = |body: &str| {
+            cmd_comment_add(doc_a.clone(), body, Some(quote()), None, None, None, true).unwrap();
+        };
+
+        commit("The cost is 20 dollars now.\n");
+        comment("before");
+        fs::copy(pack("1.verso"), dir_b.join("document.verso")).unwrap();
+        cmd_unpack(dir_b.join("document.verso"), false, true).unwrap();
+        let store_b = Store::open_for_file(&doc_b).unwrap();
+
+        commit("The cost was 20 dollars now.\n");
+        // This one comes along, and is for a revision in the middle.
+        comment("on the way");
+        commit("The cost was 20 euros now.\n");
+        commit("A price was 20 euros now.\n");
+        let bundle = pack("2.verso");
+        merge(bundle.clone());
+        assert_eq!(store_b.read_head().unwrap(), store_a.read_head().unwrap());
+        let comments = store_b.read_comments().unwrap();
+        assert_eq!(comments.len(), 2);
+        for comment in &comments {
+            assert_eq!(comment["anchor_state"], "attached", "{comment}");
+        }
+        assert_eq!(comments, store_a.read_comments().unwrap());
+
+        // Nothing is written if nothing is new.
+        let log = || fs::read(store_b.verso_dir().join("comments.jsonl")).unwrap();
+        let before = log();
+        merge(bundle);
+        assert_eq!(log(), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_comments_for_older_revisions_are_reanchored_to_each_since() {
+        let dir = setup_doc("The cost is 20 dollars now.\n");
+        let doc = dir.join("document.md");
+        let store = Store::open_for_file(&doc).unwrap();
+        let commit = |text: &str| {
+            store.overwrite_working_copy(text).unwrap();
+            cmd_commit(doc.clone(), Some("edit"), true).unwrap();
+        };
+        let record = |id: &str, state: &str| {
+            let first = store.read_head().unwrap().unwrap();
+            serde_json::json!({
+                "id": id, "type": "comment", "thread_id": id, "parent_comment_id": null,
+                "contributor": "c0c0c0c0c0c0c0c0", "body": "note", "status": "active",
+                "created_at": "2026-01-01T00:00:00Z", "last_modified": "2026-01-01T00:00:00Z",
+                "anchor": { "rev": first, "start": 12, "end": 14, "exact": "20",
+                            "prefix": "The cost is ", "suffix": " dollars now." },
+                "anchor_state": state,
+            })
+        };
+        let (left, stale) = (
+            record("1111111111111111", "attached"),
+            record("2222222222222222", "stale"),
+        );
+        let states = || -> Vec<serde_json::Value> {
+            let comments = store.read_comments().unwrap();
+            comments.iter().map(|c| c["anchor_state"].clone()).collect()
+        };
+
+        // A pull that can't move HEAD leaves what came with it for later.
+        commit("The cost was 20 dollars now.\n");
+        append_merged_annotations(&store, &[left]).unwrap();
+        commit("The cost was 20 euros now.\n");
+        assert_eq!(states(), ["attached"]);
+
+        // One from a copy that only re-anchored to the last revision, with the same HEAD.
+        append_merged_annotations(&store, &[stale]).unwrap();
+        assert_eq!(store.read_unfollowed().unwrap().len(), 1);
+        let head = store.read_head().unwrap().unwrap();
+        let text = store.read_working_copy().unwrap();
+        reanchor_comments(&store, Some(&head), (&head, &text), true).unwrap();
+        assert_eq!(states(), ["attached", "attached"]);
+        assert!(store.read_unfollowed().unwrap().is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_failed_merge_leaves_no_comment_stale() {
+        // A comment comes as stale, from a copy that only re-anchored it to the last of its
+        // revisions. The merge fails after storing it, so the next commit re-anchors it, or
+        // the second merge, which succeeds.
+        for is_commit_between in [true, false] {
+            let dir_a = setup_doc("The cost is 20 dollars now.\n");
+            let dir_b = tmp_dir();
+            let (doc_a, doc_b) = (dir_a.join("document.md"), dir_b.join("document.md"));
+            let bundle = dir_b.join("document.verso");
+            cmd_pack(
+                doc_a.clone(),
+                Some(bundle.clone()),
+                false,
+                AssetsMode::All,
+                true,
+            )
+            .unwrap();
+            cmd_unpack(bundle, false, true).unwrap();
+            let commit = |doc: &Path, text: &str| {
+                let store = Store::open_for_file(doc).unwrap();
+                store.overwrite_working_copy(text).unwrap();
+                cmd_commit(doc.to_path_buf(), Some("edit"), true).unwrap();
+                store
+            };
+
+            let first = Store::open_for_file(&doc_a).unwrap().read_head().unwrap();
+            let store_a = commit(&doc_a, "The cost is 20 dollars now.\n\nTheirs.\n");
+            let id = "1111111111111111";
+            let stale = serde_json::json!({
+                "id": id, "type": "comment", "thread_id": id, "parent_comment_id": null,
+                "contributor": "c0c0c0c0c0c0c0c0", "body": "note", "status": "active",
+                "created_at": "2026-01-01T00:00:00Z", "last_modified": "2026-01-01T00:00:00Z",
+                "anchor": { "rev": first, "start": 12, "end": 14, "exact": "20",
+                            "prefix": "The cost is ", "suffix": " dollars now." },
+                "anchor_state": "stale",
+            });
+            store_a.append_comment(&to_storage_json(&stale)).unwrap();
+
+            commit(&doc_b, "The cost was 20 dollars now.\n");
+            let store_b = commit(&doc_b, "The cost was 20 euros now.\n");
+            let mine = "The cost was 20 euros now.\n\nMine.\n";
+            let merge = || {
+                let source = MergeSource::Copy(dir_a.clone());
+                cmd_merge(doc_b.clone(), source, MergeOptions::default(), true)
+            };
+            let edit = outside_edit::before_next_write(mine);
+            let err = merge().unwrap_err();
+            assert!(is_working_copy_changed(&err), "{err:#}");
+            drop(edit);
+            assert_eq!(store_b.read_comments().unwrap().len(), 1);
+            let is_attached = || {
+                let comments = store_b.read_comments().unwrap();
+                assert_eq!(comments[0]["anchor_state"], "attached", "{comments:?}");
+            };
+
+            if is_commit_between {
+                commit(&doc_b, mine);
+                is_attached();
+            } else {
+                store_b
+                    .overwrite_working_copy("The cost was 20 euros now.\n")
+                    .unwrap();
+            }
+            merge().unwrap();
+            let merged = store_b.read_working_copy().unwrap();
+            assert!(merged.contains("Theirs."), "{merged}");
+            assert_eq!(merged.contains("Mine."), is_commit_between, "{merged}");
+            is_attached();
+
+            fs::remove_dir_all(&dir_a).unwrap();
+            fs::remove_dir_all(&dir_b).unwrap();
+        }
+    }
+
+    #[test]
     fn test_merge_bundle_local_ahead_reanchors_imported_suggestion() {
         // A suggests on rev 1 and bundles it. B is already on rev 2,
         // which only appends text after the anchor. HEAD does not move on
@@ -17604,6 +17801,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_push_shows_too_large_message_unchanged() {
+        let dir = setup_doc("# Hi\n");
+        let store = Store::open_for_file(&dir.join("document.md")).unwrap();
+        let message = "This push has too many revisions and open comments at once.";
+        let remote = verso_core::store::RemoteConfig {
+            url: mock_mutation_error_server(message, "PUSH_TOO_LARGE").await,
+            doc_id: "doc123456789".to_string(),
+            ..Default::default()
+        };
+        write_remote(&store, "origin", &remote).unwrap();
+        let err = push_to_remote(&store, "origin").await.err().unwrap();
+        assert_eq!(format!("{err:#}"), message);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn test_cmd_share_explicit_servers_publish_without_prompt() {
         use std::sync::atomic::Ordering;
         // Each explicit source publishes non-interactively without --yes.
@@ -18274,6 +18487,147 @@ pub(crate) mod tests {
             );
             assert_eq!(rec["anchor"]["start"], 17, "{} offset not updated", id);
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_server_pull_reanchors_to_each_revision() {
+        // The example of issue 151: each of two revisions edits one side of the text.
+        let dir = setup_doc("The cost is 20 dollars now.\n");
+        let doc = dir.join("document.md");
+        let store = Store::open_for_file(&doc).unwrap();
+        let quote = AnchorTarget::Quote {
+            text: "20".to_string(),
+            occurrence: None,
+        };
+        cmd_comment_add(doc.clone(), "note", Some(quote), None, None, None, true).unwrap();
+        let rev_a = store.read_head().unwrap().unwrap();
+        let content_a = store.read_working_copy().unwrap();
+        let comments_path = store.verso_dir().join("comments.jsonl");
+        let comments_a = fs::read(&comments_path).unwrap();
+
+        let mut objects = Vec::new();
+        for text in [
+            "The cost was 20 dollars now.\n",
+            "The cost was 20 euros now.\n",
+        ] {
+            store.overwrite_working_copy(text).unwrap();
+            cmd_commit(doc.clone(), Some("edit"), true).unwrap();
+            let rev = store.read_revision(&store.read_head().unwrap().unwrap());
+            objects.push(serde_json::json!({
+                "revisionData": rev.unwrap().to_storage_format(),
+                "contentBlob": base64::engine::general_purpose::STANDARD.encode(text),
+            }));
+        }
+        let rev_c = store.read_head().unwrap().unwrap();
+        let one_by_one = store.read_comments().unwrap();
+        assert_eq!(one_by_one[0]["anchor_state"], "attached");
+
+        store.write_head(&rev_a).unwrap();
+        store.overwrite_working_copy(&content_a).unwrap();
+        fs::write(&comments_path, &comments_a).unwrap();
+        let contributors = store.read_contributors().unwrap();
+        mock_pull_remote(
+            &store,
+            serde_json::json!({
+                "head": rev_c, "objects": objects, "comments": [], "suggestions": [],
+                "contributors": contributors,
+            }),
+        )
+        .await;
+        let outcome = pull_from_remote(&store, "origin").await.unwrap();
+        assert!(matches!(outcome, PullOutcome::FastForwarded { .. }));
+        assert_eq!(store.read_comments().unwrap(), one_by_one);
+
+        // The comment comes as stale, from a server that only re-anchored it to the last of its
+        // revisions. The pull can't move HEAD, so it is the next commit that re-anchors it.
+        store.write_head(&rev_a).unwrap();
+        fs::write(&comments_path, "").unwrap();
+        let theirs = "The cost is 20 dollars now.\n\nTheirs.\n";
+        store.overwrite_working_copy(theirs).unwrap();
+        cmd_commit(doc.clone(), Some("theirs"), true).unwrap();
+        let rev_d = store.read_head().unwrap().unwrap();
+        let d = store.read_revision(&rev_d).unwrap();
+        store.write_head(&rev_c).unwrap();
+        store
+            .overwrite_working_copy("The cost was 20 euros now.\n")
+            .unwrap();
+        let mut stale: serde_json::Value = serde_json::from_slice(&comments_a).unwrap();
+        stale["anchor_state"] = "stale".into();
+        mock_pull_remote(
+            &store,
+            serde_json::json!({
+                "head": rev_d, "comments": [stale], "suggestions": [],
+                "objects": [{
+                    "revisionData": d.to_storage_format(),
+                    "contentBlob": base64::engine::general_purpose::STANDARD.encode(theirs),
+                }],
+                "contributors": store.read_contributors().unwrap(),
+            }),
+        )
+        .await;
+        let outcome = pull_from_remote(&store, "origin").await.unwrap();
+        assert!(matches!(outcome, PullOutcome::Diverged { .. }));
+        store
+            .overwrite_working_copy("The cost was 20 euros now.\n\nMine.\n")
+            .unwrap();
+        cmd_commit(doc, Some("mine"), true).unwrap();
+        let comments = store.read_comments().unwrap();
+        assert_eq!(comments[0]["anchor_state"], "attached", "{comments:?}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_diverged_pull_keeps_the_state_of_a_comment() {
+        // The remote has a stale comment for a revision of its own. The local text has what it
+        // was on twice, elsewhere, so neither the pull nor a commit may attach it there.
+        let dir = setup_doc("Intro.\n");
+        let doc = dir.join("document.md");
+        let store = Store::open_for_file(&doc).unwrap();
+        let base = store.read_head().unwrap().unwrap();
+        let commit = |text: &str| {
+            store.overwrite_working_copy(text).unwrap();
+            cmd_commit(doc.clone(), Some("edit"), true).unwrap();
+            store.read_head().unwrap().unwrap()
+        };
+        let texts = ["Intro.\n\nLimit: 20\n", "Intro.\n\nLimit: 30\n"];
+        let revs = texts.map(commit);
+        let objects: Vec<serde_json::Value> = (revs.iter().zip(texts))
+            .map(|(rev, text)| {
+                serde_json::json!({
+                    "revisionData": store.read_revision(rev).unwrap().to_storage_format(),
+                    "contentBlob": base64::engine::general_purpose::STANDARD.encode(text),
+                })
+            })
+            .collect();
+        store.write_head(&base).unwrap();
+        commit("Ours.\n\nMore.\n\nLimit: 20\n\nLimit: 20\n");
+
+        let contributors = store.read_contributors().unwrap();
+        let mut comment =
+            remote_anchored_item("comment", "c1c1c1c1c1c1c1c1", &revs[0], &contributors[0].id);
+        comment["anchor"] = serde_json::json!({
+            "rev": revs[0], "start": 15, "end": 17, "exact": "20",
+            "prefix": "Limit: ", "suffix": "",
+        });
+        comment["anchor_state"] = "stale".into();
+        mock_pull_remote(
+            &store,
+            serde_json::json!({
+                "head": revs[1], "objects": objects, "comments": [comment], "suggestions": [],
+                "contributors": contributors,
+            }),
+        )
+        .await;
+        let outcome = pull_from_remote(&store, "origin").await.unwrap();
+        assert!(matches!(outcome, PullOutcome::Diverged { .. }));
+        let state = || store.read_comments().unwrap()[0]["anchor_state"].clone();
+        assert_eq!(state(), "stale");
+        assert_eq!(store.read_unfollowed().unwrap().len(), 1);
+        commit("Ours.\n\nMore and more.\n\nLimit: 20\n\nLimit: 20\n");
+        assert_eq!(state(), "stale");
 
         fs::remove_dir_all(&dir).unwrap();
     }

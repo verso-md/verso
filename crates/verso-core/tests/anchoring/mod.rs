@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use serde_json::{json, Value};
 use verso_core::anchor::build_anchor;
+use verso_core::follow::follow;
 use verso_core::objects::Anchor;
 use verso_core::reanchor::reanchor_all_comments;
 
@@ -19,6 +20,31 @@ fn update(record: &Value, text: &str, rev: &str) -> Option<Value> {
 /// is attached where it was.
 pub fn commit(record: &Value, text: &str, rev: &str) -> Value {
     update(record, text, rev).unwrap_or_else(|| record.clone())
+}
+
+/// Re-anchor `record`, which is for `rev0` with the first of `texts`, as a pull does that
+/// brings all of the others.
+fn pull(record: &Value, texts: &[String]) -> Value {
+    let index = |id: &str| id.strip_prefix("rev")?.parse::<usize>().ok();
+    let last = texts.len() - 1;
+    let updates = follow(
+        std::slice::from_ref(record),
+        Some("rev0"),
+        |_| false,
+        (&format!("rev{last}"), &texts[last]),
+        |id| {
+            Some(
+                index(id)?
+                    .checked_sub(1)
+                    .map(|i| format!("rev{i}"))
+                    .into_iter()
+                    .collect(),
+            )
+        },
+        |id| texts.get(index(id)?).cloned(),
+    );
+    let updated = updates.into_iter().next();
+    updated.map_or_else(|| record.clone(), |(updated, _)| updated)
 }
 
 pub fn anchor_of(record: &Value) -> Anchor {
@@ -50,8 +76,8 @@ pub struct Course {
     added_up: usize,
     /// How many are on their text, stale, orphaned and on other text after the last commit.
     at_end: [usize; 4],
-    /// How many are on their text after it if they weren't re-anchored to the others, as in
-    /// a copy of the document that gets all of them in one pull.
+    /// How many are on their text after it in a copy of the document that gets all of them in
+    /// one pull.
     right_at_once: usize,
     /// How many records were written, for all of them.
     records: usize,
@@ -92,7 +118,8 @@ impl Course {
             }
         }
         let last = texts.len() - 1;
-        let at_once = commit(&comment(0), &texts[last], "at once");
+        let at_once = pull(&comment(0), texts);
+        assert_eq!(at_once, record, "{texts:?}");
         self.right_at_once += usize::from(is_right(&at_once, last));
         self.comments += 1;
         let end = match state_of(&record) {
@@ -105,7 +132,7 @@ impl Course {
     }
 
     /// Comments | flagged | of those, because edits added up | at the end: right, stale,
-    /// orphaned, **wrong** | records | right at the end, if re-anchored only once.
+    /// orphaned, **wrong** | records | right at the end, if all commits came in one pull.
     pub fn row(&self, name: &str) -> String {
         let [right, stale, orphaned, wrong] = self.at_end;
         format!(

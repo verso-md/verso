@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result};
 
 use crate::store::Store;
@@ -39,8 +41,6 @@ pub fn merge_base_with<F, E>(rev_a: &str, rev_b: &str, mut parents: F) -> Result
 where
     F: FnMut(&str) -> Result<Vec<String>, E>,
 {
-    use std::collections::{HashMap, HashSet};
-
     // All ancestors of rev_a (itself included), with their parents.
     let mut ancestors_a: HashMap<String, Vec<String>> = HashMap::new();
     let mut stack = vec![rev_a.to_string()];
@@ -128,6 +128,131 @@ where
     Ok(found)
 }
 
+/// The chains of revisions, each a parent of the next, that lead to a revision: for each that
+/// it descends from, the longest one (Section 14.10).
+pub(crate) struct Chains {
+    /// The revision and those it descends from, each after all of its children.
+    ids: Vec<String>,
+    index: HashMap<String, usize>,
+    /// The index of the next revision on the chain of each. The first has none, and its own.
+    next: Vec<usize>,
+    /// Whether all ways back from the revision end at `stop`.
+    is_bounded: bool,
+}
+
+impl Chains {
+    /// The chains to `head`. Those of the revisions that `stop` descends from, if there is
+    /// one, are left out, unless another way back from `head` leads to them. `parents` is
+    /// `None` for a revision that isn't there, which is then on no chain. `head` always is on
+    /// one, at least alone.
+    pub(crate) fn new(
+        head: &str,
+        stop: Option<&str>,
+        mut parents: impl FnMut(&str) -> Option<Vec<String>>,
+    ) -> Chains {
+        let mut known: HashMap<String, Vec<String>> = HashMap::new();
+        let mut children: HashMap<String, usize> = HashMap::new();
+        let mut missing = HashSet::new();
+        let mut is_bounded = stop.is_some();
+        let mut stack = vec![head.to_string()];
+        while let Some(id) = stack.pop() {
+            if known.contains_key(&id) || missing.contains(&id) {
+                continue;
+            }
+            let is_stop = Some(id.as_str()) == stop;
+            let found = if is_stop {
+                Some(Vec::new())
+            } else {
+                parents(&id)
+            };
+            is_bounded &= is_stop || found.as_ref().is_some_and(|ids| !ids.is_empty());
+            let is_head = known.is_empty();
+            let Some(mut found) = found.or_else(|| is_head.then(Vec::new)) else {
+                missing.insert(id);
+                continue;
+            };
+            found.sort();
+            found.dedup();
+            for parent in &found {
+                *children.entry(parent.clone()).or_default() += 1;
+            }
+            stack.extend(found.iter().cloned());
+            known.insert(id, found);
+        }
+
+        let mut chains = Chains {
+            ids: Vec::with_capacity(known.len()),
+            index: HashMap::with_capacity(known.len()),
+            next: Vec::with_capacity(known.len()),
+            is_bounded,
+        };
+        // For each, how long its chain is, and the next revision on it.
+        let mut best: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut ready = vec![head.to_string()];
+        while let Some(id) = ready.pop() {
+            let Some(parents) = known.remove(&id) else {
+                continue;
+            };
+            let at = chains.ids.len();
+            let (len, next) = best.get(&id).copied().unwrap_or((0, at));
+            for parent in parents {
+                let better = best.get(&parent).is_none_or(|&(other_len, other)| {
+                    len + 1 > other_len || (len + 1 == other_len && id < chains.ids[other])
+                });
+                if better {
+                    best.insert(parent.clone(), (len + 1, at));
+                }
+                let left = children.get_mut(&parent).expect("counted above");
+                *left -= 1;
+                if *left == 0 {
+                    ready.push(parent);
+                }
+            }
+            chains.index.insert(id.clone(), at);
+            chains.ids.push(id);
+            chains.next.push(next);
+        }
+        chains
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Where `id` is, if it is the revision that the chains lead to, or one that it descends
+    /// from. That revision is at 0, and each is before those it descends from.
+    pub(crate) fn find(&self, id: &str) -> Option<usize> {
+        self.index.get(id).copied()
+    }
+
+    pub(crate) fn id(&self, at: usize) -> &str {
+        &self.ids[at]
+    }
+
+    /// The next revision on the chain from the one at `at`, if that isn't the last.
+    pub(crate) fn next(&self, at: usize) -> Option<usize> {
+        (at > 0).then(|| self.next[at])
+    }
+
+    /// For each revision, the last one up to which its chain is the same as in `other`, or
+    /// itself if it isn't in that.
+    pub(crate) fn last_shared(&self, other: &Chains) -> Vec<usize> {
+        let mut shared: Vec<usize> = (0..self.len()).collect();
+        for at in 1..self.len() {
+            let next = self.next[at];
+            let other_next = (other.find(&self.ids[at])).and_then(|at| other.next(at));
+            if other_next.is_some_and(|there| other.ids[there] == self.ids[next]) {
+                shared[at] = shared[next];
+            }
+        }
+        shared
+    }
+
+    pub(crate) fn is_bounded(&self) -> bool {
+        self.is_bounded
+    }
+}
+
 /// Select the `n` revisions nearest `head` in the revision graph, by
 /// breadth-first distance following parent edges (Section 23.5's
 /// `recent:<N>` semantics). Ties at the cutoff distance break by
@@ -138,8 +263,6 @@ where
 /// ancestor history — `--keep-recent <small N>` on a long-lived document
 /// should cost O(N), not O(total revision count).
 pub fn select_recent(store: &Store, head: &str, n: usize) -> Result<Vec<String>> {
-    use std::collections::HashSet;
-
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(head.to_string());
     let mut frontier: Vec<String> = vec![head.to_string()];

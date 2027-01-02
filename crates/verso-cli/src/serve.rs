@@ -1724,9 +1724,10 @@ fn commit_on_head(
 /// holds `seen`, the text it was read as (`None`: no file), nothing is changed
 /// and this fails with `WorkingCopyChanged`.
 fn make_head(store: &Store, rev_id: &str, canonical: &str, seen: Option<&str>) -> Result<()> {
+    let old_head = store.read_head()?;
     crate::ops::replace_working_copy(store, seen, canonical)?;
     store.write_head(rev_id)?;
-    crate::cli::reanchor_comments_to_rev(store, canonical, rev_id, true)
+    crate::cli::reanchor_comments(store, old_head.as_deref(), (rev_id, canonical), true)
 }
 
 /// The bytes of `text` that replacing `at` with `replacement` changes, leaving out what
@@ -3712,7 +3713,10 @@ async fn accept_suggestion_as(
             // Safe to call while holding write_lock: reanchor appends directly to the store
             // file without taking the document's locks.
             if created_new_rev {
-                crate::cli::reanchor_comments_to_rev(store, &canonical, &new_rev_id, true)?;
+                let parents = store.read_revision(&new_rev_id)?.parents;
+                let old_head = parents.first().map(String::as_str);
+                let new_head = (new_rev_id.as_str(), &canonical[..]);
+                crate::cli::reanchor_comments(store, old_head, new_head, true)?;
             }
 
             Ok((updated, canonical, new_rev_id))
@@ -13738,7 +13742,10 @@ mod tests {
         let comments = store.read_comments().unwrap();
         let c = comments.iter().find(|c| c["id"] == "c-beta").unwrap();
         assert_eq!(c["anchor_state"], "attached");
-        assert_eq!(c["anchor"]["rev"], rev_m.as_str());
+        // Both sides of the merge are as long, so the smaller ID decides which of them the
+        // comment goes through. Only R moves its text.
+        let moved_in = if rev_r < rev_a { &rev_r } else { &rev_m };
+        assert_eq!(c["anchor"]["rev"], moved_in.as_str());
         assert_eq!(c["anchor"]["start"], merged.find("beta").unwrap());
 
         // `verso merge` of R into Alice's revision produces the same M.
