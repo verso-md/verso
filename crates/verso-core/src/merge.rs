@@ -477,7 +477,11 @@ fn try_word_level_merge(base: &str, left: &str, right: &str) -> Option<String> {
 
     // Extract edits (range + replacement) in one pass per side.
     let left_edits = extract_word_edits(&left_diff);
-    let right_edits = extract_word_edits(&right_diff);
+    let mut right_edits = extract_word_edits(&right_diff);
+
+    // An edit that both sides made is made once (spec §8.3.3). On each side, an unchanged
+    // word separates it from the other edits, so none of those can touch it.
+    right_edits.retain(|edit| !left_edits.contains(edit));
 
     // Check if any ranges overlap — if so, we can't sub-line merge.
     for le in &left_edits {
@@ -1881,6 +1885,82 @@ mod tests {
                 assert_eq!(content, merged, "{change:?} is {change_rev}");
                 assert_eq!((stats.sub_line, stats.total()), (1, 1), "{change:?}");
             }
+        }
+    }
+
+    #[test]
+    fn test_sub_line_same_edit_on_both_sides_is_made_once() {
+        // (base, left, right, merged), the same for both orders of the revision IDs.
+        let cases = [
+            // Inserted, replaced and deleted.
+            (
+                "a b c d\n",
+                "a new b c D\n",
+                "a new b C d\n",
+                "a new b C D\n",
+            ),
+            ("a b c d e\n", "a X c D e\n", "a X c d E\n", "a X c D E\n"),
+            ("a b c d e\n", "a c D e\n", "a c d E\n", "a c D E\n"),
+            // Several words, and several edits.
+            (
+                "a b c d\n",
+                "x y a b c D\n",
+                "x y a b C d\n",
+                "x y a b C D\n",
+            ),
+            ("a b c d e\n", "x a c D e\n", "x a c d E\n", "x a c D E\n"),
+            // One side made no other change.
+            (
+                "a b c d\n",
+                "a new b c d\n",
+                "a new b c D\n",
+                "a new b c D\n",
+            ),
+            // At the end of the line, with the newline.
+            ("a b c d\n", "A b c X\n", "a B c X\n", "A B c X\n"),
+        ];
+        for (base, left, right, merged) in cases {
+            for (left_rev, right_rev) in [("aaa", "bbb"), ("bbb", "aaa")] {
+                let (content, stats) = three_way_merge_with_auto_resolve(
+                    base, left, right, left_rev, right_rev, "", "", true,
+                );
+                assert_eq!(content, merged, "{left:?} is {left_rev}");
+                assert_eq!((stats.sub_line, stats.total()), (1, 1), "{left:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_sub_line_partly_same_edits_are_not_joined() {
+        // Insertions are both kept, the one of the smaller revision ID first.
+        let merge = |left, right| {
+            three_way_merge_with_auto_resolve(
+                "a b c d\n",
+                left,
+                right,
+                "aaa",
+                "bbb",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                true,
+            )
+        };
+        let (content, stats) = merge("a new b c D\n", "a new big b C d\n");
+        assert_eq!(content, "a new new big b C D\n");
+        assert_eq!((stats.sub_line, stats.total()), (1, 1));
+        let (content, _) = merge("a new big b C d\n", "a new b c D\n");
+        assert_eq!(content, "a new big new b C D\n");
+
+        // Replacements and deletions overlap, so the later side wins.
+        for (left, right) in [
+            ("a X c D\n", "a X Y C d\n"), // the same word, other new words
+            ("a c D\n", "a d\n"),         // one deletion is longer
+            ("a c D\n", "a X C d\n"),     // deleted and replaced
+            ("a X c D\n", "a X C d\n"),   // the next word too, which makes it one longer edit
+        ] {
+            let (content, stats) = merge(left, right);
+            assert_eq!(content, right);
+            assert_eq!((stats.lww, stats.total()), (1, 1), "{left:?}");
         }
     }
 

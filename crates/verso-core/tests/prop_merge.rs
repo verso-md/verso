@@ -291,6 +291,51 @@ proptest! {
         }
     }
 
+    /// §8.3.3: if the word edits of both sides are the same or don't overlap, each is made
+    /// once, and the order of the revision IDs doesn't matter.
+    #[test]
+    fn sub_line_merge_makes_the_same_edit_once(
+        // Per place: who edits it, and how. An unchanged word follows each place, so that
+        // edits at different places don't touch.
+        places in prop::collection::vec(
+            (
+                prop::sample::select(vec!["", "l", "r", "lr"]),
+                prop::sample::select(vec!["insert", "replace", "delete"]),
+                1usize..3,
+            ),
+            1..8,
+        ),
+        (lt, rt) in (arb_ts(), arb_ts()),
+    ) {
+        // The line with the edits that `made` selects.
+        let build = |made: &dyn Fn(&str) -> bool| {
+            let mut line = String::new();
+            for (i, (who, how, count)) in places.iter().enumerate() {
+                let made = made(who);
+                if made && *how != "delete" {
+                    for k in 0..*count { line.push_str(&format!("new{i}.{k} ")); }
+                }
+                if !made || *how == "insert" {
+                    for k in 0..*count { line.push_str(&format!("old{i}.{k} ")); }
+                }
+                line.push_str(&format!("keep{i} "));
+            }
+            line + "end\n"
+        };
+        let base = build(&|_| false);
+        let left = build(&|who| who.contains('l'));
+        let right = build(&|who| who.contains('r'));
+        let merged = build(&|who| !who.is_empty());
+
+        for (lr, rr) in [("aaaa", "bbbb"), ("bbbb", "aaaa")] {
+            let (out, stats) = three_way_merge_with_auto_resolve(
+                &base, &left, &right, lr, rr, &lt, &rt, true,
+            );
+            prop_assert_eq!(&out, &merged, "{:?} + {:?}", left, right);
+            prop_assert_eq!(stats.lww, 0);
+        }
+    }
+
     /// §10.1 n-way: heads are sorted by rev ID, then folded pairwise, so the
     /// result is independent of the order the heads were discovered. There is
     /// no production n-way function in verso-core, so this validates the §10.1
