@@ -526,19 +526,25 @@ fn try_word_level_merge(base: &str, left: &str, right: &str) -> Option<String> {
 }
 
 /// Extract word-level edits as `(start, end, replacement)` tuples from a diff.
+///
+/// The positions are counted here, because `similar` can give an insertion that follows a
+/// deletion the position it had before the diff was compacted.
 fn extract_word_edits<'a>(
     diff: &similar::TextDiff<'_, '_, 'a, str>,
 ) -> Vec<(usize, usize, Vec<&'a str>)> {
     let mut edits = Vec::new();
+    let mut start = 0;
     for op in diff.ops() {
+        let end = start + op.old_range().len();
         if op.tag() != similar::DiffTag::Equal {
             let replacement: Vec<&str> = diff
                 .iter_changes(op)
                 .filter(|c| c.tag() == similar::ChangeTag::Insert)
                 .map(|c| c.value())
                 .collect();
-            edits.push((op.old_range().start, op.old_range().end, replacement));
+            edits.push((start, end, replacement));
         }
+        start = end;
     }
     edits
 }
@@ -1926,6 +1932,37 @@ mod tests {
                 );
                 assert_eq!(content, merged, "{left:?} is {left_rev}");
                 assert_eq!((stats.sub_line, stats.total()), (1, 1), "{left:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_sub_line_insertion_after_a_deletion_is_at_its_place() {
+        // `similar` reports the insertion of these sides one word too early.
+        let base = "Update the docs today.\n";
+        let side = "the tests and the docs today.\n";
+        let cases = [
+            (
+                base,
+                side,
+                "Update the docs tomorrow.\n",
+                "the tests and the docs tomorrow.\n",
+            ),
+            (
+                base,
+                side,
+                "the docs tomorrow.\n",
+                "the tests and the docs tomorrow.\n",
+            ),
+            ("a b z\n", "a b b z\n", "b b z\n", "b b z\n"),
+        ];
+        for (base, left, right, merged) in cases {
+            for (left_rev, right_rev) in [("aaa", "bbb"), ("bbb", "aaa")] {
+                let (content, stats) = three_way_merge_with_auto_resolve(
+                    base, left, right, left_rev, right_rev, "", "", true,
+                );
+                assert_eq!(content, merged, "{right:?} is {right_rev}");
+                assert_eq!((stats.sub_line, stats.total()), (1, 1), "{right:?}");
             }
         }
     }

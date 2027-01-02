@@ -2346,6 +2346,138 @@
       }
     },
     {
+      "id": "sub-line/moved-word",
+      "section": "8.3.3",
+      "description": "one side deletes a word and inserts others after the next one, which are not moved before it",
+      "base": {
+        "content": "Update the docs today.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6461792e0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the tests and the docs today.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6461792e0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Update the docs tomorrow.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6d6f72726f772e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "the tests and the docs tomorrow.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6d6f72726f772e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/moved-word-other-ids",
+      "section": "8.3.3",
+      "description": "one side deletes a word and inserts others after the next one, which are not moved before it",
+      "base": {
+        "content": "Update the docs today.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6461792e0a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the tests and the docs today.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6461792e0a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Update the docs tomorrow.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6d6f72726f772e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "the tests and the docs tomorrow.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6d6f72726f772e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/moved-word-same-deletion",
+      "section": "8.3.3",
+      "description": "the same, and the other side deletes the word too (depends on the diff, see the README)",
+      "base": {
+        "content": "Update the docs today.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6461792e0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the tests and the docs today.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6461792e0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "the docs tomorrow.\n",
+        "contentHexUtf8": "74686520646f637320746f6d6f72726f772e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "the tests and the docs tomorrow.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6d6f72726f772e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/repeated-word-same-insertion",
+      "section": "8.3.3",
+      "description": "both sides insert a word next to the same word, and one deletes the word before (depends on the diff, see the README)",
+      "base": {
+        "content": "a b z\n",
+        "contentHexUtf8": "612062207a0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a b b z\n",
+        "contentHexUtf8": "6120622062207a0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "b b z\n",
+        "contentHexUtf8": "622062207a0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "b b z\n",
+        "contentHexUtf8": "622062207a0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
       "id": "superset/not-contiguous",
       "section": "8.3.4",
       "description": "the lines of the shorter text are in the longer one, but not next to each other",

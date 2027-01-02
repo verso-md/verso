@@ -291,8 +291,8 @@ proptest! {
         }
     }
 
-    /// §8.3.3: if the word edits of both sides are the same or don't overlap, each is made
-    /// once, and the order of the revision IDs doesn't matter.
+    /// §8.3.3: if the word edits of both sides are the same or at different places, each is
+    /// made once, and the order of the revision IDs doesn't matter.
     #[test]
     fn sub_line_merge_makes_the_same_edit_once(
         // Per place: who edits it, and how. An unchanged word follows each place, so that
@@ -334,6 +334,27 @@ proptest! {
             prop_assert_eq!(&out, &merged, "{:?} + {:?}", left, right);
             prop_assert_eq!(stats.lww, 0);
         }
+    }
+
+    /// §8.3.3: if one side changes only the last word, the merge has all other words as the
+    /// other side has them. With few different words, they move and repeat, so this fails if
+    /// an edit is applied at the wrong place.
+    #[test]
+    fn sub_line_merge_applies_word_edits_at_their_place(
+        base in prop::collection::vec(prop::sample::select(vec!["a", "b", "c"]), 0..8),
+        edited in prop::collection::vec(prop::sample::select(vec!["a", "b", "c"]), 0..8),
+        swap_ids in any::<bool>(),
+    ) {
+        let line = |words: &[&str], last: &str| {
+            words.iter().map(|w| format!("{w} ")).collect::<String>() + last + "\n"
+        };
+        let (lr, rr) = if swap_ids { ("bbbb", "aaaa") } else { ("aaaa", "bbbb") };
+        let (out, stats) = three_way_merge_with_auto_resolve(
+            &line(&base, "end"), &line(&edited, "end"), &line(&base, "END"),
+            lr, rr, TIMESTAMPS[0], TIMESTAMPS[0], true,
+        );
+        prop_assert_eq!(out, line(&edited, "END"), "{:?} -> {:?}", base, edited);
+        prop_assert_eq!(stats.lww, 0);
     }
 
     /// §10.1 n-way: heads are sorted by rev ID, then folded pairwise, so the
