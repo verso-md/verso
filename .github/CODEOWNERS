@@ -17,3 +17,6 @@ Cargo.toml             @fotoetienne
 Cargo.lock             @fotoetienne
 package.json           @fotoetienne
 package-lock.json      @fotoetienne
+
+# Rules for merging without a person
+/.github/MERGE_POLICY.md  @fotoetienne
