@@ -49,6 +49,7 @@ for case in json.load(open("spec/fixtures/revision-ids.json", encoding="utf-8"))
 - `expected.content` is the output of the merge. A merge revision stores its canonical form, which can differ.
 - `expected.resolutions` counts the conflicts by the rule that resolved them (Sections 8.3.1 to 8.3.5). The spec only requires that `lww` is reported. The other counts help to find a mismatch.
 - `autoResolve` is the setting from Section 8.3.6.
+- `dependsOnDiff` is `true` in the cases where the spec allows more than one result, because there are several shortest diffs. It is missing in all others. `expected` is then the result of `verso-core`. An implementation with another result can still follow the spec, so a runner should skip these cases or only report a difference.
 - The spec only guarantees the same result for canonical inputs (Section 8.4). The cases `no-final-newline/*`, those with an empty base, and `appendix-a3/4d` go beyond that, and follow the rules in Section 8. In `no-final-newline/words`, neither the base line nor the merged line has a newline. The case reads the end of Section 8.3.3 so that the rule still applies: only a merged line that loses the newline of the base line rules it out.
 - The texts in `generatedCases` are too long to spell out. Each is a list of `runs` to join: `{"text": "last\n"}` is that text, and `{"prefix": "line ", "from": 0, "to": 3}` is `line 0\nline 1\nline 2\n`, so `to` is not included. `contentHash` is the SHA-256 of the whole text.
 
@@ -60,13 +61,11 @@ for case in json.load(open("spec/fixtures/revision-ids.json", encoding="utf-8"))
 
 The spec leaves these open, or `verso-core` differs from it:
 
-- **Merges where the diff has a choice.** Often a text can be changed into another by several edit scripts of the same length, for example if a paragraph and the blank line after it are inserted next to another blank line. Section 8.1 doesn't say which one to take, and the merge can depend on it. In every case in `merge.json`, all of the shortest scripts lead to the same result. So passing them doesn't show that two implementations merge every document the same way ([#131](https://github.com/verso-md/verso/issues/131)).
-- **The same words inserted by both sides at the same place,** in a line that they also change in different ways (Section 8.3.3). The spec only has a rule for two different insertions, and says that it doesn't define this case. `verso-core` keeps both, so the words appear twice ([#137](https://github.com/verso-md/verso/issues/137)).
-- **A region of several lines in which both sides changed one line in the same way** (Section 8.3.3). By the spec, their word edits overlap, so the lines aren't merged by word. `verso-core` takes that line as it is and merges the others ([#130](https://github.com/verso-md/verso/issues/130)).
+- **Merges where the diff has a choice.** Often a text can be changed into another by several edit scripts of the same length, for example if a paragraph and the blank line after it are inserted next to another blank line. Section 8.1 doesn't say which one to take, and the merge can depend on it. The same goes for the words of a line (Section 8.3.3). In every case in `merge.json` but two, all of the shortest scripts lead to the same result. The two are `sub-line/moved-word-same-deletion` and `sub-line/repeated-word-same-insertion`: they have `dependsOnDiff`, and the result for the scripts that `verso-core` takes. So passing all cases doesn't show that two implementations merge every document the same way ([#131](https://github.com/verso-md/verso/issues/131)).
 - **Commit messages that aren't in NFC or contain a CR** (Section 4.1.1, [#132](https://github.com/verso-md/verso/issues/132)), and comments and replacements that aren't in NFC (Sections 4.2 and 4.3). All texts in the ID cases are already in NFC.
 - **Email addresses with letters outside ASCII** (Section 5.1.1). The spec defines how to lowercase them only for agent names ([#133](https://github.com/verso-md/verso/issues/133)).
 - **Characters that depend on the Unicode version** (Sections 3.7 and 5.1.1).
 
 ## Changing them
 
-The expected values follow from the spec, not from what an implementation does. If a case fails, find out which of the two is wrong before you change it. Changes under `spec/` need an independent review.
+The expected values follow from the spec, not from what an implementation does, except for the two cases named above that depend on the diff. If a case fails, find out which of the two is wrong before you change it. Changes under `spec/` need an independent review.

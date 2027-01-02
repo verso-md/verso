@@ -1,6 +1,6 @@
 {
   "specVersion": "1.0",
-  "fixtureSetVersion": 2,
+  "fixtureSetVersion": 3,
   "cases": [
     {
       "id": "appendix-a3/1",
@@ -752,6 +752,72 @@
       "expected": {
         "content": "a two one b c\n",
         "contentHexUtf8": "612074776f206f6e65206220630a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6d",
+      "section": "8.3.3",
+      "description": "the same words inserted by both sides at the same place: the insertion is made once",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a new b c D\n",
+        "contentHexUtf8": "61206e65772062206320440a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b C d\n",
+        "contentHexUtf8": "61206e65772062204320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new b C D\n",
+        "contentHexUtf8": "61206e65772062204320440a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "appendix-a3/6d-other-ids",
+      "section": "8.3.3",
+      "description": "the same words inserted by both sides at the same place: the insertion is made once",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a new b c D\n",
+        "contentHexUtf8": "61206e65772062206320440a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new b C d\n",
+        "contentHexUtf8": "61206e65772062204320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new b C D\n",
+        "contentHexUtf8": "61206e65772062204320440a",
         "resolutions": {
           "keepBoth": 0,
           "whitespace": 0,
@@ -2051,7 +2117,7 @@
     {
       "id": "sub-line/same-word-same-edit",
       "section": "8.3.3",
-      "description": "both sides change a word in the same way, which is an overlap too",
+      "description": "both sides change a word in the same way, which is no overlap",
       "base": {
         "content": "a b c\n",
         "contentHexUtf8": "61206220630a"
@@ -2070,14 +2136,412 @@
       },
       "autoResolve": true,
       "expected": {
-        "content": "X b c\n",
-        "contentHexUtf8": "58206220630a",
+        "content": "X b C\n",
+        "contentHexUtf8": "58206220430a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/same-insertion",
+      "section": "8.3.3",
+      "description": "both sides insert the same word at the same place: it is there once",
+      "base": {
+        "content": "Ship the release on Friday to users.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e2046726964617920746f2075736572732e0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Ship the new release on Monday to users.\n",
+        "contentHexUtf8": "5368697020746865206e65772072656c65617365206f6e204d6f6e64617920746f2075736572732e0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Ship the new release on Friday to customers.\n",
+        "contentHexUtf8": "5368697020746865206e65772072656c65617365206f6e2046726964617920746f20637573746f6d6572732e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Ship the new release on Monday to customers.\n",
+        "contentHexUtf8": "5368697020746865206e65772072656c65617365206f6e204d6f6e64617920746f20637573746f6d6572732e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/same-insertion-other-ids",
+      "section": "8.3.3",
+      "description": "both sides insert the same word at the same place: it is there once",
+      "base": {
+        "content": "Ship the release on Friday to users.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e2046726964617920746f2075736572732e0a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Ship the new release on Monday to users.\n",
+        "contentHexUtf8": "5368697020746865206e65772072656c65617365206f6e204d6f6e64617920746f2075736572732e0a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Ship the new release on Friday to customers.\n",
+        "contentHexUtf8": "5368697020746865206e65772072656c65617365206f6e2046726964617920746f20637573746f6d6572732e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Ship the new release on Monday to customers.\n",
+        "contentHexUtf8": "5368697020746865206e65772072656c65617365206f6e204d6f6e64617920746f20637573746f6d6572732e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/same-replacement",
+      "section": "8.3.3",
+      "description": "both sides replace a word by the same one, and change different other words",
+      "base": {
+        "content": "Ship teh release on Friday to users.\n",
+        "contentHexUtf8": "53686970207465682072656c65617365206f6e2046726964617920746f2075736572732e0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Ship the release on Monday to users.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e204d6f6e64617920746f2075736572732e0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Ship the release on Friday to customers.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e2046726964617920746f20637573746f6d6572732e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Ship the release on Monday to customers.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e204d6f6e64617920746f20637573746f6d6572732e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/same-deletion",
+      "section": "8.3.3",
+      "description": "both sides delete the same word, and change different other words",
+      "base": {
+        "content": "Ship the big release on Friday to users.\n",
+        "contentHexUtf8": "5368697020746865206269672072656c65617365206f6e2046726964617920746f2075736572732e0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "Ship the release on Monday to users.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e204d6f6e64617920746f2075736572732e0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Ship the release on Friday to customers.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e2046726964617920746f20637573746f6d6572732e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "Ship the release on Monday to customers.\n",
+        "contentHexUtf8": "53686970207468652072656c65617365206f6e204d6f6e64617920746f20637573746f6d6572732e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/partly-same-insertion",
+      "section": "8.3.3",
+      "description": "insertions that are only partly the same are both kept: the smaller ID comes first",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a new b c D\n",
+        "contentHexUtf8": "61206e65772062206320440a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new big b C d\n",
+        "contentHexUtf8": "61206e6577206269672062204320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new new big b C D\n",
+        "contentHexUtf8": "61206e6577206e6577206269672062204320440a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/partly-same-insertion-other-ids",
+      "section": "8.3.3",
+      "description": "insertions that are only partly the same are both kept: the smaller ID comes first",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a new b c D\n",
+        "contentHexUtf8": "61206e65772062206320440a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a new big b C d\n",
+        "contentHexUtf8": "61206e6577206269672062204320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a new big new b C D\n",
+        "contentHexUtf8": "61206e657720626967206e65772062204320440a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/partly-same-replacement",
+      "section": "8.3.3",
+      "description": "replacements of a word that are only partly the same overlap",
+      "base": {
+        "content": "a b c d\n",
+        "contentHexUtf8": "612062206320640a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a X c D\n",
+        "contentHexUtf8": "612058206320440a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a X Y c d\n",
+        "contentHexUtf8": "6120582059206320640a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a X Y c d\n",
+        "contentHexUtf8": "6120582059206320640a",
         "resolutions": {
           "keepBoth": 0,
           "whitespace": 0,
           "subLine": 0,
           "superset": 0,
           "lww": 1
+        }
+      }
+    },
+    {
+      "id": "sub-line/same-line-in-a-region",
+      "section": "8.3.3",
+      "description": "both sides change one line of a region in the same way, and different words of the next",
+      "base": {
+        "content": "a b c\nd e f\n",
+        "contentHexUtf8": "61206220630a64206520660a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a X c\nD e f\n",
+        "contentHexUtf8": "61205820630a44206520660a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "a X c\nd e F\n",
+        "contentHexUtf8": "61205820630a64206520460a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "a X c\nD e F\n",
+        "contentHexUtf8": "61205820630a44206520460a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/moved-word",
+      "section": "8.3.3",
+      "description": "one side deletes a word and inserts others after the next one, which are not moved before it",
+      "base": {
+        "content": "Update the docs today.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6461792e0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the tests and the docs today.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6461792e0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Update the docs tomorrow.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6d6f72726f772e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "the tests and the docs tomorrow.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6d6f72726f772e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/moved-word-other-ids",
+      "section": "8.3.3",
+      "description": "one side deletes a word and inserts others after the next one, which are not moved before it",
+      "base": {
+        "content": "Update the docs today.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6461792e0a"
+      },
+      "left": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the tests and the docs today.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6461792e0a"
+      },
+      "right": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "Update the docs tomorrow.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6d6f72726f772e0a"
+      },
+      "autoResolve": true,
+      "expected": {
+        "content": "the tests and the docs tomorrow.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6d6f72726f772e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/moved-word-same-deletion",
+      "section": "8.3.3",
+      "description": "the same, and the other side deletes the word too (depends on the diff, see the README)",
+      "base": {
+        "content": "Update the docs today.\n",
+        "contentHexUtf8": "5570646174652074686520646f637320746f6461792e0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "the tests and the docs today.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6461792e0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "the docs tomorrow.\n",
+        "contentHexUtf8": "74686520646f637320746f6d6f72726f772e0a"
+      },
+      "autoResolve": true,
+      "dependsOnDiff": true,
+      "expected": {
+        "content": "the tests and the docs tomorrow.\n",
+        "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6d6f72726f772e0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
+        }
+      }
+    },
+    {
+      "id": "sub-line/repeated-word-same-insertion",
+      "section": "8.3.3",
+      "description": "both sides insert a word next to the same word, and one deletes the word before (depends on the diff, see the README)",
+      "base": {
+        "content": "a b z\n",
+        "contentHexUtf8": "612062207a0a"
+      },
+      "left": {
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "content": "a b b z\n",
+        "contentHexUtf8": "6120622062207a0a"
+      },
+      "right": {
+        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "content": "b b z\n",
+        "contentHexUtf8": "622062207a0a"
+      },
+      "autoResolve": true,
+      "dependsOnDiff": true,
+      "expected": {
+        "content": "b b z\n",
+        "contentHexUtf8": "622062207a0a",
+        "resolutions": {
+          "keepBoth": 0,
+          "whitespace": 0,
+          "subLine": 1,
+          "superset": 0,
+          "lww": 0
         }
       }
     },

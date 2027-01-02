@@ -807,28 +807,36 @@ For example, the line `"the quick\u{00A0}fox"` tokenizes as `["the ", "quick\u{0
 
 When both sides have the same number of lines as the base:
 
+- If a line is byte-identical on both sides, take it as it is. This includes a line that both sides changed in the same way. The steps below are for the other lines.
 - For each line, compute a word-level diff using the tokenization above from base to each side.
-- If no word-level edit ranges overlap between the two sides, merge both sets of word-level edits into the output line, in the order defined below.
-- If any word-level ranges overlap on any line, this strategy does not apply.
+- If both sides made the same word-level edit, as defined below, make it once.
+- If no other word-level edit ranges overlap between the two sides, merge both sets of word-level edits into the output line, in the order defined below.
+- If any other word-level ranges overlap on any line, this strategy does not apply.
 - The merged line MUST preserve the newline terminator if the base line had one. If it does not, this strategy does not apply.
 
-**Overlap.** A **word-level edit** replaces the base tokens from position `start` up to, but not including, position `end` with zero or more tokens. Deletions and insertions with no unchanged token between them are one edit. An edit with `start` = `end` is an **insertion**. Edits `[s1, e1)` and `[s2, e2)` of the two sides overlap if and only if one of these holds:
+**Word-level edits.** A **word-level edit** replaces the base tokens from position `start` up to, but not including, position `end` with zero or more tokens. Deletions and insertions with no unchanged token between them are one edit. An edit with `start` = `end` is an **insertion**.
+
+**The same edit.** Edits of the two sides are the same if and only if they have the same `start`, the same `end` and the same new tokens in the same order, compared byte for byte. This holds for insertions, replacements and deletions. The same edit MUST be made exactly once, and is not an overlap. Edits that are only partly the same are different edits, and implementations MUST NOT join them: two insertions are both kept in full, and edits that overlap as defined next still do.
+
+**Overlap.** Different edits `[s1, e1)` and `[s2, e2)` of the two sides overlap if and only if one of these holds:
 
 - They replace or delete at least one common base token.
 - One is an insertion strictly inside the other: `s2 < s1 = e1 < e2`, or the reverse.
 
 Edits that only touch do not overlap. In particular, an insertion directly before or directly after the tokens that the other side replaces or deletes does not overlap that edit, and neither do two insertions at the same position.
 
-**Order.** The edits MUST be applied in ascending order of `start`. For edits of the two sides with the same `start`:
+**Order.** The edits MUST be applied in ascending order of `start`. For different edits of the two sides with the same `start`:
 
 - **An insertion and a replacement or deletion:** the inserted tokens MUST come first, then the other edit. This order does not depend on the revision IDs. The base tokens at the positions that the other edit covers MUST NOT be copied to the output as unchanged text. Inserted or replacement tokens can still have the same value as one of them: with base `a b c d`, one side `a d` and the other `a c x b c d`, the merged line is `a c x d`.
 - **Two different insertions:** both are kept. The tokens from the side with the **lexicographically smaller revision ID** MUST appear first.
 
-This section does not yet define the result when both sides insert the same tokens at the same position.
-
 For example, with base `a b c`, one side `a X c` and the other `a new b c`, the merged line is `a new X c`. If the first side is `a c` instead, it is `a new c` (Appendix A.3, Tests 6a to 6c).
 
+With base `a b c d`, one side `a new b c D` and the other `a new b C d`, the merged line is `a new b C D` (Appendix A.3, Test 6d). With sides `a X c D` and `a X C d`, the edits of `b` are not the same: the second side also changes the next token, so its edit replaces `b c`, and the two overlap. If the first side is `a new b c D` and the other `a new big b C d`, the insertions are only partly the same. The merged line is then `a new new big b C D` if the first side has the smaller revision ID, and `a new big new b C D` if it has the larger one.
+
 > **Compatibility note:** The order was added during the 1.0 draft (Appendix D.5). Earlier versions of the reference implementation could write the replaced or deleted token again after an insertion directly before it. They produce different merge output for such lines, and therefore different merge `rev_id`s, for the same parents, with the consequences described in Section 8.3.1. Collaborators on a shared document should upgrade together.
+
+> **Compatibility note:** The rule for the same edit was added during the 1.0 draft (Appendix D.5). Earlier versions of the reference implementation wrote words twice that both sides inserted, and treated the same replacement or deletion as an overlap. They produce different merge output for lines in which both sides made the same edit but that are not the same on both sides, and therefore different merge `rev_id`s, for the same parents, with the consequences described in Section 8.3.1. They already took a line that is the same on both sides as it is. They could also apply an insertion at the wrong position if the same side deletes a word before it, also where the sides share no edit: with base `Update the docs today.`, one side `the tests and the docs today.` and the other `Update the docs tomorrow.`, they wrote `tests and the the docs tomorrow.` instead of `the tests and the docs tomorrow.` The wrong position could also change whether two edits overlap. Revisions that are already stored keep their content and IDs. Collaborators on a shared document should upgrade together.
 
 ### 8.3.4 Superset Edits (Contiguous Subset)
 
@@ -2129,6 +2137,12 @@ Base: `Line 1\nLine 2\nLine 3\n`
 - Left (rev `aaa`): `a one b c\n`
 - Right (rev `bbb`): `a two b c\n`
 - Expected (auto-resolve on): `a one two b c\n` (lex-smaller rev's insertion first; `a two one b c\n` if Left is `bbb` and Right is `aaa`)
+
+**Test 6d: Auto-resolve — The same words inserted by both sides (Section 8.3.3)**
+- Base: `a b c d\n`
+- Left (rev `aaa`): `a new b c D\n`
+- Right (rev `bbb`): `a new b C d\n`
+- Expected (auto-resolve on): `a new b C D\n` (the insertion is made once; the same if Left is `bbb` and Right is `aaa`)
 
 **Test 7: Auto-resolve — Sub-line overlap (LWW fallback)**
 - Base: `the quick brown fox\n`
