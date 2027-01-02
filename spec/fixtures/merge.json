@@ -2362,13 +2362,13 @@
       "right": {
         "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "createdAt": "2026-01-02T00:00:00Z",
-        "content": "a X Y C d\n",
-        "contentHexUtf8": "6120582059204320640a"
+        "content": "a X Y c d\n",
+        "contentHexUtf8": "6120582059206320640a"
       },
       "autoResolve": true,
       "expected": {
-        "content": "a X Y C d\n",
-        "contentHexUtf8": "6120582059204320640a",
+        "content": "a X Y c d\n",
+        "contentHexUtf8": "6120582059206320640a",
         "resolutions": {
           "keepBoth": 0,
           "whitespace": 0,
@@ -2498,6 +2498,7 @@
         "contentHexUtf8": "74686520646f637320746f6d6f72726f772e0a"
       },
       "autoResolve": true,
+      "dependsOnDiff": true,
       "expected": {
         "content": "the tests and the docs tomorrow.\n",
         "contentHexUtf8": "74686520746573747320616e642074686520646f637320746f6d6f72726f772e0a",
@@ -2531,6 +2532,7 @@
         "contentHexUtf8": "622062207a0a"
       },
       "autoResolve": true,
+      "dependsOnDiff": true,
       "expected": {
         "content": "b b z\n",
         "contentHexUtf8": "622062207a0a",

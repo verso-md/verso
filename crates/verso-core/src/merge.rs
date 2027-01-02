@@ -479,18 +479,19 @@ fn try_word_level_merge(base: &str, left: &str, right: &str) -> Option<String> {
     let left_edits = extract_word_edits(&left_diff);
     let mut right_edits = extract_word_edits(&right_diff);
 
-    // An edit that both sides made is made once (spec §8.3.3). On each side, an unchanged
-    // word separates it from the other edits, so none of those can touch it.
-    right_edits.retain(|edit| !left_edits.contains(edit));
-
-    // Check if any ranges overlap — if so, we can't sub-line merge.
+    // Check if any ranges overlap — if so, we can't sub-line merge. An edit that both
+    // sides made is no overlap (spec §8.3.3).
     for le in &left_edits {
         for re in &right_edits {
-            if le.0 < re.1 && re.0 < le.1 {
+            if le.0 < re.1 && re.0 < le.1 && le != re {
                 return None; // Overlap
             }
         }
     }
+
+    // An edit that both sides made is made once. Only after the check above, because this
+    // compares each edit with all of the other side.
+    right_edits.retain(|edit| !left_edits.contains(edit));
 
     // No overlap — apply both sets of changes.
     let mut all_edits = left_edits;
@@ -1990,7 +1991,8 @@ mod tests {
 
         // Replacements and deletions overlap, so the later side wins.
         for (left, right) in [
-            ("a X c D\n", "a X Y C d\n"), // the same word, other new words
+            ("a X c D\n", "a X Y c d\n"), // the same word, partly the same new words
+            ("a X c D\n", "a X Y C d\n"), // and the next word too
             ("a c D\n", "a d\n"),         // one deletion is longer
             ("a c D\n", "a X C d\n"),     // deleted and replaced
             ("a X c D\n", "a X C d\n"),   // the next word too, which makes it one longer edit
