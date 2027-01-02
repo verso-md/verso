@@ -2124,6 +2124,9 @@ fn cmd_status(file: PathBuf) -> Result<()> {
     let working_copy = match &status.assets_error {
         _ if status.modified => "modified",
         Some(_) => "unknown",
+        None if (status.assets.iter()).any(|assets| !assets.not_recorded.is_empty()) => {
+            "nothing to commit, but asset files differ from HEAD (see below)"
+        }
         None => "clean",
     };
     println!("Working copy: {working_copy}");
@@ -2145,10 +2148,15 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         || !assets.modified.is_empty()
         || !assets.dereferenced.is_empty()
         || !assets.missing.is_empty()
+        || !assets.not_recorded.is_empty()
     {
         println!();
+        let not_recorded = match assets.not_recorded.len() {
+            0 => String::new(),
+            n => format!(", {n} not recorded by a commit"),
+        };
         println!(
-            "Assets: {} new, {} modified, {} de-referenced, {} missing",
+            "Assets: {} new, {} modified, {} de-referenced, {} missing{not_recorded}",
             assets.new.len(),
             assets.modified.len(),
             assets.dereferenced.len(),
@@ -2165,6 +2173,9 @@ fn cmd_status(file: PathBuf) -> Result<()> {
         }
         for f in &assets.missing {
             println!("  missing: {}", printable(f));
+        }
+        for f in &assets.not_recorded {
+            println!("  not recorded: {}", printable(f));
         }
     }
 
@@ -2812,10 +2823,19 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
     let mut extracted = Vec::new();
     let mut missing = Vec::new();
     let mut invalid = Vec::new();
+    let mut not_written = Vec::new();
 
     for asset in &without_dot_segments(&rev.assets) {
         if objects::validate_asset_path(&asset.path).is_err() {
             invalid.push(asset.path.clone());
+            continue;
+        }
+        if let Some(why) = ops::why_not_written(&canonical_out, &asset.path) {
+            not_written.push((why, asset.path.clone()));
+            continue;
+        }
+        if canonical_out.join(&asset.path).is_symlink() {
+            not_written.push(("there is a symbolic link in its place", asset.path.clone()));
             continue;
         }
         let dest = match safe_join(&canonical_out, &asset.path) {
@@ -2870,6 +2890,12 @@ fn cmd_show_assets(file: PathBuf, rev_id: String, out: Option<PathBuf>) -> Resul
             "Extracted {} asset(s) to {}",
             extracted.len(),
             out_dir.display()
+        );
+    }
+    for (why, path) in &not_written {
+        eprintln!(
+            "warning: asset file not extracted, because {why}: {}",
+            printable(path)
         );
     }
     for path in &invalid {
@@ -4360,6 +4386,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
     let verso_dir_name = format!(".verso.{}", bundle_stem);
     let verso_dir_path = bundle_dir.join(&verso_dir_name);
+    verso_core::store::refuse_store_links(&verso_dir_path)?;
 
     // If .verso.<stem>/ already exists, bail unless --force.
     if verso_dir_path.exists() && !force {
@@ -4369,17 +4396,17 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         );
     }
 
-    // A bundle can have any name, so it could be where a file goes.
-    for name in [format!("{bundle_stem}.md"), "manifest.json".to_string()] {
-        let dest = bundle_dir.join(&name);
-        if dest.exists() && dest.canonicalize()? == bundle.canonicalize()? {
-            bail!(
-                "unpacking {} would write {name} over the bundle itself\n  \
-                 hint: rename the bundle to end in .verso, then unpack it",
-                bundle.display()
-            );
-        }
+    // A bundle can have any name, so it could be where the text goes.
+    let name = format!("{bundle_stem}.md");
+    let dest = bundle_dir.join(&name);
+    if dest.exists() && dest.canonicalize()? == bundle.canonicalize()? {
+        bail!(
+            "unpacking {} would write {name} over the bundle itself\n  \
+             hint: rename the bundle to end in .verso, then unpack it",
+            bundle.display()
+        );
     }
+    verso_core::store::check_working_copy_link(&dest)?;
 
     let mut entries_data: Vec<(String, Vec<u8>)> = Vec::new();
     let manifest = read_bundle(&bundle, |path, content| {
@@ -4405,7 +4432,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         bail!("invalid bundle: it has no config.toml");
     }
 
-    // The user's own `auto_push = false`, their `[author]`, and whether they
+    // The user's own `auto_push = false`, `assets_dirs` and `[author]`, and whether they
     // excluded the document from background sync, outlive the store they were set in.
     let old_store = Store::open_for_file(&bundle_dir.join(format!("{bundle_stem}.md"))).ok();
     // Locked until it is moved away, so that nothing changes this meanwhile.
@@ -4420,8 +4447,8 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         .as_ref()
         .and_then(|text| toml::from_str::<verso_core::store::Config>(text).ok());
     // If the config can't be read, there is no author to keep.
-    let author_from = old_text.as_deref().filter(|_| old_config.is_some());
-    let author_from = ConfigEdit::parse(author_from.unwrap_or(""))?;
+    let own = old_text.as_deref().filter(|_| old_config.is_some());
+    let own = ConfigEdit::parse(own.unwrap_or(""))?;
     // One that is there, or could be, in a config that can't be read.
     let is_author_lost = old_store.is_some()
         && old_config.is_none()
@@ -4448,7 +4475,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     });
     for (path, data) in &mut entries_data {
         if is_store_file(path, "config.toml") {
-            if let Some(changed) = own_settings(data, &author_from, was_excluded)? {
+            let ignored = ignored_assets_dirs(data, old_text.as_deref());
+            if let Some(ignored) = ignored.filter(|_| !quiet) {
+                eprintln!(
+                    "note: the bundle's assets_dirs isn't used, because it says which of your files \
+                     a commit may record\n  to record new or changed files from {ignored}, \
+                     add it to [document] assets_dirs"
+                );
+            }
+            if let Some(changed) = own_settings(data, &own, was_excluded)? {
                 *data = changed;
             }
         }
@@ -4480,7 +4515,7 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // open file in it, so there it is locked once it is in place.
     #[cfg(not(windows))]
     let staged_lock = verso_core::store::lock_file(&staged_path.join("lock"))?;
-    // A bundle's own `lock` is of no use. The manifest goes beside the store.
+    // A bundle's own `lock` is of no use.
     entries_data.retain(|(path, _)| {
         let path = store_path(path);
         let first = path.components().next();
@@ -4568,21 +4603,15 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
     // sync with it.
     let lock = verso_core::store::lock_file(&verso_dir_path.join("lock"))?;
 
-    // Remember whether manifest.json already existed, so a failure further
-    // down doesn't delete pre-existing state that wasn't created by this
-    // unpack attempt.
-    let manifest_path = bundle_dir.join("manifest.json");
-    let manifest_existed_before = manifest_path.exists();
-
     // Open the store and verify integrity *before* touching the working
     // copy or restoring any asset (§22.6 step 5 precedes steps 6-7): a
     // corrupt object or asset blob must be caught before this unpack writes
     // anything outside `.verso.<stem>/`, so there is nothing beyond the
     // store directory itself to roll back on failure from this point.
     //
-    // The one exception is what follows verification: the manifest, the
-    // working-copy checkout and asset restoration all write outside
-    // `.verso.<stem>/`, so what they created is removed on error too.
+    // The one exception is what follows verification: the working-copy checkout
+    // and asset restoration write outside `.verso.<stem>/`, so what they created is
+    // removed on error too.
     let md_path = bundle_dir.join(format!("{}.md", bundle_stem));
     let mut written_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
@@ -4607,11 +4636,6 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         // not only ones referenced by HEAD (§22.6 step 5, §23.6).
         verify_asset_blob_hashes(&store)?;
 
-        for (_, data) in entries_data.iter().filter(|(p, _)| p == "manifest.json") {
-            fs::write(&manifest_path, data)
-                .with_context(|| format!("failed to write {}", manifest_path.display()))?;
-        }
-
         // Check out HEAD blob to <stem>.md if working copy doesn't exist or we're forcing
         let head_content = String::from_utf8(store.read_object(&head_rev.content_hash)?)
             .context("HEAD content blob is not valid UTF-8")?;
@@ -4633,10 +4657,18 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
 
         // Restore asset working copies from HEAD's asset list (§22.6 step 7).
         for entry in &without_dot_segments(&head_rev.assets) {
-            if is_restorable(entry, quiet)
-                && restore_asset_working_copy(&store, entry, quiet, &mut created_dirs)?
-            {
-                written_paths.push(store.root.join(&entry.path));
+            if !is_restorable(&store, entry, quiet) {
+                continue;
+            }
+            match restore_asset_working_copy(&store, entry, quiet, &mut created_dirs) {
+                Ok(true) => written_paths.push(store.root.join(&entry.path)),
+                Ok(false) => {}
+                // The file can't be written. Anything else is wrong with the bundle.
+                Err(e) if io_error(&e).is_some() => {
+                    let path = printable(&entry.path);
+                    warn_once(format!("asset file not restored: {path}: {e:#}"));
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -4661,9 +4693,6 @@ fn cmd_unpack(bundle: PathBuf, force: bool, quiet: bool) -> Result<()> {
         created_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for dir in &created_dirs {
             let _ = fs::remove_dir(dir);
-        }
-        if !manifest_existed_before {
-            let _ = fs::remove_file(&manifest_path);
         }
         return Err(e);
     }
@@ -4737,20 +4766,43 @@ fn edited_config(
     Ok((new != old).then_some(new))
 }
 
-/// `config`, the text of a bundle's config, with the `[author]` in `author_from`
-/// and `[sync] excluded` as the user had them. Bundles from older versions have
-/// the sender's `[author]`, which is never used. So a config that isn't TOML is
-/// an error: it would be the sender's once someone repairs it. If the user had no
-/// `excluded`, a bundle may exclude the document, but its `false` is left out: it
-/// would override an exclusion in the index. `None` if it can stay as it is.
+/// The assets directories in the text of a config, or the default ones. `None` if
+/// it can't be read.
+fn assets_dirs_in(config: &str) -> Option<Vec<String>> {
+    let config: verso_core::store::Config = toml::from_str(config).ok()?;
+    config.document.resolve_assets_dirs().ok()
+}
+
+/// The assets directories in a bundle's `config`, for people to read, that the user
+/// doesn't have in `own`, the text of the config of the store that is replaced.
+fn ignored_assets_dirs(config: &[u8], own: Option<&str>) -> Option<String> {
+    let own = own.and_then(assets_dirs_in);
+    let own = own.unwrap_or_else(|| vec!["assets".to_string()]);
+    let bundled = assets_dirs_in(std::str::from_utf8(config).ok()?)?;
+    let ignored = bundled.iter().filter(|dir| !own.contains(dir));
+    let ignored: Vec<_> = ignored
+        .map(|dir| format!("\"{}\"", printable(dir)))
+        .collect();
+    (!ignored.is_empty()).then(|| ignored.join(", "))
+}
+
+/// `config`, the text of a bundle's config, with the `[author]` and `assets_dirs` in
+/// `own` and `[sync] excluded` as the user had them. The sender's `assets_dirs` would
+/// decide which files of the user a commit reads, and it could be any. Bundles from
+/// older versions have the sender's `[author]`, which is never used. So a config
+/// that isn't TOML is an error: it would be the sender's once someone repairs it.
+/// If the user had no `excluded`, a bundle may exclude the document, but its
+/// `false` is left out: it would override an exclusion in the index. `None` if it
+/// can stay as it is.
 fn own_settings(
     config: &[u8],
-    author_from: &ConfigEdit,
+    own: &ConfigEdit,
     was_excluded: Option<bool>,
 ) -> Result<Option<Vec<u8>>> {
     let text = std::str::from_utf8(config).context("the bundle's config.toml can't be used")?;
     let changed = edited_config(text, |config| {
-        config.copy_author(author_from)?;
+        config.copy_author(own)?;
+        config.copy_assets_dirs(own)?;
         let bundled = config.excluded()?;
         let wanted = was_excluded.or(bundled.filter(|excluded| *excluded));
         if wanted != bundled {
@@ -4972,10 +5024,16 @@ fn create_asset_dirs_no_symlink(root: &Path, relative: &Path) -> Result<Vec<Path
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if !meta.is_dir() {
-                    bail!(
+                    let message = format!(
                         "asset path component is not a plain directory (possibly a symlink): {}",
                         printable_path(&current)
                     );
+                    let kind = if meta.is_symlink() {
+                        std::io::ErrorKind::Other
+                    } else {
+                        std::io::ErrorKind::NotADirectory
+                    };
+                    return Err(std::io::Error::new(kind, message).into());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4993,32 +5051,40 @@ fn create_asset_dirs_no_symlink(root: &Path, relative: &Path) -> Result<Vec<Path
     Ok(created)
 }
 
-/// Reject asset paths that point into a verso metadata store. A component
-/// that starts with `.verso` (compared case-insensitively, since the document
-/// may sit on a case-insensitive filesystem) would let a remote-supplied
-/// asset list overwrite `.verso.<stem>/objects/` and similar immutable data.
-fn reject_metadata_asset_path(path: &str) -> Result<()> {
-    if path
-        .split('/')
-        .any(|c| c.to_ascii_lowercase().starts_with(".verso"))
-    {
-        bail!("asset path points into verso metadata: {}", printable(path));
-    }
-    Ok(())
-}
-
-/// Whether `entry`'s file may be on disk, with a warning if not. A path with a
-/// `\` was allowed before v0.1.0, so a revision that has one is valid, and its
-/// blob is kept (spec §23.9). But on Windows it names a file somewhere else.
-fn is_restorable(entry: &objects::AssetEntry, quiet: bool) -> bool {
-    let is_restorable = !entry.path.contains('\\');
-    if !is_restorable && !quiet {
+/// Whether `entry`'s file may be on disk (spec §23.9), with a warning if not. The
+/// revision is valid all the same, and its blob is kept. There is no warning if
+/// the file is there already with these contents.
+fn is_restorable(store: &Store, entry: &objects::AssetEntry, quiet: bool) -> bool {
+    let Some(why) = ops::why_not_written(&store.root, &entry.path) else {
+        return true;
+    };
+    let is_there = || {
+        let data = fs::read(resolve_asset_file(store, &entry.path)?).ok()?;
+        Some(objects::compute_asset_hash(&data).0 == entry.hash)
+    };
+    if !quiet && is_there() != Some(true) {
         warn_once(format!(
-            "asset file not restored, because its path has a backslash: {}",
+            "asset file not restored, because {why}: {}",
             printable(&entry.path)
         ));
     }
-    is_restorable
+    false
+}
+
+/// The error of the file system behind `e`, if that is what it is.
+fn io_error(e: &anyhow::Error) -> Option<&std::io::Error> {
+    e.chain().find_map(|e| e.downcast_ref())
+}
+
+/// Whether the path of a file is why it couldn't be written, so that trying again
+/// doesn't help.
+fn is_impossible_path(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, InvalidInput, NotADirectory};
+    io_error(e).is_some_and(|e| {
+        matches!(e.kind(), InvalidFilename | InvalidInput | NotADirectory)
+            // A name that isn't valid Unicode to the file system (`EILSEQ`).
+            || e.raw_os_error() == Some(if cfg!(target_os = "linux") { 84 } else { 92 })
+    })
 }
 
 /// Validate `entry.path`, create its parent directories without following
@@ -5031,7 +5097,12 @@ fn prepare_asset_destination(
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
     objects::validate_asset_path(&entry.path).context("asset list contains an unsafe path")?;
-    reject_metadata_asset_path(&entry.path)?;
+    if let Some(why) = ops::why_not_written(&store.root, &entry.path) {
+        bail!(
+            "no file may be written for an asset, because {why}: {}",
+            printable(&entry.path)
+        );
+    }
     let dest = store.root.join(&entry.path);
     if let Some(parent_relative) = Path::new(&entry.path).parent() {
         if !parent_relative.as_os_str().is_empty() {
@@ -5098,13 +5169,14 @@ fn restore_asset_working_copy(
         return Ok(false);
     }
 
-    let data = store.read_asset_blob(&entry.hash).with_context(|| {
-        format!(
+    if !store.asset_blob_exists(&entry.hash) {
+        bail!(
             "bundle's asset list references blob {} for {} but it is missing from asset-blobs/",
             entry.hash,
             printable(&entry.path)
-        )
-    })?;
+        );
+    }
+    let data = store.read_asset_blob(&entry.hash)?;
     let (actual_hash, _) = objects::compute_asset_hash(&data);
     if actual_hash != entry.hash {
         bail!(
@@ -5125,8 +5197,13 @@ fn restore_asset_working_copy(
         .open(&dest)
     {
         Ok(mut f) => {
-            f.write_all(&data)
-                .with_context(|| format!("failed to write asset: {}", printable_path(&dest)))?;
+            if let Err(e) = f.write_all(&data) {
+                // Part of a file would pass for a change of the user's.
+                drop(f);
+                let _ = fs::remove_file(&dest);
+                return Err(e)
+                    .with_context(|| format!("failed to write asset: {}", printable_path(&dest)));
+            }
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -5260,6 +5337,7 @@ fn read_clean_working_copy(
     doing: &str,
     refusal: &str,
 ) -> Result<Option<String>> {
+    store.check_working_copy_link()?;
     let Some(wc) = store
         .read_working_copy_if_exists()
         .with_context(|| format!("cannot check the working copy before {doing}"))?
@@ -7456,6 +7534,7 @@ async fn pull_from_remote_inner(
     remote_name: &str,
     scope: &AssetsMode,
 ) -> Result<PullOutcome> {
+    run_blocking_sync(|| store.check_working_copy_link())?;
     let result = fetch_pull(store, remote_name, None, scope).await?;
 
     // Acquire the store lock only after network I/O finishes, then re-read
@@ -7574,6 +7653,10 @@ async fn pull_from_remote_inner(
 /// is overwritten only when it still holds the bytes `old_head` recorded for
 /// that path (not locally modified); any other differing file is kept, with
 /// a warning. A blob that wasn't pulled is reported and skipped.
+///
+/// One file that can't be written doesn't keep the others from it. This only fails,
+/// after all of them, for those that another try could write. The others get a
+/// warning.
 pub(crate) fn restore_fast_forward_assets(
     store: &Store,
     old_head: Option<&str>,
@@ -7587,42 +7670,61 @@ pub(crate) fn restore_fast_forward_assets(
             .collect(),
         None => Default::default(),
     };
-    let mut created_dirs = Vec::new();
+    let mut failed = Vec::new();
     for entry in &new_assets {
-        if !is_restorable(entry, false) {
-            continue;
-        }
-        if !store.asset_blob_exists(&entry.hash) {
-            warn_once(format!(
-                "asset blob for {} ({}) was not pulled; file not restored",
-                printable(&entry.path),
-                entry.hash
-            ));
-            continue;
-        }
-        // Ancestor and metadata checks come before anything touches the
-        // destination.
-        let dest = prepare_asset_destination(store, entry, &mut created_dirs)?;
-        if let Ok(meta) = dest.symlink_metadata() {
-            let unmodified = meta.is_file()
-                && old_assets.get(&entry.path).is_some_and(|old_hash| {
-                    fs::read(&dest)
-                        .map(|d| objects::compute_asset_hash(&d).0 == *old_hash)
-                        .unwrap_or(false)
-                });
-            let old_hash = old_assets.get(&entry.path);
-            if let Some(old_hash) = old_hash.filter(|h| unmodified && **h != entry.hash) {
-                if !replace_asset_file(store, entry, &dest, old_hash)? {
-                    warn_once(format!(
-                        "{} changed while being updated; keeping the new bytes",
-                        printable(&entry.path)
-                    ));
-                }
-                continue;
+        match restore_fast_forward_asset(store, old_assets.get(&entry.path), entry) {
+            Ok(()) => {}
+            Err(e) if is_impossible_path(&e) => {
+                let path = printable(&entry.path);
+                warn_once(format!("asset file not restored: {path}: {e:#}"));
             }
+            Err(e) => failed.push(format!("{e:#}")),
         }
-        restore_asset_working_copy(store, entry, false, &mut created_dirs)?;
     }
+    if !failed.is_empty() {
+        bail!("{}", failed.join("; "));
+    }
+    Ok(())
+}
+
+/// Write the file of `entry`, if it is missing or has the contents `old_hash`.
+fn restore_fast_forward_asset(
+    store: &Store,
+    old_hash: Option<&String>,
+    entry: &objects::AssetEntry,
+) -> Result<()> {
+    if !is_restorable(store, entry, false) {
+        return Ok(());
+    }
+    if !store.asset_blob_exists(&entry.hash) {
+        warn_once(format!(
+            "asset blob for {} ({}) was not pulled; file not restored",
+            printable(&entry.path),
+            entry.hash
+        ));
+        return Ok(());
+    }
+    // Ancestor and metadata checks come before anything touches the
+    // destination.
+    let mut created_dirs = Vec::new();
+    let dest = prepare_asset_destination(store, entry, &mut created_dirs)?;
+    if let Ok(meta) = dest.symlink_metadata() {
+        let is_unmodified = |old_hash: &String| {
+            meta.is_file()
+                && fs::read(&dest)
+                    .is_ok_and(|data| objects::compute_asset_hash(&data).0 == *old_hash)
+        };
+        if let Some(old_hash) = old_hash.filter(|h| **h != entry.hash && is_unmodified(h)) {
+            if !replace_asset_file(store, entry, &dest, old_hash)? {
+                warn_once(format!(
+                    "{} changed while being updated; keeping the new bytes",
+                    printable(&entry.path)
+                ));
+            }
+            return Ok(());
+        }
+    }
+    restore_asset_working_copy(store, entry, false, &mut created_dirs)?;
     Ok(())
 }
 
@@ -8209,6 +8311,8 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
 
     let legacy_dir = dir.join(".verso");
     let new_dir = dir.join(format!(".verso.{}", stem));
+    verso_core::store::refuse_store_links(&legacy_dir)?;
+    verso_core::store::refuse_store_links(&new_dir)?;
     let has_legacy = legacy_dir.is_dir();
     let has_current = new_dir.is_dir();
 
@@ -8254,7 +8358,7 @@ fn cmd_migrate(file: PathBuf, quiet: bool) -> Result<()> {
             .flatten()
         {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") || path.is_symlink() {
                 continue;
             }
             let name = path.file_stem().and_then(|s| s.to_str());
@@ -8719,7 +8823,8 @@ fn cmd_validate(file: PathBuf, strict: bool, json: bool) -> Result<usize> {
     }
 
     // --- Content (working copy) ---
-    match fs::read_to_string(store.working_copy_path()) {
+    let text = store.check_working_copy_link();
+    match text.and_then(|()| Ok(fs::read_to_string(store.working_copy_path())?)) {
         Ok(markdown) => {
             let report = heading_links::check(&markdown);
             if report.dead.is_empty() {
@@ -8850,6 +8955,10 @@ fn check_asset_references(
     assets.sort_by_key(|(_, reference)| reference.offset);
     let (mut line, mut counted) = (1, 0);
     for (path, reference) in assets {
+        // Nothing is ever restored there.
+        if ops::is_verso_file(&store.root, &store.root.join(path)) {
+            continue;
+        }
         line += text[counted..reference.offset].matches('\n').count();
         counted = reference.offset;
         checked += 1;
@@ -8865,10 +8974,16 @@ fn check_asset_references(
             ),
             Some(entry) if store.asset_blob_exists(&entry.hash) => (
                 Rule::V03,
-                format!(
-                    "asset {name} is not on disk; to restore it, copy it from {}",
-                    store.asset_blob_path(&entry.hash).display()
-                ),
+                match ops::why_not_written(&store.root, path) {
+                    // Someone else may have made it up.
+                    Some(why) => {
+                        format!("asset {name} is not on disk, and isn't restored, because {why}")
+                    }
+                    None => format!(
+                        "asset {name} is not on disk; to restore it, copy it from {}",
+                        store.asset_blob_path(&entry.hash).display()
+                    ),
+                },
             ),
             Some(_) => continue,
         };
@@ -12615,8 +12730,8 @@ pub(crate) mod tests {
             assert!(error.is_none(), "{error:?}");
         }
         assert!(locked.load(Ordering::Relaxed) >= 2);
-        // The bundle, its manifest, the document and its store.
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        // The bundle, the document and its store.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]
@@ -20240,7 +20355,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_restore_fast_forward_assets_rejects_metadata_paths() {
+    fn test_restore_fast_forward_assets_skips_metadata_paths() {
         let dir = setup_doc("# Title\n");
         let store = Store::open_for_file(&dir.join("document.md")).unwrap();
         let head = store.read_head().unwrap().unwrap();
@@ -20251,11 +20366,8 @@ pub(crate) mod tests {
             "a/.verso/b",
         ] {
             let rev = mk_asset_rev(&store, &head, path, b"zzz");
-            let err = restore_fast_forward_assets(&store, None, &rev).unwrap_err();
-            assert!(
-                err.to_string().contains("verso metadata"),
-                "{path}: {err:#}"
-            );
+            restore_fast_forward_assets(&store, None, &rev).unwrap();
+            assert!(!dir.join(path).exists(), "{path}");
         }
         assert_eq!(fs::read(store.verso_dir().join("HEAD")).ok(), before);
         fs::remove_dir_all(&dir).unwrap();

@@ -168,6 +168,9 @@ impl DocRuntime {
     fn links_to(&self, path: &str) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
+        if self.store.check_working_copy_link().is_err() {
+            return false;
+        }
         let Ok(markdown) = std::fs::read_to_string(self.store.working_copy_path()) else {
             return false;
         };
@@ -2196,6 +2199,7 @@ async fn post_doc(
         // has no edit to keep: the save recreates it, as a save without
         // `base_content` always has. Recorded as empty, so the no-commit
         // paths below still write it back.
+        store.check_working_copy_link()?;
         let disk_seen = store.read_working_copy_if_exists()?;
         let seen = disk_seen.as_deref();
         if seen.is_none() && req.base_content.is_some() {
@@ -4946,6 +4950,9 @@ async fn try_serve_doc_asset(path: &str, store: &Store) -> Option<Response> {
     if !canonical_file.starts_with(&canonical_base) {
         return Some(StatusCode::BAD_REQUEST.into_response());
     }
+    if run_blocking_store(|| crate::ops::is_verso_file(&store.root, &assets_dir.join(path))) {
+        return Some(StatusCode::NOT_FOUND.into_response());
+    }
 
     let bytes = tokio::fs::read(&canonical_file).await.ok()?;
     Some(document_file_response(guess_mime(path), bytes))
@@ -5396,7 +5403,9 @@ async fn try_serve_linked_file(store: &Store, rest: &str) -> Option<Response> {
     }
 
     // What HEAD records stays an asset if `assets_dirs` doesn't have its directory
-    // (spec §23.3). That is for these very files, and not for others beside them.
+    // (spec §23.3). That is for these very files, and not for others beside them,
+    // and only with the contents that HEAD records: it can come from someone else,
+    // and name any file of the user.
     let recorded_file = || {
         let head = store.read_revision(&store.read_head().ok()??).ok()?;
         let mut recorded = head.assets.iter();
@@ -5404,11 +5413,17 @@ async fn try_serve_linked_file(store: &Store, rest: &str) -> Option<Response> {
             let recorded = segments(recorded).filter(|segment| *segment != ".");
             recorded.eq(segments(rest))
         };
-        recorded.find(|asset| is_requested(&asset.path))?;
-        crate::ops::resolve_asset_file(store, &path)
+        let asset = recorded.find(|asset| is_requested(&asset.path))?;
+        let is_recorded = |bytes: &Vec<u8>| objects::compute_asset_hash(bytes).0 == asset.hash;
+        let file = crate::ops::resolve_asset_file(store, &path)?;
+        let on_disk = std::fs::read(file).ok().filter(is_recorded);
+        on_disk.or_else(|| {
+            let blob = store.read_asset_blob(&asset.hash).ok();
+            blob.filter(is_recorded)
+        })
     };
-    let file = run_blocking_store(recorded_file)?;
-    serve_file_within(&store.root, &file, &file).await
+    let bytes = run_blocking_store(recorded_file)?;
+    Some(document_file_response(guess_mime(&path), bytes))
 }
 
 /// Serve `file` if it exists and resolves (after symlinks) inside `base`,
@@ -5443,7 +5458,7 @@ async fn serve_file_within(root: &Path, base: &Path, file: &Path) -> Option<Resp
         .ok()?
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
-    if hidden {
+    if hidden || run_blocking_store(|| crate::ops::is_verso_file(root, file)) {
         return None;
     }
     let bytes = tokio::fs::read(&canonical_file).await.ok()?;
@@ -6805,13 +6820,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_watched_doc_matches_symlinked_store_dir() {
+    fn test_watched_doc_matches_store_below_symlinked_dir() {
         let root = tmp_dir();
         let elsewhere = tmp_dir();
         init_named_doc(&elsewhere, "spec", "# Spec\n");
-        fs::write(root.join("spec.md"), "# Spec\n").unwrap();
-        std::os::unix::fs::symlink(elsewhere.join(".verso.spec"), root.join(".verso.spec"))
-            .unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("docs")).unwrap();
+        let root = root.join("docs");
 
         let store = Arc::new(Store::open_for_file(&root.join("spec.md")).unwrap());
         let doc = WatchedDoc::new(DocRegistry::single(store).default_doc().unwrap().clone());
@@ -6823,7 +6837,7 @@ mod tests {
         assert!(doc.is_head(&resolved.join("HEAD")));
         assert!(doc.is_head(&root.join(".verso.spec/HEAD")));
 
-        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
         fs::remove_dir_all(&elsewhere).unwrap();
     }
 
@@ -7754,6 +7768,8 @@ mod tests {
             "old/beside.png",
             "d.png",
             "beside.png",
+            "old/changed.png",
+            "old/lost.png",
         ] {
             fs::write(root.join(file), file).unwrap();
         }
@@ -7761,13 +7777,15 @@ mod tests {
             "assets//sub/b.png",
             "old/./c.png",
             "d.png",
-            ".verso.readme/HEAD",
+            "old/changed.png",
+            "old/lost.png",
+            ".verso.readme/config.toml",
             "link.png",
             "outside.png",
         ];
         #[cfg(unix)]
         for (link, target) in [
-            ("link.png", root.join(".verso.readme/HEAD")),
+            ("link.png", root.join(".verso.readme/config.toml")),
             ("outside.png", PathBuf::from("/etc/hosts")),
         ] {
             std::os::unix::fs::symlink(target, root.join(link)).unwrap();
@@ -7775,10 +7793,21 @@ mod tests {
         let content_hash = canon::content_hash("# Readme\n");
         store.store_object(&content_hash, b"# Readme\n").unwrap();
         let mut assets = recorded
-            .map(|path| objects::AssetEntry {
-                path: path.to_string(),
-                hash: "a".repeat(64),
-                size: 1,
+            .map(|path| {
+                // The last commit had other contents. Only one still has the blob.
+                let bytes = match path {
+                    "old/changed.png" | "old/lost.png" => path.replace("old/", "was ").into_bytes(),
+                    _ => fs::read(root.join(path)).unwrap_or_default(),
+                };
+                let (hash, size) = objects::compute_asset_hash(&bytes);
+                if path == "old/changed.png" {
+                    store.store_asset_blob(&hash, &bytes).unwrap();
+                }
+                objects::AssetEntry {
+                    path: path.to_string(),
+                    hash,
+                    size,
+                }
             })
             .to_vec();
         assets.sort_by(|a, b| a.path.cmp(&b.path));
@@ -7816,7 +7845,10 @@ mod tests {
             ("%2Fd.png", Some("d.png")),
             ("beside.png", None),
             ("old/beside.png", None),
-            (".verso.readme/HEAD", None),
+            // What HEAD records, and not what the user has there now.
+            ("old/changed.png", Some("was changed.png")),
+            ("old/lost.png", None),
+            (".verso.readme/config.toml", None),
             ("link.png", None),
             ("outside.png", None),
             ("%2Fetc/hosts", None),
@@ -7834,6 +7866,11 @@ mod tests {
             let (status, body) = get(&single, uri.to_string()).await;
             assert_eq!((status, &body[..]), (StatusCode::OK, &b"assets/a.png"[..]));
         }
+        // Not even from an assets directory.
+        fs::create_dir(root.join("assets/.Verso.old")).unwrap();
+        fs::write(root.join("assets/.Verso.old/HEAD"), "x").unwrap();
+        let (status, _) = get(&single, "/assets/.Verso.old/HEAD".to_string()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -13601,6 +13638,33 @@ mod tests {
         assert_eq!(head, resp["rev_id"].as_str().unwrap());
         assert_eq!(store.read_revision(&head).unwrap().parents, vec![base]);
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A save writes a missing file again, but not through a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_post_doc_does_not_create_a_file_through_a_link() {
+        let root = tmp_dir();
+        let base = init_doc_with_revision(&root, "one\n", "testuser");
+        let store = Arc::new(Store::open_for_file(&root.join("document.md")).unwrap());
+        let state = edits_state(store.clone());
+        fs::remove_file(store.working_copy_path()).unwrap();
+        std::os::unix::fs::symlink("profile", store.working_copy_path()).unwrap();
+        let objects = || {
+            fs::read_dir(store.verso_dir().join("objects"))
+                .unwrap()
+                .count()
+        };
+        let before = objects();
+
+        let body = serde_json::json!({"content": "two\n", "base_rev": base});
+        let (status, resp) = post_doc_as(&state, "Alice", body).await;
+        assert!(!status.is_success(), "{resp}");
+        assert!(resp.to_string().contains("symbolic link"), "{resp}");
+        assert!(!root.join("profile").exists());
+        assert_eq!(store.read_head().unwrap(), Some(base));
+        assert_eq!(objects(), before);
         fs::remove_dir_all(&root).unwrap();
     }
 

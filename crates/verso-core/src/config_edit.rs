@@ -79,6 +79,18 @@ impl ConfigEdit {
         self.remove("author", "contributor_id")
     }
 
+    /// Replace the assets directories in `[document]` with those in `other`, or
+    /// remove them if that has none.
+    pub fn copy_assets_dirs(&mut self, other: &ConfigEdit) -> Result<()> {
+        for key in ["assets_dirs", "assets_dir"] {
+            self.remove("document", key)?;
+            if let Some(dirs) = other.section("document")?.and_then(|d| d.get(key)) {
+                self.section_mut("document")?.insert(key, dirs.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Add the remote `name`, or change it to have the URL and document ID of
     /// `remote`. Its `auto_push` is only changed if `remote` has one.
     pub fn set_remote(&mut self, name: &str, remote: &RemoteConfig) -> Result<()> {

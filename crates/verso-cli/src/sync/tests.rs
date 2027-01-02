@@ -1550,6 +1550,33 @@ async fn a_missing_file_is_not_recreated() {
     assert_eq!(a.read_head().unwrap(), head);
 }
 
+/// The sync waits, as for a missing file, and doesn't write through the link.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_link_to_another_file_holds_the_sync() {
+    let (tmp, a, remote) = setup().await;
+    push_from_elsewhere(&remote, &BASE.replace("Third.", "3rd."));
+    let head = a.read_head().unwrap().unwrap();
+    let other = tmp.path().join("profile");
+    std::fs::remove_file(a.working_copy_path()).unwrap();
+    std::os::unix::fs::symlink(&other, a.working_copy_path()).unwrap();
+
+    for (has_head, text) in [(true, None), (false, Some("")), (false, Some("mine"))] {
+        if let Some(text) = text {
+            std::fs::write(&other, text).unwrap();
+        }
+        let head = if has_head { &head } else { "null" };
+        std::fs::write(a.verso_dir().join("HEAD"), head).unwrap();
+        let report = sync_document(&a, "origin", None).await.unwrap();
+        assert_eq!(report.state, SyncState::RemoteAhead);
+        let message = report.message.unwrap();
+        assert!(message.contains("is a symbolic link to"), "{message}");
+        // `verso serve` shows this to anyone who can reach it.
+        assert!(!message.contains('/') && !message.contains("profile"));
+        assert_eq!(std::fs::read_to_string(&other).ok().as_deref(), text);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_with_no_revisions_is_pushed_to() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2061,18 +2088,27 @@ async fn an_image_saved_during_its_replacement_is_kept() {
     assert_eq!(stray, 1, "the temporary file is removed");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_image_write_is_reported_and_retried() {
+    use std::os::unix::fs::PermissionsExt;
     let (tmp, a, remote) = setup().await;
     let _ = tmp;
     let server = remote.store();
     let text = format!("{BASE}\n![p]({PIC})\n");
     let theirs = pic(&server, b"theirs");
+    // A path that no file can have, which isn't tried again.
+    let impossible = AssetEntry {
+        path: "doc.md/x.png".to_string(),
+        ..theirs.clone()
+    };
+    let assets = vec![theirs, impossible];
     let head = remote.head();
-    let r2 = revision(&server, &[&head], &contributor("Bob"), &text, vec![theirs]);
+    let r2 = revision(&server, &[&head], &contributor("Bob"), &text, assets);
     server.write_head(&r2).unwrap();
-    // A file where the image's directory should be.
-    std::fs::write(a.root.join("assets"), b"in the way").unwrap();
+    let dir = a.root.join("assets");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let id = register(&a);
     let syncer = Syncer::default();
@@ -2081,10 +2117,11 @@ async fn a_failed_image_write_is_reported_and_retried() {
     assert!(last.report.asset_restore_error.is_some());
     assert!(!a.root.join(PIC).exists());
 
-    std::fs::remove_file(a.root.join("assets")).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
     assert_eq!(last.report.change, HeadChange::Unchanged);
-    assert!(last.report.asset_restore_error.is_none());
+    assert_eq!(last.report.asset_restore_error, None);
+    assert!(last.report.asset_retry.is_none());
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
 }
 
@@ -2137,6 +2174,100 @@ async fn a_failed_image_replacement_is_retried() {
     assert!(last.report.asset_restore_error.is_none());
     assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"theirs");
     assert_eq!(a.read_head().unwrap().unwrap(), r3);
+}
+
+/// Status names a file that verso didn't update, but that doesn't hold back a sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_was_not_updated_holds_back_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = replica(tmp.path(), "a");
+    let text = format!("{BASE}\n![p](assets/p.pdf)\n");
+    let pdf = |store: &Store, data: &[u8]| AssetEntry {
+        path: "assets/p.pdf".to_string(),
+        ..pic(store, data)
+    };
+    std::fs::create_dir_all(a.root.join("assets")).unwrap();
+    std::fs::write(a.root.join("assets/p.pdf"), b"v1").unwrap();
+    let v1 = pdf(&a, b"v1");
+    commit_with_assets(&a, &contributor("Ann"), &text, vec![v1]);
+    let remote = serve_remote(clone(&a, tmp.path(), "server"), &[&a]).await;
+    let server = remote.store();
+    let id = register(&a);
+    let syncer = Syncer::default();
+    for data in [b"v2", b"v3"] {
+        let assets = vec![pdf(&server, data)];
+        let parent = remote.head();
+        let head = revision(&server, &[&parent], &contributor("Bob"), &text, assets);
+        server.write_head(&head).unwrap();
+        let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
+        assert_eq!(last.report.state, SyncState::Synced);
+        assert_eq!(a.read_head().unwrap().unwrap(), head);
+        let assets = a.read_revision(&head).unwrap().assets;
+        let status = ops::asset_status(&a, &text, &assets).unwrap();
+        assert_eq!(status.not_recorded, ["assets/p.pdf"]);
+    }
+}
+
+/// A file that isn't media is left out, and that is no failure to try again. The
+/// image beside it arrives, whether the daemon fast-forwards or merges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_may_not_be_written_is_skipped() {
+    let (_tmp, a, remote) = setup().await;
+    let server = remote.store();
+    let unwanted = [
+        ".zdir/.zshenv",
+        ".zshenv",
+        ".verso.a/x.png",
+        "Library/x.plist",
+    ];
+    let shown = unwanted.iter().chain([&PIC]);
+    let shown: String = shown.map(|path| format!("\n![x]({path})\n")).collect();
+    let push = |text: &str, data: &[u8]| {
+        let image = pic(&server, data);
+        let entry = |path: &str| AssetEntry {
+            path: path.to_string(),
+            ..image.clone()
+        };
+        let mut assets: Vec<_> = unwanted.iter().map(|path| entry(path)).collect();
+        assets.push(image.clone());
+        assets.sort_by(|a, b| a.path.cmp(&b.path));
+        let head = remote.head();
+        let id = revision(&server, &[&head], &contributor("Bob"), text, assets);
+        server.write_head(&id).unwrap();
+        id
+    };
+    // The user has one of the files, with contents that the first revision has.
+    std::fs::write(a.root.join(".zshenv"), b"v1").unwrap();
+    let text = format!("{BASE}{shown}");
+    let id = register(&a);
+    let syncer = Syncer::default();
+    for data in [b"v1", b"v2"] {
+        let head = push(&text, data);
+        let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
+        assert_eq!(last.report.state, SyncState::Synced);
+        assert_eq!(last.report.asset_restore_error, None);
+        assert!(last.report.asset_retry.is_none());
+        assert_eq!(a.read_head().unwrap().unwrap(), head);
+        assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), data);
+    }
+
+    let ours = format!("# Ours\n\n{text}");
+    let head = a.read_head().unwrap().unwrap();
+    let assets = a.read_revision(&head).unwrap().assets;
+    commit_with_assets(&a, &contributor("Ann"), &ours, assets);
+    push(&format!("{text}\nTheirs.\n"), b"v3");
+    let last = syncer.sync(&id, &a, SyncRequest::default()).await.unwrap();
+    assert_eq!(last.report.state, SyncState::Synced);
+    assert_eq!(last.report.change, HeadChange::Merge);
+    assert_eq!(last.report.asset_restore_error, None);
+    assert_eq!(std::fs::read(a.root.join(PIC)).unwrap(), b"v3");
+    let merged = a.read_revision(&a.read_head().unwrap().unwrap()).unwrap();
+    assert_eq!(merged.assets.len(), unwanted.len() + 1);
+
+    assert_eq!(std::fs::read(a.root.join(".zshenv")).unwrap(), b"v1");
+    for path in unwanted.iter().filter(|path| **path != ".zshenv") {
+        assert!(!a.root.join(path).exists(), "{path}");
+    }
 }
 
 /// The command a conflict suggests leaves the winning image on disk.

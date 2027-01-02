@@ -11,7 +11,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -2915,8 +2915,6 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
         let path = dir.join(format!("{stem}.md"));
         let verso_dir = dir.join(format!(".verso.{stem}"));
         let md_existed = path.symlink_metadata().is_ok();
-        // Follows symlinks, unlike `md_existed`: a dangling link has no text to adopt.
-        let adopting = path.exists();
         if verso_dir.exists() {
             fail!(
                 AlreadyExists,
@@ -2963,8 +2961,7 @@ pub(crate) fn new_document(file: &Path, text: Option<&str>, by: By) -> OpResult<
         Ok(NewDocument {
             path,
             rev_id,
-            // A dangling link's target is new too.
-            created: made.file.is_some() || (md_existed && !adopting),
+            created: made.file.is_some(),
             author,
             changed_meanwhile: !undisturbed,
         })
@@ -3807,7 +3804,7 @@ pub(crate) fn register_contributor(
 /// canonicalized containing directory. Returns `None` if the path doesn't
 /// exist, isn't a file, or fails either check. Also if it isn't one that a commit
 /// may record, before anything looks for it: on Windows, `\\host\x.png` is on
-/// another computer.
+/// another computer. Also if it is one of verso's own files ([`is_verso_file`]).
 pub(crate) fn resolve_asset_file(store: &Store, path: &str) -> Option<PathBuf> {
     objects::validate_asset_path(path).ok()?;
     let full_path = store.root.join(path);
@@ -3821,10 +3818,132 @@ pub(crate) fn resolve_asset_file(store: &Store, path: &str) -> Option<PathBuf> {
         return None;
     }
     let canonical_file = full_path.canonicalize().ok()?;
-    if !canonical_file.starts_with(&canonical_dir) {
+    if !canonical_file.starts_with(&canonical_dir) || is_verso_file(&store.root, &full_path) {
         return None;
     }
     Some(canonical_file)
+}
+
+/// Whether `file`, which is below the directory `root` and may not exist, is one
+/// of verso's own: in a folder whose name starts with `.verso`, such as a
+/// document's store, or in the state directory, which has the daemon's token.
+/// Neither the path as given nor the one after symlinks may be there. No asset is
+/// read from such a place or written to it, whatever `assets_dirs` or a revision says.
+pub(crate) fn is_verso_file(root: &Path, file: &Path) -> bool {
+    let has_verso_name = |file: &Path, root: &Path| {
+        file.strip_prefix(root).is_ok_and(|path| {
+            path.components()
+                .any(|c| ignoring_case(c.as_os_str()).starts_with(".VERSO"))
+        })
+    };
+    let real_file = real_path(file);
+    if has_verso_name(file, root) || has_verso_name(&real_file, &real_path(root)) {
+        return true;
+    }
+    let state_dir = crate::home::verso_home_dir().and_then(|dir| std::path::absolute(dir).ok());
+    state_dir.is_some_and(|dir| {
+        let dir = ignoring_case(real_path(&dir).as_os_str());
+        Path::new(&ignoring_case(real_file.as_os_str())).starts_with(dir)
+    })
+}
+
+/// What a file that verso writes for an asset can end in: the image, video and
+/// audio formats that a document can show.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "gif", "webp", "svg", "avif", "ico", "bmp", "apng", "tif",
+    "tiff", "heic", "heif", "jxl", "mp4", "m4v", "webm", "mkv", "mov", "ogv", "mp3", "m4a", "wav",
+    "weba", "ogg", "oga", "opus", "flac", "aac",
+];
+
+/// Why no file may be written for the asset `path` below the directory `root`, if
+/// so (spec §23.9). A revision can come from someone else, and a new
+/// `.zshenv` or `x.plist` can run code. So this goes by the path alone, also
+/// where the file system reads it differently.
+pub(crate) fn why_not_written(root: &Path, path: &str) -> Option<&'static str> {
+    if path.contains('\\') {
+        return Some("its path has a backslash");
+    }
+    if path.contains(char::is_control) {
+        return Some("its path has a control character");
+    }
+    let file = root.join(path);
+    if is_verso_file(root, &file) {
+        return Some("it is one of verso's own files");
+    }
+    if is_hidden(root, "", path) {
+        return Some("it is hidden, or in a hidden folder");
+    }
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let is_media = MEDIA_EXTENSIONS
+        .iter()
+        .any(|media| media.eq_ignore_ascii_case(extension));
+    (!is_media).then_some("its name doesn't end like that of an image, video or audio file")
+}
+
+/// Whether the file `path` in the folder `dir` of the directory `root` is hidden,
+/// or in a hidden folder. `dir` itself doesn't count.
+fn is_hidden(root: &Path, dir: &str, path: &str) -> bool {
+    // Some file systems ignore characters that aren't seen, and Windows has a
+    // second name for `.git`, `GIT~1`.
+    let is_hidden = |name: &str| name.trim_start_matches(is_unseen).starts_with('.');
+    let dir = root.join(dir);
+    let file = dir.join(path);
+    let real_folder = real_path(file.parent().unwrap_or(root));
+    let below = real_folder
+        .strip_prefix(real_path(&dir))
+        .or_else(|_| real_folder.strip_prefix(real_path(root)));
+    let is_really_hidden = below.is_ok_and(|folder| {
+        folder
+            .components()
+            .any(|c| is_hidden(&c.as_os_str().to_string_lossy()))
+    });
+    path.split('/').any(is_hidden) || is_really_hidden
+}
+
+/// Whether a commit may record new contents for `path`: it is in one of `dirs`, the
+/// user's own assets directories, and not hidden there. A hidden file is seldom
+/// meant for others, and the reference to it can be someone else's. In a hidden
+/// folder that `dirs` names, it is what the user chose.
+fn is_recorded(root: &Path, dirs: &[String], path: &str) -> bool {
+    fn segments(path: &str) -> Vec<&str> {
+        path.split('/')
+            .filter(|s| !matches!(*s, "" | "."))
+            .collect()
+    }
+    let path = segments(path);
+    dirs.iter().map(|dir| segments(dir)).any(|dir| {
+        !dir.is_empty()
+            && path.starts_with(&dir)
+            && !is_hidden(root, &dir.join("/"), &path[dir.len()..].join("/"))
+    })
+}
+
+/// Whether `c` is a space, or a character that shows nothing.
+fn is_unseen(c: char) -> bool {
+    c.is_whitespace()
+        || crate::terminal::is_control(c)
+        || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+}
+
+/// In uppercase, because some file systems also take `ſ` for an `s`.
+fn ignoring_case(path: &std::ffi::OsStr) -> String {
+    path.to_string_lossy().to_uppercase()
+}
+
+/// `path` with symlinks resolved, as far as it exists.
+fn real_path(path: &Path) -> PathBuf {
+    // What is left of a relative path without its last name.
+    if path.as_os_str().is_empty() {
+        return real_path(Path::new("."));
+    }
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real_path(parent).join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Resolve configured `assets_dirs` as paths relative to `store.root`, as
@@ -3851,9 +3970,9 @@ pub(crate) fn assets_dirs_relative(store: &Store) -> Result<Vec<String>> {
 
 /// An asset entry paired with newly-read file bytes when it was freshly
 /// scanned from disk (`None` for an entry carried forward from HEAD because
-/// its file is currently missing). Blob writes are deferred until after the
-/// caller confirms the commit isn't a no-op, so a `verso commit` that
-/// changes nothing does no disk writes.
+/// its file is currently missing, or not in the configured `assets_dirs`). Blob
+/// writes are deferred until after the caller confirms the commit isn't a
+/// no-op, so a `verso commit` that changes nothing does no disk writes.
 pub(crate) struct PendingAsset {
     pub(crate) entry: objects::AssetEntry,
     data: Option<Vec<u8>>,
@@ -3872,9 +3991,10 @@ pub(crate) fn asset_scope(store: &Store, head_assets: &[objects::AssetEntry]) ->
 /// over from `head_assets` for still-missing paths are kept.
 ///
 /// What HEAD records stays in scope when `assets_dirs` no longer lists its
-/// directory (see [`Scope::new`]). HEAD can come from someone else, so recording
-/// new contents of such a file gives a warning: the user may not know that the
-/// document has it.
+/// directory (see [`Scope::new`]). But HEAD can come from someone else, who could
+/// name any file of the user in it. So new contents are only recorded for files in
+/// the user's own `assets_dirs` ([`is_recorded`]); for others, HEAD's entry stays,
+/// with a warning, also if the file can't be read.
 pub(crate) fn collect_commit_assets(
     store: &Store,
     canonical: &str,
@@ -3882,7 +4002,7 @@ pub(crate) fn collect_commit_assets(
 ) -> Result<(Vec<PendingAsset>, Vec<String>)> {
     let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
-    let configured = asset_scope(store, &[])?;
+    let dirs = assets_dirs_relative(store)?;
 
     let refs = references(canonical);
     let head_by_path: std::collections::HashMap<&str, &objects::AssetEntry> =
@@ -3894,21 +4014,45 @@ pub(crate) fn collect_commit_assets(
         .map(|path| format!("skipping invalid asset path: {}", printable(path)))
         .collect();
     let mut tracked = HashSet::new();
+    let mut history = History::new(store)?;
     for (path, _) in refs.within(&scope) {
         tracked.insert(path);
+        let head_entry = head_by_path.get(path).copied();
+        let kept = head_entry.map(|entry| PendingAsset {
+            entry: entry.clone(),
+            data: None,
+        });
         match resolve_asset_file(store, path) {
             Some(full_path) => {
+                if !is_recorded(&store.root, &dirs, path) {
+                    if head_entry.is_none_or(|head| is_other_file(&full_path, head)) {
+                        warnings.push(kept_asset_warning(&store.root, path));
+                    }
+                    assets.extend(kept);
+                    continue;
+                }
                 let data = fs::read(&full_path)
                     .with_context(|| format!("failed to read asset: {}", printable(path)))?;
                 let (hash, size) = objects::compute_asset_hash(&data);
-                let is_new = head_by_path.get(path).is_none_or(|head| head.hash != hash);
-                if is_new && !configured.contains(path) {
-                    warnings.push(format!(
-                        "'{}' is not in a tracked assets directory, but the new contents of \
-                         this file are recorded, because the last revision has it or a file in \
-                         its directory\n  verso push, share and pack will send them",
-                        printable(path)
-                    ));
+                if head_entry.is_none_or(|head| head.hash != hash) {
+                    if head_entry.is_some() && history.is_left_behind(path, &hash) {
+                        warnings.push(format!(
+                            "'{}' has the contents of an earlier revision, and verso doesn't \
+                             update this file, so those of the last revision stay recorded\n  to \
+                             record the old contents, save the file under another name and change \
+                             the reference",
+                            printable(path)
+                        ));
+                        assets.extend(kept);
+                        continue;
+                    }
+                    if let Some(why) = why_not_written(&store.root, path) {
+                        warnings.push(format!(
+                            "'{}' is recorded, but verso won't write the file for others, \
+                             because {why}",
+                            printable(path)
+                        ));
+                    }
                 }
                 assets.push(PendingAsset {
                     entry: objects::AssetEntry {
@@ -3920,16 +4064,13 @@ pub(crate) fn collect_commit_assets(
                 });
             }
             None => {
-                warnings.push(format!(
-                    "referenced asset not found on disk: {}",
-                    printable(path)
-                ));
-                if let Some(entry) = head_by_path.get(path) {
-                    assets.push(PendingAsset {
-                        entry: (*entry).clone(),
-                        data: None,
-                    });
-                }
+                let problem = if is_verso_file(&store.root, &store.root.join(path)) {
+                    "asset not read, because it is one of verso's own files"
+                } else {
+                    "referenced asset not found on disk"
+                };
+                warnings.push(format!("{problem}: {}", printable(path)));
+                assets.extend(kept);
             }
         }
     }
@@ -3952,15 +4093,107 @@ pub(crate) fn collect_commit_assets(
         if resolve_asset_file(store, path).is_none() {
             continue;
         }
-        let (path, dir) = (printable(path), printable(dir));
-        warnings.push(format!(
-            "image '{}' is not in a tracked assets directory\n  add \"{}\" to [document] assets_dirs to track it",
-            path, dir
-        ));
+        let mut warning = format!(
+            "image '{}' is not in a tracked assets directory",
+            printable(path)
+        );
+        // The reference can be someone else's, to a file such as `.ssh/id_rsa`.
+        if !is_hidden(&store.root, "", path) {
+            let dir = printable(dir);
+            warning += &format!("\n  add \"{dir}\" to [document] assets_dirs to track it");
+        }
+        warnings.push(warning);
     }
 
     assets.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
     Ok((assets, warnings))
+}
+
+/// What `HEAD` and its ancestors record for each path, read as far as needed.
+struct History<'a> {
+    store: &'a Store,
+    /// Revisions still to read, the nearest to `HEAD` first.
+    queue: VecDeque<String>,
+    known: HashSet<String>,
+    /// Paths and hashes of the assets in those read so far.
+    recorded: HashSet<(String, String)>,
+    /// Whether one couldn't be read.
+    is_incomplete: bool,
+}
+
+impl<'a> History<'a> {
+    fn new(store: &'a Store) -> Result<Self> {
+        let queue: VecDeque<String> = store.read_head()?.into_iter().collect();
+        Ok(History {
+            store,
+            known: queue.iter().cloned().collect(),
+            queue,
+            recorded: HashSet::new(),
+            is_incomplete: false,
+        })
+    }
+
+    /// Whether the file of an asset, which has contents with this `hash` and not
+    /// HEAD's, is one that verso didn't update when HEAD moved. It then has what an
+    /// earlier revision has at this path, and committing that would undo someone
+    /// else's change.
+    fn is_left_behind(&mut self, path: &str, hash: &str) -> bool {
+        if why_not_written(&self.store.root, path).is_none() {
+            return false;
+        }
+        let asset = (path.to_string(), hash.to_string());
+        while !self.recorded.contains(&asset) {
+            let Some(id) = self.queue.pop_front() else {
+                if self.is_incomplete {
+                    crate::cli::warn_once(
+                        "part of the document's history is missing, so an older version of an \
+                         asset file can pass for a change"
+                            .to_string(),
+                    );
+                }
+                return false;
+            };
+            let Ok(rev) = self.store.read_revision(&id) else {
+                self.is_incomplete = true;
+                continue;
+            };
+            let entries = without_dot_segments(&rev.assets).into_iter();
+            self.recorded.extend(entries.map(|e| (e.path, e.hash)));
+            for parent in rev.parents {
+                if self.known.insert(parent.clone()) {
+                    self.queue.push_back(parent);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Whether `file` has other contents than `entry`. False if it can't be read.
+fn is_other_file(file: &Path, entry: &objects::AssetEntry) -> bool {
+    // First by size: HEAD can name any file, and it can be a large one.
+    fs::metadata(file).is_ok_and(|meta| meta.len() != entry.size)
+        || fs::read(file).is_ok_and(|data| objects::compute_asset_hash(&data).0 != entry.hash)
+}
+
+/// The warning for a new or changed file that [`is_recorded`] says no to.
+fn kept_asset_warning(root: &Path, path: &str) -> String {
+    // Without a hint: to add `.ssh` to `assets_dirs` would be a bad idea.
+    if is_hidden(root, "", path) {
+        return format!(
+            "'{}' is hidden, or in a hidden folder, so its contents on disk are not recorded",
+            printable(path)
+        );
+    }
+    let hint = match path.rsplit_once('/') {
+        Some((dir, _)) => format!("add \"{}\" to [document] assets_dirs", printable(dir)),
+        None => "move it to an assets directory".to_string(),
+    };
+    format!(
+        "'{}' differs from the last revision, but is not in a tracked assets directory, so its \
+         new contents are not recorded\n  if everyone with this document may have them, {hint}",
+        printable(path)
+    )
 }
 
 /// Write blobs for any freshly-read asset bytes. Called only once a commit
@@ -3982,11 +4215,14 @@ pub(crate) struct AssetStatus {
     pub(crate) modified: Vec<String>,
     pub(crate) dereferenced: Vec<String>,
     pub(crate) missing: Vec<String>,
+    /// New or with other contents than in HEAD, but a commit wouldn't record it.
+    pub(crate) not_recorded: Vec<String>,
 }
 
 impl AssetStatus {
     /// Whether a commit would record an asset list other than `HEAD`'s. A
-    /// missing asset doesn't count: a commit keeps its entry, if it has one.
+    /// missing asset doesn't count: a commit keeps its entry, if it has one. Nor
+    /// does one in `not_recorded`.
     fn has_changes(&self) -> bool {
         !(self.new.is_empty() && self.modified.is_empty() && self.dereferenced.is_empty())
     }
@@ -4001,15 +4237,16 @@ pub(crate) fn asset_status(
     canonical: &str,
     head_assets: &[objects::AssetEntry],
 ) -> Result<AssetStatus> {
-    // Those a commit scans for references that HEAD's list doesn't have yet.
-    // Whether an entry in the list is de-referenced or modified doesn't depend
-    // on them, so none is reported just because `assets_dirs` changed.
+    // Whether an entry in HEAD's list is de-referenced doesn't depend on
+    // `assets_dirs`. It is only modified if a commit would record the change.
     let head_assets = &without_dot_segments(head_assets);
     let scope = asset_scope(store, head_assets)?;
+    let dirs = assets_dirs_relative(store)?;
     let refs = references(canonical);
     let head_paths: HashSet<&str> = head_assets.iter().map(|a| a.path.as_str()).collect();
 
     let mut status = AssetStatus::default();
+    let mut history = History::new(store)?;
 
     // HEAD's own entries: de-referenced and modified are independent checks,
     // so a path that is both no longer referenced *and* changed on disk is
@@ -4020,11 +4257,23 @@ pub(crate) fn asset_status(
         }
         match resolve_asset_file(store, &entry.path) {
             Some(full_path) => {
-                let data = fs::read(&full_path)
-                    .with_context(|| format!("failed to read asset: {}", printable(&entry.path)))?;
-                let (hash, _) = objects::compute_asset_hash(&data);
-                if hash != entry.hash {
-                    status.modified.push(entry.path.clone());
+                let list = if !is_recorded(&store.root, &dirs, &entry.path) {
+                    is_other_file(&full_path, entry).then_some(&mut status.not_recorded)
+                } else {
+                    let data = fs::read(&full_path).with_context(|| {
+                        format!("failed to read asset: {}", printable(&entry.path))
+                    })?;
+                    let (hash, _) = objects::compute_asset_hash(&data);
+                    if hash == entry.hash {
+                        None
+                    } else if history.is_left_behind(&entry.path, &hash) {
+                        Some(&mut status.not_recorded)
+                    } else {
+                        Some(&mut status.modified)
+                    }
+                };
+                if let Some(list) = list {
+                    list.push(entry.path.clone());
                 }
             }
             None => {
@@ -4043,17 +4292,21 @@ pub(crate) fn asset_status(
         if head_paths.contains(path) {
             continue;
         }
-        if resolve_asset_file(store, path).is_some() {
-            status.new.push(path.to_string());
+        let list = if resolve_asset_file(store, path).is_none() {
+            &mut status.missing
+        } else if is_recorded(&store.root, &dirs, path) {
+            &mut status.new
         } else {
-            status.missing.push(path.to_string());
-        }
+            &mut status.not_recorded
+        };
+        list.push(path.to_string());
     }
 
     status.new.sort();
     status.modified.sort();
     status.dereferenced.sort();
     status.missing.sort();
+    status.not_recorded.sort();
 
     Ok(status)
 }
@@ -8609,5 +8862,92 @@ pub(crate) mod tests {
             };
             scope.spawn(wait).join().unwrap();
         });
+    }
+
+    #[test]
+    fn asset_files_are_only_written_for_media() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "a.png",
+            "assets/a b.JpEg",
+            "assets//sub/a.svg",
+            "Acme Inc./a.v2.webm",
+            "a\u{200d}b/é.opus",
+            "a.jfif",
+            "a.heif",
+            "a.jxl",
+            "a.weba",
+            "a.mkv",
+        ] {
+            assert_eq!(why_not_written(dir.path(), path), None, "{path:?}");
+        }
+        for (path, why) in [
+            ("a", "end like"),
+            ("png", "end like"),
+            ("a.png/b", "end like"),
+            ("a.png.", "end like"),
+            ("a.png ", "end like"),
+            ("a.png\u{200b}", "end like"),
+            ("a.\u{17f}vg", "end like"),
+            ("tasks.json", "end like"),
+            (".png", "hidden"),
+            (".a/b.png", "hidden"),
+            ("a/.b.png", "hidden"),
+            (".//a.png", "hidden"),
+            ("\u{200c}\u{feff}.a/b.png", "hidden"),
+            (" .a/b.png", "hidden"),
+            ("a\0.png", "control"),
+            ("a\\b.png", "backslash"),
+            (".Verso.x/a.png", "own files"),
+            (".ver\u{17f}o.x/a.png", "own files"),
+        ] {
+            let found = why_not_written(dir.path(), path);
+            assert!(
+                found.is_some_and(|w| w.contains(why)),
+                "{path:?}: {found:?}"
+            );
+        }
+    }
+
+    /// Each revision is read once, however many files are looked up.
+    #[test]
+    fn history_is_walked_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path(), "doc").unwrap();
+        let mut head: Option<String> = None;
+        for i in 0..3 {
+            let entry = |name: &str| objects::AssetEntry {
+                path: format!("assets/{name}.pdf"),
+                hash: objects::compute_asset_hash(format!("{name}{i}").as_bytes()).0,
+                size: 2,
+            };
+            let mut rev = Revision {
+                rev_id: String::new(),
+                parents: head.into_iter().collect(),
+                contributor: "someone".to_string(),
+                message: None,
+                content_hash: canon::content_hash(""),
+                assets: vec![entry("a"), entry("b")],
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+                session: None,
+            };
+            rev.rev_id = Revision::compute_id(
+                &rev.parents,
+                &rev.contributor,
+                None,
+                &rev.content_hash,
+                &rev.assets,
+            );
+            store.store_revision(&rev).unwrap();
+            head = Some(rev.rev_id);
+        }
+        store.write_head(&head.unwrap()).unwrap();
+        let mut history = History::new(&store).unwrap();
+        let hash = |data: &str| objects::compute_asset_hash(data.as_bytes()).0;
+        assert!(!history.is_left_behind("assets/a.pdf", &hash("mine")));
+        fs::remove_dir_all(store.verso_dir().join("objects")).unwrap();
+        assert!(history.is_left_behind("assets/a.pdf", &hash("a0")));
+        assert!(history.is_left_behind("assets/b.pdf", &hash("b1")));
+        assert!(!history.is_left_behind("assets/b.pdf", &hash("a1")));
     }
 }

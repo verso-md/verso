@@ -77,8 +77,7 @@ function isAsset(path: string, { assetsDirs, headPaths = [] }: Case): boolean {
       .filter(s => s && s !== '.')
       .map(s => `${s}/`)
       .join('');
-  const headDirs = headPaths.filter(p => p.includes('/')).map(p => p.slice(0, p.lastIndexOf('/')));
-  const dirs = [...assetsDirs, ...headDirs].map(withSlashes).filter(dir => dir !== '');
+  const dirs = assetsDirs.map(withSlashes).filter(dir => dir !== '');
   const spelled = withSlashes(path);
   const isInDir = dirs.some(dir => spelled.startsWith(dir) && spelled !== dir);
   const isInHead = headPaths.some(p => withSlashes(p) === spelled);

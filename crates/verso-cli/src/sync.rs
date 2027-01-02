@@ -525,7 +525,7 @@ fn apply_locked(
     }
 
     let head = store.read_head()?;
-    let seen = store.read_working_copy_if_exists()?;
+    let seen = read_text(store)?;
     let mut report = SyncReport {
         state: SyncState::Synced,
         change: HeadChange::Unchanged,
@@ -701,6 +701,16 @@ fn reconcile_author(store: &Store, own: &verso_core::objects::Contributor) -> Re
     Ok(())
 }
 
+/// The working copy's text. `None` if there is no file, or only a link that verso
+/// doesn't use, for which [`uncommitted_edits`] has a reason: its document still
+/// syncs what doesn't need the file.
+fn read_text(store: &Store) -> Result<Option<String>> {
+    if store.check_working_copy_link().is_err() {
+        return Ok(None);
+    }
+    store.read_working_copy_if_exists()
+}
+
 /// Why the working copy can't be replaced, if it can't: the file or an
 /// asset file has changes `HEAD` doesn't, or the file is gone. Without a
 /// `HEAD`, only an empty file can be replaced.
@@ -709,6 +719,9 @@ fn uncommitted_edits(
     head: Option<&str>,
     seen: Option<&str>,
 ) -> Result<Option<String>> {
+    if let Err(e) = store.check_working_copy_link() {
+        return Ok(e.to_string().lines().next().map(printable));
+    }
     let edited = || Some("the file has uncommitted edits; commit them to merge".to_string());
     let missing = || Some("the file is missing".to_string());
     let Some(head) = head else {
@@ -901,7 +914,7 @@ impl LocalState {
             return Ok(None);
         };
         let head = store.read_head()?;
-        let text = store.read_working_copy_if_exists()?;
+        let text = read_text(store)?;
         let is_clean = match (&head, text) {
             (_, None) => false,
             (None, Some(text)) => text.is_empty(),

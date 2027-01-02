@@ -377,6 +377,8 @@ pub fn lock_stores(a: &Store, b: &Store) -> Result<(FileLockGuard, Option<FileLo
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        refuse_store_links(&a.verso_dir())?;
+        refuse_store_links(&b.verso_dir())?;
         let pa = a.lock_path();
         let pb = b.lock_path();
         let ka = canonical_lock_key(&pa);
@@ -414,6 +416,8 @@ pub fn lock_write_and_read(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        refuse_store_links(&writer.verso_dir())?;
+        refuse_store_links(&reader.verso_dir())?;
         let pw = writer.lock_path();
         let pr = reader.lock_path();
         let kw = canonical_lock_key(&pw);
@@ -432,47 +436,103 @@ pub fn lock_write_and_read(
     }
 }
 
-/// Resolve the write destination for `write_atomic`, following symlinks even
-/// when the final target does not exist yet so a dangling working-copy symlink
-/// is preserved rather than replaced with a regular file.
+/// Resolve the write destination for `write_atomic`, following symlinks. Fails
+/// for a link to a file that doesn't exist.
 fn resolve_write_target(dest: &Path) -> Result<PathBuf> {
-    const MAX_SYMLINK_HOPS: usize = 40;
-    let mut current = dest.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let link = fs::read_link(&current)
-                    .with_context(|| format!("failed to read symlink {}", current.display()))?;
-                current = if link.is_absolute() {
-                    link
-                } else {
-                    current
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(link)
-                };
-            }
-            Ok(_) => {
-                return Ok(fs::canonicalize(&current).unwrap_or(current));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
-                    if !parent.as_os_str().is_empty() {
-                        if let Ok(canon_parent) = fs::canonicalize(parent) {
-                            return Ok(canon_parent.join(name));
-                        }
-                    }
-                }
-                return Ok(current);
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed to inspect write target {}", current.display())
-                });
-            }
+    match fs::canonicalize(dest) {
+        Ok(target) => Ok(target),
+        Err(_) if !dest.is_symlink() => Ok(dest.to_path_buf()),
+        Err(e) => Err(e).with_context(|| format!("failed to follow the link {}", dest.display())),
+    }
+}
+
+/// What the name of a Markdown file ends in.
+const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn", "mdwn"];
+
+/// The working copy is a symlink that leads to something else than a document.
+/// Without the full path or the target, as `verso serve` shows it to its clients.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{file:?} is a symbolic link to {target}, so verso doesn't use it\n  \
+     hint: delete the link, or let it lead to a file that ends in .md and isn't hidden"
+)]
+pub struct WorkingCopyLink {
+    file: String,
+    target: &'static str,
+}
+
+/// Fail if the working copy at `path` is a symlink, unless it leads to a Markdown
+/// file that isn't hidden. The link can come from someone else, like the document,
+/// and lead to `~/.zshenv` or `~/.ssh/config`. That such a file has the document's
+/// text proves nothing. The folder it is in may be hidden, as some people keep
+/// their notes in one.
+pub fn check_working_copy_link(path: &Path) -> Result<()> {
+    if !path.is_symlink() {
+        return Ok(());
+    }
+    let name = |path: &Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let is_markdown = |target: &Path| {
+        let extension = target.extension().unwrap_or_default();
+        (MARKDOWN_EXTENSIONS.iter()).any(|known| extension.eq_ignore_ascii_case(known))
+    };
+    let target = match fs::canonicalize(path) {
+        Err(_) => "a file that doesn't exist or can't be reached",
+        Ok(target) if name(&target).starts_with('.') => "a hidden file",
+        Ok(target) if !is_markdown(&target) => "a file that isn't a Markdown file",
+        Ok(_) => return Ok(()),
+    };
+    let file = name(path);
+    Err(WorkingCopyLink { file, target }.into())
+}
+
+/// Fail if the store directory `verso_dir`, or anything directly in it, is a
+/// symlink. Whoever made the store could have verso write what they choose to any
+/// file through one, or read it. The files in `objects/` and `asset-blobs/`, which
+/// can be many, are checked when they are read.
+///
+/// By listing the directory, as a file system can take several names for the same.
+pub fn refuse_store_links(verso_dir: &Path) -> Result<()> {
+    let refuse = |path: &Path| -> Result<()> {
+        let below = verso_dir
+            .parent()
+            .and_then(|dir| path.strip_prefix(dir).ok());
+        bail!(
+            "{:?} is a symbolic link, so verso doesn't use this document: the link could lead to \
+             any file\n  hint: put the file or directory itself there, or delete the link and \
+             get the document again",
+            below.unwrap_or(path).display().to_string()
+        )
+    };
+    if verso_dir.is_symlink() {
+        return refuse(verso_dir);
+    }
+    let failed = || format!("failed to read {}", verso_dir.display());
+    let entries = match fs::read_dir(verso_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.with_context(failed)?,
+    };
+    for entry in entries {
+        let entry = entry.with_context(failed)?;
+        // It can be gone by now, as a temporary file is.
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            return refuse(&entry.path());
         }
     }
-    anyhow::bail!("too many levels of symbolic links: {}", dest.display())
+    Ok(())
+}
+
+/// Read a file in `objects/` or `asset-blobs/`, but nothing through a symlink there.
+fn read_stored(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        let kind = std::io::ErrorKind::InvalidData;
+        return Err(std::io::Error::new(kind, "it is not a regular file"));
+    }
+    fs::read(path)
 }
 
 /// Another program changed the working copy between verso reading it and
@@ -501,8 +561,8 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
 /// it atomically over `dest`. Callers should hold the store lock.
 ///
 /// If `dest` is a symlink (e.g. a symlinked working copy `demo.md -> far.md`),
-/// writes atomically beside the resolved target so the symlink is preserved,
-/// including when the symlink's target does not exist yet.
+/// writes atomically beside the resolved target so the symlink is preserved. Fails
+/// if the target does not exist.
 /// Existing file permissions are applied before writing any bytes.
 fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_if(dest, bytes, || Ok(()))
@@ -579,6 +639,7 @@ pub fn edit_config_in(
     verso_dir: &Path,
     edit: impl FnOnce(&mut ConfigEdit) -> Result<()>,
 ) -> Result<bool> {
+    refuse_store_links(verso_dir)?;
     let _guard = lock_file(&verso_dir.join("lock"))?;
     let path = verso_dir.join("config.toml");
     let content = fs::read_to_string(&path).context("failed to read config.toml")?;
@@ -847,6 +908,7 @@ impl Store {
 
         let store_dir = dir.join(store_dir_name(stem));
         if store_dir.is_dir() {
+            refuse_store_links(&store_dir)?;
             return Ok(Store {
                 root: dir.to_path_buf(),
                 stem: stem.to_string(),
@@ -901,6 +963,8 @@ impl Store {
         if verso_dir.exists() {
             bail!(".verso.{}/ already exists in {}", stem, dir.display());
         }
+        refuse_store_links(&verso_dir)?;
+        check_working_copy_link(&dir.join(format!("{stem}.md")))?;
 
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         let staged = create_staging_dir(dir)?;
@@ -982,17 +1046,21 @@ impl Store {
     ///
     /// Re-entrant on the same thread; `!Send` so it cannot be held across `.await`.
     pub fn lock(&self) -> Result<FileLockGuard> {
+        // Not only when the store is opened, which a daemon may have done long ago.
+        refuse_store_links(&self.verso_dir())?;
         lock_file(&self.lock_path())
     }
 
     /// Acquire an exclusive advisory lock on this store with an explicit timeout.
     pub fn lock_with_timeout(&self, timeout: Duration) -> Result<FileLockGuard> {
+        refuse_store_links(&self.verso_dir())?;
         lock_file_with_timeout(&self.lock_path(), timeout)
     }
 
     /// Acquire the store lock for a read path (falls back to unlocked read only
     /// on read-only filesystems where the lock file does not exist).
     pub fn read_lock(&self) -> Result<Option<FileLockGuard>> {
+        refuse_store_links(&self.verso_dir())?;
         lock_file_for_read(&self.lock_path())
     }
 
@@ -1225,7 +1293,8 @@ impl Store {
     /// Also `false` for anything but a file, such as a directory with a
     /// hash-like name in a corrupted store: it holds no content to read.
     pub fn asset_blob_exists(&self, hash: &str) -> bool {
-        is_valid_object_name(hash) && self.asset_blob_path(hash).is_file()
+        is_valid_object_name(hash)
+            && fs::symlink_metadata(self.asset_blob_path(hash)).is_ok_and(|meta| meta.is_file())
     }
 
     /// List the hex hashes of every asset blob currently on disk, sorted.
@@ -1299,21 +1368,42 @@ impl Store {
         fs::remove_file(&path).with_context(|| format!("failed to delete asset blob {}", hash))
     }
 
-    /// Read raw bytes of a content-addressed object.
+    /// Read raw bytes of a content-addressed object, and check that they are the
+    /// ones `hash` stands for. `hash` can come from someone else's revision.
     pub fn read_object(&self, hash: &str) -> Result<Vec<u8>> {
-        let path = self.object_path(hash);
-        fs::read(&path).with_context(|| format!("object not found: {}", hash))
+        if !is_valid_object_name(hash) {
+            bail!("invalid object hash: {hash:?}");
+        }
+        let data = read_stored(&self.object_path(hash))
+            .with_context(|| format!("object not found: {}", hash))?;
+        let is_revision = || {
+            let text = std::str::from_utf8(&data).ok();
+            text.and_then(|text| Revision::from_storage_format(text).ok())
+                .is_some_and(|rev| rev.rev_id == hash)
+        };
+        if crate::objects::compute_asset_hash(&data).0 != hash && !is_revision() {
+            bail!("object {hash} is corrupted: its content does not match its name");
+        }
+        Ok(data)
     }
 
     /// Check whether an object exists in the store.
     pub fn object_exists(&self, hash: &str) -> bool {
-        self.object_path(hash).exists()
+        is_valid_object_name(hash) && self.object_path(hash).exists()
     }
 
-    /// Read raw bytes of a content-addressed asset blob.
+    /// Read raw bytes of a content-addressed asset blob, and check that they are
+    /// the ones `hash` stands for.
     pub fn read_asset_blob(&self, hash: &str) -> Result<Vec<u8>> {
-        let path = self.asset_blob_path(hash);
-        fs::read(&path).with_context(|| format!("asset blob not found: {}", hash))
+        if !is_valid_object_name(hash) {
+            bail!("invalid asset blob hash: {hash:?}");
+        }
+        let data = read_stored(&self.asset_blob_path(hash))
+            .with_context(|| format!("asset blob not found: {}", hash))?;
+        if crate::objects::compute_asset_hash(&data).0 != hash {
+            bail!("asset blob {hash} is corrupted: its content does not match its recorded hash");
+        }
+        Ok(data)
     }
 
     // -- Working copy -------------------------------------------------------
@@ -1321,6 +1411,7 @@ impl Store {
     /// Read the working copy file as a UTF-8 string.
     pub fn read_working_copy(&self) -> Result<String> {
         let _guard = self.read_lock()?;
+        self.check_working_copy_link()?;
         let path = self.working_copy_path();
         fs::read_to_string(&path)
             .with_context(|| format!("failed to read working copy: {}", path.display()))
@@ -1330,6 +1421,7 @@ impl Store {
     /// what [`Store::replace_working_copy`] takes as `seen`.
     pub fn read_working_copy_if_exists(&self) -> Result<Option<String>> {
         let _guard = self.read_lock()?;
+        self.check_working_copy_link()?;
         let path = self.working_copy_path();
         match read_if_exists(&path)? {
             Some(bytes) => Ok(Some(String::from_utf8(bytes).with_context(|| {
@@ -1337,6 +1429,13 @@ impl Store {
             })?)),
             None => Ok(None),
         }
+    }
+
+    /// [`check_working_copy_link`] for this store. Reading and replacing the
+    /// working copy check it too. Commands that store something before that call this
+    /// first.
+    pub fn check_working_copy_link(&self) -> Result<()> {
+        check_working_copy_link(&self.working_copy_path())
     }
 
     /// Replace the working copy with `content`, but only if it still holds
@@ -1370,6 +1469,7 @@ impl Store {
             }
             Err(WorkingCopyChanged { path: path.clone() }.into())
         };
+        self.check_working_copy_link()?;
         let now = read_if_exists(&path)?;
         if now.as_deref() == Some(content.as_bytes()) {
             return Ok(());
@@ -1387,6 +1487,7 @@ impl Store {
     /// use [`Store::replace_working_copy`].
     pub fn overwrite_working_copy(&self, content: &str) -> Result<()> {
         let _guard = self.lock()?;
+        self.check_working_copy_link()?;
         let path = self.working_copy_path();
         write_atomic(&path, content.as_bytes())
             .with_context(|| format!("failed to write working copy: {}", path.display()))
@@ -1443,8 +1544,12 @@ impl Store {
 
     /// Read and parse a revision object from the object store.
     pub fn read_revision(&self, rev_id: &str) -> Result<Revision> {
+        // It can come from someone else, as `HEAD` or a parent, and be a path.
+        if !is_valid_object_name(rev_id) {
+            bail!("invalid revision ID: {rev_id:?}");
+        }
         let path = self.object_path(rev_id);
-        let data = match fs::read(&path) {
+        let data = match read_stored(&path) {
             Ok(data) => data,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(err).context(format!(
@@ -2695,15 +2800,43 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "# Updated\n");
 
-        // Dangling symlink: target does not exist yet; atomic write must create
-        // the target and preserve the symlink rather than replacing the symlink.
+        // Dangling symlink: neither the target is created nor the link replaced.
         fs::remove_file(&target).unwrap();
-        store.overwrite_working_copy("# Recreated\n").unwrap();
-        assert!(
-            fs::symlink_metadata(&wc).unwrap().file_type().is_symlink(),
-            "dangling working copy symlink should be preserved"
-        );
-        assert_eq!(fs::read_to_string(&target).unwrap(), "# Recreated\n");
+        assert!(store.overwrite_working_copy("# Recreated\n").is_err());
+        assert!(store.replace_working_copy(None, "# Recreated\n").is_err());
+        assert!(store.check_working_copy_link().is_err());
+        assert!(fs::symlink_metadata(&wc).unwrap().file_type().is_symlink());
+        assert!(!target.exists());
+        fs::remove_dir_all(store.verso_dir()).unwrap();
+        assert!(Store::init(&dir, "doc").is_err());
+        assert!(!target.exists() && !store.verso_dir().exists());
+        fs::remove_file(&wc).unwrap();
+        let store = Store::init(&dir, "doc").unwrap();
+
+        // The real file's name decides, and not what it holds or where it is.
+        let hidden_dir = target_dir.join(".notes");
+        fs::create_dir(&hidden_dir).unwrap();
+        for (target, is_ok) in [
+            (target_dir.join("profile"), false),
+            (target_dir.join(".notes.md"), false),
+            (target_dir.join("notes.txt"), false),
+            (target.clone(), true),
+            (hidden_dir.join("a.MarkDown"), true),
+        ] {
+            for text in ["", "# Known\n"] {
+                fs::write(&target, text).unwrap();
+                fs::remove_file(&wc).unwrap();
+                std::os::unix::fs::symlink(&target, &wc).unwrap();
+                let read = store.read_working_copy();
+                assert_eq!(read.is_ok(), is_ok, "{}", target.display());
+                assert_eq!(store.read_working_copy_if_exists().is_ok(), is_ok);
+                let result = store.replace_working_copy(Some(text), "# New\n");
+                assert_eq!(result.is_ok(), is_ok, "{}", target.display());
+                let expected = if is_ok { "# New\n" } else { text };
+                assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+                assert_eq!(store.overwrite_working_copy("# Set\n").is_ok(), is_ok);
+            }
+        }
 
         // Symlink loop: fails with an error instead of replacing the symlink.
         let loop_a = target_dir.join("loop_a.md");
@@ -2720,6 +2853,28 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&target_dir).unwrap();
+    }
+
+    /// A link that appears after the store was opened, as in a synced folder.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_open_store_does_not_follow_a_new_link() {
+        let dir = tmp_dir();
+        let store = Store::init(&dir, "doc").unwrap();
+        let contributor = contributor_for("A".into(), "a@example.com".into(), None);
+        for name in ["comments.jsonl", "contributors.jsonl", "lock", "HEAD"] {
+            let path = store.verso_dir().join(name);
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink("../elsewhere", &path).unwrap();
+            assert!(store.append_comment("{}").is_err(), "{name}");
+            assert!(store.append_contributor(&contributor).is_err(), "{name}");
+            assert!(store.write_head("null").is_err(), "{name}");
+            assert!(store.set_excluded(true).is_err(), "{name}");
+            assert!(store.read_comments().is_err(), "{name}");
+            assert!(!dir.join("elsewhere").exists(), "{name}");
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

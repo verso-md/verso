@@ -91,7 +91,9 @@ impl Env {
         let line = |state| format!("Working copy: {state}");
         let modified = status.lines().any(|l| l == line("modified"));
         assert!(
-            modified || status.lines().any(|l| l == line("clean")),
+            modified
+                || status.lines().any(|l| l == line("clean"))
+                || status.contains(&line("nothing to commit, but")),
             "{status}"
         );
         modified
@@ -341,8 +343,8 @@ fn warnings_name_the_decoded_path() {
     assert_eq!(paths(&env.head("doc.md")), ["assets/x%20y.png"]);
 }
 
-/// A commit also looks in the directories of the images that HEAD has, so
-/// `status` has to, when `assets_dirs` no longer lists them.
+/// A commit doesn't look in the directories of the images that HEAD has when
+/// `assets_dirs` doesn't list them, so `status` doesn't either.
 #[test]
 fn status_and_commit_look_in_the_same_directories() {
     let env = Env::new();
@@ -358,9 +360,13 @@ fn status_and_commit_look_in_the_same_directories() {
 
     env.write("doc.md", "![a](assets/a.png)\n![b](assets/b.png)\n");
     let (status, _) = env.ok(".", &["status", "doc.md"]);
-    assert!(status.contains("Assets: 1 new, 0 modified"), "{status}");
-    env.ok(".", &["commit", "doc.md"]);
-    assert_eq!(paths(&env.head("doc.md")), ["assets/a.png", "assets/b.png"]);
+    assert!(!status.contains("Assets:"), "{status}");
+    let (_, warnings) = env.ok(".", &["commit", "doc.md"]);
+    assert!(
+        warnings.contains("image 'assets/b.png' is not in a tracked assets directory"),
+        "{warnings}"
+    );
+    assert_eq!(paths(&env.head("doc.md")), ["assets/a.png"]);
     assert!(!env.is_modified("."));
 }
 
@@ -396,21 +402,40 @@ fn a_commit_keeps_the_entries_that_the_text_references() {
     let recorded = ["assets//sub/a.png", "assets/c.png", "b.png"];
     assert_eq!(paths(&env.head("doc.md")), recorded);
 
-    // `assets_dirs` doesn't say that the document has these files.
+    // Nor does it change: the user didn't say that these files are for the document.
+    let before = env.head("doc.md").assets;
     env.write("b.png", "private");
-    env.write("assets/new.png", "new");
+    env.write("assets/c.png", "private");
+    env.write("assets/new.png", "private");
+    assert!(!env.is_modified("."), "no commit can record these");
     env.write("doc.md", format!("{text}\n![n](assets/new.png)\n"));
     let (_, warnings) = env.ok(".", &["commit", "doc.md"]);
     let named: Vec<&str> = warnings
         .lines()
         .filter_map(|line| line.strip_prefix("warning: '"))
-        .filter_map(|line| line.split_once("' is not in a tracked assets directory, but"))
+        .filter_map(|line| line.split_once("' differs from the last revision, but"))
         .map(|(path, _)| path)
         .collect();
-    assert_eq!(named, ["assets/new.png", "b.png"], "{warnings}");
-    env.write("doc.md", text);
-    let (_, warnings) = env.ok(".", &["commit", "doc.md"]);
-    assert_eq!(warnings, "");
+    assert_eq!(named, ["assets/c.png", "b.png"], "{warnings}");
+    assert!(
+        warnings.contains("add \"assets\" to [document] assets_dirs"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("image 'assets/new.png' is not in a tracked assets directory"),
+        "{warnings}"
+    );
+    assert_eq!(env.head("doc.md").assets, before);
+    assert!(!env.is_modified("."));
+    let blob = compute_asset_hash(b"private").0;
+    assert!(!store.asset_blob_exists(&blob));
+
+    // Until the user does.
+    config.document.assets_dirs = Some(vec!["assets".to_string()]);
+    store.write_config(&config).unwrap();
+    assert!(env.is_modified("."));
+    env.ok(".", &["commit", "doc.md"]);
+    assert!(store.asset_blob_exists(&blob));
 }
 
 /// An old version recorded `.` segments. It is the same file without them, so its

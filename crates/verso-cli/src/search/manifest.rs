@@ -122,6 +122,7 @@ impl Manifest {
     /// as changed.
     pub fn check(&self, path: &str, force: bool) -> std::io::Result<Change> {
         let file = Path::new(path);
+        verso_core::store::check_working_copy_link(file).map_err(Error::other)?;
         // Before reading: if the file changes in between, the stat is out of
         // date and the next check reads the file again.
         let stat = FileStat::read(file)?;
@@ -188,6 +189,7 @@ impl Manifest {
 
 /// The text of the document at `path`, as [`Manifest::check`] reads it.
 pub fn read_text(path: &Path) -> std::io::Result<String> {
+    verso_core::store::check_working_copy_link(path).map_err(Error::other)?;
     FileStat::read(path)?;
     let bytes = std::fs::read(path)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
